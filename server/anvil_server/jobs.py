@@ -1,6 +1,8 @@
 """Durable PostgreSQL queue with bounded leases and fail-closed transitions."""
 
+import asyncio
 from datetime import timedelta
+from typing import Awaitable, Callable, TypeVar
 from uuid import UUID
 
 from sqlalchemy import text
@@ -11,6 +13,36 @@ from .database import project_connection
 
 class LeaseLost(ValueError):
     pass
+
+
+Result = TypeVar("Result")
+
+
+async def run_with_heartbeat(
+    queue: "JobQueue", project_id: UUID, job_id: UUID, lease_token: UUID,
+    process: Callable[[], Awaitable[Result]],
+) -> Result:
+    async def renew_lease() -> None:
+        interval = min(10.0, queue.lease_duration.total_seconds() / 3)
+        while True:
+            await asyncio.sleep(interval)
+            await queue.heartbeat(project_id, job_id, lease_token)
+
+    process_task = asyncio.create_task(process())
+    heartbeat_task = asyncio.create_task(renew_lease())
+    try:
+        done, _ = await asyncio.wait(
+            {process_task, heartbeat_task}, return_when=asyncio.FIRST_COMPLETED)
+        if process_task not in done:
+            process_task.cancel()
+            await asyncio.gather(process_task, return_exceptions=True)
+            await heartbeat_task
+        return await process_task
+    finally:
+        for task in (process_task, heartbeat_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(process_task, heartbeat_task, return_exceptions=True)
 
 
 async def _reopen_seal_run(connection, project_id: UUID, job_id: UUID) -> None:
