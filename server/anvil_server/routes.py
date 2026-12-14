@@ -778,8 +778,9 @@ async def import_verified_recording(request: Request, project_id: UUID, payload:
                    "size": len(contents), "content": contents})
         await connection.execute(text("""
             INSERT INTO recordings(id, project_id, run_id, schema_version, manifest, sha256_hash)
-            VALUES (:id, :project, :run, '1', CAST(:manifest AS jsonb), :hash)
+            VALUES (:id, :project, :run, :schema, CAST(:manifest AS jsonb), :hash)
         """), {"id": recording_id, "project": project_id, "run": run_id,
+               "schema": recording["manifest"]["schema_version"],
                "manifest": json.dumps(recording["manifest"]), "hash": recording["manifest_sha256"]})
         result = {"recording_id": str(recording_id), "run_id": str(run_id), "status": "imported"}
         if key is not None:

@@ -1,10 +1,15 @@
+import hashlib
 import io
 import json
 import zipfile
+from datetime import datetime, timezone
 
 import pytest
 
 from anvil_server.bundles import MAX_ARTIFACT, MAX_BUNDLE, export_bundle, import_bundle, validate_recording_archive
+from anvil_server.events import Event, event_hash
+from anvil_server.identifiers import new_uuid7
+from anvil_server.sealing import seal
 
 
 def test_bundle_round_trip():
@@ -38,6 +43,35 @@ def test_recording_round_trip_and_tamper_detection():
             modified.writestr(member, b'{}' if member == "recording.json" else contents)
     with pytest.raises(ValueError, match="integrity"):
         import_bundle(output.getvalue())
+
+
+def test_schema_two_rejects_payload_tampering_even_with_recomputed_event_list_hash():
+    run_id, project_id, stream_id = new_uuid7(), new_uuid7(), new_uuid7()
+    event = Event(schema_version="1", event_id=new_uuid7(), run_id=run_id,
+                  stream_id=stream_id, sequence=0, type="run.completed",
+                  occurred_at=datetime.now(timezone.utc), payload={"text": "original"},
+                  replay_safe=True)
+    summary = [{"event_id": str(event.event_id), "stream_id": str(stream_id),
+                "sequence": 0, "type": event.type, "parent_event_ids": [],
+                "invocation_id": None, "replay_safe": True,
+                "content_hash": event_hash(event).hex()}]
+    manifest = seal(str(run_id), str(project_id), summary,
+                    [{"stream_id": str(stream_id), "terminal": True}], [],
+                    schema_version="2")
+    recording = {"schema_version": "1", "run_id": str(run_id), "manifest": manifest,
+                 "events": [event.model_dump(mode="json")]}
+    recording["manifest_sha256"] = hashlib.sha256(json.dumps(
+        manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    recording["events_sha256"] = hashlib.sha256(json.dumps(
+        recording["events"], sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False).encode()).hexdigest()
+    tampered = {**recording, "events": [{**recording["events"][0],
+                                         "payload": {"text": "tampered"}}]}
+    tampered["events_sha256"] = hashlib.sha256(json.dumps(
+        tampered["events"], sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False).encode()).hexdigest()
+    with pytest.raises(ValueError, match="evidence"):
+        validate_recording_archive(export_bundle(str(new_uuid7()), {}, tampered))
 
 
 def test_legacy_bundle_cannot_be_imported_as_recording():

@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://anvil.dev/schemas/v2/manifest.json",
+  "title": "Anvil recording manifest (schema version 2)",
+  "description": "Immutable manifest whose payload_sha256 attests to the canonical content hash of every event.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "project_id",
+    "capture_completeness",
+    "execution_outcome",
+    "event_count",
+    "stream_count",
+    "payload_sha256",
+    "replay_eligibility"
+  ],
+  "properties": {
+    "schema_version": {"const": "2"},
+    "run_id": {"type": "string", "format": "uuid"},
+    "project_id": {"type": "string", "format": "uuid"},
+    "capture_completeness": {
+      "type": "string",
+      "enum": ["sealed_complete", "sealed_incomplete"]
+    },
+    "execution_outcome": {
+      "type": "string",
+      "enum": ["succeeded", "failed", "cancelled", "unknown"]
+    },
+    "event_count": {"type": "integer", "minimum": 0},
+    "stream_count": {"type": "integer", "minimum": 1},
+    "capture_gaps": {"type": "array"},
+    "replay_eligibility": {"type": "string", "enum": ["eligible", "ineligible"]},
+    "payload_sha256": {
+      "description": "SHA-256 over the canonical event metadata and each event's canonical content hash.",
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "artifacts": {"type": "array"}
+  }
+}

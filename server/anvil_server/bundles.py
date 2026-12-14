@@ -9,7 +9,7 @@ from uuid import UUID
 
 from pydantic import ValidationError
 
-from .events import Event
+from .events import Event, event_hash
 from .sealing import seal
 
 MAX_ARTIFACT = 8 * 1024 * 1024
@@ -190,7 +190,14 @@ def validate_recording_archive(data: bytes) -> tuple[dict, list[Event], dict[str
                 "parent_event_ids": [str(parent) for parent in event.parent_event_ids],
                 "invocation_id": str(event.invocation_id) if event.invocation_id else None,
                 "replay_safe": event.replay_safe} for event in events]
-    checked = seal(str(run_id), str(project_id), summary, stream_details, [], True)
+    manifest_version = recording["manifest"].get("schema_version")
+    if manifest_version not in {"1", "2"}:
+        raise ValueError("Unsupported recording manifest schema")
+    if manifest_version == "2":
+        for event, item in zip(events, summary):
+            item["content_hash"] = event_hash(event).hex()
+    checked = seal(str(run_id), str(project_id), summary, stream_details, [], True,
+                   schema_version=manifest_version)
     if any(recording["manifest"].get(field) != checked[field] for field in (
             "capture_completeness", "execution_outcome", "replay_eligibility", "payload_sha256",
             "stream_count", "event_count")):
