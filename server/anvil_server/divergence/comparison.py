@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import asdict, dataclass
 from typing import Any, Iterable, Mapping
 
@@ -78,6 +79,39 @@ def _differences(before: object, after: object, path: str = ""):
         yield path, True, before, True, after
 
 
+def _invocation_events(graph_events: Mapping[str, Mapping[str, Any]]) -> dict[str, list[str]]:
+    """Map invocation_id → sorted list of event_ids for that invocation."""
+    by_inv: dict[str, list[str]] = defaultdict(list)
+    for event_id, event in graph_events.items():
+        inv_id = event.get("invocation_id")
+        if inv_id is not None:
+            by_inv[str(inv_id)].append(event_id)
+    return {inv: sorted(ids) for inv, ids in by_inv.items()}
+
+
+def _compare_invocation_events(
+    baseline_event_ids: list[str],
+    candidate_event_ids: list[str],
+    left_events: Mapping[str, Mapping[str, Any]],
+    right_events: Mapping[str, Mapping[str, Any]],
+    left_normalized: dict[str, Any],
+    right_normalized: dict[str, Any],
+    finding: Any,
+) -> None:
+    for before_id, after_id in zip(baseline_event_ids, candidate_event_ids):
+        before_event, after_event = left_events[before_id], right_events[after_id]
+        if before_event["type"] != after_event["type"]:
+            finding("error", "/type", before_id, after_id,
+                    True, before_event["type"], True, after_event["type"])
+        for path, bp, before, ap, after in _differences(left_normalized[before_id], right_normalized[after_id]):
+            finding(_category(after_event["type"], path), "/payload" + path,
+                    before_id, after_id, bp, before, ap, after)
+    for before_id in baseline_event_ids[len(candidate_event_ids):]:
+        finding("missing_event", "", before_id, None, True, left_events[before_id], False, None)
+    for after_id in candidate_event_ids[len(baseline_event_ids):]:
+        finding("extra_event", "", None, after_id, False, None, True, right_events[after_id])
+
+
 def compare_recording(baseline: "Recording | Iterable[Mapping[str, Any]]",
             candidate: "Recording | Iterable[Mapping[str, Any]]", *,
             policy: NormalizationPolicy | None = None,
@@ -106,9 +140,9 @@ def compare_recording(baseline: "Recording | Iterable[Mapping[str, Any]]",
                 })
         normalized.append(payloads)
     configured = set(policy.ignore_pointers + policy.text_pointers)
-    matched = {pointer for row in normalization_evidence for pointer in row["pointers"]}
-    if configured - matched:
-        raise ValueError("Normalization pointers matched no payload: " + ", ".join(sorted(configured - matched)))
+    matched_ptrs = {pointer for row in normalization_evidence for pointer in row["pointers"]}
+    if configured - matched_ptrs:
+        raise ValueError("Normalization pointers matched no payload: " + ", ".join(sorted(configured - matched_ptrs)))
 
     def finding(category: str, path: str, before_id: str | None, after_id: str | None,
                 before_present: bool, before: object, after_present: bool, after: object) -> None:
@@ -120,16 +154,17 @@ def compare_recording(baseline: "Recording | Iterable[Mapping[str, Any]]",
             "candidate_sha256": digest(after) if after_present else None,
         })
 
+    left_by_inv = _invocation_events(left.events)
+    right_by_inv = _invocation_events(right.events)
+
     for pair in alignment.matched:
-        before_id = pair.baseline.event_id
-        after_id = pair.candidate.event_id
-        before_event, after_event = left.events[before_id], right.events[after_id]
-        if before_event["type"] != after_event["type"]:
-            finding("error", "/type", before_id, after_id,
-                    True, before_event["type"], True, after_event["type"])
-        for path, bp, before, ap, after in _differences(normalized[0][before_id], normalized[1][after_id]):
-            finding(_category(after_event["type"], path), "/payload" + path,
-                    before_id, after_id, bp, before, ap, after)
+        b_inv = pair.baseline.invocation_id or pair.baseline.event_id
+        c_inv = pair.candidate.invocation_id or pair.candidate.event_id
+        b_ids = left_by_inv.get(b_inv, [pair.baseline.event_id])
+        c_ids = right_by_inv.get(c_inv, [pair.candidate.event_id])
+        _compare_invocation_events(b_ids, c_ids, left.events, right.events,
+                                   normalized[0], normalized[1], finding)
+
     extra_by_slot = {
         (pair.candidate.parent, pair.candidate.kind, pair.candidate.ordinal): pair
         for pair in alignment.extra
@@ -142,23 +177,23 @@ def compare_recording(baseline: "Recording | Iterable[Mapping[str, Any]]",
         slot = (pair.baseline.parent, pair.baseline.kind, pair.baseline.ordinal)
         counterpart = extra_by_slot.pop(slot, None)
         if counterpart is not None and counterpart.candidate is not None:
-            before_id = pair.baseline.event_id
-            after_id = counterpart.candidate.event_id
-            before_event, after_event = left.events[before_id], right.events[after_id]
-            if before_event["type"] != after_event["type"]:
-                finding("error", "/type", before_id, after_id,
-                        True, before_event["type"], True, after_event["type"])
-            for path, bp, before, ap, after in _differences(normalized[0][before_id], normalized[1][after_id]):
-                finding(_category(after_event["type"], path), "/payload" + path,
-                        before_id, after_id, bp, before, ap, after)
+            b_inv = pair.baseline.invocation_id or pair.baseline.event_id
+            c_inv = counterpart.candidate.invocation_id or counterpart.candidate.event_id
+            b_ids = left_by_inv.get(b_inv, [pair.baseline.event_id])
+            c_ids = right_by_inv.get(c_inv, [counterpart.candidate.event_id])
+            _compare_invocation_events(b_ids, c_ids, left.events, right.events,
+                                       normalized[0], normalized[1], finding)
         else:
             unmatched_missing.append(pair)
     for pair in unmatched_missing:
-        identifier = pair.baseline.event_id
-        finding("missing_event", "", identifier, None, True, left.events[identifier], False, None)
+        b_inv = pair.baseline.invocation_id or pair.baseline.event_id
+        for eid in left_by_inv.get(b_inv, [pair.baseline.event_id]):
+            finding("missing_event", "", eid, None, True, left.events[eid], False, None)
     for pair in extra_by_slot.values():
-        identifier = pair.candidate.event_id
-        finding("extra_event", "", None, identifier, False, None, True, right.events[identifier])
+        c_inv = pair.candidate.invocation_id or pair.candidate.event_id
+        for eid in right_by_inv.get(c_inv, [pair.candidate.event_id]):
+            finding("extra_event", "", None, eid, False, None, True, right.events[eid])
+
     issues = {"baseline": list(left.gaps), "candidate": list(right.gaps)}
     if alignment.confidence == "ambiguous" or left.gaps or right.gaps:
         deterministic = "inconclusive"
@@ -181,3 +216,4 @@ def compare_recording(baseline: "Recording | Iterable[Mapping[str, Any]]",
         "findings": sorted(findings, key=lambda row: (
             row["category"], row["baseline_event_id"] or "", row["candidate_event_id"] or "", row["path"])),
     }
+
