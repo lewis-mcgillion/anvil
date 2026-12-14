@@ -134,5 +134,7 @@ class PrivacyDeletionMigrationTests(unittest.TestCase):
     def test_the_migration_is_applied_in_ci(self):
         workflow = (Path(__file__).parents[1] / ".github" / "workflows"
                     / "ci.yml").read_text(encoding="utf-8")
-        self.assertIn(" 0008_privacy_deletion ", workflow)
-        self.assertIn('-f "migrations/${migration}.sql"', workflow)
+        migration_runner = (Path(__file__).parents[1] / "scripts"
+                            / "apply_migrations.py").read_text(encoding="utf-8")
+        self.assertIn("python scripts/apply_migrations.py", workflow)
+        self.assertIn('"0008_privacy_deletion"', migration_runner)
