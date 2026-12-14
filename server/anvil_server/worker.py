@@ -13,6 +13,7 @@ from .identifiers import new_uuid7
 from .deletion import process_deletion
 from .exports import process_export
 from .jobs import JobQueue, LeaseLost, run_with_heartbeat
+from .reexecutions import process_reexecution
 from .retention import sweep_retention
 
 
@@ -55,7 +56,7 @@ async def process_seal(engine: AsyncEngine, project_id: UUID, job_id: UUID) -> b
 
 
 PROCESSORS = {"seal": process_seal, "export": process_export, "deletion": process_deletion,
-              "comparison": process_comparison}
+              "comparison": process_comparison, "reexecution": process_reexecution}
 
 
 async def work_once(engine: AsyncEngine, project_id: UUID) -> bool:

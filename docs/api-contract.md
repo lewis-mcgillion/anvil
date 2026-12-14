@@ -15,12 +15,14 @@ is the human-readable policy behind it. Changes to either follow
   batch 4 MiB or 500 events, artifact 8 MiB, run 64 MiB. Over-limit
   payloads fail with `413` and no partial writes. A batch with more than 500
   events fails schema validation with `400`.
-- Capture is bounded per project. Bytes held by open (unsealed) runs are
-  capped by `ANVIL_CAPTURE_MAX_OPEN_BYTES` (default 1 GiB) and concurrent
-  event-batch and artifact requests by `ANVIL_CAPTURE_MAX_IN_FLIGHT`
-  (default 8). A breach fails with `429 throttled`, a `Retry-After` header and
-  no partial writes. Sealing or deleting a run frees its bytes. One project's
-  quota never throttles another project.
+- Capture is bounded per project. Bytes held by unsealed runs (`open` or
+  `sealing`) are capped by `ANVIL_CAPTURE_MAX_OPEN_BYTES` (default 1 GiB) and
+  concurrent event-batch and artifact requests by
+  `ANVIL_CAPTURE_MAX_IN_FLIGHT` (default 8). A breach fails with
+  `429 throttled`, a `Retry-After` header and no partial writes. A run's bytes
+  stay charged until its recording exists or the run is deleted. Queueing a
+  seal does not free them. One project's quota never throttles another
+  project.
 
 ## Errors
 
@@ -105,6 +107,17 @@ creates another.
 
 Capture keys are intentionally write-only so a compromised agent host
 cannot exfiltrate recordings or trigger execution.
+
+When the deployment sets `ANVIL_OIDC_ISSUER`, `ANVIL_OIDC_AUDIENCE` and
+`ANVIL_OIDC_JWKS_FILE`, any bearer credential without the `anv_` prefix is
+verified as an RS256 JWT from that issuer. The JWT's `project_id` claim must
+name the requested project, and its `sub` must match a `user` principal with
+a grant on that project. `viewer` grants `runs:read` and `suites:read`;
+`editor` and `owner` also grant `replay:write` and `suites:write`. OIDC never
+grants `admin`, `capture:write` or `metrics:read`. A bad, expired or ungranted
+JWT gets the same `401 unauthenticated` problem as an unknown API key. The
+server re-reads the JWKS file on each request, so replacing it rotates keys
+without a restart.
 The server validates the entire stored scope set on every authorization,
 rejecting invalid or mixed capture/read permissions even if a credential
 was provisioned outside the API. Revoked and expired keys cannot authorize

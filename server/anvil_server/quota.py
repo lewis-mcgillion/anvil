@@ -2,7 +2,7 @@
 
 Both bounds use transaction-scoped advisory locks, so nothing is held after a
 commit, rollback, cancelled request or dropped connection, and no counter can
-drift: open-run usage is recomputed from ``runs.capture_bytes`` under the lock.
+drift: unsealed usage is recomputed from ``runs.capture_bytes`` under the lock.
 """
 
 from __future__ import annotations
@@ -64,7 +64,7 @@ async def charge_open_bytes(connection: AsyncConnection, project_id: UUID, run_i
                                  {"lock": f"{project_id}:capture-bytes"})
         used = (await connection.execute(text("""
             SELECT COALESCE(sum(capture_bytes), 0) FROM runs
-            WHERE project_id = :project AND capture_status = 'open'
+            WHERE project_id = :project AND capture_status IN ('open', 'sealing')
         """), {"project": project_id})).scalar_one()
         if used + size > limits.max_open_bytes:
             raise Throttled(OPEN_BYTES_RETRY_SECONDS)

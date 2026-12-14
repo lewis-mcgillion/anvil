@@ -166,6 +166,8 @@ Initial targets, to be benchmarked and refined through ADR rather than represent
 | Isolation | zero successful production-tool network access attempts |
 | Secret canaries | zero present in persisted data, exported files, logs and reports |
 
+Measured 2026-12-14 on a GitHub-hosted `ubuntu-latest` runner (4 vCPU AMD EPYC 9V74, 16 GiB RAM, Docker 29.4.2 with runc and cgroup v2), smaller than the reference environment below: runner startup to `RunnerHello` p95 0.31 s and cancellation to container removal at most 0.32 s, over 50 launches each with the cached runner image. Raw samples and host details are in `benchmarks/results/runner-latency-github-actions.json`; the `Runner isolation` workflow reruns `benchmarks/runner_latency.py` on every push.
+
 Reference benchmark environment: Linux x86-64, 8 vCPU, 16 GiB RAM, local SSD, single PostgreSQL, documented fixture distribution. Record hardware and raw measurements. Do not claim simulated fault delays are deterministic wall-time guarantees.
 
 ## Milestones and rollout
