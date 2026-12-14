@@ -178,15 +178,15 @@ already documented in `docs/api-contract.md`:
   defaults: `ANVIL_CAPTURE_MAX_OPEN_BYTES` (1 GiB) and
   `ANVIL_CAPTURE_MAX_IN_FLIGHT` (8). Sealing or deleting a run frees its
   bytes. A throttled request writes nothing and is safe to retry.
-- **Migration `0010_capture_quota`** adds `runs.capture_bytes` (defaulted to
+- **Migration `0011_capture_quota`** adds `runs.capture_bytes` (defaulted to
   0 and backfilled for open runs) and a partial index. It is additive; old
   rows stay valid.
 
 Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
 `0002_administration`, `0003_run_metadata`, `0004_seal_jobs`,
 `0005_agent_versions`, `0006_archive_jobs`, `0007_comparisons`,
-`0008_privacy_deletion`, `0008_attempt_evidence`, `0009_fault_reports`, then
-`0010_capture_quota`.
+`0008_privacy_deletion`, `0008_attempt_evidence`, `0009_fault_reports`,
+`0010_background_jobs`, then `0011_capture_quota`.
 
 ## Sunset and migration
 
@@ -194,4 +194,3 @@ When a `/v2` line is introduced, `/v1` remains available for at least one
 milestone with identical semantics for immutable artifacts (recordings,
 manifests). Migrations of stored data are explicit, tested forwards and
 documented per release; immutable recordings are never rewritten in place
-— a new projection creates new evidence.
