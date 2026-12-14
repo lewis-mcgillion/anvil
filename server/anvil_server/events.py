@@ -20,6 +20,13 @@ MAX_BATCH_BYTES = 4 * 1024 * 1024
 MAX_EVENT_BYTES = 256 * 1024
 MAX_RUN_BYTES = 64 * 1024 * 1024
 
+EVENT_TYPES = frozenset({
+    "run.started", "run.completed", "run.failed", "message.created",
+    "model.requested", "model.chunk", "model.completed", "model.failed",
+    "tool.requested", "tool.completed", "tool.failed", "state.checkpoint",
+    "capture.gap", "fault.applied",
+})
+
 
 class Event(BaseModel):
     model_config = ConfigDict(extra="forbid")
