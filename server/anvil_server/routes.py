@@ -27,6 +27,7 @@ from .identifiers import new_uuid7
 from .database import project_connection
 from .events import Conflict, Event, MAX_RUN_BYTES
 from .jobs import JobQueue, LeaseLost
+from .metric_labels import resource_gauge
 from .pagination import CursorCodec
 from .security import AccessDenied, Unauthenticated, authorize
 
@@ -80,7 +81,7 @@ async def project_metrics(request: Request, project_id: UUID | None = None):
                 {"project": project_id})).scalar_one()
     exposition = "# TYPE anvil_resources gauge\n"
     for resource, count in counts.items():
-        exposition += f'anvil_resources{{resource="{resource}"}} {count}\n'
+        exposition += resource_gauge(resource=resource, count=count)
     return Response(content=exposition, media_type="text/plain; version=0.0.4")
 
 
@@ -212,12 +213,15 @@ async def list_project_runs(request: Request, project_id: UUID, limit: int = 100
         return failure(request, 400, "invalid_request")
     async with project_connection(engine, project_id) as connection:
         rows = (await connection.execute(text("""
-            SELECT id, project_id, capture_status, execution_outcome, agent_name,
-                   adapter, adapter_version, trace_id, started_at, finished_at, created_at
-            FROM runs WHERE project_id = :project AND (CAST(:after AS uuid) IS NULL OR id < CAST(:after AS uuid))
+            SELECT runs.id, runs.project_id, capture_status, execution_outcome, agent_name,
+                   adapter, adapter_version, trace_id, started_at, finished_at, runs.created_at,
+                   (SELECT recordings.id FROM recordings
+                    WHERE recordings.project_id = runs.project_id AND recordings.run_id = runs.id
+                    ORDER BY recordings.created_at DESC, recordings.id DESC LIMIT 1) AS recording_id
+            FROM runs WHERE runs.project_id = :project AND (CAST(:after AS uuid) IS NULL OR runs.id < CAST(:after AS uuid))
               AND (CAST(:execution AS text) IS NULL OR execution_outcome = :execution)
               AND (CAST(:capture AS text) IS NULL OR capture_status = :capture)
-            ORDER BY id DESC LIMIT :limit
+            ORDER BY runs.id DESC LIMIT :limit
         """), {"project": project_id, "after": str(after) if after else None,
                "execution": execution_state, "capture": capture_state, "limit": limit + 1})).mappings().all()
     items = [{"id": str(row["id"]), "project_id": str(row["project_id"]),
@@ -225,7 +229,8 @@ async def list_project_runs(request: Request, project_id: UUID, limit: int = 100
               "agent_name": row["agent_name"], "adapter": row["adapter"],
               "adapter_version": row["adapter_version"], "trace_id": row["trace_id"],
               "started_at": (row["started_at"] or row["created_at"]).isoformat(),
-              "ended_at": row["finished_at"].isoformat() if row["finished_at"] else None}
+              "ended_at": row["finished_at"].isoformat() if row["finished_at"] else None,
+              "recording_id": str(row["recording_id"]) if row["recording_id"] else None}
              for row in rows[:limit]]
     next_cursor = codec.encode("runs", str(project_id), str(rows[limit - 1]["id"]), filters) if len(rows) > limit else None
     return {"items": items, "next_cursor": next_cursor}
@@ -491,7 +496,11 @@ async def get_recording(request: Request, project_id: UUID, recording_id: UUID):
         return failure(request, 404, "not_found")
     return {"id": str(row["id"]), "run_id": str(row["run_id"]), "project_id": str(row["project_id"]),
             "capture_state": row["capture_status"], "manifest_hash": "sha256:" + row["sha256_hash"],
-            "event_count": row["manifest"]["event_count"], "sealed_at": row["created_at"].isoformat()}
+            "event_count": row["manifest"]["event_count"], "sealed_at": row["created_at"].isoformat(),
+            "replay_eligibility": ("eligible" if row["capture_status"] == "sealed_complete"
+                                   and row["manifest"].get("capture_completeness") == "sealed_complete"
+                                   and row["manifest"].get("replay_eligibility") == "eligible"
+                                   else "ineligible")}
 
 
 @router.get("/recordings/{recording_id}")
@@ -753,9 +762,7 @@ async def list_events(request: Request, project_id: UUID, run_id: UUID, limit: i
     filters = {"run": str(run_id), "stream": str(stream_id) if stream_id else "", "type": type or ""}
     try:
         after = json.loads(codec.decode(cursor, "events", str(project_id), filters)) if cursor else None
-        if after is not None and (not isinstance(after, list) or len(after) != 3):
-            raise ValueError("Invalid cursor position")
-        position = [str(UUID(after[0])), int(after[1]), str(UUID(after[2]))] if after else None
+        position = event_cursor_position(after) if after is not None else None
     except (ValueError, TypeError):
         return failure(request, 400, "invalid_cursor")
     async with project_connection(engine, project_id) as connection:
@@ -793,6 +800,14 @@ async def list_events(request: Request, project_id: UUID, run_id: UUID, limit: i
     return {"items": items, "next_cursor": next_cursor}
 
 
+def event_cursor_position(after: object) -> list[str | int]:
+    if (not isinstance(after, list) or len(after) != 3
+            or not isinstance(after[1], int) or isinstance(after[1], bool)
+            or after[1] < 0 or after[1] > 2**63 - 1):
+        raise ValueError("Invalid cursor position")
+    return [str(UUID(after[0])), after[1], str(UUID(after[2]))]
+
+
 @router.get("/runs/{run_id}/events")
 async def list_run_events(request: Request, run_id: UUID, project_id: UUID | None = None,
                           limit: int = 100, cursor: str | None = None,
@@ -810,6 +825,8 @@ async def watch_run(request: Request, project_id: UUID, run_id: UUID):
     resume_id = request.headers.get("Last-Event-ID")
     try:
         resume_uuid = UUID(resume_id) if resume_id else None
+        if resume_uuid is not None and resume_uuid.version != 7:
+            raise ValueError("Invalid resume event identity")
     except ValueError:
         return failure(request, 400, "invalid_request")
     async with project_connection(engine, project_id) as connection:
@@ -923,6 +940,9 @@ async def request_deletion(request: Request, project_id: UUID, payload: Deletion
             if previous["request_hash"] != digest:
                 return failure(request, 409, "conflict")
             return previous["response"]
+        await connection.execute(text("""
+            SELECT pg_advisory_xact_lock(hashtextextended(:lock, 0))
+        """), {"lock": f"deletion:{project_id}:{payload.target_kind}:{payload.target_id}"})
         exists = (await connection.execute(text(f"""
             SELECT id FROM {table} WHERE project_id = :project AND id = :target
         """), {"project": project_id, "target": payload.target_id})).scalar_one_or_none()
