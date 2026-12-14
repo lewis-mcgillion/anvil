@@ -196,7 +196,7 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
     <label>Target ID <input value={targetId} onChange={(event) => setTargetId(event.target.value)} /></label>
     <p>Type <code>{project.id}:{targetKind}:{targetId || "target-id"}</code> to confirm.</p>
     <label>Exact confirmation <input value={confirmation} onChange={(event) => setConfirmation(event.target.value)} /></label>
-    <p role="status">{confirmationStatus}</p>
+    <p role="status" aria-label="Deletion confirmation">{confirmationStatus}</p>
     <button disabled>Deletion submission unavailable</button>    <p role="note">Replay eligibility is not verified by run summaries. A sealed recording manifest is required before any run can be considered replay-eligible. This dashboard never executes agent code.</p>
     <p role="note">Replay eligibility is not verified by run summaries. A sealed recording manifest is required before any run can be considered replay-eligible. This dashboard never executes agent code.</p>
     <section aria-label="Re-execution configuration">
@@ -209,7 +209,7 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
         onChange={(event) => setMaxModelCalls(Number(event.target.value))} /></label>
       {mode === "live" && <label><input type="checkbox" checked={liveAuthorized}
         onChange={(event) => setLiveAuthorized(event.target.checked)} /> I explicitly authorize live model requests</label>}
-      <p role="status">{validation}</p>
+      <p role="status" aria-label="Re-execution validation">{validation}</p>
       <p>Production tools remain mocked in both modes. No job can start until the isolated runner,
         approved broker and authenticated re-execution API are verified.</p>
       <button type="button" disabled>Re-execution unavailable</button>

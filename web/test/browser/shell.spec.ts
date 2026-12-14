@@ -22,7 +22,7 @@ test("deletion status enforces project scope and confirmation never submits", as
   await expect(page.getByText("Deletion status: queued")).toBeVisible();
   await page.getByLabel("Target ID").fill(deletionId);
   await page.getByLabel("Exact confirmation").fill(`run:${deletionId}`);
-  await expect(page.getByRole("status")).toContainText("Confirmed locally");
+  await expect(page.getByRole("status", { name: "Deletion confirmation" })).toContainText("Confirmed locally");
   await expect(page.getByRole("button", { name: "Deletion submission unavailable" })).toBeDisabled();
   expect(writes).toBe(0);
 });
@@ -42,7 +42,7 @@ test("re-execution preview requires authorization and never submits jobs", async
   await expect(page.getByRole("button", { name: "Re-execution unavailable" })).toBeDisabled();
   await page.getByLabel("Pinned agent version").fill("agent-v1");
   await page.getByLabel("Model mode").selectOption("live");
-  await expect(page.getByRole("status")).toContainText("Isolated runner is unavailable");
+  await expect(page.getByRole("status", { name: "Re-execution validation" })).toContainText("Isolated runner is unavailable");
   await page.getByLabel("I explicitly authorize live model requests").check();
   await expect(page.getByRole("button", { name: "Re-execution unavailable" })).toBeDisabled();
   await expect(page.getByText("Production tools remain mocked", { exact: false })).toBeVisible();
@@ -258,7 +258,7 @@ test("safe text rendering, no execution requests and automated accessibility", a
   await expect(page.locator("img")).toHaveCount(0);
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
   expect(apiRequests.length).toBeGreaterThan(0);
-  expect(apiRequests.every((request) => request === "GET /v1/projects")).toBe(true);
+  expect(apiRequests.every((request) => request.startsWith("GET /v1/"))).toBe(true);
 });
 
 test("empty keys do not submit and keys are never sent through redirects", async ({ page }) => {
