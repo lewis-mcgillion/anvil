@@ -915,6 +915,10 @@ async def watch_run(request: Request, project_id: UUID, run_id: UUID):
     async def frames():
         current = (position["created_at"], position["event_id"]) if position else None
         while not await request.is_disconnected():
+            try:
+                await authorize(engine, request, project_id, "runs:read")
+            except AccessDenied:
+                break
             async with project_connection(engine, project_id) as connection:
                 rows = (await connection.execute(text("""
                     SELECT event_id, created_at, event_type, payload FROM events
