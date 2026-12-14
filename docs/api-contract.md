@@ -191,12 +191,17 @@ batch with `409`. Batches are atomic, never partial.
 
 Long-running work (sealing, export, re-execution, comparison, suite
 runs, deletion) returns `202` with a job handle (`job_id`, `job_url`,
-`status`). Poll `GET /jobs/{id}` until a terminal state (`succeeded`,
-`failed`, `cancelled`). Verified import and the recording archive download
-are synchronous. They return `201` and `200` and create no job.
+`status`). `job_url` is `/v1/projects/{project_id}/jobs/{job_id}`; poll it
+until a terminal state (`succeeded`, `failed`, `cancelled`). Verified import
+and the recording archive download are synchronous. They return `201` and
+`200` and create no job.
 
-Reading and cancelling a job requires `admin`. Cancel with
-`POST /jobs/{id}:cancel?project_id=...`, which returns `id`, `status` and
+An `admin` key can read every job. The key that queues a job can read its
+status when its scope creates that job: `capture:write` can read `seal`,
+`runs:read` can read `export`, `replay:write` can read `import`,
+`reexecution` and `comparison`, and `suites:write` can read `suite_run`.
+Other job kinds remain admin-only. Cancel with
+`POST /v1/jobs/{id}:cancel?project_id=...`, which returns `id`, `status` and
 `outcome`:
 
 - A queued job becomes `cancelled` at once.
