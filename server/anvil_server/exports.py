@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from .bundles import export_bundle, import_bundle, validate_recording_archive
 from .database import project_connection
 from .identifiers import new_uuid7
-from .jobs import JobQueue, LeaseLost, claim_success
+from .jobs import JobQueue, LeaseLost, claim_success, run_with_heartbeat
 
 
 class ExportUnavailable(ValueError):
@@ -94,7 +94,13 @@ async def run_export(engine: AsyncEngine, project_id: UUID, job_id: UUID,
 
 
 async def process_export(engine: AsyncEngine, project_id: UUID, job_id: UUID) -> bool:
+    queue = JobQueue(engine, timedelta(seconds=30))
     token = new_uuid7()
-    if await JobQueue(engine, timedelta(seconds=30)).acquire_job(project_id, job_id, token) is None:
+    if await queue.acquire_job(project_id, job_id, token) is None:
         return False
-    return await run_export(engine, project_id, job_id, token)
+    try:
+        return await run_with_heartbeat(
+            queue, project_id, job_id, token,
+            lambda: run_export(engine, project_id, job_id, token))
+    except LeaseLost:
+        return False

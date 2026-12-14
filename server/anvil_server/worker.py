@@ -11,7 +11,7 @@ from .database import engine_for, project_connection
 from .identifiers import new_uuid7
 from .deletion import process_deletion
 from .exports import process_export
-from .jobs import JobQueue
+from .jobs import JobQueue, LeaseLost, run_with_heartbeat
 from .retention import sweep_retention
 
 
@@ -20,18 +20,26 @@ async def process_seal(engine: AsyncEngine, project_id: UUID, job_id: UUID) -> b
     token = new_uuid7()
     if await queue.acquire_job(project_id, job_id, token) is None:
         return False
-    async with project_connection(engine, project_id) as connection:
-        entry = (await connection.execute(text("""
-            SELECT run_id, acknowledge_incomplete FROM seal_requests
-            WHERE project_id = :project AND job_id = :job
-        """), {"project": project_id, "job": job_id})).mappings().first()
-    if entry is None:
-        await queue.complete(project_id, job_id, token, "failed")
-        return False
+
+    async def seal() -> bool:
+        async with project_connection(engine, project_id) as connection:
+            entry = (await connection.execute(text("""
+                SELECT run_id, acknowledge_incomplete FROM seal_requests
+                WHERE project_id = :project AND job_id = :job
+            """), {"project": project_id, "job": job_id})).mappings().first()
+        if entry is None:
+            await queue.complete(project_id, job_id, token, "failed")
+            return False
+        await seal_run(
+            engine, project_id, entry["run_id"],
+            entry["acknowledge_incomplete"], from_worker=True,
+            job_id=job_id, lease_token=token)
+        return True
+
     try:
-        await seal_run(engine, project_id, entry["run_id"],
-                       entry["acknowledge_incomplete"], from_worker=True,
-                       job_id=job_id, lease_token=token)
+        return await run_with_heartbeat(queue, project_id, job_id, token, seal)
+    except LeaseLost:
+        return False
     except ValueError:
         async with project_connection(engine, project_id) as connection:
             await connection.execute(text("""
@@ -43,7 +51,6 @@ async def process_seal(engine: AsyncEngine, project_id: UUID, job_id: UUID) -> b
         except ValueError:
             return False
         return False
-    return True
 
 
 PROCESSORS = {"seal": process_seal, "export": process_export, "deletion": process_deletion}
