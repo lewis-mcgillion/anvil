@@ -1,8 +1,14 @@
 # Compatibility policy
 
+The read-only `GET /runs/{run_id}/events` endpoint requires a `project_id`
+query parameter to enforce project-scoped authorization. The OpenAPI contract
+now documents this existing runtime requirement. Clients must provide the
+authorized project ID; an omitted scope is rejected rather than inferred.
+
 The comparison summary and divergence-list GET endpoints require a `project_id`
 query parameter for project-scoped authorization. The contract now documents
 this existing runtime requirement. Missing scope is rejected, not inferred.
+
 Run list responses may include a nullable `recording_id` identifying the latest
 sealed recording associated with a run. Older clients can ignore this optional
 field; clients must not interpret its presence as proof of replay eligibility.
