@@ -20,6 +20,13 @@ MAX_BATCH_BYTES = 4 * 1024 * 1024
 MAX_EVENT_BYTES = 256 * 1024
 MAX_RUN_BYTES = 64 * 1024 * 1024
 
+EVENT_TYPES = frozenset({
+    "run.started", "run.completed", "run.failed", "message.created",
+    "model.requested", "model.chunk", "model.completed", "model.failed",
+    "tool.requested", "tool.completed", "tool.failed", "state.checkpoint",
+    "capture.gap", "fault.applied",
+})
+
 
 class Event(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -47,6 +54,10 @@ class Event(BaseModel):
 
 
 class Conflict(ValueError):
+    pass
+
+
+class RunNotFound(ValueError):
     pass
 
 
@@ -106,6 +117,8 @@ async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
         status = (await connection.execute(text("""
             SELECT capture_status FROM runs WHERE id = :run AND project_id = :project FOR UPDATE
         """), {"run": run_id, "project": project_id})).scalar_one_or_none()
+        if status is None:
+            raise RunNotFound("Run not found")
         if status != "open":
             raise Conflict("Run is sealed or unavailable")
         row = (await connection.execute(text("""

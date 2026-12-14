@@ -103,6 +103,18 @@ async def test_event_filters_and_cursor_bound_to_its_filters(engine):
                                    headers=headers)
         assert changed.status_code == 400
         assert changed.json()["code"] == "invalid_cursor"
+        unknown = await client.get(url, params={"type": "not.a.real.event"}, headers=headers)
+        assert unknown.status_code == 400
+        assert unknown.json()["code"] == "invalid_request"
+        omitted = await client.get(url, params={"limit": 1}, headers=headers)
+        empty = await client.get(url, params={"type": "", "limit": 1}, headers=headers)
+        assert omitted.status_code == empty.status_code == 200
+        assert empty.json()["items"] == []
+        assert (await client.get(url, params={"type": "", "cursor": omitted.json()["next_cursor"]},
+                                 headers=headers)).status_code == 400
+        empty_cursor = await client.get(url, params={"cursor": ""}, headers=headers)
+        assert empty_cursor.status_code == 400
+        assert empty_cursor.json()["code"] == "invalid_request"
 
 
 @pytest.mark.asyncio
@@ -131,6 +143,9 @@ async def test_run_filters_and_cursor_bound_to_its_filters(engine):
                                    headers=headers)
         assert changed.status_code == 400
         assert changed.json()["code"] == "invalid_request"
+        empty = await client.get(url, params={"cursor": ""}, headers=headers)
+        assert empty.status_code == 400
+        assert empty.json()["code"] == "invalid_request"
 
 
 class _SSEConnection:
@@ -206,6 +221,19 @@ async def test_sse_resume_from_last_event_id_joins_without_loss_or_duplicates(en
         unknown = await client.get(path, headers={**headers, "Last-Event-ID": str(new_uuid7())})
     assert unknown.status_code == 409
     assert unknown.json()["code"] == "resume_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_sse_rejects_an_empty_last_event_id(engine):
+    run_id, _ = await create_run(engine, PROJECT)
+    app.state.engine = engine
+    headers = {"Authorization": f"{'Bearer'} {await _key(engine, ['runs:read'])}",
+               "Last-Event-ID": ""}
+    async with _client() as client:
+        response = await client.get(f"/v1/projects/{PROJECT}/runs/{run_id}/watch",
+                                    headers=headers)
+    assert response.status_code == 400
+    assert response.json()["code"] == "invalid_request"
 
 
 @pytest.mark.asyncio

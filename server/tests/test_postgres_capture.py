@@ -165,6 +165,42 @@ async def _event_count(engine, project, run_id):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["ingest", "seal"])
+@pytest.mark.parametrize(("state", "status", "code"), [
+    ("missing", 404, "not_found"),
+    ("other_project", 404, "not_found"),
+    ("sealing", 409, "conflict"),
+    ("sealed_complete", 409, "conflict"),
+])
+async def test_capture_write_status_distinguishes_missing_and_closed_runs(
+        engine, api, endpoint, state, status, code):
+    project, headers = await _project(engine)
+    if state == "missing":
+        run_id, stream_id = str(new_uuid7()), str(new_uuid7())
+    elif state == "other_project":
+        other_project, other_headers = await _project(engine)
+        run_id, stream_id = await _open_run(api, other_project, other_headers)
+    else:
+        run_id, stream_id = await _open_run(api, project, headers)
+        async with project_connection(engine, project) as connection:
+            await connection.execute(text("""
+                UPDATE runs SET capture_status = :state
+                WHERE project_id = :project AND id = :run
+            """), {"state": state, "project": project, "run": run_id})
+
+    if endpoint == "ingest":
+        response = await api.post(f"/v1/projects/{project}/runs/{run_id}/events:batch",
+                                  headers=headers,
+                                  json={"events": [_event(run_id, stream_id, 0, {})]})
+    else:
+        response = await api.post(f"/v1/projects/{project}/runs/{run_id}:seal",
+                                  headers=headers)
+
+    assert response.status_code == status, response.text
+    assert response.json()["code"] == code
+
+
+@pytest.mark.asyncio
 async def test_oversized_event_is_413_without_partial_write(engine, api):
     project, headers = await _project(engine)
     run_id, stream_id = await _open_run(api, project, headers)
