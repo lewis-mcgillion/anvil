@@ -633,6 +633,34 @@ paths:
         '413': { $ref: '#/components/responses/TooLarge' }
         '429': { $ref: '#/components/responses/Throttled' }
 
+  /projects/{project_id}/exports/{job_id}/archive:
+    get:
+      tags: [playback]
+      operationId: downloadRecordingExport
+      summary: Download the completed archive bytes produced by an export job.
+      security:
+        - bearerAuth: [runs:read]
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/JobId'
+      responses:
+        '200':
+          description: The stored archive produced by the export job.
+          headers:
+            Content-Disposition:
+              description: '`attachment; filename="{recording_id}.anvil"`.'
+              schema:
+                type: string
+          content:
+            application/vnd.anvil.archive+zip:
+              schema:
+                type: string
+                format: binary
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/Throttled' }
+
   /projects/{project_id}/agent-versions:
     post:
       tags: [replay]
@@ -720,12 +748,50 @@ paths:
     get:
       tags: [jobs]
       operationId: getJob
-      summary: Get a job's state, progress and outcome. Requires `admin`.
+      summary: Get a job's state, progress and outcome.
+      description: |
+        The `admin` scope can read every job. A key may also read jobs of the
+        kind its scope can create: `capture:write` for `seal`, `runs:read`
+        for `export`, `replay:write` for `import`, `reexecution` and
+        `comparison`, and `suites:write` for `suite_run`. Other kinds require
+        `admin`. The returned `job_url` uses the project-scoped path
+        `/v1/projects/{project_id}/jobs/{job_id}`.
       security:
         - bearerAuth: [admin]
+        - bearerAuth: [capture:write]
+        - bearerAuth: [runs:read]
+        - bearerAuth: [replay:write]
+        - bearerAuth: [suites:write]
       parameters:
         - $ref: '#/components/parameters/JobId'
         - $ref: '#/components/parameters/ProjectIdQuery'
+      responses:
+        '200':
+          description: Job state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/Throttled' }
+
+  /projects/{project_id}/jobs/{job_id}:
+    get:
+      tags: [jobs]
+      operationId: getProjectJob
+      summary: Get a project job's state, progress and outcome.
+      description: See `GET /jobs/{job_id}` for the job-kind scope rule.
+      security:
+        - bearerAuth: [admin]
+        - bearerAuth: [capture:write]
+        - bearerAuth: [runs:read]
+        - bearerAuth: [replay:write]
+        - bearerAuth: [suites:write]
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/JobId'
       responses:
         '200':
           description: Job state.
@@ -1085,11 +1151,18 @@ paths:
               schema:
                 $ref: '#/components/schemas/HealthStatus'
         '503':
-          description: Not ready.
+          description: Persistence is unavailable; returns `not_ready`.
           content:
-            application/json:
+            application/problem+json:
               schema:
-                $ref: '#/components/schemas/HealthStatus'
+                $ref: '#/components/schemas/Problem'
+              example:
+                type: https://anvil.dev/problems/not-ready
+                title: Not ready
+                status: 503
+                detail: Persistence and authorization are not configured
+                code: not_ready
+                request_id: 018f3c4a-9c6b-7c2e-9f5a-2d1f0b9a8c7d
 
   /metrics:
     get:
@@ -1349,9 +1422,10 @@ components:
             request_id: 018f3c4a-9c6b-7c2e-9f5a-2d1f0b9a8c7d
     AcceptedJob:
       description: |
-        Accepted for asynchronous processing. Poll `job_url` (or
-        `GET /jobs/{id}`) until the job reaches a terminal state; cancel it
-        with `POST /jobs/{id}:cancel`.
+        Accepted for asynchronous processing. Poll `job_url`
+        (`/v1/projects/{project_id}/jobs/{job_id}`) until the job reaches a
+        terminal state; cancel it with
+        `POST /jobs/{id}:cancel?project_id={project_id}`.
       headers:
         Location:
           description: URL of the created job.
@@ -1394,6 +1468,7 @@ components:
             - resume_unavailable
             - unauthenticated
             - forbidden
+            - not_ready
             - not_found
             - conflict
             - payload_too_large
@@ -1413,6 +1488,7 @@ components:
           $ref: '#/components/schemas/Uuid'
         job_url:
           type: string
+          description: Project-scoped URL for polling the job status.
         status:
           $ref: '#/components/schemas/JobStatus'
 
@@ -1778,6 +1854,8 @@ components:
         redaction_profile:
           type: string
           maxLength: 128
+          deprecated: true
+          description: Reserved and unsupported; any non-null value returns `400 invalid_request`.
     ImportRequest:
       type: object
       additionalProperties: false
