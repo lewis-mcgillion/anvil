@@ -66,22 +66,32 @@ on sign out, replacement or unmount, and late responses cannot enter a new
 session. There are no persistent subscriptions, timers or background services.
 React render failures have a reload boundary; reload clears the in-memory key.
 
-## Current API blockers
+## Server API used by the dashboard
 
-The checked-in Python API currently does **not** implement `GET /v1/projects`.
-It exposes a project-scoped get-run route that is not the published run-list
-contract. Thus the shell builds and its API integration is browser-tested, but
-the current server produces an explicit unavailable-API error, not a functioning
-project list. Tests intercept API traffic to verify the published contract;
-they are not proof of end-to-end Python server integration.
+The Python API serves every read the dashboard needs. Each one names its
+project in the path or in a required `project_id` query parameter:
 
-ANVIL-062 (#74) and ANVIL-063 (#75) are deferred: the Python API needs published
-run-list filters, run detail, paginated events, authenticated SSE/resumption and
-recording/projection endpoints. Once available, the explorer must independently
-display capture completeness, execution outcome and eligibility; absent evidence
-must never appear complete or successful. Timeline virtualization, 10k-event
-scrolling and projection seek are not implemented or claimed here. The dashboard
-has no execution controls and makes no execution requests.
+- `GET /v1/projects?project_id=...` returns a single page holding the one
+  project the key is bound to. Without `project_id` it returns
+  `400 invalid_request`.
+- `GET /v1/runs?project_id=...` lists runs, newest first, with
+  `capture_state` and `execution_state` filters and keyset cursors.
+- `GET /v1/runs/{run_id}/events?project_id=...` pages events in
+  `(stream_id, sequence, event_id)` order, with `stream_id` and `type`
+  filters, up to 500 per page.
+- `GET /v1/runs/{run_id}/watch?project_id=...` is an authenticated SSE stream
+  that resumes with `Last-Event-ID`.
+- `GET /v1/recordings/{recording_id}?project_id=...` returns manifest
+  eligibility.
+
+The run explorer (#74) and read-only event inspector (#75) are implemented.
+The inspector loads event pages explicitly and renders only a bounded window of
+rows (`web/src/timeline-window.ts`). It offers stream and model-chunk filters,
+seek by event number, parent-event navigation and observed causal branches.
+Capture completeness, execution outcome and eligibility are shown separately;
+absent evidence never appears complete or successful. Seeking happens in the
+browser over loaded events; the dashboard does not call the projection API.
+The dashboard has no execution controls and makes no execution requests.
 
 ## Browser checks
 
@@ -99,8 +109,35 @@ Coverage includes keyboard-only login/project switching/history/sign-out, skip
 link, axe accessibility checks, authorization headers, reload/session isolation,
 unknown routes, empty and malformed pages, HTTP and network errors, retry,
 pagination/cursor cycles, stale request cancellation, redirect rejection, safe
-text rendering and absence of execution calls. Chromium is the current browser
-target; other browsers and real server integration are not yet covered.
+text rendering and absence of execution calls. Chromium is the only browser
+covered.
 
 CI should run the commands above after `npm ci`; the browser installation needs
 the Linux libraries supplied by `playwright install --with-deps chromium`.
+
+## Real-server checks
+
+`.github/workflows/dashboard-e2e.yml` runs `web/test/e2e/real-server.spec.ts`
+against uvicorn, the seal worker and PostgreSQL 18, all connected as the
+restricted `anvil_runtime` role. No request is intercepted. It needs the API on
+port 8080 and a seed file:
+
+```sh
+python web/test/e2e/seed.py > seed.json   # needs ANVIL_DATABASE_URL
+cd web
+ANVIL_E2E_SEED=../seed.json npx playwright test -c playwright.e2e.config.ts
+```
+
+The first test captures a run over HTTP, signs in, watches it, and checks that
+a new event refreshes the run list through SSE and that the inspector shows
+the stored events. The second captures and seals 10,000 events, loads all 20
+pages, and checks that scrolling renders at most 24 rows. It then times 50
+browser seeks and 50 calls to
+`GET /v1/projects/{project_id}/runs/{run_id}/projection?cursor=<event_id>`. It
+fails if the browser seek p95 reaches 250 ms. Browser samples include
+Playwright's command round trip. The projection API is timed but not gated:
+each request reloads every event and rebuilds its checkpoints, so its cost
+grows with run length. The job uploads raw samples, p50, p95 and the OS, CPU,
+Node, Python, PostgreSQL and Chromium versions as the `dashboard-measurement`
+artifact. This document quotes no number; read the artifact of the run you
+care about.

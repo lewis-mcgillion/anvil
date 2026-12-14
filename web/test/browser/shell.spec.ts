@@ -16,6 +16,7 @@ test("deletion status enforces project scope and confirmation never submits", as
   });
   await page.goto("/");
   await page.getByLabel("API key", { exact: true }).fill("test-read-key");
+  await page.getByLabel("Project ID", { exact: true }).fill("0199b167-0000-7000-8000-000000000011");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("link", { name: "Alpha", exact: true }).click();
   await page.getByLabel("Deletion ID").fill(deletionId);
@@ -49,6 +50,7 @@ test("10k-event read-only timeline renders a bounded viewport and seeks", async 
   });
   await page.goto("/");
   await page.getByLabel("API key", { exact: true }).fill("test-read-key");
+  await page.getByLabel("Project ID", { exact: true }).fill("0199b167-0000-7000-8000-000000000011");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("link", { name: "Alpha", exact: true }).click();
   await page.getByLabel("Run ID").fill(runId);
@@ -85,6 +87,7 @@ test("comparison findings escape injection and keep judge results separate", asy
   });
   await page.goto("/");
   await page.getByLabel("API key", { exact: true }).fill("test-read-key");
+  await page.getByLabel("Project ID", { exact: true }).fill("0199b167-0000-7000-8000-000000000011");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("link", { name: "Alpha", exact: true }).click();
   await page.getByLabel("Comparison ID").fill(comparisonId);
@@ -107,6 +110,7 @@ test("re-execution preview requires authorization and never submits jobs", async
   });
   await page.goto("/");
   await page.getByLabel("API key", { exact: true }).fill("test-read-key");
+  await page.getByLabel("Project ID", { exact: true }).fill("0199b167-0000-7000-8000-000000000011");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("link", { name: "Alpha", exact: true }).click();
   await expect(page.getByRole("button", { name: "Re-execution unavailable" })).toBeDisabled();
@@ -131,6 +135,7 @@ test("event inspector rejects malformed event pages without displaying them", as
   } }));
   await page.goto("/");
   await page.getByLabel("API key", { exact: true }).fill("test-read-key");
+  await page.getByLabel("Project ID", { exact: true }).fill("0199b167-0000-7000-8000-000000000011");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("link", { name: "Alpha", exact: true }).click();
   await page.getByLabel("Run ID").fill("0199b167-0000-7000-8000-000000000021");
@@ -152,6 +157,7 @@ test("event inspector rejects invalid payloads even with matching run IDs", asyn
   } }));
   await page.goto("/");
   await page.getByLabel("API key", { exact: true }).fill("test-read-key");
+  await page.getByLabel("Project ID", { exact: true }).fill("0199b167-0000-7000-8000-000000000011");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("link", { name: "Alpha", exact: true }).click();
   await page.getByLabel("Run ID").fill(runId);
@@ -173,6 +179,7 @@ test("event pagination rejects a repeated cursor", async ({ page }) => {
   } }));
   await page.goto("/");
   await page.getByLabel("API key", { exact: true }).fill("test-read-key");
+  await page.getByLabel("Project ID", { exact: true }).fill("0199b167-0000-7000-8000-000000000011");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("link", { name: "Alpha", exact: true }).click();
   await page.getByLabel("Run ID").fill(runId);
@@ -199,6 +206,7 @@ test("timeline shows observed causal branches and missing parents", async ({ pag
   } }));
   await page.goto("/");
   await page.getByLabel("API key", { exact: true }).fill("test-read-key");
+  await page.getByLabel("Project ID", { exact: true }).fill("0199b167-0000-7000-8000-000000000011");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("link", { name: "Alpha", exact: true }).click();
   await page.getByLabel("Run ID").fill(runId);
@@ -230,6 +238,7 @@ test("event inspector accumulates pages without rendering every row", async ({ p
   });
   await page.goto("/");
   await page.getByLabel("API key", { exact: true }).fill("test-read-key");
+  await page.getByLabel("Project ID", { exact: true }).fill("0199b167-0000-7000-8000-000000000011");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("link", { name: "Alpha", exact: true }).click();
   await page.getByLabel("Run ID").fill(runId);
@@ -260,6 +269,7 @@ async function projects(page: Page, items = [first, second]) {
 
 async function signIn(page: Page, key = "test-read-key") {
   await page.getByLabel("API key", { exact: true }).fill(key);
+  await page.getByLabel("Project ID", { exact: true }).fill("0199b167-0000-7000-8000-000000000011");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
 }
 
@@ -272,12 +282,16 @@ test("keyboard-only sign in, project switching, routing, skip link and sign out"
   await expect(page.getByLabel("API key", { exact: true })).toBeFocused();
   await page.keyboard.type("test-read-key");
   await page.keyboard.press("Tab");
+  await expect(page.getByLabel("Project ID", { exact: true })).toBeFocused();
+  await page.keyboard.type("0199b167-0000-7000-8000-000000000011");
+  await page.keyboard.press("Tab");
   await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeFocused();
   const request = page.waitForRequest("**/v1/projects?*");
   await page.keyboard.press("Enter");
   expect((await request).headers().authorization).toBe("Bearer test-read-key");
   await expect(page.getByRole("heading", { name: "Projects", exact: true })).toBeFocused();
   expect(new URL((await request).url()).searchParams.get("limit")).toBe("100");
+  expect(new URL((await request).url()).searchParams.get("project_id")).toBe(first.id);
   await page.keyboard.press("Tab");
   await expect(page.getByRole("link", { name: "Alpha" })).toBeFocused();
   await page.keyboard.press("Enter");

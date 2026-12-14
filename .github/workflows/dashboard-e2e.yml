@@ -1,0 +1,72 @@
+name: Dashboard real-server E2E
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  dashboard-e2e:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: anvil_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      PGDATABASE: postgres
+      PGHOST: localhost
+      PGPASSWORD: anvil_test
+      PGUSER: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      ANVIL_POSTGRES_RUNTIME_PASSWORD: anvil_runtime_test
+      # The API, worker and seed all connect as the restricted runtime role.
+      ANVIL_DATABASE_URL: postgresql+asyncpg://anvil_runtime:anvil_runtime_test@localhost:5432/postgres
+      ANVIL_CURSOR_SECRET: dashboard-e2e-cursor-secret
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - run: python scripts/apply_migrations.py
+      - run: deploy/compose/init-runtime-role.sh
+      - uses: actions/setup-python@v5.3.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e './sdk/python' -e './server[test]'
+      - name: Start API and worker, seed a project
+        run: |
+          export ANVIL_E2E_SEED="$RUNNER_TEMP/dashboard-seed.json"
+          echo "ANVIL_E2E_SEED=$ANVIL_E2E_SEED" >> "$GITHUB_ENV"
+          echo "ANVIL_E2E_MEASUREMENT=$RUNNER_TEMP/dashboard-measurement.json" >> "$GITHUB_ENV"
+          nohup uvicorn anvil_server.app:app --host 127.0.0.1 --port 8080 > "$RUNNER_TEMP/api.log" 2>&1 &
+          for attempt in $(seq 30); do curl -sf http://127.0.0.1:8080/health/ready && break; sleep 1; done
+          curl -sf http://127.0.0.1:8080/health/ready
+          python web/test/e2e/seed.py > "$ANVIL_E2E_SEED"
+          ANVIL_WORKER_PROJECT_ID="$(jq -r .project_id "$ANVIL_E2E_SEED")" \
+            nohup python -m anvil_server.worker > "$RUNNER_TEMP/worker.log" 2>&1 &
+          echo "ANVIL_E2E_PYTHON_VERSION=$(python --version)" >> "$GITHUB_ENV"
+          echo "ANVIL_E2E_POSTGRES_VERSION=$(psql -tAc 'SHOW server_version')" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v4.4.0
+        with:
+          node-version: 22.x
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --prefix web
+      - run: npx --prefix web playwright install --with-deps chromium
+      - run: npx playwright test -c playwright.e2e.config.ts
+        working-directory: web
+      - if: always()
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: dashboard-measurement
+          path: |
+            ${{ runner.temp }}/dashboard-measurement.json
+            ${{ runner.temp }}/api.log
+            ${{ runner.temp }}/worker.log
+          if-no-files-found: ignore

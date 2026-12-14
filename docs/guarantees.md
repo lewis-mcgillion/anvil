@@ -300,6 +300,13 @@ See [audit-and-deletion.md](audit-and-deletion.md).
 - The dashboard issues no execution requests and has no axe-detectable
   accessibility violations. — proof:
   `web/test/browser/shell.spec.ts::safe text rendering, no execution requests and automated accessibility`
+- Against the real API and PostgreSQL, the dashboard lists a captured run,
+  refreshes the run list when a watched run receives an event over SSE, and
+  shows the stored events. — proof:
+  `web/test/e2e/real-server.spec.ts::lists, inspects and live-refreshes a run captured by the real server`
+- A 10,000-event run renders a bounded window of rows while scrolling, and
+  dashboard seek p95 stays under 250 ms in CI. — proof:
+  `web/test/e2e/real-server.spec.ts::scrolls and seeks a 10,000-event run in the dashboard within the seek target`
 
 See [dashboard.md](dashboard.md).
 
@@ -317,9 +324,12 @@ opposite will be wrong in a way that matters.
   malformed, refused and adversarial responses, but nothing calls it: no
   broker is implemented, and the comparison job does not run one, so a
   stored comparison is still `not_run` in practice.
-- **End-to-end runs.** Components are tested against contract fixtures. A
-  full agent-to-dashboard run against the real server is not yet covered by
-  an automated test.
+- **End-to-end runs.** Only the capture-API-to-dashboard path runs end to
+  end against the real server. No SDK or agent adapter takes part in that
+  test, and a full agent-to-dashboard run is not covered.
+- **Projection seek latency.** The projection API reloads every event and
+  rebuilds its checkpoints on each request. Its seek time on a 10,000-event
+  run is recorded in CI but has no target.
 - **Deployment.** There is no packaged installation, no backup/restore
   procedure and no published benchmark; nothing here is a statement about
   behaviour under production load.

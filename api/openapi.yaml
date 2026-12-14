@@ -83,6 +83,7 @@ paths:
       security:
         - bearerAuth: [runs:read]
       parameters:
+        - $ref: '#/components/parameters/ProjectIdQuery'
         - $ref: '#/components/parameters/Cursor'
         - $ref: '#/components/parameters/Limit'
       responses:
