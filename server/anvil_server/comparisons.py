@@ -40,7 +40,7 @@ from .database import project_connection
 from .divergence import compare
 from .divergence.gating import Gate, aggregate
 from .identifiers import new_uuid7
-from .jobs import JobQueue, LeaseLost
+from .jobs import JobQueue, LeaseLost, claim_failure, claim_success
 from .repositories import json_safe
 
 REPORT_VERSION = "1"
@@ -224,9 +224,9 @@ async def _events(connection, project_id: UUID, run_id: UUID) -> list[dict]:
     return [{key: json_safe(value) for key, value in row.items()} for row in rows]
 
 
-async def _record_infrastructure(engine: AsyncEngine, project_id: UUID, job_id: UUID,
-                                 status: str, detail: str) -> None:
-    """Record a non-deterministic failure without inventing a verdict.
+async def _fail(engine: AsyncEngine, project_id: UUID, job_id: UUID, lease_token: UUID,
+                detail: str) -> None:
+    """Record a non-deterministic failure and fail the job, in one fenced commit.
 
     ``deterministic`` is deliberately left at its ``inconclusive`` default: the
     comparison did not reach a conclusion, and recording one here would be the
@@ -234,21 +234,22 @@ async def _record_infrastructure(engine: AsyncEngine, project_id: UUID, job_id: 
     """
     async with project_connection(engine, project_id) as connection:
         await connection.execute(text("""
-            UPDATE comparisons SET infrastructure = :status, report_version = :version,
+            UPDATE comparisons SET infrastructure = 'error', report_version = :version,
               report = CAST(:report AS jsonb), finished_at = clock_timestamp()
             WHERE project_id = :project AND job_id = :job
-        """), {"project": project_id, "job": job_id, "status": status,
-               "version": REPORT_VERSION,
+        """), {"project": project_id, "job": job_id, "version": REPORT_VERSION,
                "report": json.dumps({"error": detail, "deterministic": "inconclusive",
-                                     "infrastructure": status})})
+                                     "infrastructure": "error"})})
+        await claim_failure(connection, project_id, job_id, lease_token, detail)
 
 
 async def process_comparison(engine: AsyncEngine, project_id: UUID, job_id: UUID) -> bool:
     """Resolve one queued comparison under a lease.
 
-    Returns ``False`` when the job could not be acquired or could not be
-    resolved. Every exit path leaves the comparison in a state that reflects
-    what actually happened: a detector result, or an infrastructure status.
+    Returns ``False`` when the job could not be acquired, could not be
+    resolved, or lost its lease. Every write to the comparison commits in the
+    same transaction as the fenced job completion, so an attempt that was
+    cancelled or reclaimed while it ran publishes nothing.
     """
     queue = JobQueue(engine, timedelta(seconds=60))
     token = new_uuid7()
@@ -263,59 +264,49 @@ async def process_comparison(engine: AsyncEngine, project_id: UUID, job_id: UUID
               AND recordings.project_id = comparisons.project_id
             WHERE comparisons.project_id = :project AND comparisons.job_id = :job
         """), {"project": project_id, "job": job_id})).mappings().first()
-    if entry is None or entry["baseline_run_id"] is None:
-        await _record_infrastructure(engine, project_id, job_id, "error",
-                                     "comparison inputs are no longer available")
-        await _finish(queue, project_id, job_id, token, "failed")
-        return False
-
     try:
+        if entry is None or entry["baseline_run_id"] is None:
+            await _fail(engine, project_id, job_id, token,
+                        "comparison inputs are no longer available")
+            return False
+
+        try:
+            async with project_connection(engine, project_id) as connection:
+                baseline = await _events(connection, project_id, entry["baseline_run_id"])
+                candidate = await _events(connection, project_id, entry["candidate_run_id"])
+            comparison = compare(baseline, candidate)
+        except Exception as error:  # noqa: BLE001 - recorded, not swallowed
+            await _fail(engine, project_id, job_id, token,
+                        f"comparison failed: {type(error).__name__}")
+            return False
+
+        outcome = aggregate(deterministic=comparison.deterministic, gate=Gate())
+        report = {**comparison.describe(), "outcome": outcome.describe()}
         async with project_connection(engine, project_id) as connection:
-            baseline = await _events(connection, project_id, entry["baseline_run_id"])
-            candidate = await _events(connection, project_id, entry["candidate_run_id"])
-        comparison = compare(baseline, candidate)
-    except Exception as error:  # noqa: BLE001 - recorded, not swallowed
-        await _record_infrastructure(engine, project_id, job_id, "error",
-                                     f"comparison failed: {type(error).__name__}")
-        await _finish(queue, project_id, job_id, token, "failed")
-        return False
-
-    outcome = aggregate(deterministic=comparison.deterministic, gate=Gate())
-    report = {**comparison.describe(), "outcome": outcome.describe()}
-    async with project_connection(engine, project_id) as connection:
-        await connection.execute(text("""
-            UPDATE comparisons SET deterministic = :deterministic,
-              alignment_confidence = :confidence, report_version = :version,
-              report = CAST(:report AS jsonb), finished_at = clock_timestamp()
-            WHERE project_id = :project AND id = :comparison
-        """), {"project": project_id, "comparison": entry["id"],
-               "deterministic": comparison.deterministic,
-               "confidence": comparison.alignment.confidence,
-               "version": REPORT_VERSION, "report": json.dumps(report)})
-        for ordinal, row in enumerate(divergence_rows(comparison)):
             await connection.execute(text("""
-                INSERT INTO comparison_divergences (id, comparison_id, project_id,
-                  ordinal, category, summary, evidence_event_ids)
-                VALUES (:id, :comparison, :project, :ordinal, :category, :summary,
-                  CAST(:evidence AS jsonb))
-                ON CONFLICT (comparison_id, ordinal) DO NOTHING
-            """), {"id": new_uuid7(), "comparison": entry["id"], "project": project_id,
-                   "ordinal": ordinal, "category": row["category"],
-                   "summary": row["summary"][:2048],
-                   "evidence": json.dumps(row["evidence_event_ids"])})
-    await _finish(queue, project_id, job_id, token, "succeeded")
+                UPDATE comparisons SET deterministic = :deterministic,
+                  alignment_confidence = :confidence, report_version = :version,
+                  report = CAST(:report AS jsonb), finished_at = clock_timestamp()
+                WHERE project_id = :project AND id = :comparison
+            """), {"project": project_id, "comparison": entry["id"],
+                   "deterministic": comparison.deterministic,
+                   "confidence": comparison.alignment.confidence,
+                   "version": REPORT_VERSION, "report": json.dumps(report)})
+            for ordinal, row in enumerate(divergence_rows(comparison)):
+                await connection.execute(text("""
+                    INSERT INTO comparison_divergences (id, comparison_id, project_id,
+                      ordinal, category, summary, evidence_event_ids)
+                    VALUES (:id, :comparison, :project, :ordinal, :category, :summary,
+                      CAST(:evidence AS jsonb))
+                    ON CONFLICT (comparison_id, ordinal) DO NOTHING
+                """), {"id": new_uuid7(), "comparison": entry["id"], "project": project_id,
+                       "ordinal": ordinal, "category": row["category"],
+                       "summary": row["summary"][:2048],
+                       "evidence": json.dumps(row["evidence_event_ids"])})
+            await claim_success(connection, project_id, job_id, token)
+    except LeaseLost:
+        # Cancelled or reclaimed mid-run: the fenced transaction rolled back.
+        # Releasing settles a pending cancellation instead of waiting for expiry.
+        await queue.release(project_id, job_id, token, "comparison lease lost")
+        return False
     return True
-
-
-async def _finish(queue: JobQueue, project_id: UUID, job_id: UUID, token: UUID,
-                  status: str) -> None:
-    """Complete the job, tolerating a cancellation that raced the work.
-
-    A lost lease here means the job was cancelled or reclaimed while the
-    comparison ran. The comparison rows are already written and honest; losing
-    the race does not justify raising out of the worker loop.
-    """
-    try:
-        await queue.complete(project_id, job_id, token, status)
-    except (LeaseLost, ValueError):
-        return

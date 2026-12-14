@@ -7,6 +7,10 @@ package, not a local imitation of ADK. The supported/tested runtime is Python
 is pinned in `adapters/google-adk/requirements.lock`. Other ADK versions are
 rejected by constructors with `Ineligible`, rather than assumed compatible.
 
+Verified versions: `google-adk==2.13.0` with `google-genai==2.34.0` on Python
+3.12 and Linux, the matrix in `.github/workflows/adk-e2e.yml`. That job runs
+the adapter suite and a persisted-capture test against PostgreSQL 18.
+
 ## Installation and offline conformance
 
 From the repository root, with `uv` available:
@@ -33,20 +37,34 @@ remain absent. This proves these hook boundaries for this pinned version,
 
 ## Passive capture
 
+Install the SDK beside the adapter (the `sdk` extra pins `anvil-schema`), then
+send the plugin's events through an active SDK run with `SDKSink`:
+
 ```python
+from anvil import AsyncAnvilClient, RedactionPolicy
+from anvil_adk import ADAPTER_VERSION
+from anvil_adk.capture import SDKSink
 from anvil_adk.plugin import CapturePlugin
 from google.adk.apps import App
 from google.adk.runners import Runner
 
-# sink(kind, payload, correlation) must redact BEFORE buffering or transmission,
-# construct an Anvil v1 envelope, and surface capture/transport failures.
-plugin = CapturePlugin(sink)
-runner = Runner(
-    app=App(name="sample", root_agent=agent, plugins=[plugin]),
-    session_service=session_service,
-)
-# Consume runner.run_async(...) and always await runner.close() in finally.
+policy = RedactionPolicy(allow=("/content", "/arguments", "/result", "/request", "/response"))
+async with AsyncAnvilClient(endpoint, api_key, project_id=project_id, redaction=policy) as sdk:
+    async with sdk.run("sample", adapter="google-adk", adapter_version=ADAPTER_VERSION) as run:
+        runner = Runner(
+            app=App(name="sample", root_agent=agent, plugins=[CapturePlugin(SDKSink(run))]),
+            session_service=session_service,
+        )
+        # Consume runner.run_async(...) and always await runner.close() in finally.
+    await sdk.flush(10)
 ```
+
+`SDKSink` calls `run.emit`, so the client's `RedactionPolicy` runs before the
+exporter, spool or transport sees an event. It holds one SDK `Invocation` open
+from each `*.requested` until its `*.completed` or `*.failed`, which is how
+sealing pairs them. A request on a key that is already open, or a chunk or
+completion with no open request, raises `Ineligible`. Seal the run afterwards
+with `POST /v1/projects/{project}/runs/{run}:seal`.
 
 `CapturePlugin` returns no replacement values. The conformance suite compares
 instrumented and uninstrumented final responses and original-tool call counts.
@@ -62,18 +80,17 @@ Correlation is passed **separately** from the closed event envelope/payload:
 `adk_version`, `adk_invocation_id`, `branch`, `agent_name`,
 `function_call_id` (and `adk_event_id` for framework messages). ADK invocation
 IDs are not Anvil UUIDv7 IDs. Message correlation preserves the emitting
-event's branch/author rather than the root agent's context. The sink
-must map them to stable causal invocation/stream IDs and preserve branch
-identity; do not identify parallel calls using name/arguments alone.
+event's branch/author rather than the root agent's context. `SDKSink` keys
+open calls by kind, ADK invocation, branch, agent and function call ID, never
+by name or arguments alone. A custom sink must do the same.
 Streaming chunks have contiguous per-model-call indices starting at zero.
 This is not a fabricated global event order.
 
 All emitted payloads conservatively set `replay_safe: false`: hook capture
 alone does not prove complete eligibility. A sink must not silently promote
-them. The plugin does not own run creation, sealing, run-level outcomes,
-buffering, redaction, SDK lifecycle or network resources. Those must be supplied
-by the SDK/runner integration. Until that bridge is wired, this is a tested
-payload integration, not end-to-end persisted capture.
+them, so sealed ADK recordings are `sealed_complete` but replay-ineligible.
+The plugin does not own run creation, sealing, run-level outcomes, buffering,
+redaction, SDK lifecycle or network resources. The SDK run supplies them.
 
 ### Errors, cancellation and cleanup
 
@@ -149,7 +166,7 @@ The adapter-local snapshot is not a new public recording schema.
 | Safe state reconstruction | Real session initialization, tool mutation and snapshot isolation |
 | Typed non-streaming substitutions | Real Runner, resolver failures and malformed responses rejected |
 | Unsupported ADK version | Explicit constructor rejection tests |
-| SDK envelope, redaction and persisted capture | Not yet wired; caller-owned sink required |
+| SDK envelope, redaction and persisted capture | `SDKSink`; real ADK run captured, redacted, sealed and projected on PostgreSQL 18 (`server/tests/test_postgres_adk_capture.py`) |
 | Full runner replay / sandbox / strict fixture matcher | Not wired by this adapter; boundaries alone are not eligibility |
 | Streaming replay, bidirectional/live audio/video | Unsupported; streaming replay explicitly rejected |
 | Toolsets, MCP/OpenAPI tools, agent-as-tool | Discovery/setup may execute before hooks; not proven safe |
@@ -167,10 +184,5 @@ instructions, callbacks, custom tools' setup, model construction or agent
 code. Full replay must construct a checked substitution-only graph and run in
 the separately enforced isolated runner.
 
-Issue coverage: ANVIL-025 (#31) has a real pinned feasibility spike and gap
-inventory; ANVIL-029 (#35) has explicit JSON-only state hooks. ANVIL-026/027
-(#32/#33) have tested capture/branch/streaming primitives but await SDK
-integration and broader completeness. ANVIL-028 (#34) has typed substitution
-boundaries but awaits checked runner/fixture integration. ANVIL-030 (#36) has
-a runnable real-framework conformance suite, not a complete retries/version
-matrix or CI wiring. No issue is closed by this document.
+Persisted capture is covered end to end. Replay still awaits checked
+runner and fixture integration, and the version matrix has one ADK version.

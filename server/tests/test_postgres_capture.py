@@ -9,6 +9,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 import pytest_asyncio
@@ -23,6 +24,7 @@ from anvil_server.bundles import MAX_ARTIFACT
 from anvil_server.database import project_connection
 from anvil_server.events import MAX_EVENT_BYTES, MAX_RUN_BYTES
 from anvil_server.quota import CaptureLimits, claim_in_flight_slot
+from anvil_server.worker import process_seal
 
 from test_postgres_integration import PROJECT, _key, engine, new_uuid7  # noqa: F401
 
@@ -240,6 +242,44 @@ async def test_run_over_64_mib_is_413_for_events_and_artifacts(engine, api):
     assert await _event_count(engine, project, run_id) == 0
 
 
+@pytest.mark.asyncio
+async def test_event_retries_ignore_existing_bytes_at_run_cap(engine, api):
+    project, headers = await _project(engine)
+    run_id, stream_id = await _open_run(api, project, headers)
+    scope = {"project_id": str(project)}
+    event = _event(run_id, stream_id, 0, {"content": "initial"})
+    accepted = await api.post(f"/v1/runs/{run_id}/events:batch", params=scope,
+                              headers=headers, json={"events": [event]})
+    assert accepted.status_code == 200, accepted.text
+
+    artifact_bytes = MAX_RUN_BYTES - 1500
+    async with project_connection(engine, project) as connection:
+        for index in range((artifact_bytes + MAX_ARTIFACT - 1) // MAX_ARTIFACT):
+            size = min(MAX_ARTIFACT, artifact_bytes - index * MAX_ARTIFACT)
+            await connection.execute(text("""
+                INSERT INTO artifacts(id, project_id, run_id, name, media_type,
+                                      sha256_hash, size_bytes, content)
+                VALUES (:id, :project, :run, :name, 'application/octet-stream',
+                        :hash, :size, decode(repeat('00', :zeros), 'hex'))
+            """), {"id": new_uuid7(), "project": project, "run": run_id,
+                   "name": f"part-{index}", "hash": f"{index:064x}",
+                   "size": size, "zeros": size})
+
+    duplicate = await api.post(f"/v1/runs/{run_id}/events:batch", params=scope,
+                               headers=headers, json={"events": [event]})
+    assert duplicate.status_code == 200, duplicate.text
+    assert duplicate.json() == {"accepted": 0, "duplicates": 1}
+
+    conflict = {**event, "payload": {"content": "changed"}}
+    response = await api.post(f"/v1/runs/{run_id}/events:batch", params=scope,
+                              headers=headers, json={"events": [conflict]})
+    assert response.status_code == 409, response.text
+
+    oversized = _event(run_id, stream_id, 1, {"content": "x" * 2000})
+    _too_large(await api.post(f"/v1/runs/{run_id}/events:batch", params=scope,
+                              headers=headers, json={"events": [oversized]}))
+
+
 @pytest_asyncio.fixture
 async def limits():
     previous = getattr(app.state, "capture_limits", None)
@@ -317,7 +357,7 @@ async def test_concurrent_burst_never_exceeds_open_bytes_cap(engine, api, limits
 
 
 @pytest.mark.asyncio
-async def test_sealing_frees_open_bytes_for_later_capture(engine, api, limits):
+async def test_open_bytes_stay_charged_until_the_seal_completes(engine, api, limits):
     project, headers = await _project(engine)
     run_id, stream_id = await _open_run(api, project, headers)
     first, size = await _post_batch(api, project, headers, run_id, stream_id, 0)
@@ -328,6 +368,8 @@ async def test_sealing_frees_open_bytes_for_later_capture(engine, api, limits):
     sealed = await api.post(f"/v1/runs/{run_id}:seal", params={
         "project_id": str(project), "acknowledge_incomplete": "true"}, headers=headers)
     assert sealed.status_code == 202, sealed.text
+    _throttled((await _post_batch(api, project, headers, other_run, other_stream, 0))[0])
+    assert await process_seal(engine, project, UUID(sealed.json()["job_id"]))
     later, _ = await _post_batch(api, project, headers, other_run, other_stream, 0)
     assert later.status_code == 200, later.text
 

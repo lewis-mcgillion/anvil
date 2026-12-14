@@ -10,7 +10,7 @@ documented self-hosted environments and three synthetic agent workloads.
 | Self-hosted installs | Fresh startup in two environments with recorded artifacts | Blocked by Compose #87 |
 | CI regression path | Baseline passes and deliberate regression fails without secrets | Blocked by suite/CLI #69/#70/#71 |
 | Isolation | Production network/tool side effects denied under adversarial probes | Blocked by #45/#83 |
-| Security/operability | TLS/OIDC, backup/restore, budgets and incident tests pass | Blocked by #82/#88/#90/#92 |
+| Security/operability | TLS/OIDC, backup/restore, budgets and incident tests pass | Backup/restore evidence runs in CI; suite hash comparison remains pending #190; blocked by #82/#88/#92 |
 | Artifact provenance | Signed artifacts, SBOM and verification | Blocked by #85/#99 |
 
 For each environment, retain commit, image digest, hardware/OS versions,
@@ -18,6 +18,13 @@ recording hashes, commands, timings, exit codes, logs with secrets removed,
 failure drill outcomes and outstanding issue references. A missing record or
 inconclusive test counts as **not ready**, never as a pass. Re-evaluate only
 after blockers are resolved; do not silently waive a safety gate.
+
+The `backup-restore-evidence` CI job populates PostgreSQL, takes a custom-format
+logical backup using the operator procedure, restores it into a fresh database,
+and compares the recording archive and projection SHA-256 hashes before and
+after restore. Suite re-run hashes are not asserted until #190 provides the
+recorded suites. The job publishes its pass/fail outcome and dump/restore
+timings as the `backup-restore-evidence` artifact.
 
 After genuine results exist, record six entries (three agent identifiers in
 each of two environment identifiers) with booleans for `capture`, `seal`,

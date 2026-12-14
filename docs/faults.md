@@ -3,7 +3,10 @@
 `anvil_server.faults` implements a bounded, in-memory fault engine over **supplied
 mock fixtures only**. It has no production dispatch callback, provider, network,
 filesystem lookup, expression evaluation or original-tool execution capability.
-It is not yet connected to the replay runner, broker, REST API or database.
+[`run_fault_scenario`](#recorded-replay-and-storage) runs a plan through strict
+recorded replay, stores the evidence in PostgreSQL and serves it over the REST
+API. The engine is not connected to the broker, provider dispatch or the
+container runner.
 
 ## Version and compatibility
 
@@ -13,7 +16,8 @@ The envelope is the existing immutable manifest v1 shape:
 offline input profile is published in
 [`fixtures/faults/v1/plan.schema.json`](../fixtures/faults/v1/plan.schema.json);
 it is generated from `FaultPlan.model_json_schema()` and checked for drift.
-No frozen event, manifest, OpenAPI or runner contract is changed.
+No frozen event, manifest or runner contract is changed. The OpenAPI contract
+adds one read-only fault report operation.
 
 Unknown versions, fields, action types, coercions, duplicate JSON keys, duplicate
 fault IDs and multiple faults targeting the same path are errors. Input cannot
@@ -131,20 +135,62 @@ bounded synchronous work cannot be interrupted halfway by an async event loop.
 Callers must discard failed batch output; use the incremental engine when
 partial evidence is required.
 
-Persistence is **not implemented** here. Integrators must record the report
-and mapped `fault.applied` events in a new candidate run, supplying real
-UUIDv7 invocation/event/run/stream identities, sequence, timestamps,
-redactions and replay-safety flags according to the frozen event schema.
-Unreached selectors require report/result evidence, not fabricated applied
-events. Broker accounting and durable assertions remain separate work.
+## Recorded replay and storage
+
+`anvil_server.fault_replay.run_fault_scenario(engine, project_id, *, plan,
+fixtures, agent, seed)` runs `agent` against a list of
+`replay.fixtures.Fixture` values with `plan` applied:
+
+1. Each tool fixture becomes a `MockFixture` whose logical path is the fixture
+   path joined with `/` plus `/attempt-{ordinal}`, such as
+   `root/lookup/attempt-0`. Path components must be valid logical path tokens.
+   The `sha256:` prefix is stripped from the schema digest. Tool fixtures
+   must be recorded completions; a recorded tool error is rejected.
+2. The agent receives a session with the `FixtureSession.resolve` signature.
+   Every call first resolves strictly against the recorded fixture, which
+   consumes it, and only then passes through the fault engine. A mismatch,
+   reorder or unconsumed fixture aborts the replay exactly as plain recorded
+   replay does. Model fixtures pass through unchanged. An injected tool
+   failure reaches the agent as `{"status": "error", "error": {...}}`.
+3. Only after the replay finishes does anything reach the database, so an
+   aborted scenario writes nothing. A new candidate run (adapter
+   `fault-replay`) receives one `fault.applied` event per applied fault, with
+   `replay_safe` false and a fresh UUIDv7 invocation identity. Unreached
+   faults appear only in the report, never as events.
+4. The report is stored in `fault_reports` (migration `0009_fault_reports`,
+   project-scoped `FORCE ROW LEVEL SECURITY`), and the run is sealed with
+   incomplete capture acknowledged.
+
+It returns `{"run_id", "report_id", "report"}`. The steps are separate
+transactions; a crash between them can leave an open candidate run without
+its report.
+
+Injected results are never production outcomes. No `tool.failed`,
+`run.failed` or other outcome event is written, so the sealed run has
+`execution_outcome` `unknown`, capture status `sealed_incomplete` and replay
+eligibility `ineligible`. The stored report has `"mode": "fault_injection"`
+and lists each applied fault in `applied_faults` with `"injected": true`.
+
+Read a report with `runs:read` at
+`GET /v1/projects/{project_id}/runs/{run_id}/fault-reports/{report_id}` or
+`GET /v1/runs/{run_id}/fault-reports/{report_id}?project_id=...`. A report
+that is missing or belongs to another project returns `404`. The body is the
+`FaultReport` schema in [`api/openapi.yaml`](../api/openapi.yaml).
 
 ## Checks
 
 ```sh
-.venv/bin/python -m pytest server/tests/test_fault_contracts.py server/tests/test_fault_engine.py
+.venv/bin/python -m pytest server/tests/test_fault_contracts.py server/tests/test_fault_engine.py \
+  server/tests/test_fault_evidence.py server/tests/test_fault_replay.py
+# Against PostgreSQL, set up as in the `postgres` CI job:
+ANVIL_TEST_DATABASE_URL=... .venv/bin/python -m pytest \
+  server/tests/test_postgres_fault_reports.py server/tests/test_postgres_fault_replay.py
 ```
 
 The tests cover retry/fallback with fixtures, strict matching, inert malicious
 text, duplicate/conflicting selectors, byte/depth/node limits, invalid pointer
 corpus, UTF-8 truncation, immutable originals, cancellation before commit,
 terminal lifecycle, unreached evidence and repeated seeded evidence hashes.
+The replay and PostgreSQL tests cover strict-match aborts with no writes,
+report persistence, idempotency and project RLS, the stored events and run
+outcome, and the API body and cross-project `404`.

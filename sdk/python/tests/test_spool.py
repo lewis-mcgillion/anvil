@@ -343,6 +343,29 @@ class TestRecoveryAndDrain:
         assert spool.drain(transport, max_batch=2) == 5
         assert len(transport.calls) == 3
 
+    def test_a_drain_respects_the_request_body_limit(self, spool) -> None:
+        class BodyLimited(_Accepting):
+            def post(self, path, body, key, timeout):
+                if len(body) > 4 * 1024 * 1024:
+                    return Response(413, {}, b"")
+                return super().post(path, body, key, timeout)
+
+        run = uuid7()
+        ids = []
+        for _ in range(17):
+            item = event(run)
+            # Sixteen events alone fit in 4 MiB, but their JSON envelope does not.
+            size = len(json.dumps(item, separators=(",", ":")).encode())
+            item["payload"]["content"] += "x" * (256 * 1024 - size)
+            assert spool.store(item)
+            ids.append(item["event_id"])
+
+        transport = BodyLimited()
+        assert spool.drain(transport) == len(ids)
+        assert [e["event_id"] for _, body, _, _ in transport.calls
+                for e in json.loads(body)["events"]] == ids
+        assert spool.status.records == 0
+
     def test_a_drain_uses_a_fresh_idempotency_key_per_batch(self, spool) -> None:
         for _ in range(2):
             spool.store(event())
