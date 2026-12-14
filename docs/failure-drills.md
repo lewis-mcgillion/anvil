@@ -21,6 +21,22 @@ implemented. A table of expectations is not evidence they pass; do not
 promote this checklist to a release gate until actual logs and metrics from
 automated drills have been collected.
 
+Exception: the worker-crash drill is exercised in CI against real PostgreSQL
+by `server/tests/test_postgres_job_queue.py`.
+`test_killed_seal_worker_restart_seals_once` sends SIGKILL to a real
+`python -m anvil_server.worker` process after it has claimed a seal job and
+while it waits inside the seal transaction. The test backdates the lease
+expiry instead of waiting out the 30-second lease. After `recover_expired`,
+the job is `queued` with outcome `interrupted` after 1 attempt and no
+recording exists. A restarted worker then seals the run exactly once, and
+the job ends `succeeded` after 2 attempts. The killed worker's lease token
+can no longer complete the job.
+`test_interrupted_attempt_preserves_charged_evidence` stops a paid attempt
+after its evidence is persisted but before the job completes. The evidence
+row and its checksum survive lease recovery and the retry claim unchanged.
+These tests do not record platform, memory or recovery-time evidence, so
+they are not an entry for the inventory below.
+
 After collecting real synthetic-environment logs, create a JSON inventory with
 one entry per drill: `drill`, `passed`, `revision`, `platform`, `evidence_path`,
 `orphan_runners`, and `peak_memory_bytes`. Run
