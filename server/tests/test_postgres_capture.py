@@ -9,6 +9,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 import pytest_asyncio
@@ -23,6 +24,7 @@ from anvil_server.bundles import MAX_ARTIFACT
 from anvil_server.database import project_connection
 from anvil_server.events import MAX_EVENT_BYTES, MAX_RUN_BYTES
 from anvil_server.quota import CaptureLimits, claim_in_flight_slot
+from anvil_server.worker import process_seal
 
 from test_postgres_integration import PROJECT, _key, engine, new_uuid7  # noqa: F401
 
@@ -317,7 +319,7 @@ async def test_concurrent_burst_never_exceeds_open_bytes_cap(engine, api, limits
 
 
 @pytest.mark.asyncio
-async def test_sealing_frees_open_bytes_for_later_capture(engine, api, limits):
+async def test_open_bytes_stay_charged_until_the_seal_completes(engine, api, limits):
     project, headers = await _project(engine)
     run_id, stream_id = await _open_run(api, project, headers)
     first, size = await _post_batch(api, project, headers, run_id, stream_id, 0)
@@ -328,6 +330,8 @@ async def test_sealing_frees_open_bytes_for_later_capture(engine, api, limits):
     sealed = await api.post(f"/v1/runs/{run_id}:seal", params={
         "project_id": str(project), "acknowledge_incomplete": "true"}, headers=headers)
     assert sealed.status_code == 202, sealed.text
+    _throttled((await _post_batch(api, project, headers, other_run, other_stream, 0))[0])
+    assert await process_seal(engine, project, UUID(sealed.json()["job_id"]))
     later, _ = await _post_batch(api, project, headers, other_run, other_stream, 0)
     assert later.status_code == 200, later.text
 
