@@ -282,6 +282,38 @@ async def test_worker_carries_a_requested_deletion_to_its_terminal_state(engine)
 
 
 @pytest.mark.asyncio
+async def test_recording_deletion_audits_manifest_and_stored_export_bytes(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["admin"])
+    reader = await project_key(engine, project_id, ["runs:read"])
+    _, recording_id = await sealed_recording(engine, project_id)
+    export_job = await queue_export(engine, project_id, recording_id, reader)
+    assert await work_once(engine, project_id)
+
+    async with project_connection(engine, project_id) as connection:
+        expected = (await connection.execute(text("""
+            SELECT octet_length(recordings.manifest::text)
+                 + octet_length(archive_exports.content)
+            FROM recordings
+            JOIN archive_exports
+              ON archive_exports.recording_id = recordings.id
+             AND archive_exports.project_id = recordings.project_id
+            WHERE recordings.project_id = :project
+              AND recordings.id = :recording
+              AND archive_exports.job_id = :job
+        """), {"project": project_id, "recording": recording_id,
+               "job": export_job})).scalar_one()
+
+    _, deletion_job = await request_deletion(
+        engine, project_id, token, "recording", recording_id)
+    assert await work_once(engine, project_id)
+    assert (await JobQueue(engine, timedelta(seconds=30)).get(
+        project_id, deletion_job))["status"] == "succeeded"
+    [evidence] = await delete_audits(engine, project_id)
+    assert evidence["bytes"] == expected
+
+
+@pytest.mark.asyncio
 async def test_a_reclaimed_deletion_lease_cannot_delete_or_audit(engine):
     project_id = await fresh_project(engine)
     token = await project_key(engine, project_id, ["admin"])

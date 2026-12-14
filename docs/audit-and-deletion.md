@@ -41,6 +41,10 @@ Identifiers, counts and a reason. Nothing else.
   matched. Anything that is not a UUID is rejected, which is the shape a
   leaked prompt or token would arrive in.
 - `bytes` is a non-negative integer measured from the rows actually affected.
+  For deletion rows, it is the sum of event payload JSON octets, artifact
+  `size_bytes`, recording manifest JSON octets, and non-null archive export
+  content octets. Rows without one of these byte-bearing fields contribute
+  zero.
 
 The audit trail is the record of who touched the evidence; it must not become
 a second, longer-lived copy of it. `AuditError` messages name the rule that
