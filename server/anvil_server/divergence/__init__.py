@@ -48,8 +48,6 @@ from .detect import (
     compare_graphs,
 )
 from .comparison import (
-    Gate,
-    aggregate,
     compare_recording,
 )
 from .normalization import NormalizationPolicy

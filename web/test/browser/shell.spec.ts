@@ -1,6 +1,33 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 
+test("deletion status enforces project scope and confirmation never submits", async ({ page }) => {
+  const project = { id: "0199b167-0000-7000-8000-000000000011", name: "Alpha",
+    retention_days: 30, created_at: "2026-01-01T12:00:00Z" };
+  const deletionId = "0199b167-0000-7000-8000-000000000021";
+  let writes = 0;
+  await page.route("**/v1/**", (route) => {
+    if (route.request().method() !== "GET") writes++;
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/projects")) return route.fulfill({ json: { items: [project], next_cursor: null } });
+    if (url.pathname.match(/\/runs(\?|$)/)) return route.fulfill({ json: { items: [], next_cursor: null } });
+    if (url.searchParams.get("project_id") !== project.id) return route.fulfill({ status: 403, json: {} });
+    return route.fulfill({ json: { id: deletionId, project_id: project.id, status: "queued" } });
+  });
+  await page.goto("/");
+  await page.getByLabel("API key", { exact: true }).fill("test-read-key");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await page.getByLabel("Deletion ID").fill(deletionId);
+  await page.getByRole("button", { name: "Inspect deletion status" }).click();
+  await expect(page.getByText("Deletion status: queued")).toBeVisible();
+  await page.getByLabel("Target ID").fill(deletionId);
+  await page.getByLabel("Exact confirmation").fill(`${project.id}:run:${deletionId}`);
+  await expect(page.getByRole("status", { name: "Deletion confirmation" })).toContainText("Confirmed locally");
+  await expect(page.getByRole("button", { name: "Deletion submission unavailable" })).toBeDisabled();
+  expect(writes).toBe(0);
+});
+
 test("10k-event read-only timeline renders a bounded viewport and seeks", async ({ page }) => {
   const project = { id: "0199b167-0000-7000-8000-000000000011", name: "Alpha",
     retention_days: 30, created_at: "2026-01-01T12:00:00Z" };
@@ -85,7 +112,7 @@ test("re-execution preview requires authorization and never submits jobs", async
   await expect(page.getByRole("button", { name: "Re-execution unavailable" })).toBeDisabled();
   await page.getByLabel("Pinned agent version").fill("agent-v1");
   await page.getByLabel("Model mode").selectOption("live");
-  await expect(page.getByRole("status")).toContainText("Isolated runner is unavailable");
+  await expect(page.getByRole("status", { name: "Re-execution validation" })).toContainText("Isolated runner is unavailable");
   await page.getByLabel("I explicitly authorize live model requests").check();
   await expect(page.getByRole("button", { name: "Re-execution unavailable" })).toBeDisabled();
   await expect(page.getByText("Production tools remain mocked", { exact: false })).toBeVisible();

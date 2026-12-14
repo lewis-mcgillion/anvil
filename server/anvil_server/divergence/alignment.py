@@ -135,6 +135,7 @@ class InvocationGraph:
     invocations: tuple[Invocation, ...]
     gaps: tuple[str, ...] = ()
     events: dict[str, Mapping[str, Any]] = field(default_factory=dict)
+    logical_branches: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def by_identity(self) -> dict[tuple[str, ...], Invocation]:
@@ -279,7 +280,18 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
     clock. Any ordering failure is a :class:`playback.PlaybackError` and is
     allowed to propagate: an unorderable run cannot be aligned.
     """
+    logical_branches: dict[str, tuple[str, ...]] = {}
     if isinstance(events, Recording):
+        for invocation_id, path in events.logical_branches.items():
+            if not isinstance(path, tuple):
+                raise ValueError(
+                    f"logical_branches[{invocation_id!r}] must be a tuple, got {type(path).__name__}"
+                )
+            if len(path) == 0:
+                raise ValueError(
+                    f"logical_branches[{invocation_id!r}] path must not be empty"
+                )
+        logical_branches = events.logical_branches
         events = events.events
     ordered = playback.order_events(events)
 
@@ -292,6 +304,7 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
     counters: dict[tuple[tuple[str, ...], str, str | None], int] = defaultdict(int)
     group_streams: dict[tuple[tuple[str, ...], str, str | None], set[str]] = defaultdict(set)
     group_members: dict[tuple[tuple[str, ...], str, str | None], list[int]] = defaultdict(list)
+    group_concurrent: set[tuple[tuple[str, ...], str, str | None]] = set()
     gaps: list[str] = []
 
     for event in ordered:
@@ -311,11 +324,23 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
             kind = _REQUEST_TYPES[event_type]
             name = _name_of(payload)
             key = (enclosing, kind, name)
+            # A group is concurrent when a new member starts while an earlier member is
+            # still pending — i.e. the invocations overlap rather than chain sequentially.
+            if any(
+                invocations[idx].identity in pending
+                for idx in group_members[key]
+            ):
+                group_concurrent.add(key)
             ordinal = counters[key]
             counters[key] += 1
-            label = f"{kind}:{name if name else '?'}#{ordinal}"
-            identity = enclosing + (label,)
             invocation_id = event.get("invocation_id")
+            inv_id_str = str(invocation_id) if invocation_id is not None else None
+            branch_path = logical_branches.get(inv_id_str) if inv_id_str else None
+            if branch_path is not None:
+                label = f"{kind}:{'/'.join(branch_path)}"
+            else:
+                label = f"{kind}:{name if name else '?'}#{ordinal}"
+            identity = enclosing + (label,)
             invocation = Invocation(
                 identity=identity,
                 kind=kind,
@@ -340,7 +365,7 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
 
         if event_type in _RESOLUTION_TYPES:
             kind, status = _RESOLUTION_TYPES[event_type]
-            target = _resolve_target(invocations, by_invocation_id, event, enclosing, kind)
+            target = _resolve_target(invocations, by_invocation_id, event, enclosing, kind, owner)
             if target is None:
                 gaps.append(f"{event_id}: {event_type} without a matching request")
                 owner[event_id] = enclosing
@@ -357,21 +382,35 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
         # requests underneath it inherit the right parent.
         owner[event_id] = enclosing
 
-    # Siblings that share a name but span streams have no causal order, so
-    # their ordinals are a deterministic tie-break rather than an identity.
+    # Siblings that share a name but span streams, or that overlap in time
+    # (a new one starts while a sibling is still pending), have no causal
+    # order, so their ordinals are a deterministic tie-break rather than
+    # an identity. Skip this for invocations that have an explicit branch
+    # label from logical_branches — those are identified by name, not ordinal.
     for key, streams in group_streams.items():
-        if len(streams) < 2:
-            continue
-        for index in group_members[key]:
-            invocations[index] = replace(invocations[index], concurrent=True)
+        if len(streams) >= 2 or key in group_concurrent:
+            for index in group_members[key]:
+                inv = invocations[index]
+                if inv.invocation_id and inv.invocation_id in logical_branches:
+                    continue
+                invocations[index] = replace(inv, concurrent=True)
 
     for identity in pending:
         gaps.append(f"{'/'.join(identity)}: invocation never resolved")
+
+    if logical_branches:
+        seen_inv_ids = {inv.invocation_id for inv in invocations if inv.invocation_id}
+        unknown = set(logical_branches) - seen_inv_ids
+        if unknown:
+            raise ValueError(
+                f"logical_branches references unknown invocation IDs: {sorted(unknown)}"
+            )
 
     return InvocationGraph(
         tuple(invocations),
         tuple(gaps),
         {str(event["event_id"]): event for event in ordered},
+        logical_branches,
     )
 
 
@@ -393,12 +432,21 @@ def _resolve_target(
     event: Mapping[str, Any],
     enclosing: tuple[str, ...],
     kind: str,
+    owner: Mapping[str, tuple[str, ...]] | None = None,
 ) -> Invocation | None:
     """Find the pending invocation a resolution event closes."""
     invocation_id = event.get("invocation_id")
+    parents = [str(p) for p in event.get("parent_event_ids") or []]
     if invocation_id is not None:
         candidate = by_invocation_id.get(str(invocation_id))
         if candidate is not None and candidate.status == "pending":
+            # Verify at least one parent event is owned by this invocation.
+            # If all parents belong to a different invocation, the resolution
+            # event is causally disconnected from its own request (structural gap).
+            if owner is not None and parents:
+                parent_owners = {owner.get(p) for p in parents}
+                if candidate.identity not in parent_owners:
+                    return None
             return candidate
         if candidate is not None:
             return None
@@ -408,6 +456,10 @@ def _resolve_target(
         if invocation.status != "pending" or invocation.kind != kind:
             continue
         if invocation.identity == enclosing or invocation.parent == enclosing:
+            if owner is not None and parents:
+                parent_owners = {owner.get(p) for p in parents}
+                if invocation.identity not in parent_owners:
+                    continue
             return invocation
     return None
 
@@ -469,8 +521,27 @@ def align(baseline: InvocationGraph, candidate: InvocationGraph) -> Alignment:
         else:
             pairs.append(AlignedPair("extra", identity, None, right, "not present in the baseline run"))
 
-    reasons = tuple(
+    reasons_list = (
         [f"baseline: {gap}" for gap in baseline.gaps]
         + [f"candidate: {gap}" for gap in candidate.gaps]
     )
+
+    # A declared branch present in one run but absent from the other is an
+    # evidence gap: the candidate's branch structure differs from the baseline's
+    # declared structure, so the alignment cannot be trusted to be exact.
+    baseline_branch_paths = set(baseline.logical_branches.values())
+    candidate_branch_paths = set(candidate.logical_branches.values())
+    if baseline_branch_paths != candidate_branch_paths:
+        only_baseline = baseline_branch_paths - candidate_branch_paths
+        only_candidate = candidate_branch_paths - baseline_branch_paths
+        for path in sorted(only_baseline):
+            reasons_list.append(
+                f"baseline declares branch {'/'.join(path)!r} absent from candidate"
+            )
+        for path in sorted(only_candidate):
+            reasons_list.append(
+                f"candidate declares branch {'/'.join(path)!r} absent from baseline"
+            )
+
+    reasons = tuple(reasons_list)
     return Alignment(tuple(pairs), partial=bool(reasons), reasons=reasons)

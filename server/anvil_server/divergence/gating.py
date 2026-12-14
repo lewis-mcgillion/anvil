@@ -112,6 +112,11 @@ class Outcome:
     def passed(self) -> bool:
         return self.outcome == "passed"
 
+    @property
+    def status(self) -> str:
+        """Legacy alias: maps 'passed'→'pass', 'failed'→'fail', else identity."""
+        return {"passed": "pass", "failed": "fail"}.get(self.outcome, self.outcome)
+
     def describe(self) -> dict[str, Any]:
         """Return the report, preserving all three independent statuses."""
         return {
@@ -137,21 +142,58 @@ def _validate(value: str, allowed: tuple[str, ...], label: str) -> str:
 
 
 def aggregate(
+    _deterministic: str | None = None,
+    _judge: str | None = None,
+    _infrastructure: str | None = None,
+    _alignment_confidence: str | None = None,
     *,
-    deterministic: str,
+    deterministic: str | None = None,
     judge: str = "not_run",
     infrastructure: str = "ok",
     gate: Gate | None = None,
+    judge_required: bool | None = None,
 ) -> Outcome:
     """Combine the three independent statuses into one gated outcome.
+
+    Accepts both the legacy positional-arg call
+    ``aggregate(deterministic, judge, infrastructure, confidence, judge_required=…)``
+    and the keyword-only call
+    ``aggregate(deterministic=…, judge=…, infrastructure=…, gate=…)``.
 
     Raises :class:`InvalidStatusError` (exit code 2) for any status outside the
     published vocabulary.
     """
+    # Resolve positional vs keyword args.
+    if _deterministic is not None:
+        # Legacy positional call: aggregate(det, judge, infra, confidence, judge_required=…)
+        if deterministic is not None:
+            raise TypeError("aggregate() got multiple values for argument 'deterministic'")
+        deterministic = _deterministic
+        if _judge is not None:
+            judge = _judge
+        if _infrastructure is not None:
+            infrastructure = _infrastructure
+        alignment_confidence: str | None = _alignment_confidence
+        if judge_required is None:
+            judge_required = False
+        if not isinstance(judge_required, bool):
+            raise ValueError("Judge gate must be explicitly boolean")
+        gate = Gate(judge=judge_required)
+    else:
+        if deterministic is None:
+            raise TypeError("aggregate() requires 'deterministic'")
+        alignment_confidence = None
+        if gate is None:
+            gate = Gate()
+
     gate = gate or Gate()
     _validate(deterministic, DETERMINISTIC_STATUSES, "deterministic")
     _validate(judge, JUDGE_STATUSES, "judge")
     _validate(infrastructure, INFRASTRUCTURE_STATUSES, "infrastructure")
+    if alignment_confidence is not None and alignment_confidence not in (
+        "exact", "partial", "ambiguous"
+    ):
+        raise ValueError(f"alignment_confidence {alignment_confidence!r} is not valid")
 
     def decide() -> tuple[str, str]:
         # Infrastructure first: if the run did not complete normally, the
@@ -166,17 +208,24 @@ def aggregate(
 
         if deterministic == "fail":
             return "failed", "deterministic comparison failed"
-        if deterministic == "inconclusive":
-            return "inconclusive", "deterministic comparison had incomplete evidence"
 
         if gate.judge:
             if judge == "fail":
                 return "failed", "the judge gate failed"
+
+        if deterministic == "inconclusive":
+            return "inconclusive", "deterministic comparison had incomplete evidence"
+
+        if gate.judge:
             if judge == "inconclusive":
                 return "inconclusive", "the judge was inconclusive"
             if judge == "not_run":
                 # Asking a gate for an opinion it does not have is not a pass.
                 return "inconclusive", "judge gating is enabled but no judge ran"
+
+        # Legacy: a non-exact alignment_confidence means evidence is incomplete.
+        if alignment_confidence is not None and alignment_confidence != "exact":
+            return "inconclusive", f"alignment confidence is {alignment_confidence}"
 
         if judge == "fail":
             return "passed", "deterministic comparison passed; judge failed but is not gating"

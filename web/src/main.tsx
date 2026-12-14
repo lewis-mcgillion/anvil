@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { HashRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
-import { ApiError, dashboardClient, listProjects, listProjectRuns, listRunEvents, readComparison, readDivergences, readRecording, watchRunEvents, type CaptureEvent, type Comparison, type Divergence, type Project, type Run } from "./client";
+import { ApiError, dashboardClient, listProjectRuns, listProjects, listRunEvents, readComparison, readDeletion, readDivergences, readRecording, watchRunEvents, type CaptureEvent, type Comparison, type Deletion, type Divergence, type Project, type Run } from "./client";
 import { captureQualityLabel } from "./capture-quality";
+import { confirmProjectDeletion, type DeleteTarget } from "./destructive-confirm";
 import { timelineWindow } from "./timeline-window";
 import { timelineBranches } from "./timeline-branches";
 import { validateReplayConfig, type ReplayConfig } from "./reexecution-config";
@@ -191,6 +192,32 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
   projectId?: string; projects: Project[]; client: ReturnType<typeof dashboardClient>; token: string;
 }) {
   const project = projects.find((item) => item.id === projectId);
+  const [deletionId, setDeletionId] = useState("");
+  const [selectedDeletion, setSelectedDeletion] = useState("");
+  const [deletion, setDeletion] = useState<Deletion>();
+  const [deletionError, setDeletionError] = useState<string>();
+  const [targetKind, setTargetKind] = useState<DeleteTarget["targetKind"]>("run");
+  const [targetId, setTargetId] = useState("");
+  const [confirmation, setConfirmation] = useState("");
+  let confirmationStatus = "Exact target confirmation required";
+  if (project) {
+    try {
+      confirmProjectDeletion({ projectId: project.id, targetId, targetKind }, project.id, confirmation);
+      confirmationStatus = "Confirmed locally; destructive API submission is disabled";
+    } catch (error) { confirmationStatus = error instanceof Error ? error.message : "Confirmation rejected"; }
+  }
+  useEffect(() => {
+    if (!project || !selectedDeletion) return;
+    const controller = new AbortController();
+    setDeletion(undefined);
+    setDeletionError(undefined);
+    readDeletion(client, controller.signal, project.id, selectedDeletion).then((value) => {
+      if (!controller.signal.aborted) setDeletion(value);
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) setDeletionError(error instanceof Error ? error.message : "Status unavailable");
+    });
+    return () => controller.abort();
+  }, [client, project?.id, selectedDeletion]);
   const [runId, setRunId] = useState("");
   const [selectedRun, setSelectedRun] = useState("");
   const [comparisonId, setComparisonId] = useState("");
@@ -299,6 +326,23 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
       </button></li>)}</ul>
     {nextCursor && <button disabled={loadingRuns} onClick={() => setCursor(nextCursor)}>Load more runs</button>}
     <h2>Investigation capabilities</h2>
+    <h3>Deletion status (read only)</h3>
+    <form onSubmit={(event) => { event.preventDefault(); setSelectedDeletion(deletionId); }}>
+      <label>Deletion ID <input required pattern="[0-9a-fA-F-]{36}" value={deletionId}
+        onChange={(event) => setDeletionId(event.target.value)} /></label>
+      <button type="submit">Inspect deletion status</button>
+    </form>
+    {deletionError && <p role="alert">{deletionError}</p>}
+    {deletion && <p>Deletion status: {deletion.status}</p>}
+    <h3>Destructive confirmation preview</h3>
+    <label>Target type <select value={targetKind} onChange={(event) => setTargetKind(event.target.value as DeleteTarget["targetKind"])}>
+      <option value="run">Run</option><option value="recording">Recording</option>
+    </select></label>
+    <label>Target ID <input value={targetId} onChange={(event) => setTargetId(event.target.value)} /></label>
+    <p>Type <code>{project.id}:{targetKind}:{targetId || "target-id"}</code> to confirm.</p>
+    <label>Exact confirmation <input value={confirmation} onChange={(event) => setConfirmation(event.target.value)} /></label>
+    <p role="status" aria-label="Deletion confirmation">{confirmationStatus}</p>
+    <button disabled>Deletion submission unavailable</button>
     <h3>Comparison evidence</h3>
     <form onSubmit={(event) => { event.preventDefault(); setSelected(comparisonId); }}>
       <label>Comparison ID <input required pattern="[0-9a-fA-F-]{36}" value={comparisonId}
@@ -324,7 +368,7 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
         onChange={(event) => setMaxModelCalls(Number(event.target.value))} /></label>
       {mode === "live" && <label><input type="checkbox" checked={liveAuthorized}
         onChange={(event) => setLiveAuthorized(event.target.checked)} /> I explicitly authorize live model requests</label>}
-      <p role="status">{validation}</p>
+      <p role="status" aria-label="Re-execution validation">{validation}</p>
       <p>Production tools remain mocked in both modes. No job can start until the isolated runner,
         approved broker and authenticated re-execution API are verified.</p>
       <button type="button" disabled>Re-execution unavailable</button>
