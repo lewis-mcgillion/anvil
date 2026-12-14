@@ -63,6 +63,7 @@ jobs:
       - run: psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -f migrations/0008_attempt_evidence.sql
       - run: psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -f migrations/0010_background_jobs.sql
       - run: psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -f migrations/0011_capture_quota.sql
+      - run: psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -f migrations/0012_scrub_key_secrets.sql
       - run: psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -f tests/tenant-isolation.sql
       - run: psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -c "INSERT INTO run_streams(id,run_id,project_id,name) VALUES ('0199b167-0000-7000-8000-000000000031','0199b167-0000-7000-8000-000000000021','0199b167-0000-7000-8000-000000000011','main')"
       - uses: actions/setup-python@v5.3.0
