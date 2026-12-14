@@ -720,12 +720,50 @@ paths:
     get:
       tags: [jobs]
       operationId: getJob
-      summary: Get a job's state, progress and outcome. Requires `admin`.
+      summary: Get a job's state, progress and outcome.
+      description: |
+        The `admin` scope can read every job. A key may also read jobs of the
+        kind its scope can create: `capture:write` for `seal`, `runs:read`
+        for `export`, `replay:write` for `import`, `reexecution` and
+        `comparison`, and `suites:write` for `suite_run`. Other kinds require
+        `admin`. The returned `job_url` uses the project-scoped path
+        `/v1/projects/{project_id}/jobs/{job_id}`.
       security:
         - bearerAuth: [admin]
+        - bearerAuth: [capture:write]
+        - bearerAuth: [runs:read]
+        - bearerAuth: [replay:write]
+        - bearerAuth: [suites:write]
       parameters:
         - $ref: '#/components/parameters/JobId'
         - $ref: '#/components/parameters/ProjectIdQuery'
+      responses:
+        '200':
+          description: Job state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/Throttled' }
+
+  /projects/{project_id}/jobs/{job_id}:
+    get:
+      tags: [jobs]
+      operationId: getProjectJob
+      summary: Get a project job's state, progress and outcome.
+      description: See `GET /jobs/{job_id}` for the job-kind scope rule.
+      security:
+        - bearerAuth: [admin]
+        - bearerAuth: [capture:write]
+        - bearerAuth: [runs:read]
+        - bearerAuth: [replay:write]
+        - bearerAuth: [suites:write]
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/JobId'
       responses:
         '200':
           description: Job state.

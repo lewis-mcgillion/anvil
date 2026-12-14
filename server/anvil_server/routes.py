@@ -30,7 +30,7 @@ from .jobs import JobQueue, LeaseLost
 from .metric_labels import resource_gauge
 from .pagination import CursorCodec
 from .quota import CaptureLimits, Throttled, charge_open_bytes, claim_in_flight_slot
-from .security import AccessDenied, Unauthenticated, authorize
+from .security import AccessDenied, Unauthenticated, authorize, authorize_job
 
 router = APIRouter(prefix="/v1")
 
@@ -927,10 +927,18 @@ async def watch_run_by_id(request: Request, run_id: UUID, project_id: UUID | Non
 
 @router.get("/projects/{project_id}/jobs/{job_id}")
 async def get_job(request: Request, project_id: UUID, job_id: UUID):
-    engine, error = await scoped(request, project_id, "admin")
-    if error is not None:
-        return error
+    engine = getattr(request.app.state, "engine", None)
+    if engine is None:
+        return failure(request, 503, "not_ready")
     result = await JobQueue(engine, timedelta(seconds=30)).get(project_id, job_id)
+    try:
+        await authorize_job(engine, request, project_id, result["kind"] if result else None)
+    except Unauthenticated:
+        response = failure(request, 401, "unauthenticated")
+        response.headers["WWW-Authenticate"] = "Bearer"
+        return response
+    except AccessDenied:
+        return failure(request, 403, "forbidden")
     return json.loads(json.dumps(result, default=str)) if result else failure(request, 404, "not_found")
 
 
