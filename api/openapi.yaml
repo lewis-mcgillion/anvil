@@ -1387,9 +1387,10 @@ components:
             request_id: 018f3c4a-9c6b-7c2e-9f5a-2d1f0b9a8c7d
     AcceptedJob:
       description: |
-        Accepted for asynchronous processing. Poll `job_url` (or
-        `GET /jobs/{id}`) until the job reaches a terminal state; cancel it
-        with `POST /jobs/{id}:cancel`.
+        Accepted for asynchronous processing. Poll `job_url`
+        (`/v1/projects/{project_id}/jobs/{job_id}`) until the job reaches a
+        terminal state; cancel it with
+        `POST /jobs/{id}:cancel?project_id={project_id}`.
       headers:
         Location:
           description: URL of the created job.
@@ -1451,6 +1452,7 @@ components:
           $ref: '#/components/schemas/Uuid'
         job_url:
           type: string
+          description: Project-scoped URL for polling the job status.
         status:
           $ref: '#/components/schemas/JobStatus'
 

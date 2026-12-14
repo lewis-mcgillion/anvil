@@ -200,7 +200,7 @@ status when its scope creates that job: `capture:write` can read `seal`,
 `runs:read` can read `export`, `replay:write` can read `import`,
 `reexecution` and `comparison`, and `suites:write` can read `suite_run`.
 Other job kinds remain admin-only. Cancel with
-`POST /jobs/{id}:cancel?project_id=...`, which returns `id`, `status` and
+`POST /v1/jobs/{id}:cancel?project_id=...`, which returns `id`, `status` and
 `outcome`:
 
 - A queued job becomes `cancelled` at once.
