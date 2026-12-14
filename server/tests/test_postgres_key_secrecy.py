@@ -4,13 +4,14 @@ import pytest
 from sqlalchemy import text
 
 from anvil_server.app import app
+from anvil_server.database import project_connection
 
 from test_postgres_admin_contract import client, project_key
 from test_postgres_integration import PROJECT, engine, new_uuid7  # noqa: F401
 
 
-async def tables_containing(engine, needle):
-    async with engine.begin() as connection:
+async def tables_containing(engine, project_id, needle):
+    async with project_connection(engine, project_id) as connection:
         columns = (await connection.execute(text("""
             SELECT table_schema, table_name, column_name FROM information_schema.columns
             WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
@@ -41,7 +42,7 @@ async def test_keyed_key_creation_stores_no_secret_and_replays_without_it(engine
                                 headers={"Authorization": f"Bearer {secret}"})
         assert listed.status_code == 200, listed.text
 
-        assert await tables_containing(engine, secret) == []
+        assert await tables_containing(engine, PROJECT, secret) == []
 
         replayed = await http.post(url, json=body, headers=headers)
         assert replayed.status_code == 201, replayed.text
