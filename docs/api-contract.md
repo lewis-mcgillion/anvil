@@ -156,10 +156,12 @@ is no shorter replay window.
 
 The stream ends on its own once the run is no longer open and every stored
 event has been sent. While idle it emits a `: keepalive` comment every two
-seconds. The server checks for client disconnect before each poll, so closing
-the connection or cancelling the request ends the generator, and each poll
-returns its database connection before frames are written. Nothing is held
-between polls.
+seconds. Before each poll the server rechecks the API key, so a stream whose
+key is revoked or expires ends without sending further frames within one poll
+interval (two seconds while idle). It also checks for client disconnect before
+each poll, so closing the connection or cancelling the request ends the
+generator, and each poll returns its database connection before frames are
+written. Nothing is held between polls.
 
 ## Idempotency
 
