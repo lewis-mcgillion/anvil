@@ -1,8 +1,8 @@
 name: Dashboard real-server E2E
 
 on:
-  pull_request:
   push:
+  pull_request:
 
 permissions:
   contents: read
@@ -14,60 +14,59 @@ jobs:
       postgres:
         image: postgres:18
         env:
-          POSTGRES_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
+          POSTGRES_PASSWORD: anvil_test
         ports:
           - 5432:5432
         options: >-
           --health-cmd "pg_isready -U postgres" --health-interval 5s
           --health-timeout 5s --health-retries 10
     env:
-      POSTGRES_PASSWORD: anvil_test
-      ANVIL_DATABASE_URL: postgresql+asyncpg://postgres:${{ env.POSTGRES_PASSWORD }}@localhost:5432/postgres
-      ANVIL_CURSOR_SECRET: dashboard-e2e-cursor-secret
+      PGDATABASE: postgres
+      PGHOST: localhost
       PGPASSWORD: anvil_test
-      ANVIL_WORKER_PROJECT_ID: 0199b167-0000-7000-8000-000000000011
-      PYTHON_VERSION: "3.12"
+      PGUSER: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      ANVIL_POSTGRES_RUNTIME_PASSWORD: anvil_runtime_test
+      # The API, worker and seed all connect as the restricted runtime role.
+      ANVIL_DATABASE_URL: postgresql+asyncpg://anvil_runtime:anvil_runtime_test@localhost:5432/postgres
+      ANVIL_CURSOR_SECRET: dashboard-e2e-cursor-secret
     steps:
       - uses: actions/checkout@v4.2.2
+      - run: python scripts/apply_migrations.py
+      - run: deploy/compose/init-runtime-role.sh
       - uses: actions/setup-python@v5.3.0
         with:
-          python-version: "3.12"
-      - name: Apply migrations
+          python-version: '3.12'
+      - run: python -m pip install -e './sdk/python' -e './server[test]'
+      - name: Start API and worker, seed a project
         run: |
-          set -euo pipefail
-          for migration in \
-            migrations/0001_core.sql migrations/0002_authorization.sql \
-            migrations/0002_jobs.sql migrations/0002_administration.sql \
-            migrations/0003_run_metadata.sql migrations/0004_seal_jobs.sql \
-            migrations/0005_agent_versions.sql migrations/0006_archive_jobs.sql \
-            migrations/0007_comparisons.sql migrations/0008_privacy_deletion.sql \
-            migrations/0008_attempt_evidence.sql migrations/0009_fault_reports.sql \
-            migrations/0010_background_jobs.sql migrations/0011_capture_quota.sql \
-            migrations/0012_scrub_key_secrets.sql; do
-            psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -f "$migration"
-          done
-      - name: Install server
-        run: python -m pip install -e './sdk/python' -e './server[test]'
-      - name: Start API and worker
-        run: |
-          uvicorn anvil_server.app:app --host 127.0.0.1 --port 8080 &
-          for attempt in {1..30}; do curl --fail http://127.0.0.1:8080/healthz && break || sleep 1; done
-          python web/test/e2e/seed.py > /tmp/dashboard-seed.json
-          python -m anvil_server.worker &
-          echo "ANVIL_E2E_SEED=/tmp/dashboard-seed.json" >> "$GITHUB_ENV"
+          export ANVIL_E2E_SEED="$RUNNER_TEMP/dashboard-seed.json"
+          echo "ANVIL_E2E_SEED=$ANVIL_E2E_SEED" >> "$GITHUB_ENV"
+          echo "ANVIL_E2E_MEASUREMENT=$RUNNER_TEMP/dashboard-measurement.json" >> "$GITHUB_ENV"
+          nohup uvicorn anvil_server.app:app --host 127.0.0.1 --port 8080 > "$RUNNER_TEMP/api.log" 2>&1 &
+          for attempt in $(seq 30); do curl -sf http://127.0.0.1:8080/health/ready && break; sleep 1; done
+          curl -sf http://127.0.0.1:8080/health/ready
+          python web/test/e2e/seed.py > "$ANVIL_E2E_SEED"
+          ANVIL_WORKER_PROJECT_ID="$(jq -r .project_id "$ANVIL_E2E_SEED")" \
+            nohup python -m anvil_server.worker > "$RUNNER_TEMP/worker.log" 2>&1 &
+          echo "ANVIL_E2E_PYTHON_VERSION=$(python --version)" >> "$GITHUB_ENV"
+          echo "ANVIL_E2E_POSTGRES_VERSION=$(psql -tAc 'SHOW server_version')" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v4.4.0
         with:
-          node-version: "22"
+          node-version: 22.x
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci --prefix web
       - run: npx --prefix web playwright install --with-deps chromium
-      - name: Run real-server dashboard E2E
-        run: npx --prefix web playwright test -c playwright.e2e.config.ts
-      - name: Upload dashboard measurement
-        if: always()
-        uses: actions/upload-artifact@v4
+      - run: npx playwright test -c playwright.e2e.config.ts
+        working-directory: web
+      - if: always()
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: dashboard-measurement
-          path: web/test-results/dashboard-measurement.json
+          path: |
+            ${{ runner.temp }}/dashboard-measurement.json
+            ${{ runner.temp }}/api.log
+            ${{ runner.temp }}/worker.log
           if-no-files-found: ignore

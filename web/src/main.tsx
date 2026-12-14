@@ -458,18 +458,20 @@ function App() {
   const navigate = useNavigate();
   const signOut = React.useCallback((message = "") => {
     setToken("");
+    setProjectId("");
     setNotice(message);
     navigate("/login", { replace: true });
   }, [navigate]);
   if (token) return <ErrorBoundary><Workspace token={token} projectId={projectId} onSignOut={signOut} /></ErrorBoundary>;
   return <main id="main" tabIndex={-1}><Page title="Sign in to Anvil">
     {notice && <p role="alert">{notice}</p>}
-    <p>Use a scoped API key with runs:read permission. It stays in memory and is cleared on sign out or reload.</p>
+    <p>Use a scoped API key with runs:read permission and the ID of the project it belongs to. The key stays in memory and is cleared on sign out or reload.</p>
     <form onSubmit={(event) => {
       event.preventDefault();
       const form = event.currentTarget;
-      const value = new FormData(form).get("key");
-      const selectedProjectId = new FormData(form).get("project_id");
+      const data = new FormData(form);
+      const value = data.get("key");
+      const selectedProjectId = data.get("project_id");
       if (typeof value === "string" && value.trim() &&
           typeof selectedProjectId === "string" && selectedProjectId.trim()) {
         form.reset();

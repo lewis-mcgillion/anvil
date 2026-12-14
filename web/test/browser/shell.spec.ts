@@ -291,6 +291,7 @@ test("keyboard-only sign in, project switching, routing, skip link and sign out"
   expect((await request).headers().authorization).toBe("Bearer test-read-key");
   await expect(page.getByRole("heading", { name: "Projects", exact: true })).toBeFocused();
   expect(new URL((await request).url()).searchParams.get("limit")).toBe("100");
+  expect(new URL((await request).url()).searchParams.get("project_id")).toBe(first.id);
   await page.keyboard.press("Tab");
   await expect(page.getByRole("link", { name: "Alpha" })).toBeFocused();
   await page.keyboard.press("Enter");

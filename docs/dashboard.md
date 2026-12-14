@@ -82,17 +82,16 @@ project in the path or in a required `project_id` query parameter:
 - `GET /v1/runs/{run_id}/watch?project_id=...` is an authenticated SSE stream
   that resumes with `Last-Event-ID`.
 - `GET /v1/recordings/{recording_id}?project_id=...` returns manifest
-  eligibility. `GET /v1/projects/{project_id}/recordings/{recording_id}/projection?before_event_id=...`
-  seeks a recorded projection through cached checkpoints.
+  eligibility.
 
 The run explorer (#74) and read-only event inspector (#75) are implemented.
 The inspector loads event pages explicitly and renders only a bounded window of
 rows (`web/src/timeline-window.ts`). It offers stream and model-chunk filters,
 seek by event number, parent-event navigation and observed causal branches.
 Capture completeness, execution outcome and eligibility are shown separately;
-absent evidence never appears complete or successful. No seek or scroll latency
-has been measured against a real server. The dashboard has no execution
-controls and makes no execution requests.
+absent evidence never appears complete or successful. Seeking happens in the
+browser over loaded events; the dashboard does not call the projection API.
+The dashboard has no execution controls and makes no execution requests.
 
 ## Browser checks
 
@@ -106,17 +105,39 @@ npm test
 The Playwright runner starts its own strict-port loopback Vite server and stops
 it when done. Run against an unused port 4173. Tests use synthetic keys and
 intercepted contract-shaped API responses; no real credentials are required.
-The real-server proof, including capture, SSE refresh, 10,000 events and the
-latency artifact, runs in `.github/workflows/dashboard-e2e.yml` using
-`web/test/e2e/real-server.spec.ts`. Its artifact is the source of any quoted
-seek or scroll measurements; this document does not claim a number until a CI
-run supplies one.
 Coverage includes keyboard-only login/project switching/history/sign-out, skip
 link, axe accessibility checks, authorization headers, reload/session isolation,
 unknown routes, empty and malformed pages, HTTP and network errors, retry,
 pagination/cursor cycles, stale request cancellation, redirect rejection, safe
-text rendering and absence of execution calls. Chromium is the current browser
-target; other browsers and real server integration are not yet covered.
+text rendering and absence of execution calls. Chromium is the only browser
+covered.
 
 CI should run the commands above after `npm ci`; the browser installation needs
 the Linux libraries supplied by `playwright install --with-deps chromium`.
+
+## Real-server checks
+
+`.github/workflows/dashboard-e2e.yml` runs `web/test/e2e/real-server.spec.ts`
+against uvicorn, the seal worker and PostgreSQL 18, all connected as the
+restricted `anvil_runtime` role. No request is intercepted. It needs the API on
+port 8080 and a seed file:
+
+```sh
+python web/test/e2e/seed.py > seed.json   # needs ANVIL_DATABASE_URL
+cd web
+ANVIL_E2E_SEED=../seed.json npx playwright test -c playwright.e2e.config.ts
+```
+
+The first test captures a run over HTTP, signs in, watches it, and checks that
+a new event refreshes the run list through SSE and that the inspector shows
+the stored events. The second captures and seals 10,000 events, loads all 20
+pages, and checks that scrolling renders at most 24 rows. It then times 50
+browser seeks and 50 calls to
+`GET /v1/projects/{project_id}/runs/{run_id}/projection?cursor=<event_id>`. It
+fails if the browser seek p95 reaches 250 ms. Browser samples include
+Playwright's command round trip. The projection API is timed but not gated:
+each request reloads every event and rebuilds its checkpoints, so its cost
+grows with run length. The job uploads raw samples, p50, p95 and the OS, CPU,
+Node, Python, PostgreSQL and Chromium versions as the `dashboard-measurement`
+artifact. This document quotes no number; read the artifact of the run you
+care about.
