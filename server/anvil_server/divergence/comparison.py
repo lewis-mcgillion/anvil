@@ -130,10 +130,33 @@ def compare_recording(baseline: "Recording | Iterable[Mapping[str, Any]]",
         for path, bp, before, ap, after in _differences(normalized[0][before_id], normalized[1][after_id]):
             finding(_category(after_event["type"], path), "/payload" + path,
                     before_id, after_id, bp, before, ap, after)
+    extra_by_slot = {
+        (pair.candidate.parent, pair.candidate.kind, pair.candidate.ordinal): pair
+        for pair in alignment.extra
+        if pair.candidate is not None
+    }
+    unmatched_missing = []
     for pair in alignment.missing:
+        if pair.baseline is None:
+            continue
+        slot = (pair.baseline.parent, pair.baseline.kind, pair.baseline.ordinal)
+        counterpart = extra_by_slot.pop(slot, None)
+        if counterpart is not None and counterpart.candidate is not None:
+            before_id = pair.baseline.event_id
+            after_id = counterpart.candidate.event_id
+            before_event, after_event = left.events[before_id], right.events[after_id]
+            if before_event["type"] != after_event["type"]:
+                finding("error", "/type", before_id, after_id,
+                        True, before_event["type"], True, after_event["type"])
+            for path, bp, before, ap, after in _differences(normalized[0][before_id], normalized[1][after_id]):
+                finding(_category(after_event["type"], path), "/payload" + path,
+                        before_id, after_id, bp, before, ap, after)
+        else:
+            unmatched_missing.append(pair)
+    for pair in unmatched_missing:
         identifier = pair.baseline.event_id
         finding("missing_event", "", identifier, None, True, left.events[identifier], False, None)
-    for pair in alignment.extra:
+    for pair in extra_by_slot.values():
         identifier = pair.candidate.event_id
         finding("extra_event", "", None, identifier, False, None, True, right.events[identifier])
     issues = {"baseline": list(left.gaps), "candidate": list(right.gaps)}
