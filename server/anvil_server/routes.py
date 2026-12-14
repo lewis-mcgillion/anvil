@@ -25,12 +25,13 @@ from . import audit
 from .bundles import MAX_ARTIFACT, MAX_BUNDLE, export_bundle, validate_recording_archive
 from .identifiers import new_uuid7
 from .database import project_connection
-from .events import Conflict, Event, MAX_RUN_BYTES, PayloadTooLarge
+from .events import Conflict, EVENT_TYPES, Event, MAX_RUN_BYTES, PayloadTooLarge, RunNotFound
 from .jobs import JobQueue, LeaseLost
 from .metric_labels import resource_gauge
+from .policy import enforce
 from .pagination import CursorCodec
 from .quota import CaptureLimits, Throttled, charge_open_bytes, claim_in_flight_slot
-from .security import AccessDenied, Unauthenticated, authorize
+from .security import AccessDenied, Unauthenticated, authorize, authorize_job
 
 router = APIRouter(prefix="/v1")
 
@@ -209,7 +210,9 @@ async def list_project_runs(request: Request, project_id: UUID, limit: int = 100
     codec = CursorCodec(secret)
     filters = {"execution_state": execution_state or "", "capture_state": capture_state or ""}
     try:
-        after = UUID(codec.decode(cursor, "runs", str(project_id), filters)) if cursor else None
+        if cursor == "":
+            return failure(request, 400, "invalid_request")
+        after = UUID(codec.decode(cursor, "runs", str(project_id), filters)) if cursor is not None else None
     except ValueError:
         return failure(request, 400, "invalid_request")
     async with project_connection(engine, project_id) as connection:
@@ -395,6 +398,8 @@ async def ingest_events(request: Request, project_id: UUID, run_id: UUID, payloa
                             capture_limits_for(request))
     except Throttled as throttle:
         return throttled(request, throttle)
+    except RunNotFound:
+        return failure(request, 404, "not_found")
     except (Conflict, CaptureConflict):
         return failure(request, 409, "conflict")
     except PayloadTooLarge:
@@ -418,6 +423,8 @@ async def finish_run(request: Request, project_id: UUID, run_id: UUID, acknowled
         return error
     try:
         job_id = await queue_seal(engine, project_id, run_id, acknowledge_incomplete)
+    except RunNotFound:
+        return failure(request, 404, "not_found")
     except CaptureConflict:
         return failure(request, 409, "conflict")
     job_url = f"/v1/projects/{project_id}/jobs/{job_id}"
@@ -642,6 +649,27 @@ async def request_recording_export(request: Request, recording_id: UUID,
                     media_type="application/json", status_code=202, headers={"Location": job_url})
 
 
+@router.get("/projects/{project_id}/exports/{job_id}/archive")
+async def download_recording_export(request: Request, project_id: UUID, job_id: UUID):
+    engine, error = await scoped(request, project_id, "runs:read")
+    if error is not None:
+        return error
+    async with project_connection(engine, project_id) as connection:
+        export = (await connection.execute(text("""
+            SELECT recording_id, content FROM archive_exports
+            WHERE project_id = :project AND job_id = :job AND content IS NOT NULL
+        """), {"project": project_id, "job": job_id})).mappings().first()
+        if export is None:
+            return failure(request, 404, "not_found")
+        archive = bytes(export["content"])
+        await audit.record(connection, project_id, kind="export",
+                           reason="archive_download", root_ids=[export["recording_id"]],
+                           resource_ids=[job_id], size_bytes=len(archive))
+    return Response(content=archive, media_type="application/vnd.anvil.archive+zip",
+                    headers={"Content-Disposition":
+                             f'attachment; filename="{export["recording_id"]}.anvil"'})
+
+
 @router.get("/projects/{project_id}/recordings/{recording_id}/archive")
 async def download_recording_archive(request: Request, project_id: UUID, recording_id: UUID):
     engine, error = await scoped(request, project_id, "runs:read")
@@ -664,10 +692,6 @@ async def download_recording_archive(request: Request, project_id: UUID, recordi
             SELECT name, content FROM artifacts WHERE project_id = :project AND run_id = :run
             ORDER BY id
         """), {"project": project_id, "run": recording["run_id"]})).mappings().all()
-        await audit.record(connection, project_id, kind="export",
-                           reason="archive_download", root_ids=[recording_id],
-                           resource_ids=[recording["run_id"]],
-                           size_bytes=sum(len(bytes(artifact["content"])) for artifact in artifacts))
     payload = {"schema_version": "1", "run_id": str(recording["run_id"]),
                "manifest": recording["manifest"], "manifest_sha256": recording["sha256_hash"],
                "events": [{"event_id": str(event["event_id"]), "run_id": str(event["run_id"]),
@@ -686,6 +710,10 @@ async def download_recording_archive(request: Request, project_id: UUID, recordi
                                                     for artifact in artifacts}, payload)
     except ValueError:
         return failure(request, 413, "payload_too_large")
+    async with project_connection(engine, project_id) as connection:
+        await audit.record(connection, project_id, kind="export",
+                           reason="archive_download", root_ids=[recording_id],
+                           resource_ids=[recording["run_id"]], size_bytes=len(archive))
     return Response(content=archive, media_type="application/vnd.anvil.archive+zip",
                     headers={"Content-Disposition": f'attachment; filename="{recording_id}.anvil"'})
 
@@ -703,6 +731,9 @@ async def import_verified_recording(request: Request, project_id: UUID, payload:
     try:
         archive = base64.b64decode(payload.archive_base64, validate=True)
         recording, events, artifacts = validate_recording_archive(archive)
+        policy_results = [enforce(event.type, event.payload) for event in events]
+        if any(redacted for _, redacted in policy_results):
+            return failure(request, 400, "invalid_request")
     except (ValueError, binascii.Error, OSError, KeyError, TypeError):
         return failure(request, 400, "invalid_request")
     if recording["manifest"]["project_id"] != str(project_id):
@@ -798,15 +829,19 @@ async def list_events(request: Request, project_id: UUID, run_id: UUID, limit: i
     engine, error = await scoped(request, project_id, "runs:read")
     if error is not None:
         return error
-    if limit < 1 or limit > 500:
+    if limit < 1 or limit > 500 or (
+            type is not None and type != "" and type not in EVENT_TYPES):
         return failure(request, 400, "invalid_request")
     secret = getattr(request.app.state, "cursor_secret", None)
     if secret is None:
         return failure(request, 503, "not_ready")
     codec = CursorCodec(secret)
-    filters = {"run": str(run_id), "stream": str(stream_id) if stream_id else "", "type": type or ""}
+    filters = {"run": str(run_id), "stream": str(stream_id) if stream_id else "", "type": type}
     try:
-        after = json.loads(codec.decode(cursor, "events", str(project_id), filters)) if cursor else None
+        if cursor == "":
+            return failure(request, 400, "invalid_request")
+        after = (json.loads(codec.decode(cursor, "events", str(project_id), filters))
+                 if cursor is not None else None)
         position = event_cursor_position(after) if after is not None else None
     except (ValueError, TypeError):
         return failure(request, 400, "invalid_cursor")
@@ -869,7 +904,7 @@ async def watch_run(request: Request, project_id: UUID, run_id: UUID):
         return error
     resume_id = request.headers.get("Last-Event-ID")
     try:
-        resume_uuid = UUID(resume_id) if resume_id else None
+        resume_uuid = UUID(resume_id) if resume_id is not None else None
         if resume_uuid is not None and resume_uuid.version != 7:
             raise ValueError("Invalid resume event identity")
     except ValueError:
@@ -892,6 +927,10 @@ async def watch_run(request: Request, project_id: UUID, run_id: UUID):
     async def frames():
         current = (position["created_at"], position["event_id"]) if position else None
         while not await request.is_disconnected():
+            try:
+                await authorize(engine, request, project_id, "runs:read")
+            except AccessDenied:
+                break
             async with project_connection(engine, project_id) as connection:
                 rows = (await connection.execute(text("""
                     SELECT event_id, created_at, event_type, payload FROM events
@@ -927,10 +966,18 @@ async def watch_run_by_id(request: Request, run_id: UUID, project_id: UUID | Non
 
 @router.get("/projects/{project_id}/jobs/{job_id}")
 async def get_job(request: Request, project_id: UUID, job_id: UUID):
-    engine, error = await scoped(request, project_id, "admin")
-    if error is not None:
-        return error
+    engine = getattr(request.app.state, "engine", None)
+    if engine is None:
+        return failure(request, 503, "not_ready")
     result = await JobQueue(engine, timedelta(seconds=30)).get(project_id, job_id)
+    try:
+        await authorize_job(engine, request, project_id, result["kind"] if result else None)
+    except Unauthenticated:
+        response = failure(request, 401, "unauthenticated")
+        response.headers["WWW-Authenticate"] = "Bearer"
+        return response
+    except AccessDenied:
+        return failure(request, 403, "forbidden")
     return json.loads(json.dumps(result, default=str)) if result else failure(request, 404, "not_found")
 
 
@@ -1183,7 +1230,10 @@ async def list_comparison_divergences(request: Request, project_id: UUID, compar
     codec = CursorCodec(secret)
     filters = {"category": category or "", "comparison": str(comparison_id)}
     try:
-        after = int(codec.decode(cursor, "divergences", str(project_id), filters)) if cursor else None
+        if cursor == "":
+            return failure(request, 400, "invalid_request")
+        after = (int(codec.decode(cursor, "divergences", str(project_id), filters))
+                 if cursor is not None else None)
     except ValueError:
         return failure(request, 400, "invalid_request")
     page = await list_divergences(engine, project_id, comparison_id,
