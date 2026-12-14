@@ -207,6 +207,25 @@ async def test_kind_specific_job_claim(engine):
 
 
 @pytest.mark.asyncio
+async def test_kind_specific_worker_recovers_expired_lease(engine):
+    queue = JobQueue(engine, timedelta(seconds=30))
+    job_id, first_token, second_token = new_uuid7(), new_uuid7(), new_uuid7()
+    await queue.create(PROJECT, job_id, "seal")
+    assert (await queue.acquire_kind(PROJECT, first_token, "seal"))["id"] == job_id
+    async with project_connection(engine, PROJECT) as connection:
+        await connection.execute(text("""
+            UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second'
+            WHERE project_id = :project AND id = :job
+        """), {"project": PROJECT, "job": job_id})
+    claim = await queue.acquire_kind(PROJECT, second_token, "seal")
+    assert claim["id"] == job_id
+    assert claim["attempts"] == 2
+    with pytest.raises(LeaseLost):
+        await queue.complete(PROJECT, job_id, first_token, "succeeded")
+    await queue.complete(PROJECT, job_id, second_token, "succeeded")
+
+
+@pytest.mark.asyncio
 async def test_expired_cancelled_lease_never_requeues(engine):
     queue = JobQueue(engine, timedelta(seconds=30))
     job_id, token = new_uuid7(), new_uuid7()
@@ -476,6 +495,10 @@ async def test_multi_stream_pagination_and_seal_guard(engine):
         first = await client.get(url, params={"limit": 1}, headers=headers)
         assert first.status_code == 200, first.text
         assert (await client.get(f"/v1/runs/{run_id}/watch", headers=headers)).status_code == 400
+        invalid_resume = await client.get(
+            f"/v1/projects/{PROJECT}/runs/{run_id}/watch",
+            headers={**headers, "Last-Event-ID": "00000000-0000-4000-8000-000000000001"})
+        assert invalid_resume.status_code == 400
         assert (await client.get(f"/v1/runs/{run_id}/watch", params={"project_id":
             "0199b167-0000-7000-8000-000000000012"}, headers=headers)).status_code == 401
         alias = await client.get(f"/v1/runs/{run_id}/events",
@@ -528,6 +551,7 @@ async def test_admin_settings_key_lifecycle_and_recording_read(engine):
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         runs = await client.get("/v1/runs", params={"project_id": str(PROJECT), "limit": 1}, headers=headers)
         assert runs.status_code == 200, runs.text
+        assert runs.json()["items"][0]["recording_id"] == sealed["recording_id"]
         projects = await client.get("/v1/projects", params={"project_id": str(PROJECT)}, headers=headers)
         assert projects.status_code == 200, projects.text
         assert len(projects.json()["items"]) == 1
@@ -1007,8 +1031,16 @@ async def test_an_audit_row_holds_no_prompt_or_token(engine):
     app.state.engine = engine
     headers = {"Authorization": f"Bearer {token}"}
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        assert (await client.get(f"/v1/projects/{PROJECT}/recordings/{recording_id}",
-                                 headers=headers)).status_code == 200
+        response = await client.get(f"/v1/projects/{PROJECT}/recordings/{recording_id}", headers=headers)
+        assert response.status_code == 200
+        async with project_connection(engine, PROJECT) as connection:
+            manifest = (await connection.execute(text("""
+                SELECT manifest FROM recordings WHERE project_id = :project AND id = :recording
+            """), {"project": PROJECT, "recording": recording_id})).scalar_one()
+        expected = ("eligible" if response.json()["capture_state"] == "sealed_complete"
+                    and manifest.get("capture_completeness") == "sealed_complete"
+                    and manifest.get("replay_eligibility") == "eligible" else "ineligible")
+        assert response.json()["replay_eligibility"] == expected
     async with project_connection(engine, PROJECT) as connection:
         dumped = (await connection.execute(text("""
             SELECT coalesce(string_agg(to_jsonb(audit_events)::text, ' '), '')
@@ -1107,6 +1139,45 @@ async def test_a_retried_deletion_does_not_delete_or_audit_twice(engine):
               AND root_ids = CAST(:root AS jsonb)
         """), {"project": PROJECT, "root": json.dumps([str(recording_id)])})).scalar_one()
     assert rows == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_deletion_requests_share_one_job(engine):
+    recording_id = await _sealed_baseline(engine, {"sku": "concurrent-delete"})
+    token = await _key(engine, ["admin"])
+    app.state.engine = engine
+    url = f"/v1/projects/{PROJECT}/deletions"
+    payload = {"target_kind": "recording", "target_id": str(recording_id)}
+    headers = {"Authorization": f"Bearer {token}"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        responses = await asyncio.gather(*(
+            client.post(url, json=payload,
+                        headers={**headers, "Idempotency-Key": str(new_uuid7())})
+            for _ in range(2)))
+    assert [response.status_code for response in responses] == [202, 202]
+    assert responses[0].json()["job_id"] == responses[1].json()["job_id"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_deletion_idempotency_key_rejects_conflicting_target(engine):
+    first_id = await _sealed_baseline(engine, {"sku": "delete-first"})
+    second_id = await _sealed_baseline(engine, {"sku": "delete-second"})
+    token = await _key(engine, ["admin"])
+    app.state.engine = engine
+    url = f"/v1/projects/{PROJECT}/deletions"
+    headers = {"Authorization": f"Bearer {token}", "Idempotency-Key": str(new_uuid7())}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        responses = await asyncio.gather(*(
+            client.post(url, json={"target_kind": "recording", "target_id": str(target_id)},
+                        headers=headers)
+            for target_id in (first_id, second_id)))
+    assert sorted(response.status_code for response in responses) == [202, 409]
+    async with project_connection(engine, PROJECT) as connection:
+        count = (await connection.execute(text("""
+            SELECT count(*) FROM deletion_requests WHERE project_id = :project
+              AND target_id IN (:first, :second)
+        """), {"project": PROJECT, "first": first_id, "second": second_id})).scalar_one()
+    assert count == 1
 
 
 @pytest.mark.asyncio
