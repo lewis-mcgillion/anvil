@@ -41,11 +41,11 @@ All errors use RFC 9457 `application/problem+json`:
 on. `detail` is human-readable, redacted, and may change. `request_id`
 correlates with server logs and audit events.
 
-`/v1/health/live` reports process liveness. `/v1/health/ready` fails with a
-problem response when persistence is unavailable. Requests receive an
-`X-Request-ID` header, including validation and size-limit failures. On
-graceful shutdown, the API disposes its database engine; a cancelled or
-failed request does not skip that lifecycle cleanup.
+`/v1/health/live` reports process liveness. `/v1/health/ready` returns an
+`application/problem+json` response with code `not_ready` when persistence is
+unavailable. Requests receive an `X-Request-ID` header, including validation
+and size-limit failures. On graceful shutdown, the API disposes its database
+engine; a cancelled or failed request does not skip that lifecycle cleanup.
 
 | HTTP | `code` | Meaning |
 |---|---|---|
@@ -58,6 +58,7 @@ failed request does not skip that lifecycle cleanup.
 | 409 | `resume_unavailable` | `Last-Event-ID` is a UUIDv7 that is not a stored event of the watched run. |
 | 413 | `payload_too_large` | A documented size bound was exceeded. |
 | 429 | `throttled` | Quota or rate limit; honor `Retry-After`. |
+| 503 | `not_ready` | Readiness check failed because persistence is unavailable. |
 | 500 | `internal` | Unexpected server fault; safe to retry idempotent requests. |
 
 Failures are explicit: any unmatched or ambiguous replay fixture, missing
