@@ -10,7 +10,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from .database import project_connection
-from .events import Event, accept_batch
+from .events import Event, RunNotFound, accept_batch
 from .identifiers import new_uuid7
 from .quota import CaptureLimits
 from .sealing import IncompleteCapture, seal
@@ -27,6 +27,8 @@ async def queue_seal(engine: AsyncEngine, project_id: UUID, run_id: UUID,
         state = (await connection.execute(text("""
             SELECT capture_status FROM runs WHERE project_id = :project AND id = :run FOR UPDATE
         """), {"project": project_id, "run": run_id})).scalar_one_or_none()
+        if state is None:
+            raise RunNotFound("Run not found")
         if state != "open":
             raise CaptureConflict("Run is already sealing or unavailable")
         await connection.execute(text("""
