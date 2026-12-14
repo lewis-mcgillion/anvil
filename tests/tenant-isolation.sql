@@ -1,12 +1,3 @@
-DO $$ BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anvil_test_app') THEN
-        CREATE ROLE anvil_test_app;
-    END IF;
-END $$;
-GRANT USAGE ON SCHEMA public TO anvil_test_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO anvil_test_app;
-GRANT anvil_test_app TO CURRENT_USER;
-
 INSERT INTO organizations (id, slug, name)
 VALUES ('0199b167-0000-7000-8000-000000000001', 'tenant-test', 'Tenant test');
 INSERT INTO projects (id, organization_id, slug, name)
@@ -18,7 +9,7 @@ VALUES
     ('0199b167-0000-7000-8000-000000000021', '0199b167-0000-7000-8000-000000000011'),
     ('0199b167-0000-7000-8000-000000000022', '0199b167-0000-7000-8000-000000000012');
 
-SET ROLE anvil_test_app;
+SET ROLE anvil_runtime;
 DO $$ BEGIN
     IF (SELECT count(*) FROM runs) <> 0 THEN
         RAISE EXCEPTION 'unscoped read exposed runs';
