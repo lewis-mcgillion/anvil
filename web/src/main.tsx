@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { HashRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
-import { ApiError, dashboardClient, listProjectRuns, listProjects, readDeletion, readRecording, type Deletion, type Project, type Run, watchRunEvents } from "./client";
+import { ApiError, dashboardClient, listProjectRuns, listProjects, readComparison, readDeletion, readDivergences, readRecording, type Comparison, type Deletion, type Divergence, type Project, type Run, watchRunEvents } from "./client";
 import { captureQualityLabel } from "./capture-quality";
 import { confirmProjectDeletion, type DeleteTarget } from "./destructive-confirm";
 import { validateReplayConfig, type ReplayConfig } from "./reexecution-config";
@@ -45,6 +45,52 @@ function Page({ title, children }: React.PropsWithChildren<{ title: string }>) {
   return <><h1 ref={heading} tabIndex={-1}>{title}</h1>{children}</>;
 }
 
+function ComparisonInspector({ client, projectId, comparisonId }: {
+  client: ReturnType<typeof dashboardClient>; projectId: string; comparisonId: string;
+}) {
+  const [comparison, setComparison] = useState<Comparison>();
+  const [findings, setFindings] = useState<Divergence[]>([]);
+  const [cursor, setCursor] = useState<string>();
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [error, setError] = useState<string>();
+  const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError(undefined);
+    Promise.all([
+      cursor ? Promise.resolve(comparison) : readComparison(client, controller.signal, projectId, comparisonId),
+      readDivergences(client, controller.signal, projectId, comparisonId, cursor),
+    ]).then(([summary, page]) => {
+      if (controller.signal.aborted) return;
+      if (summary) setComparison(summary);
+      setFindings((previous) => cursor ? [...previous, ...page.items] : page.items);
+      setNextCursor(page.next_cursor);
+    }).catch((failure: unknown) => {
+      if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Comparison unavailable");
+    }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [client, projectId, comparisonId, cursor]);
+  return <section aria-label="Read-only comparison inspector">
+    {loading && <p role="status">Loading comparison...</p>}
+    {error && <p role="alert">{error}</p>}
+    {comparison && <><h3>Independent results</h3>
+      <p>Deterministic: {comparison.deterministic}</p>
+      <p>Judge: {comparison.judge}</p>
+      <p>Infrastructure: {comparison.infrastructure}</p>
+      <p>Alignment confidence: {comparison.alignment_confidence}</p></>}
+    <h3>Divergences</h3>
+    {findings.length === 0 && !loading && !error && <p>No findings returned; absence alone is not a pass.</p>}
+    <ul>{findings.map((finding) => <li key={finding.id}>
+      <strong>{finding.category}</strong>: {finding.summary}
+      <p>Evidence events: {finding.evidence_event_ids.join(", ") || "Missing"}</p>
+      <p>Argument-level evidence requires loading the referenced capture events; it is not inferred from this summary.</p>
+    </li>)}</ul>
+    {nextCursor && <button disabled={loading} onClick={() => setCursor(nextCursor)}>Load more findings</button>}
+    <p>This inspector never schedules replay or executes production tools.</p>
+  </section>;
+}
+
 function ProjectOverview({ projects, client, token }: { projects: Project[]; client: ReturnType<typeof dashboardClient>; token: string }) {
   const { projectId } = useParams();
   return <ProjectOverviewContent key={projectId} projectId={projectId} projects={projects} client={client} token={token} />;
@@ -80,6 +126,8 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
     });
     return () => controller.abort();
   }, [client, project?.id, selectedDeletion]);
+  const [comparisonId, setComparisonId] = useState("");
+  const [selected, setSelected] = useState("");
   const [agentVersion, setAgentVersion] = useState("");
   const [mode, setMode] = useState<ReplayConfig["mode"]>("recorded");
   const [maxModelCalls, setMaxModelCalls] = useState(20);
@@ -197,7 +245,14 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
     <p>Type <code>{project.id}:{targetKind}:{targetId || "target-id"}</code> to confirm.</p>
     <label>Exact confirmation <input value={confirmation} onChange={(event) => setConfirmation(event.target.value)} /></label>
     <p role="status" aria-label="Deletion confirmation">{confirmationStatus}</p>
-    <button disabled>Deletion submission unavailable</button>    <p role="note">Replay eligibility is not verified by run summaries. A sealed recording manifest is required before any run can be considered replay-eligible. This dashboard never executes agent code.</p>
+    <button disabled>Deletion submission unavailable</button>
+    <h3>Comparison evidence</h3>
+    <form onSubmit={(event) => { event.preventDefault(); setSelected(comparisonId); }}>
+      <label>Comparison ID <input required pattern="[0-9a-fA-F-]{36}" value={comparisonId}
+        onChange={(event) => setComparisonId(event.target.value)} /></label>
+      <button type="submit">Inspect comparison</button>
+    </form>
+    {selected && <ComparisonInspector key={selected} client={client} projectId={project.id} comparisonId={selected} />}
     <p role="note">Replay eligibility is not verified by run summaries. A sealed recording manifest is required before any run can be considered replay-eligible. This dashboard never executes agent code.</p>
     <section aria-label="Re-execution configuration">
       <h3>Re-execution configuration (preview)</h3>
