@@ -41,11 +41,11 @@ All errors use RFC 9457 `application/problem+json`:
 on. `detail` is human-readable, redacted, and may change. `request_id`
 correlates with server logs and audit events.
 
-`/v1/health/live` reports process liveness. `/v1/health/ready` fails with a
-problem response when persistence is unavailable. Requests receive an
-`X-Request-ID` header, including validation and size-limit failures. On
-graceful shutdown, the API disposes its database engine; a cancelled or
-failed request does not skip that lifecycle cleanup.
+`/v1/health/live` reports process liveness. `/v1/health/ready` returns an
+`application/problem+json` response with code `not_ready` when persistence is
+unavailable. Requests receive an `X-Request-ID` header, including validation
+and size-limit failures. On graceful shutdown, the API disposes its database
+engine; a cancelled or failed request does not skip that lifecycle cleanup.
 
 | HTTP | `code` | Meaning |
 |---|---|---|
@@ -58,6 +58,7 @@ failed request does not skip that lifecycle cleanup.
 | 409 | `resume_unavailable` | `Last-Event-ID` is a UUIDv7 that is not a stored event of the watched run. |
 | 413 | `payload_too_large` | A documented size bound was exceeded. |
 | 429 | `throttled` | Quota or rate limit; honor `Retry-After`. |
+| 503 | `not_ready` | Readiness check failed because persistence is unavailable. |
 | 500 | `internal` | Unexpected server fault; safe to retry idempotent requests. |
 
 Failures are explicit: any unmatched or ambiguous replay fixture, missing
@@ -153,10 +154,12 @@ is no shorter replay window.
 
 The stream ends on its own once the run is no longer open and every stored
 event has been sent. While idle it emits a `: keepalive` comment every two
-seconds. The server checks for client disconnect before each poll, so closing
-the connection or cancelling the request ends the generator, and each poll
-returns its database connection before frames are written. Nothing is held
-between polls.
+seconds. Before each poll the server rechecks the API key, so a stream whose
+key is revoked or expires ends without sending further frames within one poll
+interval (two seconds while idle). It also checks for client disconnect before
+each poll, so closing the connection or cancelling the request ends the
+generator, and each poll returns its database connection before frames are
+written. Nothing is held between polls.
 
 ## Idempotency
 
@@ -190,12 +193,17 @@ batch with `409`. Batches are atomic, never partial.
 
 Long-running work (sealing, export, re-execution, comparison, suite
 runs, deletion) returns `202` with a job handle (`job_id`, `job_url`,
-`status`). Poll `GET /jobs/{id}` until a terminal state (`succeeded`,
-`failed`, `cancelled`). Verified import and the recording archive download
-are synchronous. They return `201` and `200` and create no job.
+`status`). `job_url` is `/v1/projects/{project_id}/jobs/{job_id}`; poll it
+until a terminal state (`succeeded`, `failed`, `cancelled`). Verified import
+and the recording archive download are synchronous. They return `201` and
+`200` and create no job.
 
-Reading and cancelling a job requires `admin`. Cancel with
-`POST /jobs/{id}:cancel?project_id=...`, which returns `id`, `status` and
+An `admin` key can read every job. The key that queues a job can read its
+status when its scope creates that job: `capture:write` can read `seal`,
+`runs:read` can read `export`, `replay:write` can read `import`,
+`reexecution` and `comparison`, and `suites:write` can read `suite_run`.
+Other job kinds remain admin-only. Cancel with
+`POST /v1/jobs/{id}:cancel?project_id=...`, which returns `id`, `status` and
 `outcome`:
 
 - A queued job becomes `cancelled` at once.

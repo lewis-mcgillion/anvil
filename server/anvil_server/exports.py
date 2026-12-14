@@ -82,8 +82,7 @@ async def run_export(engine: AsyncEngine, project_id: UUID, job_id: UUID,
             if stored.rowcount != 1:
                 raise ExportUnavailable("Export was already stored or removed")
             await claim_success(connection, project_id, job_id, lease_token,
-                                f"/v1/projects/{project_id}/recordings/"
-                                f"{request['recording_id']}/archive")
+                                f"/v1/projects/{project_id}/exports/{job_id}/archive")
     except LeaseLost:
         await queue.release(project_id, job_id, lease_token, "export lease lost")
         return False

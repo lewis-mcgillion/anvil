@@ -92,6 +92,16 @@ async def plan(connection, project_id: UUID, target_kind: str, target_id: UUID) 
             SELECT coalesce(sum(size_bytes), 0) FROM artifacts
             WHERE project_id = :project AND run_id IN :runs
         """, "runs"), {"project": project_id, "runs": runs})).scalar_one() or 0)
+    if recordings:
+        size += int((await connection.execute(_in("""
+            SELECT coalesce(sum(octet_length(manifest::text)), 0)
+            FROM recordings WHERE project_id = :project AND id IN :recordings
+        """, "recordings"), {"project": project_id, "recordings": recordings})).scalar_one() or 0)
+    if exports:
+        size += int((await connection.execute(_in("""
+            SELECT coalesce(sum(octet_length(content)), 0)
+            FROM archive_exports WHERE project_id = :project AND job_id IN :exports
+        """, "exports"), {"project": project_id, "exports": exports})).scalar_one() or 0)
     return {"runs": runs, "recordings": recordings, "comparisons": comparisons,
             "exports": exports, "bytes": int(size or 0)}
 
@@ -128,6 +138,15 @@ async def run_deletion(engine, project_id: UUID, job_id: UUID, lease_token: UUID
             if request is None:
                 raise DeletionError("Deletion request is no longer available")
             if request["audit_event_id"] is None:
+                if request["reason"] == "retention":
+                    retention_hold = (await connection.execute(text("""
+                        SELECT retention_hold FROM runs
+                        WHERE project_id = :project AND id = :run FOR UPDATE
+                    """), {"project": project_id,
+                           "run": request["target_id"]})).scalar_one_or_none()
+                    if retention_hold:
+                        await claim_success(connection, project_id, job_id, lease_token)
+                        return True
                 # Events and recordings are immutable. This declares the
                 # transaction a deletion, which is the only thing the trigger
                 # accepts as grounds for removing one, and it lasts exactly as
