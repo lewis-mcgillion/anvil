@@ -26,6 +26,8 @@ from anvil_server.auth import issue_key, key_hash
 from anvil_server.app import app
 from httpx import ASGITransport, AsyncClient
 
+from conftest import plant
+
 
 @pytest.mark.asyncio
 async def test_agent_version_requires_pinned_image_and_project_scope(engine):
@@ -926,7 +928,7 @@ async def _job_count(engine):
         ), {"project": PROJECT})).scalar_one()
 
 
-CANARY = "sk-canary0123456789abcdefghij"
+CANARY = plant("sk-canary0123456789abcdefghij")
 
 
 @pytest.mark.asyncio

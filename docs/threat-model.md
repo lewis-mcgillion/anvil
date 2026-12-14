@@ -236,11 +236,22 @@ into an import.
   explicitly trusted key set, rejects duplicate key IDs and unsafe JWT
   headers, and validates issuer, audience, expiry and project identity after
   signature verification. The deployment must provision and rotate trusted
-  JWKS data securely; this verifier is not yet wired into API authorization.
+  JWKS data securely.
   When configured, the API requires `ANVIL_OIDC_ISSUER`,
   `ANVIL_OIDC_AUDIENCE` and an absolute `ANVIL_OIDC_JWKS_FILE` path; partial
   configuration or unreadable/malformed key files fail startup. Rotate the
   mounted file atomically; automatic remote refresh is not implemented.
+  API authorization sends `anv_` bearer credentials to the API key lookup
+  and verifies any other bearer credential as an OIDC JWT. The API re-reads
+  the JWKS file on every OIDC request, so a rotated file takes effect
+  without a restart. A verified `sub` must match a `user` principal with a
+  `project_grants` row on the requested project. `viewer` maps to
+  `runs:read` and `suites:read`; `editor` and `owner` add `replay:write`
+  and `suites:write`. OIDC identities never receive `admin`,
+  `capture:write` or `metrics:read`; those stay with scoped API keys. Job
+  status checks apply the same mapping. Unconfigured OIDC, a failed
+  verification and a missing grant all return the same `401
+  unauthenticated` problem as an unknown API key.
 - Deletion and export jobs operate within the caller's project graph only;
   cross-project references are rejected with precise error codes
   (ADR-0003).
@@ -318,6 +329,12 @@ ADR-0006):
   trusted; Anvil does not defend against host root.
 - The runner contains project-trusted code with strong egress/secret
   denial, not a certified hostile-code sandbox (T1).
+- MicroVM (gVisor or Firecracker) isolation remains deferred. Three things
+  block it. The supervisor launches runners only as OCI containers through
+  `docker run`, and its protocol and policy checks assume that. CI does not
+  provision or verify a KVM-capable runner, so no test could prove a microVM
+  boundary holds. ADR-0004 rejected microVMs for the local-first release,
+  so adopting them requires a superseding ADR.
 - Redaction reduces but cannot prove elimination of secrets (T3);
   recordings remain sensitive artifacts.
 - Live-model mode concentrates risk in the broker by design; deployments
