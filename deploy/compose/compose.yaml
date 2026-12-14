@@ -1,13 +1,13 @@
 name: anvil-local
 services:
   postgres:
-    image: postgres:16
+    image: postgres:18
     environment:
       POSTGRES_USER: anvil
       POSTGRES_PASSWORD: ${ANVIL_POSTGRES_PASSWORD:?Set ANVIL_POSTGRES_PASSWORD}
       POSTGRES_DB: anvil
     volumes:
-      - database:/var/lib/postgresql/data
+      - database:/var/lib/postgresql
       - ../../migrations:/anvil-migrations:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U anvil -d anvil"]

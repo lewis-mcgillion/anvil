@@ -5,7 +5,9 @@ Set `ANVIL_POSTGRES_PASSWORD` to a URL-safe strong value and
 From `deploy/compose`, run `docker compose up --build`. API access is bound to
 `127.0.0.1:8080`, and PostgreSQL is not published to the host.
 
-This is **not yet** a complete Anvil installation. On a new, empty database,
+This is **not yet** a complete Anvil installation. Compose runs PostgreSQL 18,
+the same major version as CI. A database volume created by the earlier
+`postgres:16` pin is not upgraded in place; dump and restore it first. On a new, empty database,
 start PostgreSQL with `docker compose up -d postgres`, then apply the SQL
 migrations explicitly, stopping on any failure:
 
