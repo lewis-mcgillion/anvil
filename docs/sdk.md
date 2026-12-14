@@ -192,8 +192,10 @@ intact ones around it.
 
 Writes go to a temporary file, are `fsync`-ed and renamed into place, so a
 crash leaves either a complete record or a `.partial` file that recovery
-deletes. `Spool.drain(transport, project_id=...)` re-sends recovered records grouped per run
-and deletes each only after the server acknowledges it, so a crash mid-drain
+deletes. `Spool.drain(transport, project_id=...)` re-sends recovered records
+in per-run batches of at most `max_batch` events (default 100). Each serialized
+request body is at most 4 MiB, including the JSON envelope and separators.
+The drain deletes each record only after the server acknowledges it, so a crash mid-drain
 re-sends rather than loses — the idempotency key makes that safe. A drain
 stops at the first transport failure and leaves everything it has not
 confirmed.

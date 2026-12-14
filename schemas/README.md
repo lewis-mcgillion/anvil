@@ -23,11 +23,18 @@ Every schema under `v1/` is JSON Schema draft 2020-12 and carries a stable
 | `capture-gap.schema.json` | Explicit capture-gap records — failed capture reports gaps, never silently succeeds |
 | `seal.schema.json` | Seal request; `acknowledge_incomplete` gates sealing runs with known gaps |
 | `manifest.schema.json` | Immutable recording manifest, including re-execution provenance (image digest, adapter, fixtures, model mode, fault plan, budgets) |
+| `../v2/manifest.schema.json` | Recording manifest version 2: same shape, but `payload_sha256` also attests each event's content hash |
 
 ## Versioning and compatibility
 
-- `schema_version` is pinned to `"1"` everywhere. Any other value MUST be
-  rejected with an explicit validation error; validators must never guess.
+- `schema_version` is pinned to `"1"` everywhere except recording manifests.
+  Any other value MUST be rejected with an explicit validation error;
+  validators must never guess.
+- Recording manifests: new seals write `schema_version: "2"`, whose
+  `payload_sha256` covers each event's content hash. Version 1 manifests
+  attest event metadata only; they stay valid under `v1/manifest.schema.json`
+  and the server verifies each archive under the version its manifest
+  declares, never reinterpreting one as the other.
 - Schemas are **closed**: `additionalProperties: false` on every defined
   object, and the event-type and state enums are exhaustive. Unknown fields and
   unknown event types fail validation rather than being silently dropped.
