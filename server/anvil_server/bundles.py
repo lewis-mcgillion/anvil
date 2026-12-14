@@ -9,7 +9,7 @@ from uuid import UUID
 
 from pydantic import ValidationError
 
-from .events import Event
+from .events import Event, event_hash
 from .sealing import seal
 
 MAX_ARTIFACT = 8 * 1024 * 1024
@@ -144,6 +144,21 @@ def _read_bundle(data: bytes) -> tuple[dict, dict[str, bytes]]:
         return manifest, artifacts
 
 
+def sealed_summary(events: list[Event], schema_version: str | None) -> list[dict]:
+    """Per-event evidence attested by a manifest's payload_sha256.
+
+    Schema version 1 attests event metadata only. Version 2 also attests each
+    event's canonical content hash, so payload edits change the digest.
+    """
+    return [{"event_id": str(event.event_id), "stream_id": str(event.stream_id),
+             "sequence": event.sequence, "type": event.type,
+             "parent_event_ids": [str(parent) for parent in event.parent_event_ids],
+             "invocation_id": str(event.invocation_id) if event.invocation_id else None,
+             "replay_safe": event.replay_safe,
+             **({"content_hash": event_hash(event).hex()} if schema_version == "2" else {})}
+            for event in events]
+
+
 def validate_recording_archive(data: bytes) -> tuple[dict, list[Event], dict[str, bytes]]:
     manifest, artifacts = import_bundle(data)
     recording = manifest.get("recording")
@@ -185,12 +200,9 @@ def validate_recording_archive(data: bytes) -> tuple[dict, list[Event], dict[str
                        "terminal": any(str(event.stream_id) == stream_id and
                                        event.type in {"run.completed", "run.failed"} for event in events)}
                       for stream_id in streams]
-    summary = [{"event_id": str(event.event_id), "stream_id": str(event.stream_id),
-                "sequence": event.sequence, "type": event.type,
-                "parent_event_ids": [str(parent) for parent in event.parent_event_ids],
-                "invocation_id": str(event.invocation_id) if event.invocation_id else None,
-                "replay_safe": event.replay_safe} for event in events]
-    checked = seal(str(run_id), str(project_id), summary, stream_details, [], True)
+    version = recording["manifest"].get("schema_version")
+    checked = seal(str(run_id), str(project_id), sealed_summary(events, version), stream_details,
+                   [], True, schema_version=version)
     if any(recording["manifest"].get(field) != checked[field] for field in (
             "capture_completeness", "execution_outcome", "replay_eligibility", "payload_sha256",
             "stream_count", "event_count")):
