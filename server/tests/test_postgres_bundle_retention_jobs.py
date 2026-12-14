@@ -515,3 +515,32 @@ async def test_a_cancelled_retention_deletion_is_not_requeued(engine):
     await drain(engine, project_id)
     assert (await surviving(engine, project_id, run_id))["runs"] == 1
     assert await delete_audits(engine, project_id) == []
+
+
+@pytest.mark.asyncio
+async def test_worker_resolves_a_comparison_created_through_the_api(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["runs:read", "replay:write"])
+    _, baseline_id = await sealed_recording(engine, project_id)
+    candidate_id, _ = await sealed_recording(engine, project_id)
+    app.state.engine = engine
+    headers = {"Authorization": f"Bearer {token}"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        created = await client.post(
+            f"/v1/projects/{project_id}/comparisons",
+            json={"baseline_recording_id": str(baseline_id),
+                  "candidate_run_id": str(candidate_id)},
+            headers={**headers, "Idempotency-Key": str(new_uuid7())})
+        assert created.status_code == 202, created.text
+        comparison_url = created.headers["location"]
+        assert (await client.get(f"{comparison_url}/report", headers=headers)).status_code == 404
+
+        assert await work_once(engine, project_id)
+        assert not await work_once(engine, project_id)
+
+        summary = await client.get(comparison_url, headers=headers)
+        report = await client.get(f"{comparison_url}/report", headers=headers)
+    assert summary.status_code == 200, summary.text
+    assert (summary.json()["status"], summary.json()["infrastructure"]) == ("succeeded", "ok")
+    assert report.status_code == 200, report.text
+    assert report.json()["report_version"] == "1"
