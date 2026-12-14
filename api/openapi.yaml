@@ -266,8 +266,9 @@ paths:
         succeeds without re-inserting; any conflicting event identity or
         sequence returns `409` and no partial insertion occurs. Batches are
         bounded (4 MiB or 500 events) and each event is bounded (256 KiB);
-        larger payloads return `413`. The server does not read
-        `Idempotency-Key` here; deduplication is by event identity.
+        larger payloads, or a run exceeding 64 MiB, return `413`. A
+        project over its open capture quota returns `429`. The server does
+        not read `Idempotency-Key` here; deduplication is by event identity.
       security:
         - bearerAuth: [capture:write]
       parameters:
@@ -337,9 +338,10 @@ paths:
       tags: [capture]
       operationId: uploadArtifact
       summary: |
-        Upload a bounded artifact (8 MiB max) for a run. The server does not
-        read `Idempotency-Key` here; artifacts deduplicate by SHA-256
-        content hash. Re-uploading the same content, name and type to the
+        Upload a bounded artifact (8 MiB max) for a run. Artifacts count
+        toward the run's 64 MiB bound (`413`) and the project's open capture
+        quota (`429`). The server does not read `Idempotency-Key` here;
+        artifacts deduplicate by SHA-256 content hash. Re-uploading the same content, name and type to the
         same run returns the stored artifact; the same content under a
         different run, name or type returns `409`.
       security:
@@ -1318,7 +1320,10 @@ components:
             code: payload_too_large
             request_id: 018f3c4a-9c6b-7c2e-9f5a-2d1f0b9a8c7d
     Throttled:
-      description: Rate limited. Retry after the `Retry-After` delay.
+      description: |
+        Rate limited or a project capture quota (open capture bytes or
+        concurrent capture requests) is exhausted. Nothing was written.
+        Retry after the `Retry-After` delay.
       headers:
         Retry-After:
           required: true
@@ -1520,6 +1525,10 @@ components:
       required: [id, project_id, capture_state, execution_state, agent_name, adapter, adapter_version, started_at]
       properties:
         id: { $ref: '#/components/schemas/Uuid' }
+        stream_id:
+          description: Capture stream registered for this run at creation; returned by `createRun`. Event batches must use it.
+          allOf:
+            - $ref: '#/components/schemas/Uuid'
         recording_id:
           description: Latest sealed recording associated with this run, when available; does not establish replay eligibility.
           allOf:

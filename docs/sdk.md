@@ -34,8 +34,11 @@ with AnvilClient(
 `AsyncAnvilClient` has asynchronous client context management, `flush` and
 `close`; use `async with client.run(...)` for nonblocking run creation.
 Hooks themselves are synchronous local operations: they sanitize, validate
-and enqueue without network waits. `run_id=...` attaches a fresh capture
-stream to an existing run instead of creating one.
+and enqueue without network waits. A run the client creates records on the
+stream the server registered for it, and every event batch is sent with the
+client's `project_id`. `run_id=...` attaches a fresh capture stream to an
+existing run instead of creating one; the server accepts only streams it has
+registered, so use it with a run whose stream the caller already controls.
 
 Run contexts emit `run.started` and a successful or failed terminal event,
 but **do not seal a recording or claim complete capture**. Sealing remains
@@ -188,7 +191,7 @@ intact ones around it.
 
 Writes go to a temporary file, are `fsync`-ed and renamed into place, so a
 crash leaves either a complete record or a `.partial` file that recovery
-deletes. `Spool.drain(transport)` re-sends recovered records grouped per run
+deletes. `Spool.drain(transport, project_id=...)` re-sends recovered records grouped per run
 and deletes each only after the server acknowledges it, so a crash mid-drain
 re-sends rather than loses — the idempotency key makes that safe. A drain
 stops at the first transport failure and leaves everything it has not
@@ -226,10 +229,9 @@ Tests cover nested contexts, mutable inputs, exceptions, async cancellation,
 rejected schemas, canaries in streams/errors, queue/byte pressure, oversized
 events, retries, Retry-After, idempotency, invalid acknowledgements, explicit
 gaps, cleanup deadlines and loopback HTTP without production credentials.
-HTTP tests exercise the published capture contract, not a claim that the
-current Python server already provides all routes or registers SDK streams.
-Server integration must supply run creation, stream registration and atomic
-ingestion matching those contracts before deployment.
+`server/tests/test_postgres_capture.py` uploads a conformance fixture through
+the real exporter to the real API over PostgreSQL and reads the same event
+identities back through the events API.
 
 An opt-in durable crash spool, OTEL semantic mapping/import, release
 publication and a CI Python-version matrix are **not implemented** here.

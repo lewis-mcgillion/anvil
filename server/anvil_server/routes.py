@@ -25,10 +25,11 @@ from . import audit
 from .bundles import MAX_ARTIFACT, MAX_BUNDLE, export_bundle, validate_recording_archive
 from .identifiers import new_uuid7
 from .database import project_connection
-from .events import Conflict, Event, MAX_RUN_BYTES
+from .events import Conflict, Event, MAX_RUN_BYTES, PayloadTooLarge
 from .jobs import JobQueue, LeaseLost
 from .metric_labels import resource_gauge
 from .pagination import CursorCodec
+from .quota import CaptureLimits, Throttled, charge_open_bytes, claim_in_flight_slot
 from .security import AccessDenied, Unauthenticated, authorize
 
 router = APIRouter(prefix="/v1")
@@ -241,6 +242,16 @@ def failure(request: Request, status: int, code: str):
     return problem(request, status, code, code.replace("_", " "))
 
 
+def throttled(request: Request, error: Throttled):
+    response = failure(request, 429, "throttled")
+    response.headers["Retry-After"] = str(error.retry_after)
+    return response
+
+
+def capture_limits_for(request: Request) -> CaptureLimits:
+    return getattr(request.app.state, "capture_limits", None) or CaptureLimits()
+
+
 async def scoped(request: Request, project_id: UUID, permission: str):
     engine = getattr(request.app.state, "engine", None)
     if engine is None:
@@ -380,9 +391,14 @@ async def ingest_events(request: Request, project_id: UUID, run_id: UUID, payloa
     if len(streams) != 1:
         return failure(request, 400, "invalid_request")
     try:
-        return await ingest(engine, project_id, run_id, next(iter(streams)), payload.events)
+        return await ingest(engine, project_id, run_id, next(iter(streams)), payload.events,
+                            capture_limits_for(request))
+    except Throttled as throttle:
+        return throttled(request, throttle)
     except (Conflict, CaptureConflict):
         return failure(request, 409, "conflict")
+    except PayloadTooLarge:
+        return failure(request, 413, "payload_too_large")
     except ValueError:
         return failure(request, 400, "invalid_request")
 
@@ -431,38 +447,44 @@ async def upload_artifact(request: Request, project_id: UUID, run_id: UUID, payl
     if len(contents) > MAX_ARTIFACT:
         return failure(request, 413, "payload_too_large")
     digest = hashlib.sha256(contents).hexdigest()
-    async with project_connection(engine, project_id) as connection:
-        status = (await connection.execute(text("""
-            SELECT capture_status FROM runs WHERE id = :run AND project_id = :project FOR UPDATE
-        """), {"run": run_id, "project": project_id})).scalar_one_or_none()
-        if status is None:
-            return failure(request, 404, "not_found")
-        if status != "open":
-            return failure(request, 409, "conflict")
-        current_bytes = (await connection.execute(text("""
-            SELECT COALESCE((SELECT sum(octet_length(payload::text)) FROM events
-                     WHERE project_id = :project AND run_id = :run), 0)
-                 + COALESCE((SELECT sum(size_bytes) FROM artifacts
-                     WHERE project_id = :project AND run_id = :run), 0)
-        """), {"project": project_id, "run": run_id})).scalar_one()
-        if current_bytes + len(contents) > MAX_RUN_BYTES:
-            return failure(request, 413, "payload_too_large")
-        existing = (await connection.execute(text("""
-            SELECT id, run_id, name, media_type, size_bytes, created_at
-            FROM artifacts WHERE project_id = :project AND sha256_hash = :digest
-        """), {"project": project_id, "digest": digest})).mappings().first()
-        if existing:
-            if existing["run_id"] != run_id or existing["name"] != payload.name or existing["media_type"] != payload.content_type:
+    limits = capture_limits_for(request)
+    try:
+        async with project_connection(engine, project_id) as connection:
+            await claim_in_flight_slot(connection, project_id, limits)
+            status = (await connection.execute(text("""
+                SELECT capture_status FROM runs WHERE id = :run AND project_id = :project FOR UPDATE
+            """), {"run": run_id, "project": project_id})).scalar_one_or_none()
+            if status is None:
+                return failure(request, 404, "not_found")
+            if status != "open":
                 return failure(request, 409, "conflict")
-            row = existing
-        else:
-            row = (await connection.execute(text("""
-                INSERT INTO artifacts(id, project_id, run_id, name, media_type, sha256_hash, size_bytes, content)
-                VALUES (:id, :project, :run, :name, :media_type, :digest, :size, :content)
-                RETURNING id, run_id, name, media_type, size_bytes, created_at
-            """), {"id": new_uuid7(), "project": project_id, "run": run_id, "name": payload.name,
-                   "media_type": payload.content_type, "digest": digest, "size": len(contents),
-                   "content": contents})).mappings().one()
+            current_bytes = (await connection.execute(text("""
+                SELECT COALESCE((SELECT sum(octet_length(payload::text)) FROM events
+                         WHERE project_id = :project AND run_id = :run), 0)
+                     + COALESCE((SELECT sum(size_bytes) FROM artifacts
+                         WHERE project_id = :project AND run_id = :run), 0)
+            """), {"project": project_id, "run": run_id})).scalar_one()
+            if current_bytes + len(contents) > MAX_RUN_BYTES:
+                return failure(request, 413, "payload_too_large")
+            existing = (await connection.execute(text("""
+                SELECT id, run_id, name, media_type, size_bytes, created_at
+                FROM artifacts WHERE project_id = :project AND sha256_hash = :digest
+            """), {"project": project_id, "digest": digest})).mappings().first()
+            if existing:
+                if existing["run_id"] != run_id or existing["name"] != payload.name or existing["media_type"] != payload.content_type:
+                    return failure(request, 409, "conflict")
+                row = existing
+            else:
+                row = (await connection.execute(text("""
+                    INSERT INTO artifacts(id, project_id, run_id, name, media_type, sha256_hash, size_bytes, content)
+                    VALUES (:id, :project, :run, :name, :media_type, :digest, :size, :content)
+                    RETURNING id, run_id, name, media_type, size_bytes, created_at
+                """), {"id": new_uuid7(), "project": project_id, "run": run_id, "name": payload.name,
+                       "media_type": payload.content_type, "digest": digest, "size": len(contents),
+                       "content": contents})).mappings().one()
+                await charge_open_bytes(connection, project_id, run_id, len(contents), limits)
+    except Throttled as throttle:
+        return throttled(request, throttle)
     return {"id": str(row["id"]), "run_id": str(row["run_id"]), "name": row["name"],
             "content_type": row["media_type"], "size_bytes": row["size_bytes"],
             "sha256": "sha256:" + digest, "created_at": row["created_at"].isoformat()}

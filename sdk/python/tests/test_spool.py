@@ -307,6 +307,13 @@ class TestRecoveryAndDrain:
         assert len(transport.calls) == 1
         assert transport.calls[0][0] == f"/runs/{run}/events:batch"
 
+    def test_a_drain_scopes_batches_to_the_project(self, spool) -> None:
+        run, project = uuid7(), uuid7()
+        spool.store(event(run))
+        transport = _Accepting()
+        assert spool.drain(transport, project_id=project) == 1
+        assert transport.calls[0][0] == f"/runs/{run}/events:batch?project_id={project}"
+
     def test_a_drain_groups_by_run(self, spool) -> None:
         first, second = uuid7(), uuid7()
         spool.store(event(first))

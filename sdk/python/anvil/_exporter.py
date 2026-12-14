@@ -11,7 +11,8 @@ from collections import deque
 from dataclasses import dataclass
 
 from ._spool import Spool, SpoolError
-from ._transport import CaptureError, CaptureIncomplete, Transport, acknowledged, retry_after
+from ._transport import (CaptureError, CaptureIncomplete, Transport, acknowledged, batch_path,
+                         retry_after)
 from ._types import Event, Sequence, timestamp, uuid7
 
 
@@ -63,8 +64,9 @@ class _Entry:
 
 class Exporter:
     def __init__(self, transport: Transport, config: ExporterConfig = ExporterConfig(),
-                 spool: Spool | None = None) -> None:
+                 spool: Spool | None = None, project_id: str | None = None) -> None:
         self._transport, self.config, self._spool = transport, config, spool
+        self._project_id = project_id
         self._condition = threading.Condition()
         self._queue: deque[_Entry] = deque()
         self._gaps: dict[tuple[str, str], _Entry] = {}
@@ -170,7 +172,7 @@ class Exporter:
                 raise CaptureIncomplete("capture export stopped")
             try:
                 response = self._transport.post(
-                    f"/runs/{entries[0].event['run_id']}/events:batch",
+                    batch_path(entries[0].event["run_id"], self._project_id),
                     body, key, self.config.request_timeout,
                 )
             except CaptureError:

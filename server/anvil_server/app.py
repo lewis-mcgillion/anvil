@@ -17,6 +17,7 @@ from sqlalchemy import text
 from .database import engine_for, project_connection
 from .secret_files import deployment_secret
 from .oidc_config import oidc_settings
+from .quota import capture_limits
 from .http_security import SecurityMiddleware
 from .bundles import MAX_BUNDLE
 from .playback import (
@@ -65,6 +66,7 @@ async def lifespan(application: FastAPI):
     cursor_secret = deployment_secret("ANVIL_CURSOR_SECRET")
     application.state.cursor_secret = cursor_secret.encode() if cursor_secret and len(cursor_secret) >= 16 else None
     application.state.oidc = oidc_settings()
+    application.state.capture_limits = capture_limits()
     try:
         yield
     finally:

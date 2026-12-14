@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from .database import project_connection
 from .events import Event, accept_batch
 from .identifiers import new_uuid7
+from .quota import CaptureLimits
 from .sealing import IncompleteCapture, seal
 
 
@@ -82,8 +83,8 @@ async def create_run(engine: AsyncEngine, project_id: UUID, name: str = "main",
 
 
 async def ingest(engine: AsyncEngine, project_id: UUID, run_id: UUID,
-                 stream_id: UUID, events: list[Event]):
-    return await accept_batch(engine, project_id, run_id, stream_id, events)
+                 stream_id: UUID, events: list[Event], limits: CaptureLimits | None = None):
+    return await accept_batch(engine, project_id, run_id, stream_id, events, limits)
 
 
 async def seal_run(engine: AsyncEngine, project_id: UUID, run_id: UUID,

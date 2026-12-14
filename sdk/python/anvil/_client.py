@@ -50,7 +50,7 @@ class _ClientBase:
         # Opt-in: writing capture evidence to disk is a privacy decision, so
         # there is no default directory and no implicit spooling.
         self.spool = Spool(spool) if spool is not None else None
-        self._exporter = Exporter(self._transport, exporter, self.spool)
+        self._exporter = Exporter(self._transport, exporter, self.spool, self.project_id)
 
     @property
     def status(self) -> ExportStatus:
@@ -63,7 +63,7 @@ class _ClientBase:
     ) -> RunCapture:
         return RunCapture(self, agent_name, run_id, adapter, adapter_version, input, trace_id)
 
-    def _create_run(self, payload: dict[str, JSON]) -> str:
+    def _create_run(self, payload: dict[str, JSON]) -> tuple[str, str | None]:
         if self.project_id is None:
             raise CaptureError("project_id is required to create a run")
         if self.status.closed:
@@ -80,7 +80,10 @@ class _ClientBase:
             result = json.loads(response.body)
             if not isinstance(result["id"], str):
                 raise ValueError
-            return check_uuid7(result["id"])
+            stream_id = result.get("stream_id")
+            if stream_id is not None and not isinstance(stream_id, str):
+                raise ValueError
+            return check_uuid7(result["id"]), check_uuid7(stream_id) if stream_id is not None else None
         except (ValueError, KeyError, TypeError):
             raise CaptureError("invalid run creation acknowledgement") from None
 
@@ -162,6 +165,13 @@ class RunCapture:
         except ValidationError:
             raise CaptureError("capture payload violates frozen event schema v1") from None
 
+    def _adopt(self, created: tuple[str, str | None]) -> None:
+        # The server registers the stream it creates with the run; events on any
+        # other stream are rejected, so a created run must use that stream.
+        self.run_id, stream_id = created
+        if stream_id is not None:
+            self.stream_id = stream_id
+
     def _begin(self) -> RunCapture:
         if self._started or self._ended:
             raise CaptureError("run context cannot be reused")
@@ -183,20 +193,20 @@ class RunCapture:
         if self._started or self._ended:
             raise CaptureError("run context cannot be reused")
         if self.run_id is None:
-            self.run_id = self.client._create_run({
+            self._adopt(self.client._create_run({
                 key: value for key, value in self._start.items()
                 if key in {"agent_name", "adapter", "adapter_version"}
-            } | {"trace_id": self.trace_id})
+            } | {"trace_id": self.trace_id}))
         return self._begin()
 
     async def __aenter__(self) -> RunCapture:
         if self._started or self._ended:
             raise CaptureError("run context cannot be reused")
         if self.run_id is None:
-            self.run_id = await asyncio.to_thread(self.client._create_run, {
+            self._adopt(await asyncio.to_thread(self.client._create_run, {
                 key: value for key, value in self._start.items()
                 if key in {"agent_name", "adapter", "adapter_version"}
-            } | {"trace_id": self.trace_id})
+            } | {"trace_id": self.trace_id}))
         return self._begin()
 
     def _emit_clean(self, event_type: EventType, payload: dict[str, JSON]) -> str:
