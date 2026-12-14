@@ -1,4 +1,5 @@
 import hashlib
+import json
 import secrets
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
@@ -150,15 +151,19 @@ async def test_a_crashed_export_worker_cannot_store_a_second_archive(engine):
 
 
 @pytest.mark.asyncio
-async def test_an_export_whose_manifest_does_not_verify_fails_closed(engine, monkeypatch):
+async def test_an_export_whose_manifest_does_not_verify_fails_closed(engine):
     project_id = await fresh_project(engine)
     token = await project_key(engine, project_id, ["runs:read"])
-    _, recording_id = await sealed_recording(engine, project_id)
-
-    def reject_archive(_content):
-        raise ValueError("manifest does not verify")
-
-    monkeypatch.setattr("anvil_server.exports.validate_recording_archive", reject_archive)
+    run_id, _ = await create_run(engine, project_id)
+    recording_id = new_uuid7()
+    manifest = {"project_id": str(project_id), "event_count": 7}
+    encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    async with project_connection(engine, project_id) as connection:
+        await connection.execute(text("""
+            INSERT INTO recordings(id, run_id, project_id, schema_version, manifest, sha256_hash)
+            VALUES (:id, :run, :project, '1', CAST(:manifest AS jsonb), :hash)
+        """), {"id": recording_id, "run": run_id, "project": project_id,
+               "manifest": encoded.decode(), "hash": hashlib.sha256(encoded).hexdigest()})
     job_id = await queue_export(engine, project_id, recording_id, token)
 
     assert await work_once(engine, project_id)

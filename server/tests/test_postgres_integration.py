@@ -152,10 +152,13 @@ async def test_runtime_role_enforces_unscoped_rls(engine):
                 JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace
                 WHERE pg_namespace.nspname = 'public' AND pg_class.relname = 'runs'
                   AND pg_class.relowner = pg_roles.oid
-              ) AS owns_runs
+              ) AS owns_runs,
+              EXISTS (
+                SELECT 1 FROM pg_auth_members WHERE member = pg_roles.oid
+              ) AS has_role_memberships
             FROM pg_roles WHERE rolname = current_user
         """))).one()
-        assert tuple(role) == ("anvil_runtime", False, False, False)
+        assert tuple(role) == ("anvil_runtime", False, False, False, False)
         assert (await connection.execute(text(
             "SELECT count(*) FROM runs"))).scalar_one() == 0
 

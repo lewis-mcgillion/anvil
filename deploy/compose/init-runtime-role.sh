@@ -16,6 +16,16 @@ WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anvil_runtime')
 ALTER ROLE anvil_runtime
     NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS
     PASSWORD :'runtime_password';
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_auth_members
+        WHERE member = (SELECT oid FROM pg_roles WHERE rolname = 'anvil_runtime')
+    ) THEN
+        RAISE EXCEPTION 'anvil_runtime must not be a member of another role';
+    END IF;
+END
+$$;
 GRANT USAGE ON SCHEMA public TO anvil_runtime;
 REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM anvil_runtime;
 SELECT format(
