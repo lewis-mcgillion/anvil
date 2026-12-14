@@ -82,12 +82,8 @@ project in the path or in a required `project_id` query parameter:
 - `GET /v1/runs/{run_id}/watch?project_id=...` is an authenticated SSE stream
   that resumes with `Last-Event-ID`.
 - `GET /v1/recordings/{recording_id}?project_id=...` returns manifest
-  eligibility. `GET /v1/projects/{project_id}/runs/{run_id}/projection?cursor=...`
+  eligibility. `GET /v1/projects/{project_id}/recordings/{recording_id}/projection?before_event_id=...`
   seeks a recorded projection through cached checkpoints.
-
-Known gap: the dashboard requests `GET /v1/projects` without `project_id`, so
-sign-in against the real server fails with HTTP 400. The intercepted browser
-tests do not catch this.
 
 The run explorer (#74) and read-only event inspector (#75) are implemented.
 The inspector loads event pages explicitly and renders only a bounded window of
@@ -110,6 +106,11 @@ npm test
 The Playwright runner starts its own strict-port loopback Vite server and stops
 it when done. Run against an unused port 4173. Tests use synthetic keys and
 intercepted contract-shaped API responses; no real credentials are required.
+The real-server proof, including capture, SSE refresh, 10,000 events and the
+latency artifact, runs in `.github/workflows/dashboard-e2e.yml` using
+`web/test/e2e/real-server.spec.ts`. Its artifact is the source of any quoted
+seek or scroll measurements; this document does not claim a number until a CI
+run supplies one.
 Coverage includes keyboard-only login/project switching/history/sign-out, skip
 link, axe accessibility checks, authorization headers, reload/session isolation,
 unknown routes, empty and malformed pages, HTTP and network errors, retry,

@@ -312,8 +312,11 @@ opposite will be wrong in a way that matters.
   broker is implemented, and the comparison job does not run one, so a
   stored comparison is still `not_run` in practice.
 - **End-to-end runs.** Components are tested against contract fixtures. A
-  full agent-to-dashboard run against the real server is not yet covered by
-  an automated test.
+  real-server capture, project listing, run inspection and SSE refresh are
+  covered by `.github/workflows/dashboard-e2e.yml` and
+  `web/test/e2e/real-server.spec.ts`. This does not establish production
+  availability or load characteristics; CI measurement artifacts record the
+  environment and raw samples.
 - **Deployment.** There is no packaged installation, no backup/restore
   procedure and no published benchmark; nothing here is a statement about
   behaviour under production load.

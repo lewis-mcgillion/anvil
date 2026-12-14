@@ -376,7 +376,7 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
   </Page>;
 }
 
-function Workspace({ token, onSignOut }: { token: string; onSignOut: (message?: string) => void }) {
+function Workspace({ token, projectId, onSignOut }: { token: string; projectId: string; onSignOut: (message?: string) => void }) {
   const client = useMemo(() => dashboardClient(token), [token]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [cursor, setCursor] = useState<string>();
@@ -393,7 +393,7 @@ function Workspace({ token, onSignOut }: { token: string; onSignOut: (message?: 
     const controller = new AbortController();
     setLoading(true);
     setError(undefined);
-    listProjects(client, controller.signal, cursor).then((page) => {
+    listProjects(client, controller.signal, projectId, cursor).then((page) => {
       if (controller.signal.aborted) return;
       if (page.next_cursor && (page.next_cursor === cursor || seenCursors.current.has(page.next_cursor))) {
         throw new Error("The API repeated a pagination cursor. Project loading stopped.");
@@ -416,7 +416,7 @@ function Workspace({ token, onSignOut }: { token: string; onSignOut: (message?: 
       if (!controller.signal.aborted) setLoading(false);
     });
     return () => controller.abort();
-  }, [client, cursor, attempt, onSignOut]);
+  }, [client, projectId, cursor, attempt, onSignOut]);
 
   return <>
     <header>
@@ -453,6 +453,7 @@ function Workspace({ token, onSignOut }: { token: string; onSignOut: (message?: 
 
 function App() {
   const [token, setToken] = useState("");
+  const [projectId, setProjectId] = useState("");
   const [notice, setNotice] = useState("");
   const navigate = useNavigate();
   const signOut = React.useCallback((message = "") => {
@@ -460,7 +461,7 @@ function App() {
     setNotice(message);
     navigate("/login", { replace: true });
   }, [navigate]);
-  if (token) return <ErrorBoundary><Workspace token={token} onSignOut={signOut} /></ErrorBoundary>;
+  if (token) return <ErrorBoundary><Workspace token={token} projectId={projectId} onSignOut={signOut} /></ErrorBoundary>;
   return <main id="main" tabIndex={-1}><Page title="Sign in to Anvil">
     {notice && <p role="alert">{notice}</p>}
     <p>Use a scoped API key with runs:read permission. It stays in memory and is cleared on sign out or reload.</p>
@@ -468,14 +469,19 @@ function App() {
       event.preventDefault();
       const form = event.currentTarget;
       const value = new FormData(form).get("key");
-      if (typeof value === "string" && value.trim()) {
+      const selectedProjectId = new FormData(form).get("project_id");
+      if (typeof value === "string" && value.trim() &&
+          typeof selectedProjectId === "string" && selectedProjectId.trim()) {
         form.reset();
         setNotice("");
+        setProjectId(selectedProjectId.trim());
         setToken(value.trim());
       }
     }}>
       <label htmlFor="key">API key</label>
       <input id="key" name="key" type="password" autoComplete="off" required pattern={String.raw`\S+`} title="Enter an API key without whitespace." />
+      <label htmlFor="project_id">Project ID</label>
+      <input id="project_id" name="project_id" required pattern="[0-9a-fA-F-]{36}" title="Enter a project UUID." />
       <button type="submit">Sign in</button>
     </form>
   </Page></main>;

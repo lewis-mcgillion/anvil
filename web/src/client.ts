@@ -186,10 +186,11 @@ export function dashboardClient(token: string) {
 export async function listProjects(
   client: ReturnType<typeof dashboardClient>,
   signal: AbortSignal,
+  projectId: string,
   cursor?: string,
 ) {
   const { data } = await client.GET("/projects", {
-    params: { query: { limit: 100, ...(cursor ? { cursor } : {}) } },
+    params: { query: { project_id: projectId, limit: 100, ...(cursor ? { cursor } : {}) } },
     signal,
   });
   if (
