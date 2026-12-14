@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from .database import project_connection
 from .policy import enforce
+from .quota import CaptureLimits, charge_open_bytes, claim_in_flight_slot
 
 MAX_BATCH_EVENTS = 500
 MAX_BATCH_BYTES = 4 * 1024 * 1024
@@ -94,11 +95,14 @@ def apply_policy(events: list[Event]) -> list[Event]:
 
 
 async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
-                       stream_id: UUID, events: list[Event]) -> dict[str, int]:
+                       stream_id: UUID, events: list[Event],
+                       limits: CaptureLimits | None = None) -> dict[str, int]:
     events = apply_policy(events)
     validate_batch(run_id, stream_id, events)
-    accepted = duplicates = 0
+    accepted = duplicates = charged = 0
     async with project_connection(engine, project_id) as connection:
+        if limits is not None:
+            await claim_in_flight_slot(connection, project_id, limits)
         status = (await connection.execute(text("""
             SELECT capture_status FROM runs WHERE id = :run AND project_id = :project FOR UPDATE
         """), {"run": run_id, "project": project_id})).scalar_one_or_none()
@@ -116,8 +120,9 @@ async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
                  + COALESCE((SELECT sum(size_bytes) FROM artifacts
                      WHERE project_id = :project AND run_id = :run), 0)
         """), {"project": project_id, "run": run_id})).scalar_one()
-        new_bytes = sum(len(json.dumps(event.payload, separators=(",", ":")).encode()) for event in events)
-        if current_bytes + new_bytes > MAX_RUN_BYTES:
+        sizes = {event.event_id: len(json.dumps(event.payload, separators=(",", ":")).encode())
+                 for event in events}
+        if current_bytes + sum(sizes.values()) > MAX_RUN_BYTES:
             raise PayloadTooLarge("Run storage limit exceeded")
         sequence = row.next_sequence
         for event in events:
@@ -147,6 +152,8 @@ async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
                    "hash": digest, "replay_safe": event.replay_safe})
             sequence += 1
             accepted += 1
+            charged += sizes[event.event_id]
+        await charge_open_bytes(connection, project_id, run_id, charged, limits)
         if accepted:
             await connection.execute(text("""
                 UPDATE run_streams SET next_sequence = :sequence

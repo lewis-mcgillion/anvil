@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import threading
@@ -21,6 +22,7 @@ from anvil_server.auth import issue_key, key_hash
 from anvil_server.bundles import MAX_ARTIFACT
 from anvil_server.database import project_connection
 from anvil_server.events import MAX_EVENT_BYTES, MAX_RUN_BYTES
+from anvil_server.quota import CaptureLimits, claim_in_flight_slot
 
 from test_postgres_integration import PROJECT, _key, engine, new_uuid7  # noqa: F401
 
@@ -200,3 +202,124 @@ async def test_run_over_64_mib_is_413_for_events_and_artifacts(engine, api):
     _too_large(await api.post(f"/v1/runs/{run_id}/events:batch", params=scope, headers=headers,
                               json={"events": [_event(run_id, stream_id, 0, {"content": "x"})]}))
     assert await _event_count(engine, project, run_id) == 0
+
+
+@pytest_asyncio.fixture
+async def limits():
+    previous = getattr(app.state, "capture_limits", None)
+
+    def apply(**values):
+        app.state.capture_limits = CaptureLimits(**values)
+    yield apply
+    app.state.capture_limits = previous
+
+
+def _payload_bytes(event):
+    return len(json.dumps(event["payload"], separators=(",", ":")).encode())
+
+
+def _throttled(response):
+    assert response.status_code == 429, response.text
+    assert response.json()["code"] == "throttled"
+    assert int(response.headers["Retry-After"]) >= 1
+
+
+@contextlib.asynccontextmanager
+async def _in_flight(engine, project, count):
+    """Hold ``count`` capture requests open in other transactions."""
+    async with contextlib.AsyncExitStack() as stack:
+        for _ in range(count):
+            connection = await stack.enter_async_context(project_connection(engine, project))
+            await claim_in_flight_slot(connection, project, app.state.capture_limits)
+        yield
+
+
+async def _post_batch(api, project, headers, run_id, stream_id, sequence, size=1000):
+    event = _event(run_id, stream_id, sequence, {"content": "x" * size})
+    response = await api.post(f"/v1/runs/{run_id}/events:batch", params={"project_id": str(project)},
+                              headers=headers, json={"events": [event]})
+    return response, _payload_bytes(event)
+
+
+@pytest.mark.asyncio
+async def test_open_bytes_quota_returns_429_with_retry_after(engine, api, limits):
+    project, headers = await _project(engine)
+    run_id, stream_id = await _open_run(api, project, headers)
+    first, size = await _post_batch(api, project, headers, run_id, stream_id, 0)
+    assert first.status_code == 200, first.text
+    limits(max_open_bytes=size + size // 2)
+    second, _ = await _post_batch(api, project, headers, run_id, stream_id, 1)
+    _throttled(second)
+    assert await _event_count(engine, project, run_id) == 1
+    _throttled(await api.post(f"/v1/runs/{run_id}/artifacts", params={"project_id": str(project)},
+                              headers=headers, json=_artifact(size, "over.bin")))
+
+
+@pytest.mark.asyncio
+async def test_concurrent_burst_never_exceeds_open_bytes_cap(engine, api, limits):
+    project, headers = await _project(engine)
+    runs = [await _open_run(api, project, headers) for _ in range(24)]
+    _, size = await _post_batch(api, project, headers, *runs[0], 0)
+    cap = 5 * size + size // 2
+    limits(max_open_bytes=cap + size, max_in_flight=64)
+    results = await asyncio.gather(*(_post_batch(api, project, headers, run_id, stream_id, 0)
+                                     for run_id, stream_id in runs[1:]))
+    statuses = [response.status_code for response, _ in results]
+    assert set(statuses) <= {200, 429}, statuses
+    assert statuses.count(200) == 5, statuses
+    for response, _ in results:
+        if response.status_code == 429:
+            _throttled(response)
+    async with project_connection(engine, project) as connection:
+        open_bytes = (await connection.execute(text("""
+            SELECT sum(capture_bytes) FROM runs WHERE project_id = :project AND capture_status = 'open'
+        """), {"project": project})).scalar_one()
+        stored_events = (await connection.execute(text(
+            "SELECT count(*) FROM events WHERE project_id = :project"), {"project": project})).scalar_one()
+    assert stored_events == 6
+    assert open_bytes == 6 * size <= cap + size
+
+
+@pytest.mark.asyncio
+async def test_sealing_frees_open_bytes_for_later_capture(engine, api, limits):
+    project, headers = await _project(engine)
+    run_id, stream_id = await _open_run(api, project, headers)
+    first, size = await _post_batch(api, project, headers, run_id, stream_id, 0)
+    assert first.status_code == 200, first.text
+    limits(max_open_bytes=size + size // 2)
+    other_run, other_stream = await _open_run(api, project, headers)
+    _throttled((await _post_batch(api, project, headers, other_run, other_stream, 0))[0])
+    sealed = await api.post(f"/v1/runs/{run_id}:seal", params={
+        "project_id": str(project), "acknowledge_incomplete": "true"}, headers=headers)
+    assert sealed.status_code == 202, sealed.text
+    later, _ = await _post_batch(api, project, headers, other_run, other_stream, 0)
+    assert later.status_code == 200, later.text
+
+
+@pytest.mark.asyncio
+async def test_in_flight_cap_returns_429_until_a_slot_frees(engine, api, limits):
+    project, headers = await _project(engine)
+    run_id, stream_id = await _open_run(api, project, headers)
+    limits(max_in_flight=2)
+    async with _in_flight(engine, project, 2):
+        _throttled((await _post_batch(api, project, headers, run_id, stream_id, 0))[0])
+        _throttled(await api.post(f"/v1/runs/{run_id}/artifacts", params={"project_id": str(project)},
+                                  headers=headers, json=_artifact(16, "busy.bin")))
+    later, _ = await _post_batch(api, project, headers, run_id, stream_id, 0)
+    assert later.status_code == 200, later.text
+
+
+@pytest.mark.asyncio
+async def test_one_project_overload_does_not_throttle_another(engine, api, limits):
+    busy, busy_headers = await _project(engine)
+    calm, calm_headers = await _project(engine)
+    busy_run = await _open_run(api, busy, busy_headers)
+    calm_run = await _open_run(api, calm, calm_headers)
+    first, size = await _post_batch(api, busy, busy_headers, *busy_run, 0)
+    assert first.status_code == 200, first.text
+    limits(max_open_bytes=size + size // 2, max_in_flight=1)
+    async with _in_flight(engine, busy, 1):
+        _throttled((await _post_batch(api, busy, busy_headers, *busy_run, 1))[0])
+        calm_response, _ = await _post_batch(api, calm, calm_headers, *calm_run, 0)
+        assert calm_response.status_code == 200, calm_response.text
+    _throttled((await _post_batch(api, busy, busy_headers, *busy_run, 1))[0])
