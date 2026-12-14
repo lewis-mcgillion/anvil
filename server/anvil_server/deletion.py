@@ -18,7 +18,7 @@ from sqlalchemy import bindparam, text
 from . import audit
 from .database import project_connection
 from .identifiers import new_uuid7
-from .jobs import JobQueue
+from .jobs import JobQueue, LeaseLost, claim_success
 
 
 def _in(statement: str, *names: str):
@@ -117,59 +117,47 @@ async def _destroy(connection, project_id: UUID, graph: dict) -> None:
                                  {"project": project_id, name: parameters[name]})
 
 
-async def process_deletion(engine, project_id: UUID, job_id: UUID) -> bool:
-    """Carry out one queued deletion job under a lease."""
+async def run_deletion(engine, project_id: UUID, job_id: UUID, lease_token: UUID) -> bool:
     queue = JobQueue(engine, timedelta(seconds=30))
-    token = new_uuid7()
-    if await queue.acquire_job(project_id, job_id, token) is None:
-        return False
-    async with project_connection(engine, project_id) as connection:
-        request = (await connection.execute(text("""
-            SELECT id, target_kind, target_id, audit_event_id FROM deletion_requests
-            WHERE project_id = :project AND job_id = :job
-        """), {"project": project_id, "job": job_id})).mappings().first()
-    if request is None:
-        await queue.complete(project_id, job_id, token, "failed")
-        return False
-    if request["audit_event_id"] is not None:
-        # Already carried out; a retried lease must not delete a second graph
-        # or write a second audit row for the same request.
-        await queue.complete(project_id, job_id, token, "succeeded")
-        return True
     try:
         async with project_connection(engine, project_id) as connection:
-            # Events and recordings are immutable. This declares the
-            # transaction a deletion, which is the only thing the trigger
-            # accepts as grounds for removing one, and it lasts exactly as
-            # long as this transaction does.
-            await connection.execute(text("SET LOCAL anvil.deletion = 'on'"))
-            graph = await plan(connection, project_id,
-                               request["target_kind"], request["target_id"])
-            await _destroy(connection, project_id, graph)
-            audit_id = await audit.record(
-                connection, project_id, kind="delete", reason="user_request",
-                root_ids=[request["target_id"]],
-                resource_ids=graph["runs"] + graph["recordings"] + graph["comparisons"],
-                size_bytes=graph["bytes"])
-            await connection.execute(text("""
-                UPDATE deletion_requests SET audit_event_id = :audit
-                WHERE project_id = :project AND id = :id
-            """), {"audit": audit_id, "project": project_id, "id": request["id"]})
-    except Exception as failure:
-        # Nothing was deleted: the transaction that would have deleted it was
-        # rolled back by the context manager before this ran. The recorded
-        # error names the failure's type and not its message, because a
-        # database error message can quote the row that caused it.
-        async with project_connection(engine, project_id) as connection:
-            await connection.execute(text("""
-                UPDATE jobs SET error = :error
-                WHERE id = :job AND project_id = :project AND lease_token = :token
-            """), {"job": job_id, "project": project_id, "token": token,
-                   "error": "deletion failed: " + type(failure).__name__})
-        try:
-            await queue.complete(project_id, job_id, token, "failed")
-        except ValueError:
-            return False
+            request = (await connection.execute(text("""
+                SELECT id, target_kind, target_id, audit_event_id, reason FROM deletion_requests
+                WHERE project_id = :project AND job_id = :job
+            """), {"project": project_id, "job": job_id})).mappings().first()
+            if request is None:
+                raise DeletionError("Deletion request is no longer available")
+            if request["audit_event_id"] is None:
+                # Events and recordings are immutable. This declares the
+                # transaction a deletion, which is the only thing the trigger
+                # accepts as grounds for removing one, and it lasts exactly as
+                # long as this transaction does.
+                await connection.execute(text("SET LOCAL anvil.deletion = 'on'"))
+                graph = await plan(connection, project_id,
+                                   request["target_kind"], request["target_id"])
+                await _destroy(connection, project_id, graph)
+                audit_id = await audit.record(
+                    connection, project_id, kind="delete", reason=request["reason"],
+                    root_ids=[request["target_id"]],
+                    resource_ids=graph["runs"] + graph["recordings"] + graph["comparisons"],
+                    size_bytes=graph["bytes"])
+                await connection.execute(text("""
+                    UPDATE deletion_requests SET audit_event_id = :audit
+                    WHERE project_id = :project AND id = :id
+                """), {"audit": audit_id, "project": project_id, "id": request["id"]})
+            await claim_success(connection, project_id, job_id, lease_token)
+    except LeaseLost:
+        await queue.release(project_id, job_id, lease_token, "deletion lease lost")
         return False
-    await queue.complete(project_id, job_id, token, "succeeded")
+    except Exception as failure:
+        await queue.release(project_id, job_id, lease_token,
+                            "deletion failed: " + type(failure).__name__)
+        return False
     return True
+
+
+async def process_deletion(engine, project_id: UUID, job_id: UUID) -> bool:
+    token = new_uuid7()
+    if await JobQueue(engine, timedelta(seconds=30)).acquire_job(project_id, job_id, token) is None:
+        return False
+    return await run_deletion(engine, project_id, job_id, token)

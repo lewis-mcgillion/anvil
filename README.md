@@ -21,7 +21,7 @@ Apply SQL files in `migrations/` in the order documented in
 `docs/compatibility.md` before starting the API. Set `ANVIL_DATABASE_URL`
 to the asyncpg connection URL and `ANVIL_CURSOR_SECRET` to a stable,
 random secret of at least 16 characters for cursor continuity across restarts.
-For asynchronous sealing, start a Python worker per project with
+For sealing, exports, deletions and retention, start a Python worker per project with
 `ANVIL_WORKER_PROJECT_ID` set to that project's UUID and run
 `python -m anvil_server.worker` from the installed `server` package.
 Apply all migrations through `0005_agent_versions` before using the

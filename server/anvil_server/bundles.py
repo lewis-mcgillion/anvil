@@ -15,11 +15,19 @@ from .sealing import seal
 MAX_ARTIFACT = 8 * 1024 * 1024
 MAX_BUNDLE = 64 * 1024 * 1024
 MAX_FILES = 1024
+REPRODUCIBLE_ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 
 
 def _validate_name(name: str):
     if not name or name in {".", ".."} or "/" in name or "\\" in name or "\x00" in name:
         raise ValueError("Unsafe artifact name")
+
+
+def _write_reproducible(archive: zipfile.ZipFile, name: str, contents: bytes):
+    member = zipfile.ZipInfo(name, date_time=REPRODUCIBLE_ZIP_TIME)
+    member.compress_type = zipfile.ZIP_DEFLATED
+    member.external_attr = 0o600 << 16
+    archive.writestr(member, contents)
 
 
 def export_bundle(recording_id: str, artifacts: dict[str, bytes],
@@ -47,12 +55,12 @@ def export_bundle(recording_id: str, artifacts: dict[str, bytes],
         manifest["recording_sha256"] = hashlib.sha256(recording_bytes).hexdigest()
         manifest["recording_size"] = len(recording_bytes)
     output = io.BytesIO()
-    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("manifest.json", json.dumps(manifest, sort_keys=True))
+    with zipfile.ZipFile(output, "w") as archive:
+        _write_reproducible(archive, "manifest.json", json.dumps(manifest, sort_keys=True).encode())
         if recording_bytes is not None:
-            archive.writestr("recording.json", recording_bytes)
+            _write_reproducible(archive, "recording.json", recording_bytes)
         for entry in entries:
-            archive.writestr("artifacts/" + entry["sha256"], artifacts[entry["name"]])
+            _write_reproducible(archive, "artifacts/" + entry["sha256"], artifacts[entry["name"]])
     if output.tell() > MAX_BUNDLE:
         raise ValueError("Bundle too large")
     return output.getvalue()

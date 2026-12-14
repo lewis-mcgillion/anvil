@@ -13,6 +13,19 @@ class LeaseLost(ValueError):
     pass
 
 
+async def claim_success(connection, project_id: UUID, job_id: UUID, lease_token: UUID,
+                        result_url: str | None = None) -> None:
+    result = await connection.execute(text("""
+        UPDATE jobs SET status = 'succeeded', outcome = 'succeeded',
+          finished_at = clock_timestamp(), result_url = :url,
+          lease_token = NULL, lease_expires_at = NULL, heartbeat_at = NULL
+        WHERE project_id = :project AND id = :id AND lease_token = :token
+          AND status = 'running' AND lease_expires_at > clock_timestamp()
+    """), {"project": project_id, "id": job_id, "token": lease_token, "url": result_url})
+    if result.rowcount != 1:
+        raise LeaseLost("Lease expired, was cancelled or does not belong to this worker")
+
+
 class JobQueue:
     def __init__(self, engine: AsyncEngine, lease_duration: timedelta):
         if lease_duration.total_seconds() <= 0:
@@ -109,6 +122,23 @@ class JobQueue:
                    "allowed_states": list(allowed_states), **extra})
             if result.rowcount != 1:
                 raise LeaseLost("Lease expired or does not belong to this worker")
+
+    async def release(self, project_id: UUID, job_id: UUID, lease_token: UUID,
+                      error: str) -> str | None:
+        async with project_connection(self.engine, project_id) as connection:
+            return (await connection.execute(text("""
+                UPDATE jobs SET
+                  status = CASE WHEN status = 'cancelling' THEN 'cancelled' ELSE 'failed' END,
+                  outcome = CASE WHEN status = 'cancelling' THEN 'cancelled' ELSE 'failed' END,
+                  error = CASE WHEN status = 'cancelling' THEN error ELSE :error END,
+                  finished_at = clock_timestamp(),
+                  lease_token = NULL, lease_expires_at = NULL, heartbeat_at = NULL
+                WHERE project_id = :project AND id = :id AND lease_token = :token
+                  AND (status = 'cancelling' OR (status = 'running'
+                    AND lease_expires_at > clock_timestamp()))
+                RETURNING status
+            """), {"project": project_id, "id": job_id, "token": lease_token,
+                   "error": error})).scalar_one_or_none()
 
     async def recover_expired(self, project_id: UUID) -> int:
         async with project_connection(self.engine, project_id) as connection:

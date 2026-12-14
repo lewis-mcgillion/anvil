@@ -43,3 +43,21 @@ one entry per drill: `drill`, `passed`, `revision`, `platform`, `evidence_path`,
 `python scripts/verify_failure_drills.py <inventory.json>` to reject missing,
 failed, duplicate or unbounded results. This structural check does not verify
 the contents of external logs or replace manual review of drill evidence.
+
+## Background job crash and cancellation tests
+
+`server/tests/test_postgres_bundle_retention_jobs.py` runs against real
+PostgreSQL and covers the export, deletion and retention jobs that
+`python -m anvil_server.worker` serves. Each job writes its result and its
+own success in one transaction fenced by the lease token, so:
+
+- a worker whose lease expired mid-export cannot store a second archive, and
+  the retry stores exactly one, whose SHA-256 matches the download;
+- an export whose manifest or hashes do not verify fails with
+  `export integrity check failed` and stores nothing;
+- a job cancelled while it runs ends `cancelled` with its lease released,
+  with no stored archive and no partial deletion or audit row;
+- a reclaimed deletion lease deletes nothing; the retry deletes once.
+
+Leases are backdated rather than waited out, and no process is killed, so
+these tests are not inventory entries for the drills above.

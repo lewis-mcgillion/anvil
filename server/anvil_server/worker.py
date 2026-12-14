@@ -1,5 +1,3 @@
-"""Lease-bound background seal worker; no replay or external tool execution."""
-
 import asyncio
 import os
 from datetime import timedelta
@@ -11,7 +9,10 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from .capture import seal_run
 from .database import engine_for, project_connection
 from .identifiers import new_uuid7
+from .deletion import process_deletion
+from .exports import process_export
 from .jobs import JobQueue
+from .retention import sweep_retention
 
 
 async def process_seal(engine: AsyncEngine, project_id: UUID, job_id: UUID) -> bool:
@@ -45,19 +46,28 @@ async def process_seal(engine: AsyncEngine, project_id: UUID, job_id: UUID) -> b
     return True
 
 
-async def serve_seals(engine: AsyncEngine, project_id: UUID, interval: float = 1.0):
-    queue = JobQueue(engine, timedelta(seconds=30))
+PROCESSORS = {"seal": process_seal, "export": process_export, "deletion": process_deletion}
+
+
+async def work_once(engine: AsyncEngine, project_id: UUID) -> bool:
+    await JobQueue(engine, timedelta(seconds=30)).recover_expired(project_id)
+    await sweep_retention(engine, project_id)
+    async with project_connection(engine, project_id) as connection:
+        job = (await connection.execute(text("""
+            SELECT id, kind FROM jobs WHERE project_id = :project AND kind = ANY(:kinds)
+              AND status = 'queued' AND attempts < max_attempts
+            ORDER BY created_at, id LIMIT 1
+        """), {"project": project_id, "kinds": list(PROCESSORS)})).mappings().first()
+    if job is None:
+        return False
+    await PROCESSORS[job["kind"]](engine, project_id, job["id"])
+    return True
+
+
+async def serve(engine: AsyncEngine, project_id: UUID, interval: float = 1.0):
     while True:
-        await queue.recover_expired(project_id)
-        async with project_connection(engine, project_id) as connection:
-            queued = (await connection.execute(text("""
-                SELECT id FROM jobs WHERE project_id = :project AND kind = 'seal'
-                  AND status = 'queued' ORDER BY created_at, id LIMIT 1
-            """), {"project": project_id})).scalar_one_or_none()
-        if queued is None:
+        if not await work_once(engine, project_id):
             await asyncio.sleep(interval)
-            continue
-        await process_seal(engine, project_id, queued)
 
 
 def main():
@@ -67,7 +77,7 @@ def main():
     async def run():
         engine = engine_for(database_url)
         try:
-            await serve_seals(engine, project_id)
+            await serve(engine, project_id)
         finally:
             await engine.dispose()
 

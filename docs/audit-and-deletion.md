@@ -49,8 +49,8 @@ authorization story, and the absence of one is not an oversight.
 
 ## Deletion
 
-`POST /v1/projects/{id}/deletions` queues a job; the work happens in
-`process_deletion`. Suites are rejected at the route, because they have no
+`POST /v1/projects/{id}/deletions` queues a job; the worker
+(`python -m anvil_server.worker`) carries it out in `process_deletion`. Suites are rejected at the route, because they have no
 storage yet and a worker must not invent a meaning for a target it cannot
 delete.
 
@@ -81,16 +81,20 @@ never a reason to rewrite it.
 
 ### Errors, cancellation and cleanup
 
-- The whole deletion — the graph removal, the audit row, and the link from the
-  deletion request to that row — happens in one transaction. A failure rolls
-  all of it back, the job is marked `failed` with an error, and nothing claims
-  the data was destroyed.
+- The whole deletion — the graph removal, the audit row, the link from the
+  deletion request to that row, and the job's success — happens in one
+  transaction. A failure rolls all of it back, the job is marked `failed` with
+  an error, and nothing claims the data was destroyed.
 - A retried lease on an already-completed request does nothing: the presence
   of `audit_event_id` is the completion marker, so a second run cannot delete
   a second graph or write a second audit row.
-- A lease lost to expiry or cancellation cannot complete the job; the queue
-  refuses the terminal update, and the worker returns `False` rather than
-  reporting a success it could not commit.
+- The job's success is fenced by the worker's lease, inside that transaction.
+  A job cancelled or reclaimed while the deletion runs fails the fence, so the
+  deletion rolls back with it: the graph stays whole, no audit row is written,
+  and a cancelled job ends `cancelled` with its lease released.
+- Audit rows are immutable. Migration `0010_background_jobs` refuses every
+  `UPDATE` and `DELETE` on `audit_events`, and `anvil.deletion` does not
+  widen it.
 - Nothing is held open across the transaction: the connection is scoped to the
   `project_connection` context manager, which also sets and clears the
   row-level security project.
