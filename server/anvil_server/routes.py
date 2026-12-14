@@ -12,17 +12,22 @@ from datetime import datetime, timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 
 from .capture import CaptureConflict, create_run, ingest, seal_run, queue_seal
+from .comparisons import (ComparisonError, create_comparison, get_comparison,
+                          get_report, list_divergences)
+from .divergence import CATEGORIES as DIVERGENCE_CATEGORIES
 from .auth import bearer_token, issue_key, key_hash, validate_scopes
+from . import audit
 from .bundles import MAX_ARTIFACT, MAX_BUNDLE, export_bundle, validate_recording_archive
 from .identifiers import new_uuid7
 from .database import project_connection
 from .events import Conflict, Event, MAX_RUN_BYTES
 from .jobs import JobQueue, LeaseLost
+from .metric_labels import resource_gauge
 from .pagination import CursorCodec
 from .security import AccessDenied, Unauthenticated, authorize
 
@@ -76,7 +81,7 @@ async def project_metrics(request: Request, project_id: UUID | None = None):
                 {"project": project_id})).scalar_one()
     exposition = "# TYPE anvil_resources gauge\n"
     for resource, count in counts.items():
-        exposition += f'anvil_resources{{resource="{resource}"}} {count}\n'
+        exposition += resource_gauge(resource=resource, count=count)
     return Response(content=exposition, media_type="text/plain; version=0.0.4")
 
 
@@ -208,12 +213,15 @@ async def list_project_runs(request: Request, project_id: UUID, limit: int = 100
         return failure(request, 400, "invalid_request")
     async with project_connection(engine, project_id) as connection:
         rows = (await connection.execute(text("""
-            SELECT id, project_id, capture_status, execution_outcome, agent_name,
-                   adapter, adapter_version, trace_id, started_at, finished_at, created_at
-            FROM runs WHERE project_id = :project AND (CAST(:after AS uuid) IS NULL OR id < CAST(:after AS uuid))
+            SELECT runs.id, runs.project_id, capture_status, execution_outcome, agent_name,
+                   adapter, adapter_version, trace_id, started_at, finished_at, runs.created_at,
+                   (SELECT recordings.id FROM recordings
+                    WHERE recordings.project_id = runs.project_id AND recordings.run_id = runs.id
+                    ORDER BY recordings.created_at DESC, recordings.id DESC LIMIT 1) AS recording_id
+            FROM runs WHERE runs.project_id = :project AND (CAST(:after AS uuid) IS NULL OR runs.id < CAST(:after AS uuid))
               AND (CAST(:execution AS text) IS NULL OR execution_outcome = :execution)
               AND (CAST(:capture AS text) IS NULL OR capture_status = :capture)
-            ORDER BY id DESC LIMIT :limit
+            ORDER BY runs.id DESC LIMIT :limit
         """), {"project": project_id, "after": str(after) if after else None,
                "execution": execution_state, "capture": capture_state, "limit": limit + 1})).mappings().all()
     items = [{"id": str(row["id"]), "project_id": str(row["project_id"]),
@@ -221,7 +229,8 @@ async def list_project_runs(request: Request, project_id: UUID, limit: int = 100
               "agent_name": row["agent_name"], "adapter": row["adapter"],
               "adapter_version": row["adapter_version"], "trace_id": row["trace_id"],
               "started_at": (row["started_at"] or row["created_at"]).isoformat(),
-              "ended_at": row["finished_at"].isoformat() if row["finished_at"] else None}
+              "ended_at": row["finished_at"].isoformat() if row["finished_at"] else None,
+              "recording_id": str(row["recording_id"]) if row["recording_id"] else None}
              for row in rows[:limit]]
     next_cursor = codec.encode("runs", str(project_id), str(rows[limit - 1]["id"]), filters) if len(rows) > limit else None
     return {"items": items, "next_cursor": next_cursor}
@@ -479,11 +488,19 @@ async def get_recording(request: Request, project_id: UUID, recording_id: UUID):
             FROM recordings JOIN runs ON runs.id = recordings.run_id
             WHERE recordings.id = :recording AND recordings.project_id = :project
         """), {"recording": recording_id, "project": project_id})).mappings().first()
+        if row is not None:
+            await audit.record(connection, project_id, kind="read",
+                               reason="recording_read", root_ids=[recording_id],
+                               resource_ids=[row["run_id"]])
     if row is None:
         return failure(request, 404, "not_found")
     return {"id": str(row["id"]), "run_id": str(row["run_id"]), "project_id": str(row["project_id"]),
             "capture_state": row["capture_status"], "manifest_hash": "sha256:" + row["sha256_hash"],
-            "event_count": row["manifest"]["event_count"], "sealed_at": row["created_at"].isoformat()}
+            "event_count": row["manifest"]["event_count"], "sealed_at": row["created_at"].isoformat(),
+            "replay_eligibility": ("eligible" if row["capture_status"] == "sealed_complete"
+                                   and row["manifest"].get("capture_completeness") == "sealed_complete"
+                                   and row["manifest"].get("replay_eligibility") == "eligible"
+                                   else "ineligible")}
 
 
 @router.get("/recordings/{recording_id}")
@@ -512,6 +529,10 @@ async def project_recording(request: Request, project_id: UUID, recording_id: UU
             WHERE project_id = :project AND run_id = :run
             ORDER BY stream_id, sequence, event_id
         """), {"project": project_id, "run": row["run_id"]})).mappings().all()
+        # Rebuilding state from a recording is replay, not merely reading it.
+        await audit.record(connection, project_id, kind="replay",
+                           reason="projection_built", root_ids=[recording_id],
+                           resource_ids=[row["run_id"]])
     selected = []
     found = before_event_id is None
     for event in events:
@@ -589,6 +610,11 @@ async def request_recording_export(request: Request, recording_id: UUID,
                 VALUES (:project, :key, :hash, 202, CAST(:response AS jsonb))
             """), {"project": project_id, "key": key, "hash": digest,
                    "response": json.dumps({"job_id": str(job_id)})})
+            # Audited in the same transaction as the queued job: an export
+            # that exists without an audit row is an unexplained copy.
+            await audit.record(connection, project_id, kind="export",
+                               reason="export_queued", root_ids=[recording_id],
+                               resource_ids=[job_id])
     job_url = f"/v1/projects/{project_id}/jobs/{job_id}"
     return Response(content=json.dumps({"job_id": str(job_id), "job_url": job_url, "status": "queued"}),
                     media_type="application/json", status_code=202, headers={"Location": job_url})
@@ -616,6 +642,10 @@ async def download_recording_archive(request: Request, project_id: UUID, recordi
             SELECT name, content FROM artifacts WHERE project_id = :project AND run_id = :run
             ORDER BY id
         """), {"project": project_id, "run": recording["run_id"]})).mappings().all()
+        await audit.record(connection, project_id, kind="export",
+                           reason="archive_download", root_ids=[recording_id],
+                           resource_ids=[recording["run_id"]],
+                           size_bytes=sum(len(bytes(artifact["content"])) for artifact in artifacts))
     payload = {"schema_version": "1", "run_id": str(recording["run_id"]),
                "manifest": recording["manifest"], "manifest_sha256": recording["sha256_hash"],
                "events": [{"event_id": str(event["event_id"]), "run_id": str(event["run_id"]),
@@ -732,9 +762,7 @@ async def list_events(request: Request, project_id: UUID, run_id: UUID, limit: i
     filters = {"run": str(run_id), "stream": str(stream_id) if stream_id else "", "type": type or ""}
     try:
         after = json.loads(codec.decode(cursor, "events", str(project_id), filters)) if cursor else None
-        if after is not None and (not isinstance(after, list) or len(after) != 3):
-            raise ValueError("Invalid cursor position")
-        position = [str(UUID(after[0])), int(after[1]), str(UUID(after[2]))] if after else None
+        position = event_cursor_position(after) if after is not None else None
     except (ValueError, TypeError):
         return failure(request, 400, "invalid_cursor")
     async with project_connection(engine, project_id) as connection:
@@ -772,6 +800,14 @@ async def list_events(request: Request, project_id: UUID, run_id: UUID, limit: i
     return {"items": items, "next_cursor": next_cursor}
 
 
+def event_cursor_position(after: object) -> list[str | int]:
+    if (not isinstance(after, list) or len(after) != 3
+            or not isinstance(after[1], int) or isinstance(after[1], bool)
+            or after[1] < 0 or after[1] > 2**63 - 1):
+        raise ValueError("Invalid cursor position")
+    return [str(UUID(after[0])), after[1], str(UUID(after[2]))]
+
+
 @router.get("/runs/{run_id}/events")
 async def list_run_events(request: Request, run_id: UUID, project_id: UUID | None = None,
                           limit: int = 100, cursor: str | None = None,
@@ -789,6 +825,8 @@ async def watch_run(request: Request, project_id: UUID, run_id: UUID):
     resume_id = request.headers.get("Last-Event-ID")
     try:
         resume_uuid = UUID(resume_id) if resume_id else None
+        if resume_uuid is not None and resume_uuid.version != 7:
+            raise ValueError("Invalid resume event identity")
     except ValueError:
         return failure(request, 400, "invalid_request")
     async with project_connection(engine, project_id) as connection:
@@ -902,6 +940,9 @@ async def request_deletion(request: Request, project_id: UUID, payload: Deletion
             if previous["request_hash"] != digest:
                 return failure(request, 409, "conflict")
             return previous["response"]
+        await connection.execute(text("""
+            SELECT pg_advisory_xact_lock(hashtextextended(:lock, 0))
+        """), {"lock": f"deletion:{project_id}:{payload.target_kind}:{payload.target_id}"})
         exists = (await connection.execute(text(f"""
             SELECT id FROM {table} WHERE project_id = :project AND id = :target
         """), {"project": project_id, "target": payload.target_id})).scalar_one_or_none()
@@ -958,3 +999,163 @@ async def get_deletion_by_id(request: Request, deletion_id: UUID, project_id: UU
     if project_id is None:
         return failure(request, 400, "invalid_request")
     return await get_deletion(request, project_id, deletion_id)
+
+
+class ComparisonCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    baseline_recording_id: UUID
+    candidate_run_id: UUID
+    judge: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+@router.post("/projects/{project_id}/comparisons", status_code=202)
+async def create_comparison_job(request: Request, project_id: UUID, payload: ComparisonCreate):
+    """Queue a comparison. Asynchronous: poll the returned job.
+
+    Comparison is a pure read of two recordings. It queues no execution and
+    reaches no provider, so ``replay:write`` here authorizes creating the job
+    record, not running an agent.
+    """
+    engine, error = await scoped(request, project_id, "replay:write")
+    if error is not None:
+        return error
+    key = require_idempotency_key(request)
+    if key is None:
+        return failure(request, 400, "invalid_request")
+    digest = hashlib.sha256(payload.model_dump_json().encode()).hexdigest()
+    async with project_connection(engine, project_id) as connection:
+        await connection.execute(text("""
+            SELECT pg_advisory_xact_lock(hashtextextended(:lock, 0))
+        """), {"lock": str(project_id) + ":" + key})
+        previous = (await connection.execute(text("""
+            SELECT request_hash, response FROM idempotency_keys
+            WHERE project_id = :project AND key = :key
+        """), {"project": project_id, "key": key})).mappings().first()
+        if previous is not None:
+            # A replay of the same request returns the original job rather
+            # than queueing a second comparison of the same two runs.
+            if previous["request_hash"] != digest:
+                return failure(request, 409, "conflict")
+            return _accepted_comparison(project_id, previous["response"])
+    try:
+        queued = await create_comparison(
+            engine, project_id,
+            baseline_recording_id=payload.baseline_recording_id,
+            candidate_run_id=payload.candidate_run_id,
+            judge_profile=payload.judge)
+    except ComparisonError:
+        return failure(request, 404, "not_found")
+    result = {"job_id": str(queued["job_id"]),
+              "job_url": f"/v1/projects/{project_id}/jobs/{queued['job_id']}",
+              "status": queued["status"],
+              "comparison_id": str(queued["comparison_id"])}
+    async with project_connection(engine, project_id) as connection:
+        await connection.execute(text("""
+            INSERT INTO idempotency_keys(project_id, key, request_hash, status_code, response)
+            VALUES (:project, :key, :hash, 202, CAST(:response AS jsonb))
+            ON CONFLICT (project_id, key) DO NOTHING
+        """), {"project": project_id, "key": key, "hash": digest,
+               "response": json.dumps(result)})
+        # A comparison re-derives behaviour from a sealed recording, so it is
+        # audited as replay even though it executes no production tool.
+        await audit.record(connection, project_id, kind="replay",
+                           reason="comparison_queued",
+                           root_ids=[payload.baseline_recording_id],
+                           resource_ids=[payload.candidate_run_id,
+                                         UUID(result["comparison_id"])])
+    return _accepted_comparison(project_id, result)
+
+
+def _accepted_comparison(project_id: UUID, record: dict) -> JSONResponse:
+    """Return the published `JobAccepted` body, with the comparison in Location.
+
+    `JobAccepted` forbids additional properties, so the new comparison's id
+    cannot ride along in the body. It is still what the caller needs next, so
+    it is advertised in `Location`, which is where a 202 conventionally says
+    where the created resource will be. The stored idempotency record keeps
+    the id so a replay produces the identical response.
+    """
+    return JSONResponse(
+        status_code=202,
+        content={key: record[key] for key in ("job_id", "job_url", "status")},
+        headers={"Location":
+                 f"/v1/projects/{project_id}/comparisons/{record['comparison_id']}"})
+
+
+@router.post("/comparisons", status_code=202)
+async def create_comparison_by_project(request: Request, payload: ComparisonCreate,
+                                       project_id: UUID | None = None):
+    if project_id is None:
+        return failure(request, 400, "invalid_request")
+    return await create_comparison_job(request, project_id, payload)
+
+
+@router.get("/projects/{project_id}/comparisons/{comparison_id}")
+async def read_comparison(request: Request, project_id: UUID, comparison_id: UUID):
+    """Return the comparison summary with its three independent statuses."""
+    engine, error = await scoped(request, project_id, "runs:read")
+    if error is not None:
+        return error
+    result = await get_comparison(engine, project_id, comparison_id)
+    return result if result else failure(request, 404, "not_found")
+
+
+@router.get("/comparisons/{comparison_id}")
+async def read_comparison_by_id(request: Request, comparison_id: UUID,
+                                project_id: UUID | None = None):
+    if project_id is None:
+        return failure(request, 400, "invalid_request")
+    return await read_comparison(request, project_id, comparison_id)
+
+
+@router.get("/projects/{project_id}/comparisons/{comparison_id}/report")
+async def read_comparison_report(request: Request, project_id: UUID, comparison_id: UUID):
+    """Return the versioned JSON report, once the job has produced one."""
+    engine, error = await scoped(request, project_id, "runs:read")
+    if error is not None:
+        return error
+    report = await get_report(engine, project_id, comparison_id)
+    return report if report else failure(request, 404, "not_found")
+
+
+@router.get("/projects/{project_id}/comparisons/{comparison_id}/divergences")
+async def list_comparison_divergences(request: Request, project_id: UUID, comparison_id: UUID,
+                                      limit: int = 100, cursor: str | None = None,
+                                      category: str | None = None):
+    """Return one stable page of findings.
+
+    Pages are cut on the detector's ordinal, which is deterministic, so a
+    cursor stays valid without the comparison being recomputed.
+    """
+    engine, error = await scoped(request, project_id, "runs:read")
+    if error is not None:
+        return error
+    if limit < 1 or limit > 500 or (category is not None and category not in DIVERGENCE_CATEGORIES):
+        return failure(request, 400, "invalid_request")
+    secret = getattr(request.app.state, "cursor_secret", None)
+    if not secret:
+        return failure(request, 503, "not_ready")
+    codec = CursorCodec(secret)
+    filters = {"category": category or "", "comparison": str(comparison_id)}
+    try:
+        after = int(codec.decode(cursor, "divergences", str(project_id), filters)) if cursor else None
+    except ValueError:
+        return failure(request, 400, "invalid_request")
+    page = await list_divergences(engine, project_id, comparison_id,
+                                  after_ordinal=after, limit=limit, category=category)
+    if page is None:
+        return failure(request, 404, "not_found")
+    items, next_ordinal = page
+    next_cursor = (codec.encode("divergences", str(project_id), str(next_ordinal), filters)
+                   if next_ordinal is not None else None)
+    return {"items": items, "next_cursor": next_cursor}
+
+
+@router.get("/comparisons/{comparison_id}/divergences")
+async def list_divergences_by_id(request: Request, comparison_id: UUID,
+                                 project_id: UUID | None = None, limit: int = 100,
+                                 cursor: str | None = None, category: str | None = None):
+    if project_id is None:
+        return failure(request, 400, "invalid_request")
+    return await list_comparison_divergences(request, project_id, comparison_id,
+                                             limit, cursor, category)
