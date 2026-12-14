@@ -83,10 +83,15 @@ TypeScript code generation, and CI enforce the mechanical parts.
   `protocol_version` string in `RunnerHello`. A supervisor rejects a hello
   whose major version it does not support; mismatch is fatal, not
   negotiated down silently.
-- Events: `schema_version` per event (`"1"`). Recording manifests use
-  `schema_version: "2"` for new seals; version 1 manifests remain verifiable
-  with their original metadata-only payload attestation. Projection: pinned
+- Events: `schema_version` per event (`"1"`). Projection: pinned
   `projection_version` query parameter.
+- Recording manifests: `schema_version` in the manifest. Version 2
+  (`schemas/v2/manifest.schema.json`) changed the meaning of
+  `payload_sha256` to also cover each event's content hash, so it is a new
+  version rather than an edit to version 1. New seals write version 2.
+  Version 1 recordings keep their metadata-only digest and still export and
+  import; import verifies each archive under the version its manifest
+  declares and rejects unknown versions.
 - Suites: `apiVersion`/`kind` in the document.
 - Pagination cursors: signed version `1` envelopes. Cursor contents are
   opaque and may change only in a backward-compatible way within `/v1`.

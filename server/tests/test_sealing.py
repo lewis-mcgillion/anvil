@@ -36,12 +36,9 @@ def test_sequence_must_begin_at_zero_and_gap_event_is_incomplete():
         seal("run", "project", gap, terminal, [])
 
 
-def test_schema_two_attests_event_content_hashes():
-    base = {"event_id": "one", "stream_id": "main", "sequence": 0,
-            "type": "run.completed", "replay_safe": True}
-    first = seal("run", "project", [{**base, "content_hash": "a" * 64}],
-                 [{"stream_id": "main", "terminal": True}], [], schema_version="2")
-    second = seal("run", "project", [{**base, "content_hash": "b" * 64}],
-                  [{"stream_id": "main", "terminal": True}], [], schema_version="2")
-    assert first["schema_version"] == second["schema_version"] == "2"
-    assert first["payload_sha256"] != second["payload_sha256"]
+def test_schema_two_requires_event_content_hashes():
+    event = {"event_id": "one", "stream_id": "main", "sequence": 0,
+             "type": "run.completed", "replay_safe": True}
+    with pytest.raises(ValueError, match="content hash"):
+        seal("run", "project", [event], [{"stream_id": "main", "terminal": True}], [],
+             schema_version="2")

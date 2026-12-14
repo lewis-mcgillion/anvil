@@ -10,7 +10,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from .database import project_connection
-from .events import Event, RunNotFound, accept_batch
+from .bundles import sealed_summary
+from .events import Event, RunNotFound, accept_batch, stored_event
 from .identifiers import new_uuid7
 from .quota import CaptureLimits
 from .sealing import IncompleteCapture, seal
@@ -103,17 +104,12 @@ async def seal_run(engine: AsyncEngine, project_id: UUID, run_id: UUID,
             SELECT id FROM run_streams WHERE run_id = :run AND project_id = :project
         """), {"run": run_id, "project": project_id})).mappings().all()
         rows = (await connection.execute(text("""
-            SELECT event_id, stream_id, sequence, event_type, parent_event_ids,
-                   invocation_id, replay_safe, content_hash
+            SELECT event_id, run_id, stream_id, sequence, schema_version, event_type,
+                   occurred_at, trace_id, span_id, parent_event_ids, invocation_id, payload, replay_safe
             FROM events WHERE run_id = :run AND project_id = :project
             ORDER BY stream_id, sequence
         """), {"run": run_id, "project": project_id})).mappings().all()
-        events = [{"event_id": str(item["event_id"]), "stream_id": str(item["stream_id"]),
-                   "sequence": item["sequence"], "type": item["event_type"],
-                   "parent_event_ids": item["parent_event_ids"],
-                   "invocation_id": str(item["invocation_id"]) if item["invocation_id"] else None,
-                   "replay_safe": item["replay_safe"],
-                   "content_hash": bytes(item["content_hash"]).hex()} for item in rows]
+        events = sealed_summary([Event.model_validate(stored_event(item)) for item in rows], "2")
         terminal_types = {"run.completed", "run.failed"}
         stream_details = [{"stream_id": str(item["id"]),
                            "terminal": any(event["stream_id"] == str(item["id"]) and

@@ -25,7 +25,8 @@ from . import audit
 from .bundles import MAX_ARTIFACT, MAX_BUNDLE, export_bundle, validate_recording_archive
 from .identifiers import new_uuid7
 from .database import project_connection
-from .events import Conflict, EVENT_TYPES, Event, MAX_RUN_BYTES, PayloadTooLarge, RunNotFound
+from .events import (Conflict, EVENT_TYPES, Event, MAX_RUN_BYTES, PayloadTooLarge, RunNotFound,
+                     stored_event)
 from .jobs import JobQueue, LeaseLost
 from .metric_labels import resource_gauge
 from .policy import enforce
@@ -694,15 +695,7 @@ async def download_recording_archive(request: Request, project_id: UUID, recordi
         """), {"project": project_id, "run": recording["run_id"]})).mappings().all()
     payload = {"schema_version": "1", "run_id": str(recording["run_id"]),
                "manifest": recording["manifest"], "manifest_sha256": recording["sha256_hash"],
-               "events": [{"event_id": str(event["event_id"]), "run_id": str(event["run_id"]),
-                           "stream_id": str(event["stream_id"]), "sequence": event["sequence"],
-                           "schema_version": event["schema_version"], "type": event["event_type"],
-                           "occurred_at": event["occurred_at"].isoformat(),
-                           "trace_id": event["trace_id"], "span_id": event["span_id"],
-                           "parent_event_ids": event["parent_event_ids"],
-                           "invocation_id": str(event["invocation_id"]) if event["invocation_id"] else None,
-                           "payload": event["payload"], "replay_safe": event["replay_safe"]}
-                          for event in events]}
+               "events": [stored_event(event) for event in events]}
     payload["events_sha256"] = hashlib.sha256(json.dumps(payload["events"], sort_keys=True,
                                                   separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
     try:
@@ -868,13 +861,7 @@ async def list_events(request: Request, project_id: UUID, run_id: UUID, limit: i
                "event": position[2] if position else None, "limit": limit + 1,
                "filter_stream": str(stream_id) if stream_id else None,
                "filter_type": type})).mappings().all()
-    items = [{"event_id": str(row["event_id"]), "run_id": str(row["run_id"]),
-              "stream_id": str(row["stream_id"]), "sequence": row["sequence"],
-              "schema_version": row["schema_version"], "type": row["event_type"],
-              "occurred_at": row["occurred_at"].isoformat(), "trace_id": row["trace_id"],
-              "span_id": row["span_id"], "parent_event_ids": row["parent_event_ids"],
-              "invocation_id": str(row["invocation_id"]) if row["invocation_id"] else None,
-              "payload": row["payload"], "replay_safe": row["replay_safe"]} for row in rows[:limit]]
+    items = [stored_event(row) for row in rows[:limit]]
     next_cursor = codec.encode("events", str(project_id), json.dumps([
         str(rows[limit - 1]["stream_id"]), rows[limit - 1]["sequence"], str(rows[limit - 1]["event_id"])]),
                                filters) if len(rows) > limit else None
