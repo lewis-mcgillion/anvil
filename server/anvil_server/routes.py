@@ -339,14 +339,14 @@ async def create_api_key(request: Request, project_id: UUID, payload: ApiKeyCrea
                "project": project_id, "principal": principal["principal_id"],
                "name": payload.name, "prefix": secret[:16], "hash": key_hash(secret),
                "scopes": payload.scopes, "expires": payload.expires_at})).scalar_one()
-        response = {"id": str(key_id), "name": payload.name, "scopes": payload.scopes,
-                    "secret": secret, "created_at": row.isoformat()}
+        replay = {"id": str(key_id), "name": payload.name, "scopes": payload.scopes,
+                  "created_at": row.isoformat()}
         await connection.execute(text("""
             INSERT INTO idempotency_keys(project_id, key, request_hash, status_code, response)
             VALUES (:project, :key, :hash, 201, CAST(:response AS jsonb))
         """), {"project": project_id, "key": idempotency_key, "hash": digest,
-               "response": json.dumps(response)})
-    return response
+               "response": json.dumps(replay)})
+    return {**replay, "secret": secret}
 
 
 @router.delete("/projects/{project_id}/keys/{key_id}", status_code=204)

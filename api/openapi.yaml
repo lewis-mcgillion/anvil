@@ -141,9 +141,14 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ApiKeyCreate'
+      description: >-
+        Only the first successful request returns `secret`. A retry with the
+        same `Idempotency-Key` and body returns the same key without
+        `secret`, because the server stores only a hash of the secret.
+        Reusing the key with a different body returns `409`.
       responses:
         '201':
-          description: API key created.
+          description: API key created, or a keyed retry of the creation.
           content:
             application/json:
               schema:
@@ -1497,7 +1502,7 @@ components:
     ApiKeyCreated:
       type: object
       additionalProperties: false
-      required: [id, name, scopes, secret, created_at]
+      required: [id, name, scopes, created_at]
       properties:
         id: { $ref: '#/components/schemas/Uuid' }
         name:
@@ -1508,7 +1513,9 @@ components:
             $ref: '#/components/schemas/ApiScope'
         secret:
           type: string
-          description: Presented exactly once; only a hash is stored.
+          description: >-
+            Present only in the first successful response; absent on keyed
+            retries. Only a hash is stored.
         created_at:
           type: string
           format: date-time

@@ -181,12 +181,25 @@ already documented in `docs/api-contract.md`:
 - **Migration `0011_capture_quota`** adds `runs.capture_bytes` (defaulted to
   0 and backfilled for open runs) and a partial index. It is additive; old
   rows stay valid.
+- **Keyed `createApiKey` retries no longer return the secret (security).**
+  The idempotency record used to store the full creation response, so the
+  plaintext bearer secret sat in `idempotency_keys.response`. That broke the
+  rule that only a key hash is persisted. The secret is now returned only by
+  the first successful request. A retry with the same key and body still
+  returns `201` with the same `id`, `name`, `scopes` and `created_at`, but
+  without `secret`. A changed body is still `409 conflict`. A client that
+  lost the first response cannot recover the secret; it revokes the key and
+  creates a new one. This is a deliberate breaking change to replay
+  behavior, made because a stored credential is a defect, not a contract.
+- **Migration `0012_scrub_key_secrets`** removes the `secret` field from
+  every stored idempotency response. Earlier keyed creations then replay
+  without a secret, as above. The keys themselves stay valid.
 
 Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
 `0002_administration`, `0003_run_metadata`, `0004_seal_jobs`,
 `0005_agent_versions`, `0006_archive_jobs`, `0007_comparisons`,
 `0008_privacy_deletion`, `0008_attempt_evidence`, `0009_fault_reports`,
-`0010_background_jobs`, then `0011_capture_quota`.
+`0010_background_jobs`, `0011_capture_quota`, then `0012_scrub_key_secrets`.
 
 ## OpenTelemetry span mapping
 

@@ -87,7 +87,10 @@ PostgreSQL row-level security hides, return `404 not_found`.
 ## Authentication and scopes
 
 API keys are bearer tokens bound to a project and a scope set. Only the
-key hash is stored; the secret is returned once at creation.
+key hash is stored; the secret is returned once at creation. A keyed retry
+of `createApiKey` returns the same key without `secret`, because the
+server never stores the secret; a client that lost it revokes the key and
+creates another.
 
 | Scope | Permits |
 |---|---|
@@ -167,7 +170,8 @@ Each mutating operation handles retries in one of four ways.
 
 | Operation | `Idempotency-Key` | Retry behavior |
 |---|---|---|
-| `createRun`, `createApiKey`, `registerAgentVersion`, `exportRecording`, `createComparison`, `requestDeletion` | Required | Stored response replayed; changed payload is `409`. |
+| `createRun`, `registerAgentVersion`, `exportRecording`, `createComparison`, `requestDeletion` | Required | Stored response replayed; changed payload is `409`. |
+| `createApiKey` | Required | Stored response replayed without `secret`; changed payload is `409`. |
 | `importRecording` | Optional | With a key, stored response replayed and a changed archive is `409`. Without a key, a repeat import is `409` because the run already exists. |
 | `ingestEventBatch` | Not read | Deduplicated by event identity plus content hash. |
 | `uploadArtifact` | Not read | Deduplicated by SHA-256 content hash within the project. |
