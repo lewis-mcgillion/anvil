@@ -113,8 +113,9 @@ def test_container_arguments_enforce_isolation(tmp_path):
         assert "--cap-drop=ALL" in arguments
         assert "--read-only" in arguments
         assert "--user=65534:65534" in arguments
-        assert "--pid=private" in arguments
         assert "--ipc=private" in arguments
+        assert "--cgroupns=private" in arguments
+        assert not any(argument.startswith(("--pid=", "--uts=", "--userns=")) for argument in arguments)
         assert "--ulimit=core=0:0" in arguments
         assert "--network=none" in arguments
         assert arguments[-1] == safe_launch().image

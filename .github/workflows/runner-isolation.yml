@@ -1,0 +1,89 @@
+name: Runner isolation
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  runner:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: anvil_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      PGDATABASE: postgres
+      PGHOST: localhost
+      PGPASSWORD: anvil_test
+      PGUSER: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      ANVIL_POSTGRES_RUNTIME_PASSWORD: anvil_runtime_test
+      ANVIL_RUNNER_SECCOMP_PROFILE: ${{ github.workspace }}/deploy/containers/runner-seccomp.json
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/setup-python@v5.3.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e './sdk/python' -e './server[test]'
+      - run: python scripts/apply_migrations.py
+      - run: deploy/compose/init-runtime-role.sh
+      - run: psql -v ON_ERROR_STOP=1 -f tests/tenant-isolation.sql
+      - name: Build the runner image and pin it by digest
+        # RunnerLaunch accepts only `name@sha256:` references and checks the
+        # digest against the image's RepoDigests. Docker's containerd image
+        # store records the built image's digest there, so no registry is
+        # needed.
+        run: |
+          docker build --file deploy/containers/runner.Dockerfile --tag localhost/anvil/runner:ci .
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' localhost/anvil/runner:ci)
+          echo "ANVIL_RUNNER_IMAGE=$digest" >> "$GITHUB_ENV"
+          echo "ANVIL_RUNNER_PROBE_IMAGE=$digest" >> "$GITHUB_ENV"
+      - name: Runner policy, supervisor and real-container isolation tests
+        run: |
+          set -o pipefail
+          python -m pytest -q -rs --basetemp=/tmp/anvil-runner \
+            server/tests/test_runner_policy.py \
+            server/tests/test_runner_supervisor.py \
+            server/tests/test_runner_docker_isolation.py | tee /tmp/runner-tests.log
+          if grep -q '^SKIPPED' /tmp/runner-tests.log; then
+            echo "Runner tests skipped on a job that has a container runtime" >&2
+            exit 1
+          fi
+      - name: End-to-end re-execution in the isolated runner
+        # The supervisor runs as root to hand the socket directory to the
+        # sandbox user (65534).
+        env:
+          ANVIL_TEST_DATABASE_URL: postgresql+asyncpg://anvil_runtime:anvil_runtime_test@localhost:5432/postgres
+        run: |
+          set -o pipefail
+          sudo env "PATH=$PATH" "ANVIL_TEST_DATABASE_URL=$ANVIL_TEST_DATABASE_URL" \
+            "ANVIL_RUNNER_IMAGE=$ANVIL_RUNNER_IMAGE" \
+            "ANVIL_RUNNER_SECCOMP_PROFILE=$ANVIL_RUNNER_SECCOMP_PROFILE" \
+            python -m pytest -q -rs -p no:cacheprovider \
+            --basetemp=/tmp/anvil-e2e server/tests/test_reexecution_e2e.py | tee /tmp/e2e.log
+          if grep -q '^SKIPPED' /tmp/e2e.log; then
+            echo "End-to-end re-execution skipped on a job that has a container runtime" >&2
+            exit 1
+          fi
+      - name: Runner startup and cancellation latency
+        run: |
+          sudo env "PATH=$PATH" python benchmarks/runner_latency.py \
+            --image "$ANVIL_RUNNER_IMAGE" --seccomp "$ANVIL_RUNNER_SECCOMP_PROFILE" \
+            --environment github-actions-ubuntu-latest \
+            --output /tmp/runner-latency/runner-latency-github-actions.json
+      - if: always()
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: runner-latency
+          path: /tmp/runner-latency/
+          if-no-files-found: ignore

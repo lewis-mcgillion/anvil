@@ -30,6 +30,8 @@ from .events import (Conflict, EVENT_TYPES, Event, MAX_RUN_BYTES, PayloadTooLarg
 from .jobs import JobQueue, LeaseLost
 from .metric_labels import resource_gauge
 from .policy import enforce
+from .reexecutions import (RecordingNotReplayable, ReexecutionError, ReexecutionRequest,
+                           create_reexecution, get_reexecution)
 from .pagination import CursorCodec
 from .quota import CaptureLimits, Throttled, charge_open_bytes, claim_in_flight_slot
 from .security import AccessDenied, Unauthenticated, authorize, authorize_job
@@ -1160,6 +1162,53 @@ def _accepted_comparison(project_id: UUID, record: dict) -> JSONResponse:
         content={key: record[key] for key in ("job_id", "job_url", "status")},
         headers={"Location":
                  f"/v1/projects/{project_id}/comparisons/{record['comparison_id']}"})
+
+
+@router.post("/projects/{project_id}/reexecutions", status_code=202)
+async def create_reexecution_job(request: Request, project_id: UUID, payload: ReexecutionRequest):
+    """Queue a recorded re-execution in the isolated runner. Poll the returned job."""
+    engine, error = await scoped(request, project_id, "replay:write")
+    if error is not None:
+        return error
+    key = require_idempotency_key(request)
+    if key is None or payload.unsupported():
+        return failure(request, 400, "invalid_request")
+    try:
+        accepted = await create_reexecution(engine, project_id, payload, key)
+    except RecordingNotReplayable:
+        return failure(request, 409, "conflict")
+    except ReexecutionError:
+        return failure(request, 404, "not_found")
+    if accepted is None:
+        return failure(request, 409, "conflict")
+    return JSONResponse(
+        status_code=202, content={field: accepted[field] for field in ("job_id", "job_url", "status")},
+        headers={"Location": f"/v1/projects/{project_id}/reexecutions/{accepted['reexecution_id']}"})
+
+
+@router.post("/reexecutions", status_code=202)
+async def create_reexecution_by_project(request: Request, payload: ReexecutionRequest,
+                                        project_id: UUID | None = None):
+    if project_id is None:
+        return failure(request, 400, "invalid_request")
+    return await create_reexecution_job(request, project_id, payload)
+
+
+@router.get("/projects/{project_id}/reexecutions/{reexecution_id}")
+async def read_reexecution(request: Request, project_id: UUID, reexecution_id: UUID):
+    engine, error = await scoped(request, project_id, "runs:read")
+    if error is not None:
+        return error
+    result = await get_reexecution(engine, project_id, reexecution_id)
+    return result if result else failure(request, 404, "not_found")
+
+
+@router.get("/reexecutions/{reexecution_id}")
+async def read_reexecution_by_id(request: Request, reexecution_id: UUID,
+                                 project_id: UUID | None = None):
+    if project_id is None:
+        return failure(request, 400, "invalid_request")
+    return await read_reexecution(request, project_id, reexecution_id)
 
 
 @router.post("/comparisons", status_code=202)

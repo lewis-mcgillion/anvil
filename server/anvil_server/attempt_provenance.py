@@ -110,8 +110,8 @@ def validate_attempt(details: Mapping[str, object]) -> None:
         if budget_name not in {"wall_seconds", "model_calls", "tool_calls",
                                "input_tokens", "output_tokens", "max_spend_micro_usd"}:
             raise InvalidAttempt("Candidate contains an unsupported budget")
-        if type(budget_value) is not int or budget_value <= 0:
-            raise InvalidAttempt("Candidate budgets must be positive integers")
+        if type(budget_value) is not int or budget_value < (1 if budget_name == "wall_seconds" else 0):
+            raise InvalidAttempt("Candidate budgets must be nonnegative integers with a positive wall time")
     for identifier in ("reexecution_id", "recording_id", "agent_version_id"):
         if type(details[identifier]) is not str or not details[identifier].strip():
             raise InvalidAttempt("Candidate identity fields must be nonempty")
@@ -130,6 +130,7 @@ async def execute_attempt(
     outcome = "failed"
     failure = None
     resources = None
+    fixtures = None
     try:
         async with asyncio.timeout(wall_seconds):
             result = await execute()
@@ -154,6 +155,8 @@ async def execute_attempt(
                         failure = "invalid_resource_accounting"
                     else:
                         resources = dict(reported)
+                        if isinstance(result.get("fixtures"), Mapping):
+                            fixtures = dict(result["fixtures"])
                         budget_keys = {"model_calls": "model_calls", "tool_calls": "tool_calls",
                                        "input_tokens": "input_tokens", "output_tokens": "output_tokens",
                                        "spend_micro_usd": "max_spend_micro_usd"}
@@ -175,6 +178,8 @@ async def execute_attempt(
     evidence = {"provenance": dict(details), "outcome": outcome,
                 "duration_ms": max(0, int((time.monotonic() - started) * 1000)),
                 "failure_code": failure, "resources": resources}
+    if fixtures is not None:
+        evidence["fixtures"] = fixtures
     try:
         canonical = json.dumps(evidence, sort_keys=True, separators=(",", ":"),
                                ensure_ascii=False, allow_nan=False).encode("utf-8")

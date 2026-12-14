@@ -84,14 +84,35 @@ class RecordedModelResolver:
 
 
 class RecordedRunnerFixtures:
+    """Mediates every runner model and tool call and counts what it served.
+
+    The counts are the supervisor's own, so budget evidence never depends on
+    numbers the agent reports about itself.
+    """
+
     def __init__(self, fixtures: FixtureSession):
         self.fixtures = fixtures
+        self.evidence: dict | None = None
+        self.resources = {"model_calls": 0, "tool_calls": 0, "input_tokens": 0, "output_tokens": 0}
         ordinals: dict[str, int] = defaultdict(int)
-        self.resolve_model = RecordedModelResolver(fixtures, ordinals)
-        self.resolve_tool = RecordedToolResolver(fixtures, ordinals)
+        self._model = RecordedModelResolver(fixtures, ordinals)
+        self._tool = RecordedToolResolver(fixtures, ordinals)
+
+    async def resolve_model(self, request) -> SupervisorMessage:
+        self.resources["model_calls"] += 1
+        response = await self._model(request)
+        result = response.model_response
+        usage = getattr(result, result.WhichOneof("result"))
+        self.resources["input_tokens"] += usage.input_tokens
+        self.resources["output_tokens"] += usage.output_tokens
+        return response
+
+    async def resolve_tool(self, request) -> SupervisorMessage:
+        self.resources["tool_calls"] += 1
+        return await self._tool(request)
 
     async def finalize(self) -> None:
         try:
-            self.fixtures.finish()
+            self.evidence = self.fixtures.finish()
         except ReplayError as error:
             raise IsolationUnavailable("Runner left recorded fixtures unconsumed") from error
