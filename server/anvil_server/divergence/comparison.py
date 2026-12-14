@@ -265,7 +265,7 @@ def _has_disconnected_events(graph_events: Mapping[str, Mapping[str, Any]]) -> b
     return False
 
 
-
+def _has_terminal_event(graph_events: Mapping[str, Mapping[str, Any]]) -> bool:
     for event in graph_events.values():
         if str(event["type"]) in ("run.completed", "run.failed", "run.cancelled"):
             return True
