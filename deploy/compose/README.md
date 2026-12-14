@@ -6,11 +6,14 @@ distinct random value of at least 16 characters.
 From `deploy/compose`, run `docker compose up --build`. API access is bound to
 `127.0.0.1:8080`, and PostgreSQL is not published to the host.
 
-This is **not yet** a complete Anvil installation. On a new, empty database,
-PostgreSQL initializes `anvil` as the migration owner. The API and worker use
-`anvil_runtime`, a separate non-owner, non-superuser role with no RLS bypass.
-Start PostgreSQL with `docker compose up -d postgres`, apply the SQL migrations
-as `anvil`, then provision the runtime role and grants, stopping on any failure:
+This is **not yet** a complete Anvil installation. Compose runs PostgreSQL 18,
+the same major version as CI. A database volume created by the earlier
+`postgres:16` pin is not upgraded in place; dump and restore it first. On a new,
+empty database, PostgreSQL initializes `anvil` as the migration owner. The API
+and worker use `anvil_runtime`, a separate non-owner, non-superuser role with no
+RLS bypass. Start PostgreSQL with `docker compose up -d postgres`, apply the SQL
+migrations as `anvil`, then provision the runtime role and grants, stopping on
+any failure:
 
 ```sh
 for migration in 0001_core 0002_jobs 0002_authorization 0002_administration \
