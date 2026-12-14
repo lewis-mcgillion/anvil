@@ -1,0 +1,171 @@
+"""Background export, deletion and retention jobs on real PostgreSQL."""
+
+import hashlib
+import secrets
+from datetime import datetime, timedelta, timezone
+from uuid import UUID
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import text
+
+from anvil_server.app import app
+from anvil_server.auth import issue_key, key_hash
+from anvil_server.bundles import validate_recording_archive
+from anvil_server.capture import create_run, ingest, seal_run
+from anvil_server.database import project_connection
+from anvil_server.events import Event
+from anvil_server.exports import process_export, run_export
+from anvil_server.jobs import JobQueue, LeaseLost
+from anvil_server.worker import work_once
+
+from test_postgres_integration import engine, new_uuid7  # noqa: F401
+
+ORGANIZATION = UUID("0199b167-0000-7000-8000-000000000001")
+
+
+async def fresh_project(engine):
+    project_id = new_uuid7()
+    async with engine.begin() as connection:
+        await connection.execute(text("""
+            INSERT INTO projects (id, organization_id, slug, name)
+            VALUES (:id, :organization, :slug, 'background jobs')
+        """), {"id": project_id, "organization": ORGANIZATION,
+               "slug": f"jobs-{secrets.token_hex(6)}"})
+    return project_id
+
+
+async def project_key(engine, project_id, scopes):
+    token = issue_key()
+    principal, key_id = new_uuid7(), new_uuid7()
+    async with engine.begin() as connection:
+        await connection.execute(text("""
+            INSERT INTO principals(id, organization_id, subject, kind)
+            VALUES (:id, :organization, :subject, 'service')
+        """), {"id": principal, "organization": ORGANIZATION, "subject": str(principal)})
+    async with project_connection(engine, project_id) as connection:
+        await connection.execute(text("""
+            INSERT INTO api_keys(id, organization_id, project_id, principal_id,
+              name, key_prefix, key_hash, scopes)
+            VALUES (:id, :organization, :project, :principal, :name, :prefix, :hash,
+              CAST(:scopes AS text[]))
+        """), {"id": key_id, "organization": ORGANIZATION, "project": project_id,
+               "principal": principal, "name": str(key_id), "prefix": token[:16],
+               "hash": key_hash(token), "scopes": list(scopes)})
+    return token
+
+
+async def sealed_recording(engine, project_id, artifact: bytes | None = None):
+    run_id, stream_id = await create_run(engine, project_id)
+    await ingest(engine, project_id, run_id, stream_id, [Event(
+        schema_version="1", event_id=new_uuid7(), run_id=run_id, stream_id=stream_id,
+        sequence=0, type="run.completed", occurred_at=datetime.now(timezone.utc),
+        payload={"outcome": "succeeded"}, replay_safe=True)])
+    if artifact is not None:
+        async with project_connection(engine, project_id) as connection:
+            await connection.execute(text("""
+                INSERT INTO artifacts(id, project_id, run_id, name, media_type,
+                                      sha256_hash, size_bytes, content)
+                VALUES (:id, :project, :run, 'notes.txt', 'text/plain', :hash, :size, :content)
+            """), {"id": new_uuid7(), "project": project_id, "run": run_id,
+                   "hash": hashlib.sha256(artifact).hexdigest(), "size": len(artifact),
+                   "content": artifact})
+    recording = await seal_run(engine, project_id, run_id)
+    return run_id, UUID(recording["recording_id"])
+
+
+async def queue_export(engine, project_id, recording_id, token, include_artifacts=True):
+    app.state.engine = engine
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            f"/v1/recordings/{recording_id}/exports", params={"project_id": str(project_id)},
+            json={"include_artifacts": include_artifacts},
+            headers={"Authorization": f"Bearer {token}", "Idempotency-Key": str(new_uuid7())})
+    assert response.status_code == 202, response.text
+    return UUID(response.json()["job_id"])
+
+
+async def stored_exports(engine, project_id, job_id):
+    async with project_connection(engine, project_id) as connection:
+        return (await connection.execute(text("""
+            SELECT content, sha256_hash FROM archive_exports
+            WHERE project_id = :project AND job_id = :job
+        """), {"project": project_id, "job": job_id})).mappings().all()
+
+
+async def expire(engine, project_id, job_id):
+    async with project_connection(engine, project_id) as connection:
+        await connection.execute(text("""
+            UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second'
+            WHERE project_id = :project AND id = :job
+        """), {"project": project_id, "job": job_id})
+
+
+@pytest.mark.asyncio
+async def test_worker_turns_a_queued_export_into_a_verified_archive(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["runs:read", "admin"])
+    _, recording_id = await sealed_recording(engine, project_id, artifact=b"artifact bytes")
+    job_id = await queue_export(engine, project_id, recording_id, token)
+
+    assert await work_once(engine, project_id)
+
+    job = await JobQueue(engine, timedelta(seconds=30)).get(project_id, job_id)
+    assert (job["status"], job["outcome"], job["error"]) == ("succeeded", "succeeded", None)
+    archive_url = f"/v1/projects/{project_id}/recordings/{recording_id}/archive"
+    assert job["result_url"] == archive_url
+    [stored] = await stored_exports(engine, project_id, job_id)
+    content = bytes(stored["content"])
+    assert hashlib.sha256(content).hexdigest() == stored["sha256_hash"]
+    recording, _, artifacts = validate_recording_archive(content)
+    assert artifacts == {"notes.txt": b"artifact bytes"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        served = await client.get(job["result_url"], headers={"Authorization": f"Bearer {token}"})
+    assert served.status_code == 200, served.text
+    assert hashlib.sha256(served.content).hexdigest() == stored["sha256_hash"]
+    assert not await work_once(engine, project_id)
+
+
+@pytest.mark.asyncio
+async def test_a_crashed_export_worker_cannot_store_a_second_archive(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["runs:read"])
+    _, recording_id = await sealed_recording(engine, project_id)
+    job_id = await queue_export(engine, project_id, recording_id, token)
+    queue = JobQueue(engine, timedelta(seconds=30))
+    crashed = new_uuid7()
+    assert await queue.acquire_job(project_id, job_id, crashed) is not None
+    await expire(engine, project_id, job_id)
+
+    assert await work_once(engine, project_id)
+    [first] = await stored_exports(engine, project_id, job_id)
+    assert not await run_export(engine, project_id, job_id, crashed)
+    with pytest.raises(LeaseLost):
+        await queue.complete(project_id, job_id, crashed, "succeeded")
+
+    assert await stored_exports(engine, project_id, job_id) == [first]
+    job = await queue.get(project_id, job_id)
+    assert (job["status"], job["attempts"]) == ("succeeded", 2)
+    assert not await process_export(engine, project_id, job_id)
+
+
+@pytest.mark.asyncio
+async def test_an_export_whose_manifest_does_not_verify_fails_closed(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["runs:read"])
+    _, recording_id = await sealed_recording(engine, project_id)
+    async with project_connection(engine, project_id) as connection:
+        await connection.execute(text("SET LOCAL session_replication_role = replica"))
+        await connection.execute(text("""
+            UPDATE recordings SET manifest = jsonb_set(manifest, '{event_count}', '7')
+            WHERE project_id = :project AND id = :recording
+        """), {"project": project_id, "recording": recording_id})
+    job_id = await queue_export(engine, project_id, recording_id, token)
+
+    assert await work_once(engine, project_id)
+
+    job = await JobQueue(engine, timedelta(seconds=30)).get(project_id, job_id)
+    assert (job["status"], job["error"], job["result_url"]) == (
+        "failed", "export integrity check failed", None)
+    [stored] = await stored_exports(engine, project_id, job_id)
+    assert stored["content"] is None and stored["sha256_hash"] is None

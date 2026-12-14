@@ -22,6 +22,15 @@ def _validate_name(name: str):
         raise ValueError("Unsafe artifact name")
 
 
+def _write(archive: zipfile.ZipFile, name: str, contents: bytes):
+    # A fixed timestamp makes the archive a function of its contents, so the
+    # hash a worker records for an export is the hash of every later download.
+    member = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+    member.compress_type = zipfile.ZIP_DEFLATED
+    member.external_attr = 0o600 << 16
+    archive.writestr(member, contents)
+
+
 def export_bundle(recording_id: str, artifacts: dict[str, bytes],
                   recording: dict | None = None) -> bytes:
     if not recording_id or len(artifacts) + (2 if recording is not None else 1) > MAX_FILES:
@@ -47,12 +56,12 @@ def export_bundle(recording_id: str, artifacts: dict[str, bytes],
         manifest["recording_sha256"] = hashlib.sha256(recording_bytes).hexdigest()
         manifest["recording_size"] = len(recording_bytes)
     output = io.BytesIO()
-    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("manifest.json", json.dumps(manifest, sort_keys=True))
+    with zipfile.ZipFile(output, "w") as archive:
+        _write(archive, "manifest.json", json.dumps(manifest, sort_keys=True).encode())
         if recording_bytes is not None:
-            archive.writestr("recording.json", recording_bytes)
+            _write(archive, "recording.json", recording_bytes)
         for entry in entries:
-            archive.writestr("artifacts/" + entry["sha256"], artifacts[entry["name"]])
+            _write(archive, "artifacts/" + entry["sha256"], artifacts[entry["name"]])
     if output.tell() > MAX_BUNDLE:
         raise ValueError("Bundle too large")
     return output.getvalue()
