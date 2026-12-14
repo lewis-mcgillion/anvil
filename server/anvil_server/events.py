@@ -70,6 +70,17 @@ def event_hash(event: Event) -> bytes:
     return hashlib.sha256(json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode()).digest()
 
 
+def stored_event(row) -> dict:
+    """Render a stored event row exactly as reads and recording archives expose it."""
+    return {"event_id": str(row["event_id"]), "run_id": str(row["run_id"]),
+            "stream_id": str(row["stream_id"]), "sequence": row["sequence"],
+            "schema_version": row["schema_version"], "type": row["event_type"],
+            "occurred_at": row["occurred_at"].isoformat(), "trace_id": row["trace_id"],
+            "span_id": row["span_id"], "parent_event_ids": row["parent_event_ids"],
+            "invocation_id": str(row["invocation_id"]) if row["invocation_id"] else None,
+            "payload": row["payload"], "replay_safe": row["replay_safe"]}
+
+
 def validate_batch(run_id: UUID, stream_id: UUID, events: list[Event]) -> None:
     if not events or len(events) > MAX_BATCH_EVENTS:
         raise ValueError("Invalid batch size")
@@ -135,8 +146,6 @@ async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
         """), {"project": project_id, "run": run_id})).scalar_one()
         sizes = {event.event_id: len(json.dumps(event.payload, separators=(",", ":")).encode())
                  for event in events}
-        if current_bytes + sum(sizes.values()) > MAX_RUN_BYTES:
-            raise PayloadTooLarge("Run storage limit exceeded")
         sequence = row.next_sequence
         for event in events:
             digest = event_hash(event)
@@ -150,6 +159,8 @@ async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
                 continue
             if event.sequence != sequence:
                 raise Conflict("Sequence mismatch")
+            if current_bytes + sizes[event.event_id] > MAX_RUN_BYTES:
+                raise PayloadTooLarge("Run storage limit exceeded")
             await connection.execute(text("""
                 INSERT INTO events (event_id, project_id, run_id, stream_id, sequence,
                   schema_version, event_type, occurred_at, trace_id, span_id,
@@ -166,6 +177,7 @@ async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
             sequence += 1
             accepted += 1
             charged += sizes[event.event_id]
+            current_bytes += sizes[event.event_id]
         await charge_open_bytes(connection, project_id, run_id, charged, limits)
         if accepted:
             await connection.execute(text("""

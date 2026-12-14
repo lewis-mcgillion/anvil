@@ -65,6 +65,7 @@ SPOOL_VERSION = "1"
 _RECORD_SUFFIX = ".event.json"
 _TEMP_SUFFIX = ".partial"
 _MAX_RECORD_BYTES = 256 * 1024
+_MAX_BATCH_BYTES = 4 * 1024 * 1024
 
 
 class SpoolError(CaptureError):
@@ -316,39 +317,41 @@ class Spool:
         """
         if max_batch < 1:
             raise ValueError("max_batch must be positive")
-        batch: list[tuple[Path, dict]] = []
+        batch: list[tuple[Path, bytes]] = []
+        prefix, suffix = b'{"events":[', b"]}"
+        envelope_bytes = len(prefix) + len(suffix)
+        batch_bytes = envelope_bytes
         run_id: str | None = None
         accepted = 0
 
         def flush() -> bool:
-            nonlocal accepted, batch, run_id
+            nonlocal accepted
             if not batch:
                 return True
-            body = b'{"events":[' + b",".join(
-                json.dumps(event, ensure_ascii=True, separators=(",", ":")).encode()
-                for _, event in batch
-            ) + b"]}"
+            body = prefix + b",".join(wire for _, wire in batch) + suffix
             try:
                 response = transport.post(batch_path(run_id, project_id), body,
                                           uuid7(), timeout)
                 acknowledged(response, len(batch))
             except CaptureError:
-                batch, run_id = [], None
                 return False
             for path, _ in batch:
                 self.release(path)
             accepted += len(batch)
             self._drained += len(batch)
-            batch, run_id = [], None
+            batch.clear()
             return True
 
         for path, event in self.recover():
-            if run_id is not None and (event.get("run_id") != run_id
-                                       or len(batch) >= max_batch):
+            wire = json.dumps(event, ensure_ascii=True, separators=(",", ":")).encode()
+            if batch and (event.get("run_id") != run_id or len(batch) >= max_batch
+                          or batch_bytes + 1 + len(wire) > _MAX_BATCH_BYTES):
                 if not flush():
                     return accepted
+                batch_bytes = envelope_bytes
             run_id = event.get("run_id")
-            batch.append((path, event))
+            batch_bytes += len(wire) + int(bool(batch))
+            batch.append((path, wire))
         flush()
         return accepted
 

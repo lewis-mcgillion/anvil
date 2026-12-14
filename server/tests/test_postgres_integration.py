@@ -18,8 +18,11 @@ from anvil_server.events import Conflict, Event, accept_batch, event_hash
 from anvil_server.jobs import JobQueue, LeaseLost
 from anvil_server.capture import create_run, ingest, seal_run
 from anvil_server.capture import queue_seal
+from anvil_server.bundles import validate_recording_archive
+from anvil_server.exports import _archive as export_archive
 from anvil_server.worker import process_seal
 from anvil_server.deletion import process_deletion
+from anvil_server import comparisons as comparisons_module
 from anvil_server.comparisons import (ComparisonError, create_comparison, get_comparison,
                                       get_report, list_divergences, process_comparison)
 from anvil_server.auth import issue_key, key_hash
@@ -301,14 +304,20 @@ async def test_exhausted_lease_is_terminal_and_fenced(engine):
 @pytest.mark.asyncio
 async def test_recorded_capture_to_immutable_seal(engine):
     run_id, stream_id = await create_run(engine, PROJECT)
+    # A non-UTC offset and an exponent float both read back from PostgreSQL in
+    # another form, so the sealed digest must hash the stored event.
     event = Event(schema_version="1", event_id=new_uuid7(),
                   run_id=run_id, stream_id=stream_id, sequence=0,
-                  type="run.completed", occurred_at=datetime.now(timezone.utc),
-                  payload={"outcome": "succeeded"}, replay_safe=True)
+                  type="run.completed", occurred_at=datetime.now(timezone(timedelta(hours=2))),
+                  payload={"outcome": "succeeded", "score": 1e20}, replay_safe=True)
     assert (await ingest(engine, PROJECT, run_id, stream_id, [event]))["accepted"] == 1
     recording = await seal_run(engine, PROJECT, run_id)
+    assert recording["manifest"]["schema_version"] == "2"
     assert recording["manifest"]["capture_completeness"] == "sealed_complete"
     assert recording["manifest"]["replay_eligibility"] == "eligible"
+    async with project_connection(engine, PROJECT) as connection:
+        archive = await export_archive(connection, PROJECT, UUID(recording["recording_id"]), True)
+    assert validate_recording_archive(archive)[0]["manifest"] == recording["manifest"]
     with pytest.raises(Exception):
         await ingest(engine, PROJECT, run_id, stream_id, [event])
 
@@ -359,7 +368,7 @@ async def test_seal_worker_recovers_expired_lease_without_duplicate_recording(en
 
 
 @pytest.mark.asyncio
-async def test_incomplete_seal_job_fails_without_recording(engine):
+async def test_incomplete_seal_job_can_be_retried_with_acknowledgement(engine):
     run_id, _ = await create_run(engine, PROJECT)
     job_id = await queue_seal(engine, PROJECT, run_id)
     assert not await process_seal(engine, PROJECT, job_id)
@@ -370,6 +379,18 @@ async def test_incomplete_seal_job_fails_without_recording(engine):
         assert (await connection.execute(text("""
             SELECT count(*) FROM recordings WHERE run_id = :run
         """), {"run": run_id})).scalar_one() == 0
+        assert (await connection.execute(text("""
+            SELECT capture_status FROM runs WHERE id = :run
+        """), {"run": run_id})).scalar_one() == "open"
+    retry_job = await queue_seal(engine, PROJECT, run_id, acknowledge_incomplete=True)
+    assert await process_seal(engine, PROJECT, retry_job)
+    async with project_connection(engine, PROJECT) as connection:
+        assert (await connection.execute(text("""
+            SELECT capture_status FROM runs WHERE id = :run
+        """), {"run": run_id})).scalar_one() == "sealed_incomplete"
+        assert (await connection.execute(text("""
+            SELECT count(*) FROM recordings WHERE run_id = :run
+        """), {"run": run_id})).scalar_one() == 1
 
 
 @pytest.mark.asyncio
@@ -383,6 +404,15 @@ async def test_cancelled_seal_does_not_create_recording(engine):
         assert (await connection.execute(text("""
             SELECT count(*) FROM recordings WHERE run_id = :run
         """), {"run": run_id})).scalar_one() == 0
+        assert (await connection.execute(text("""
+            SELECT capture_status FROM runs WHERE id = :run
+        """), {"run": run_id})).scalar_one() == "open"
+    await queue_seal(engine, PROJECT, run_id)
+    assert (await queue.cancel(PROJECT, job_id))["status"] == "cancelled"
+    async with project_connection(engine, PROJECT) as connection:
+        assert (await connection.execute(text("""
+            SELECT capture_status FROM runs WHERE id = :run
+        """), {"run": run_id})).scalar_one() == "sealing"
 
 
 @pytest.mark.asyncio
@@ -917,6 +947,31 @@ async def test_a_second_worker_cannot_resolve_an_already_finished_comparison(eng
                                      candidate_run_id=candidate_run)
     assert await process_comparison(engine, PROJECT, queued["job_id"])
     assert not await process_comparison(engine, PROJECT, queued["job_id"])
+
+
+@pytest.mark.asyncio
+async def test_a_comparison_cancelled_while_running_publishes_no_report(engine, monkeypatch):
+    baseline_recording = await _sealed_baseline(engine, {"sku": "ABC"})
+    candidate_run, candidate_stream = await create_run(engine, PROJECT)
+    await ingest(engine, PROJECT, candidate_run, candidate_stream,
+                 _tool_events(candidate_run, candidate_stream, arguments={"sku": "XYZ"}))
+    queued = await create_comparison(engine, PROJECT,
+                                     baseline_recording_id=baseline_recording,
+                                     candidate_run_id=candidate_run)
+    read_events = comparisons_module._events
+
+    async def cancel_while_reading(connection, project_id, run_id):
+        if run_id == candidate_run:
+            await JobQueue(engine, timedelta(seconds=60)).cancel(PROJECT, queued["job_id"])
+        return await read_events(connection, project_id, run_id)
+
+    monkeypatch.setattr(comparisons_module, "_events", cancel_while_reading)
+    assert not await process_comparison(engine, PROJECT, queued["job_id"])
+
+    assert await get_report(engine, PROJECT, queued["comparison_id"]) is None
+    assert await list_divergences(engine, PROJECT, queued["comparison_id"]) == ([], None)
+    resolved = await get_comparison(engine, PROJECT, queued["comparison_id"])
+    assert (resolved["status"], resolved["deterministic"]) == ("cancelled", "inconclusive")
 
 
 async def _job_count(engine):
