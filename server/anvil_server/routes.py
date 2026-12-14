@@ -704,7 +704,8 @@ async def import_verified_recording(request: Request, project_id: UUID, payload:
     try:
         archive = base64.b64decode(payload.archive_base64, validate=True)
         recording, events, artifacts = validate_recording_archive(archive)
-        if any(enforce(event.type, event.payload)[1] for event in events):
+        policy_results = [enforce(event.type, event.payload) for event in events]
+        if any(redacted for _, redacted in policy_results):
             return failure(request, 400, "invalid_request")
     except (ValueError, binascii.Error, OSError, KeyError, TypeError):
         return failure(request, 400, "invalid_request")
