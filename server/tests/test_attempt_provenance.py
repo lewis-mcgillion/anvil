@@ -185,6 +185,30 @@ async def test_attempt_fails_when_reported_usage_exceeds_budget():
 
 
 @pytest.mark.asyncio
+async def test_zero_call_budget_allows_none_and_records_fixture_evidence():
+    sealed = []
+
+    async def seal(evidence):
+        sealed.append(evidence)
+
+    attempt = sample()
+    attempt["budgets"] = {"wall_seconds": 5, "tool_calls": 0}
+
+    async def no_tools():
+        return {"resources": {"tool_calls": 0}, "fixtures": {"consumed": 2, "provider_calls": 0}}
+
+    evidence = await execute_attempt(attempt, no_tools, seal)
+    assert (evidence["outcome"], evidence["fixtures"]) == ("succeeded", {"consumed": 2, "provider_calls": 0})
+
+    async def one_tool():
+        return {"resources": {"tool_calls": 1}}
+
+    evidence = await execute_attempt(attempt, one_tool, seal)
+    assert evidence["failure_code"] == "resource_budget_exceeded"
+    assert "fixtures" not in evidence
+
+
+@pytest.mark.asyncio
 async def test_attempt_rejects_missing_budgeted_resource_counter():
     async def run():
         return {"resources": {"tool_calls": 1}}
