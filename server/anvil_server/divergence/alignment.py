@@ -135,6 +135,7 @@ class InvocationGraph:
     invocations: tuple[Invocation, ...]
     gaps: tuple[str, ...] = ()
     events: dict[str, Mapping[str, Any]] = field(default_factory=dict)
+    logical_branches: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def by_identity(self) -> dict[tuple[str, ...], Invocation]:
@@ -381,6 +382,21 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
         for index in group_members[key]:
             invocations[index] = replace(invocations[index], concurrent=True)
 
+    # Siblings that share a name and have no logical_branches entry cannot be
+    # distinguished by identity across runs (ordinal is not stable across
+    # independent captures), so they are marked ambiguous.
+    for key, members in group_members.items():
+        if len(members) < 2:
+            continue
+        all_branched = all(
+            invocations[i].invocation_id is not None
+            and invocations[i].invocation_id in logical_branches
+            for i in members
+        )
+        if not all_branched:
+            for index in members:
+                invocations[index] = replace(invocations[index], concurrent=True)
+
     for identity in pending:
         gaps.append(f"{'/'.join(identity)}: invocation never resolved")
 
@@ -396,6 +412,7 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
         tuple(invocations),
         tuple(gaps),
         {str(event["event_id"]): event for event in ordered},
+        logical_branches,
     )
 
 
@@ -493,8 +510,27 @@ def align(baseline: InvocationGraph, candidate: InvocationGraph) -> Alignment:
         else:
             pairs.append(AlignedPair("extra", identity, None, right, "not present in the baseline run"))
 
-    reasons = tuple(
+    reasons_list = (
         [f"baseline: {gap}" for gap in baseline.gaps]
         + [f"candidate: {gap}" for gap in candidate.gaps]
     )
+
+    # A declared branch present in one run but absent from the other is an
+    # evidence gap: the candidate's branch structure differs from the baseline's
+    # declared structure, so the alignment cannot be trusted to be exact.
+    baseline_branch_paths = set(baseline.logical_branches.values())
+    candidate_branch_paths = set(candidate.logical_branches.values())
+    if baseline_branch_paths != candidate_branch_paths:
+        only_baseline = baseline_branch_paths - candidate_branch_paths
+        only_candidate = candidate_branch_paths - baseline_branch_paths
+        for path in sorted(only_baseline):
+            reasons_list.append(
+                f"baseline declares branch {'/'.join(path)!r} absent from candidate"
+            )
+        for path in sorted(only_candidate):
+            reasons_list.append(
+                f"candidate declares branch {'/'.join(path)!r} absent from baseline"
+            )
+
+    reasons = tuple(reasons_list)
     return Alignment(tuple(pairs), partial=bool(reasons), reasons=reasons)
