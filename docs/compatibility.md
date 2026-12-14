@@ -202,6 +202,18 @@ Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
 `0010_background_jobs`, `0011_capture_quota`, `0012_scrub_key_secrets`, then
 `0013_reexecutions`.
 
+## Re-execution routes
+
+`createReexecution` and `getReexecution` are now served. This is additive:
+the published contract is unchanged, and the routes need `0013_reexecutions`.
+The server accepts only what the runner can honour today and answers
+`400 invalid_request` for `model_mode: live`, `fault_plan`,
+`provider_profile_id` and a non-empty `initial_state`. A recording that
+sealing marked replay-ineligible is `409 conflict`. `candidate_run_id` is
+always `null`, because the runner's events are not yet stored as a candidate
+run. Attempt evidence call budgets may now be `0`, as the `Budgets` schema
+already allowed. See [Recorded re-execution](recorded-reexecution.md).
+
 ## OpenTelemetry span mapping
 
 `anvil.otel.map_span` now also accepts an `opentelemetry-sdk` `ReadableSpan`
