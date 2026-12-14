@@ -1,0 +1,33 @@
+name: Runner isolation
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  runner-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/setup-python@v5.3.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e './sdk/python' -e './server[test]'
+      - run: docker version
+      - name: Pin a local probe image by digest
+        run: |
+          docker pull python:3.12-slim
+          echo "ANVIL_RUNNER_PROBE_IMAGE=$(docker image inspect --format '{{index .RepoDigests 0}}' python:3.12-slim)" >> "$GITHUB_ENV"
+      - name: Runner policy, supervisor and real-container isolation tests
+        run: |
+          python -m pytest -q -rs --basetemp=/tmp/anvil-runner \
+            server/tests/test_runner_policy.py \
+            server/tests/test_runner_supervisor.py \
+            server/tests/test_runner_docker_isolation.py | tee /tmp/runner-tests.log
+          if grep -q '^SKIPPED' /tmp/runner-tests.log; then
+            echo "Runner tests skipped on a job that has a container runtime" >&2
+            exit 1
+          fi
