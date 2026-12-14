@@ -28,6 +28,7 @@ from .database import project_connection
 from .events import Conflict, Event, MAX_RUN_BYTES, PayloadTooLarge, RunNotFound
 from .jobs import JobQueue, LeaseLost
 from .metric_labels import resource_gauge
+from .policy import enforce
 from .pagination import CursorCodec
 from .quota import CaptureLimits, Throttled, charge_open_bytes, claim_in_flight_slot
 from .security import AccessDenied, Unauthenticated, authorize
@@ -646,6 +647,27 @@ async def request_recording_export(request: Request, recording_id: UUID,
                     media_type="application/json", status_code=202, headers={"Location": job_url})
 
 
+@router.get("/projects/{project_id}/exports/{job_id}/archive")
+async def download_recording_export(request: Request, project_id: UUID, job_id: UUID):
+    engine, error = await scoped(request, project_id, "runs:read")
+    if error is not None:
+        return error
+    async with project_connection(engine, project_id) as connection:
+        export = (await connection.execute(text("""
+            SELECT recording_id, content FROM archive_exports
+            WHERE project_id = :project AND job_id = :job AND content IS NOT NULL
+        """), {"project": project_id, "job": job_id})).mappings().first()
+        if export is None:
+            return failure(request, 404, "not_found")
+        archive = bytes(export["content"])
+        await audit.record(connection, project_id, kind="export",
+                           reason="archive_download", root_ids=[export["recording_id"]],
+                           resource_ids=[job_id], size_bytes=len(archive))
+    return Response(content=archive, media_type="application/vnd.anvil.archive+zip",
+                    headers={"Content-Disposition":
+                             f'attachment; filename="{export["recording_id"]}.anvil"'})
+
+
 @router.get("/projects/{project_id}/recordings/{recording_id}/archive")
 async def download_recording_archive(request: Request, project_id: UUID, recording_id: UUID):
     engine, error = await scoped(request, project_id, "runs:read")
@@ -668,10 +690,6 @@ async def download_recording_archive(request: Request, project_id: UUID, recordi
             SELECT name, content FROM artifacts WHERE project_id = :project AND run_id = :run
             ORDER BY id
         """), {"project": project_id, "run": recording["run_id"]})).mappings().all()
-        await audit.record(connection, project_id, kind="export",
-                           reason="archive_download", root_ids=[recording_id],
-                           resource_ids=[recording["run_id"]],
-                           size_bytes=sum(len(bytes(artifact["content"])) for artifact in artifacts))
     payload = {"schema_version": "1", "run_id": str(recording["run_id"]),
                "manifest": recording["manifest"], "manifest_sha256": recording["sha256_hash"],
                "events": [{"event_id": str(event["event_id"]), "run_id": str(event["run_id"]),
@@ -690,6 +708,10 @@ async def download_recording_archive(request: Request, project_id: UUID, recordi
                                                     for artifact in artifacts}, payload)
     except ValueError:
         return failure(request, 413, "payload_too_large")
+    async with project_connection(engine, project_id) as connection:
+        await audit.record(connection, project_id, kind="export",
+                           reason="archive_download", root_ids=[recording_id],
+                           resource_ids=[recording["run_id"]], size_bytes=len(archive))
     return Response(content=archive, media_type="application/vnd.anvil.archive+zip",
                     headers={"Content-Disposition": f'attachment; filename="{recording_id}.anvil"'})
 
@@ -707,6 +729,9 @@ async def import_verified_recording(request: Request, project_id: UUID, payload:
     try:
         archive = base64.b64decode(payload.archive_base64, validate=True)
         recording, events, artifacts = validate_recording_archive(archive)
+        policy_results = [enforce(event.type, event.payload) for event in events]
+        if any(redacted for _, redacted in policy_results):
+            return failure(request, 400, "invalid_request")
     except (ValueError, binascii.Error, OSError, KeyError, TypeError):
         return failure(request, 400, "invalid_request")
     if recording["manifest"]["project_id"] != str(project_id):

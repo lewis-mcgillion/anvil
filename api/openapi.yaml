@@ -633,6 +633,34 @@ paths:
         '413': { $ref: '#/components/responses/TooLarge' }
         '429': { $ref: '#/components/responses/Throttled' }
 
+  /projects/{project_id}/exports/{job_id}/archive:
+    get:
+      tags: [playback]
+      operationId: downloadRecordingExport
+      summary: Download the completed archive bytes produced by an export job.
+      security:
+        - bearerAuth: [runs:read]
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/JobId'
+      responses:
+        '200':
+          description: The stored archive produced by the export job.
+          headers:
+            Content-Disposition:
+              description: '`attachment; filename="{recording_id}.anvil"`.'
+              schema:
+                type: string
+          content:
+            application/vnd.anvil.archive+zip:
+              schema:
+                type: string
+                format: binary
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/Throttled' }
+
   /projects/{project_id}/agent-versions:
     post:
       tags: [replay]
@@ -1085,11 +1113,18 @@ paths:
               schema:
                 $ref: '#/components/schemas/HealthStatus'
         '503':
-          description: Not ready.
+          description: Persistence is unavailable; returns `not_ready`.
           content:
-            application/json:
+            application/problem+json:
               schema:
-                $ref: '#/components/schemas/HealthStatus'
+                $ref: '#/components/schemas/Problem'
+              example:
+                type: https://anvil.dev/problems/not-ready
+                title: Not ready
+                status: 503
+                detail: Persistence and authorization are not configured
+                code: not_ready
+                request_id: 018f3c4a-9c6b-7c2e-9f5a-2d1f0b9a8c7d
 
   /metrics:
     get:
@@ -1394,6 +1429,7 @@ components:
             - resume_unavailable
             - unauthenticated
             - forbidden
+            - not_ready
             - not_found
             - conflict
             - payload_too_large
@@ -1778,6 +1814,8 @@ components:
         redaction_profile:
           type: string
           maxLength: 128
+          deprecated: true
+          description: Reserved and unsupported; any non-null value returns `400 invalid_request`.
     ImportRequest:
       type: object
       additionalProperties: false
