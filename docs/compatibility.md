@@ -188,6 +188,18 @@ Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
 `0008_privacy_deletion`, `0008_attempt_evidence`, `0009_fault_reports`,
 `0010_background_jobs`, then `0011_capture_quota`.
 
+## OpenTelemetry span mapping
+
+`anvil.otel.map_span` now also accepts an `opentelemetry-sdk` `ReadableSpan`
+(integer ids) and `ReadableSpan.to_json()` output (`0x`-prefixed ids,
+`parent_id`). This widening is additive. Every dictionary accepted before
+maps to the same record, and the output shape is unchanged. One input is
+now rejected: an all-zero trace, span or parent id, which W3C Trace Context
+defines as invalid, raises `ValueError` instead of mapping. Records stay
+`replay_safe: false` and `replay_eligibility: ineligible`.
+`opentelemetry-sdk` is a test-only dependency, and the SDK runtime does not
+import it.
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one
