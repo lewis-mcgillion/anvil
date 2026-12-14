@@ -9,7 +9,7 @@ from sqlalchemy.exc import DBAPIError
 from anvil_server.capture import create_run
 from anvil_server.database import project_connection
 from anvil_server.faults import FaultEngine, FaultPlan, Invocation, MockFixture
-from anvil_server.faults.evidence import load_fault_report, persist_fault_report
+from anvil_server.faults.evidence import fault_report_payload, load_fault_report, persist_fault_report
 
 from test_postgres_integration import PROJECT, engine, new_uuid7  # noqa: F401
 
@@ -38,6 +38,7 @@ async def test_fault_report_round_trips_and_is_idempotent(engine):
     await persist_fault_report(engine, PROJECT, run_id, report_id, report)
     await persist_fault_report(engine, PROJECT, run_id, new_uuid7(), report)
     stored = await load_fault_report(engine, PROJECT, run_id, report_id)
+    assert stored == fault_report_payload(report)
     assert stored["applied_fault_ids"] == ["applied"]
     assert stored["unreached_fault_ids"] == ["unreached"]
     assert stored["all_faults_applied"] is False
