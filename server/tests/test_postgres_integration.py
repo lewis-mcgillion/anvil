@@ -14,7 +14,7 @@ import pytest_asyncio
 from sqlalchemy import text
 
 from anvil_server.database import engine_for, project_connection
-from anvil_server.events import Conflict, Event, accept_batch
+from anvil_server.events import Conflict, Event, accept_batch, event_hash
 from anvil_server.jobs import JobQueue, LeaseLost
 from anvil_server.capture import create_run, ingest, seal_run
 from anvil_server.capture import queue_seal
@@ -750,7 +750,22 @@ async def test_verified_archive_import_is_scoped_and_immutable(engine):
     prepared["events_sha256"] = __import__("hashlib").sha256(json.dumps(
         prepared["events"], sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
     archive = export_bundle(str(new_uuid7()), {}, prepared)
+    unsafe_events = [{**prepared["events"][0],
+                      "payload": {"authorization": "seeded-credential"}}]
+    unsafe = {**prepared, "events": unsafe_events}
+    unsafe["events_sha256"] = __import__("hashlib").sha256(json.dumps(
+        unsafe_events, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+    unsafe_archive = export_bundle(str(new_uuid7()), {}, unsafe)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(f"/v1/projects/{import_project}/imports:verified",
+                                     json={"archive_base64": base64.b64encode(unsafe_archive).decode()},
+                                     headers={"Authorization": "Bearer " + token})
+        assert response.status_code == 400, response.text
+        async with project_connection(engine, import_project) as connection:
+            assert (await connection.execute(text(
+                "SELECT count(*) FROM events WHERE run_id = :run"), {"run": imported_run})).scalar_one() == 0
+            assert (await connection.execute(text(
+                "SELECT count(*) FROM recordings WHERE run_id = :run"), {"run": imported_run})).scalar_one() == 0
         response = await client.post(f"/v1/projects/{import_project}/imports:verified",
                                      json={"archive_base64": base64.b64encode(archive).decode()},
                                      headers={"Authorization": f"Bearer {token}"})
@@ -761,8 +776,12 @@ async def test_verified_archive_import_is_scoped_and_immutable(engine):
                                   headers={"Authorization": f"Bearer {token}"})
         assert retry.status_code == 409
     async with project_connection(engine, import_project) as connection:
-        assert (await connection.execute(text("SELECT count(*) FROM events WHERE run_id = :run"),
-                                         {"run": imported_run})).scalar_one() == 1
+        imported_row = (await connection.execute(text(
+            "SELECT content_hash FROM events WHERE run_id = :run"), {"run": imported_run})).one()
+        assert imported_row.content_hash == event_hash(imported)
+        recording_row = (await connection.execute(text(
+            "SELECT sha256_hash FROM recordings WHERE run_id = :run"), {"run": imported_run})).one()
+        assert recording_row.sha256_hash == prepared["manifest_sha256"]
 
 
 @pytest.mark.asyncio

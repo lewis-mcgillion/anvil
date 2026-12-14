@@ -10,7 +10,7 @@ from sqlalchemy import text
 
 from anvil_server.app import app
 from anvil_server.auth import issue_key, key_hash
-from anvil_server.bundles import validate_recording_archive
+from anvil_server.bundles import import_bundle, validate_recording_archive
 from anvil_server.capture import create_run, ingest, seal_run
 from anvil_server.database import project_connection
 from anvil_server.deletion import run_deletion
@@ -113,7 +113,7 @@ async def test_worker_turns_a_queued_export_into_a_verified_archive(engine):
 
     job = await JobQueue(engine, timedelta(seconds=30)).get(project_id, job_id)
     assert (job["status"], job["outcome"], job["error"]) == ("succeeded", "succeeded", None)
-    archive_url = f"/v1/projects/{project_id}/recordings/{recording_id}/archive"
+    archive_url = f"/v1/projects/{project_id}/exports/{job_id}/archive"
     assert job["result_url"] == archive_url
     [stored] = await stored_exports(engine, project_id, job_id)
     content = bytes(stored["content"])
@@ -125,6 +125,39 @@ async def test_worker_turns_a_queued_export_into_a_verified_archive(engine):
     assert served.status_code == 200, served.text
     assert hashlib.sha256(served.content).hexdigest() == stored["sha256_hash"]
     assert not await work_once(engine, project_id)
+
+
+@pytest.mark.asyncio
+async def test_export_without_artifacts_downloads_the_stored_archive(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["runs:read"])
+    _, recording_id = await sealed_recording(engine, project_id, artifact=b"excluded bytes")
+    job_id = await queue_export(engine, project_id, recording_id, token,
+                                include_artifacts=False)
+
+    assert await work_once(engine, project_id)
+
+    job = await JobQueue(engine, timedelta(seconds=30)).get(project_id, job_id)
+    [stored] = await stored_exports(engine, project_id, job_id)
+    content = bytes(stored["content"])
+    headers = {"Authorization": "Bearer " + token}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        served = await client.get(job["result_url"], headers=headers)
+
+    assert served.status_code == 200, served.text
+    assert served.content == content
+    assert hashlib.sha256(served.content).hexdigest() == stored["sha256_hash"]
+    _, artifacts = import_bundle(served.content)
+    assert artifacts == {}
+    async with project_connection(engine, project_id) as connection:
+        audit_row = (await connection.execute(text("""
+            SELECT root_ids, resource_ids, bytes FROM audit_events
+            WHERE project_id = :project AND reason = 'archive_download'
+            ORDER BY created_at DESC LIMIT 1
+        """), {"project": project_id})).mappings().one()
+    assert audit_row["root_ids"] == [str(recording_id)]
+    assert audit_row["resource_ids"] == [str(job_id)]
+    assert audit_row["bytes"] == len(served.content)
 
 
 @pytest.mark.asyncio
@@ -253,6 +286,38 @@ async def test_worker_carries_a_requested_deletion_to_its_terminal_state(engine)
 
 
 @pytest.mark.asyncio
+async def test_recording_deletion_audits_manifest_and_stored_export_bytes(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["admin"])
+    reader = await project_key(engine, project_id, ["runs:read"])
+    _, recording_id = await sealed_recording(engine, project_id)
+    export_job = await queue_export(engine, project_id, recording_id, reader)
+    assert await work_once(engine, project_id)
+
+    async with project_connection(engine, project_id) as connection:
+        expected = (await connection.execute(text("""
+            SELECT octet_length(recordings.manifest::text)
+                 + octet_length(archive_exports.content)
+            FROM recordings
+            JOIN archive_exports
+              ON archive_exports.recording_id = recordings.id
+             AND archive_exports.project_id = recordings.project_id
+            WHERE recordings.project_id = :project
+              AND recordings.id = :recording
+              AND archive_exports.job_id = :job
+        """), {"project": project_id, "recording": recording_id,
+               "job": export_job})).scalar_one()
+
+    _, deletion_job = await request_deletion(
+        engine, project_id, token, "recording", recording_id)
+    assert await work_once(engine, project_id)
+    assert (await JobQueue(engine, timedelta(seconds=30)).get(
+        project_id, deletion_job))["status"] == "succeeded"
+    [evidence] = await delete_audits(engine, project_id)
+    assert evidence["bytes"] == expected
+
+
+@pytest.mark.asyncio
 async def test_a_reclaimed_deletion_lease_cannot_delete_or_audit(engine):
     project_id = await fresh_project(engine)
     token = await project_key(engine, project_id, ["admin"])
@@ -323,6 +388,30 @@ async def test_retention_deletes_only_expired_sealed_unheld_runs(engine):
     await drain(engine, project_id)
     assert await sweep_retention(engine, project_id) == 0
     assert len(await delete_audits(engine, project_id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_retention_honors_a_hold_set_after_deletion_is_queued(engine):
+    project_id = await fresh_project(engine)
+    await set_retention(engine, project_id, 1)
+    run_id, _ = await sealed_recording(engine, project_id)
+    await age(engine, project_id, run_id, 3)
+
+    assert await sweep_retention(engine, project_id) == 1
+    async with project_connection(engine, project_id) as connection:
+        job_id = (await connection.execute(text("""
+            SELECT job_id FROM deletion_requests
+            WHERE project_id = :project AND target_id = :run
+        """), {"project": project_id, "run": run_id})).scalar_one()
+    await age(engine, project_id, run_id, 3, hold=True)
+
+    assert await work_once(engine, project_id)
+    job = await JobQueue(engine, timedelta(seconds=30)).get(project_id, job_id)
+    assert (job["status"], job["outcome"]) == ("succeeded", "succeeded")
+    assert (await surviving(engine, project_id, run_id))["runs"] == 1
+    assert (await surviving(engine, project_id, run_id))["recordings"] == 1
+    assert await delete_audits(engine, project_id) == []
+    assert await sweep_retention(engine, project_id) == 0
 
 
 @pytest.mark.asyncio
