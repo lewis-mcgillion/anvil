@@ -128,6 +128,15 @@ async def run_deletion(engine, project_id: UUID, job_id: UUID, lease_token: UUID
             if request is None:
                 raise DeletionError("Deletion request is no longer available")
             if request["audit_event_id"] is None:
+                if request["reason"] == "retention":
+                    retention_hold = (await connection.execute(text("""
+                        SELECT retention_hold FROM runs
+                        WHERE project_id = :project AND id = :run FOR UPDATE
+                    """), {"project": project_id,
+                           "run": request["target_id"]})).scalar_one_or_none()
+                    if retention_hold:
+                        await claim_success(connection, project_id, job_id, lease_token)
+                        return True
                 # Events and recordings are immutable. This declares the
                 # transaction a deletion, which is the only thing the trigger
                 # accepts as grounds for removing one, and it lasts exactly as
