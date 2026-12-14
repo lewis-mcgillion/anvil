@@ -51,7 +51,8 @@ Use one `run.span()` for each logical model/tool invocation, with its request,
 chunks and terminal hook inside it. Each span supplies fresh invocation and
 span IDs, optionally naming causal parent event IDs. Nested spans restore
 their outer invocation. Set `trace_id` to correlate with application-owned
-tracing. There is no OTEL semantic exporter/importer here.
+tracing. To correlate spans that OpenTelemetry already records, see
+[OpenTelemetry correlation](#opentelemetry-correlation).
 
 Hooks include `message`, `model_requested`, `model_chunk`, `model_completed`,
 `model_failed`, `tool_requested`, `tool_completed`, `tool_failed`, and
@@ -233,16 +234,46 @@ gaps, cleanup deadlines and loopback HTTP without production credentials.
 the real exporter to the real API over PostgreSQL and reads the same event
 identities back through the events API.
 
-An opt-in durable crash spool, OTEL semantic mapping/import, release
+An opt-in durable crash spool, OTLP ingestion or export, release
 publication and a CI Python-version matrix are **not implemented** here.
-There is no disk queue or crash-recovery guarantee.
+There is no disk queue`anvil.otel.map_span(span)` maps one finished OpenTelemetry span to its
+trace, span and parent-span identifiers, its name and the
+`gen_ai.operation.name` and `gen_ai.system` attributes. It accepts:
 
-### OpenTelemetry correlation
+- an `opentelemetry-sdk` `ReadableSpan`, or any object with
+  `get_span_context()`, `parent`, `name` and `attributes`, using integer ids;
+- the dictionary from `ReadableSpan.to_json()`, with `0x`-prefixed ids and
+  `parent_id`;
+- a dictionary with bare hexadecimal `trace_id`/`span_id` at the top level
+  or under `context`, and `parent_span_id` or `parent.span_id`.
 
-`anvil.otel.map_span(span)` maps a dictionary exported from OpenTelemetry to
-trace, span and parent-span identifiers and common `gen_ai.*` attributes.
-The mapping does not attach to, replace or modify any installed tracer or
-exporter. It validates lowercase hexadecimal identities and deliberately
-marks plain OTEL records `replay_safe: false` and `replay_eligibility:
-ineligible`: traces alone cannot supply deterministic model/tool fixtures.
-Invalid span identities raise `ValueError`; no resources are allocated.
+Output ids are always lowercase hexadecimal without a prefix: 32 characters
+for the trace and 16 for spans. Every record is `replay_safe: false` and
+`replay_eligibility: ineligible`, because traces alone cannot supply
+deterministic model/tool fixtures.
+
+The SDK does not depend on OpenTelemetry, and `anvil.otel` never imports
+it. To map spans as they finish, register a span processor whose `on_end`
+calls `map_span(span)`. The mapper only reads the span, so other processors
+and exporters on the same `TracerProvider` see the same spans unchanged.
+`sdk/python/tests/test_otel_sdk.py` proves this against a real
+`opentelemetry-sdk` pipeline beside an in-memory exporter.
+
+Errors. A malformed identity raises `ValueError`. That covers non-hex or
+wrong-length ids, non-integer ids from a span object, and the all-zero
+trace or span id, which W3C Trace Context defines as invalid. A non-mapping
+`context`, `parent` or `attributes` also raises `ValueError`, as does an
+object with no `get_span_context()`. Nothing is partially returned. The SDK
+`TracerProvider` catches and logs an exception raised in a processor's
+`on_end`, so a rejected span does not stop other processors. Catch the
+error yourself if you need to count or report rejections.
+
+Cancellation and cleanup. Mapping is a synchronous, pure function. It holds
+no resources, starts no threads and performs no I/O, so there is nothing to
+cancel or close. Shutting down the `TracerProvider` is the application's
+responsibility, as before.
+
+The supported surface is span-level mapping of `ReadableSpan` objects and
+their exported dictionaries. Anvil does not receive OTLP, run an OTLP
+exporter or install a tracer. OTLP ingestion is out of scope.
+an identities raise `ValueError`; no resources are allocated.
