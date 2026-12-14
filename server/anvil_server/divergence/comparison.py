@@ -120,7 +120,9 @@ def compare_recording(baseline: "Recording | Iterable[Mapping[str, Any]]",
             "candidate_sha256": digest(after) if after_present else None,
         })
 
-    for before_id, after_id in alignment.pairs:
+    for pair in alignment.matched:
+        before_id = pair.baseline.event_id
+        after_id = pair.candidate.event_id
         before_event, after_event = left.events[before_id], right.events[after_id]
         if before_event["type"] != after_event["type"]:
             finding("error", "/type", before_id, after_id,
@@ -128,9 +130,11 @@ def compare_recording(baseline: "Recording | Iterable[Mapping[str, Any]]",
         for path, bp, before, ap, after in _differences(normalized[0][before_id], normalized[1][after_id]):
             finding(_category(after_event["type"], path), "/payload" + path,
                     before_id, after_id, bp, before, ap, after)
-    for identifier in alignment.missing:
+    for pair in alignment.missing:
+        identifier = pair.baseline.event_id
         finding("missing_event", "", identifier, None, True, left.events[identifier], False, None)
-    for identifier in alignment.extra:
+    for pair in alignment.extra:
+        identifier = pair.candidate.event_id
         finding("extra_event", "", None, identifier, False, None, True, right.events[identifier])
     issues = {"baseline": list(left.issues), "candidate": list(right.issues)}
     if alignment.confidence == "ambiguous" or left.issues or right.issues:
