@@ -18,6 +18,7 @@ from anvil_server.deletion import run_deletion
 from anvil_server.events import Event
 from anvil_server.exports import process_export, run_export
 from anvil_server.jobs import JobQueue, LeaseLost
+from anvil_server.retention import sweep_retention
 from anvil_server.worker import work_once
 
 from test_postgres_integration import engine, new_uuid7  # noqa: F401
@@ -267,3 +268,75 @@ async def test_a_reclaimed_deletion_lease_cannot_delete_or_audit(engine):
     assert await work_once(engine, project_id)
     assert (await surviving(engine, project_id, run_id))["runs"] == 0
     assert len(await delete_audits(engine, project_id)) == 1
+
+
+async def age(engine, project_id, run_id, days, hold=False):
+    async with project_connection(engine, project_id) as connection:
+        await connection.execute(text("""
+            UPDATE runs SET created_at = clock_timestamp() - :days * interval '1 day',
+              finished_at = CASE WHEN finished_at IS NULL THEN NULL
+                                 ELSE clock_timestamp() - :days * interval '1 day' END,
+              retention_hold = :hold
+            WHERE project_id = :project AND id = :run
+        """), {"project": project_id, "run": run_id, "days": days, "hold": hold})
+
+
+async def set_retention(engine, project_id, days):
+    async with engine.begin() as connection:
+        await connection.execute(text("UPDATE projects SET retention_days = :days WHERE id = :id"),
+                                 {"days": days, "id": project_id})
+
+
+async def drain(engine, project_id):
+    while await work_once(engine, project_id):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_retention_deletes_only_expired_sealed_unheld_runs(engine):
+    project_id = await fresh_project(engine)
+    await set_retention(engine, project_id, 7)
+    expired, expired_recording = await sealed_recording(engine, project_id)
+    recent, _ = await sealed_recording(engine, project_id)
+    held, _ = await sealed_recording(engine, project_id)
+    unsealed, _ = await create_run(engine, project_id)
+    await age(engine, project_id, expired, 8)
+    await age(engine, project_id, recent, 6)
+    await age(engine, project_id, held, 30, hold=True)
+    await age(engine, project_id, unsealed, 30)
+
+    assert await sweep_retention(engine, project_id) == 1
+    assert await sweep_retention(engine, project_id) == 0
+    await drain(engine, project_id)
+
+    assert (await surviving(engine, project_id, expired))["runs"] == 0
+    assert (await surviving(engine, project_id, expired))["recordings"] == 0
+    for kept in (recent, held, unsealed):
+        assert (await surviving(engine, project_id, kept))["runs"] == 1
+    [evidence] = await delete_audits(engine, project_id)
+    assert evidence["reason"] == "retention"
+    assert evidence["root_ids"] == [str(expired)]
+    assert str(expired_recording) in evidence["resource_ids"]
+
+    await drain(engine, project_id)
+    assert await sweep_retention(engine, project_id) == 0
+    assert len(await delete_audits(engine, project_id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_one_projects_retention_does_not_touch_another(engine):
+    short = await fresh_project(engine)
+    long = await fresh_project(engine)
+    await set_retention(engine, short, 1)
+    await set_retention(engine, long, 30)
+    short_run, _ = await sealed_recording(engine, short)
+    long_run, _ = await sealed_recording(engine, long)
+    await age(engine, short, short_run, 5)
+    await age(engine, long, long_run, 5)
+
+    await drain(engine, short)
+    await drain(engine, long)
+
+    assert (await surviving(engine, short, short_run))["runs"] == 0
+    assert (await surviving(engine, long, long_run))["runs"] == 1
+    assert await delete_audits(engine, long) == []

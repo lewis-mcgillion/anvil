@@ -128,7 +128,7 @@ async def run_deletion(engine, project_id: UUID, job_id: UUID, lease_token: UUID
     try:
         async with project_connection(engine, project_id) as connection:
             request = (await connection.execute(text("""
-                SELECT id, target_kind, target_id, audit_event_id FROM deletion_requests
+                SELECT id, target_kind, target_id, audit_event_id, reason FROM deletion_requests
                 WHERE project_id = :project AND job_id = :job
             """), {"project": project_id, "job": job_id})).mappings().first()
             if request is None:
@@ -143,7 +143,7 @@ async def run_deletion(engine, project_id: UUID, job_id: UUID, lease_token: UUID
                                    request["target_kind"], request["target_id"])
                 await _destroy(connection, project_id, graph)
                 audit_id = await audit.record(
-                    connection, project_id, kind="delete", reason="user_request",
+                    connection, project_id, kind="delete", reason=request["reason"],
                     root_ids=[request["target_id"]],
                     resource_ids=graph["runs"] + graph["recordings"] + graph["comparisons"],
                     size_bytes=graph["bytes"])

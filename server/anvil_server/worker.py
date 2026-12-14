@@ -14,6 +14,7 @@ from .identifiers import new_uuid7
 from .deletion import process_deletion
 from .exports import process_export
 from .jobs import JobQueue
+from .retention import sweep_retention
 
 
 async def process_seal(engine: AsyncEngine, project_id: UUID, job_id: UUID) -> bool:
@@ -51,8 +52,12 @@ PROCESSORS = {"seal": process_seal, "export": process_export, "deletion": proces
 
 
 async def work_once(engine: AsyncEngine, project_id: UUID) -> bool:
-    """Recover expired leases, then run the oldest runnable job. False when idle."""
+    """Recover expired leases, queue expired retention, then run the oldest runnable job.
+
+    Returns False when there was nothing to run.
+    """
     await JobQueue(engine, timedelta(seconds=30)).recover_expired(project_id)
+    await sweep_retention(engine, project_id)
     async with project_connection(engine, project_id) as connection:
         job = (await connection.execute(text("""
             SELECT id, kind FROM jobs WHERE project_id = :project AND kind = ANY(:kinds)
