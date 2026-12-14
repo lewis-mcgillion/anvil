@@ -285,8 +285,9 @@ async def test_worker_carries_a_requested_deletion_to_its_terminal_state(engine)
 async def test_recording_deletion_audits_manifest_and_stored_export_bytes(engine):
     project_id = await fresh_project(engine)
     token = await project_key(engine, project_id, ["admin"])
+    reader = await project_key(engine, project_id, ["runs:read"])
     _, recording_id = await sealed_recording(engine, project_id)
-    export_job = await queue_export(engine, project_id, recording_id, token)
+    export_job = await queue_export(engine, project_id, recording_id, reader)
     assert await work_once(engine, project_id)
 
     async with project_connection(engine, project_id) as connection:
