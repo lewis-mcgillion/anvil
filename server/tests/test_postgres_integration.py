@@ -116,7 +116,6 @@ async def test_archive_export_rows_cannot_cross_project(engine):
         """), {"job": job_id, "project": PROJECT, "recording": recording_id})
     wrong_project = UUID("0199b167-0000-7000-8000-000000000012")
     async with project_connection(engine, wrong_project) as connection:
-        await connection.execute(text("SET LOCAL ROLE anvil_test_app"))
         assert (await connection.execute(text("""
             SELECT count(*) FROM archive_exports WHERE job_id = :job
         """), {"job": job_id})).scalar_one() == 0
@@ -141,6 +140,27 @@ async def engine():
     engine = engine_for(url)
     yield engine
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_runtime_role_enforces_unscoped_rls(engine):
+    async with engine.begin() as connection:
+        role = (await connection.execute(text("""
+            SELECT rolname, rolsuper, rolbypassrls,
+              EXISTS (
+                SELECT 1 FROM pg_class
+                JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace
+                WHERE pg_namespace.nspname = 'public' AND pg_class.relname = 'runs'
+                  AND pg_class.relowner = pg_roles.oid
+              ) AS owns_runs,
+              EXISTS (
+                SELECT 1 FROM pg_auth_members WHERE member = pg_roles.oid
+              ) AS has_role_memberships
+            FROM pg_roles WHERE rolname = current_user
+        """))).one()
+        assert tuple(role) == ("anvil_runtime", False, False, False, False)
+        assert (await connection.execute(text(
+            "SELECT count(*) FROM runs"))).scalar_one() == 0
 
 
 @pytest.mark.asyncio
