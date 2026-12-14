@@ -96,13 +96,23 @@ def _differences(before: object, after: object, path: str = ""):
 
 
 def _invocation_events(graph_events: Mapping[str, Mapping[str, Any]]) -> dict[str, list[str]]:
-    """Map invocation_id → sorted list of event_ids for that invocation."""
+    """Map invocation_id → [request_event_id, resolution_event_id] for each invocation."""
+    from .alignment import _REQUEST_TYPES, _RESOLUTION_TYPES
     by_inv: dict[str, list[str]] = defaultdict(list)
     for event_id, event in graph_events.items():
         inv_id = event.get("invocation_id")
         if inv_id is not None:
             by_inv[str(inv_id)].append(event_id)
-    return {inv: sorted(ids) for inv, ids in by_inv.items()}
+
+    def _sort_key(event_id: str) -> int:
+        t = str(graph_events[event_id]["type"])
+        if t in _REQUEST_TYPES:
+            return 0
+        if t in _RESOLUTION_TYPES:
+            return 1
+        return 2
+
+    return {inv: sorted(ids, key=_sort_key) for inv, ids in by_inv.items()}
 
 
 def _validate_recording(recording: Recording) -> None:

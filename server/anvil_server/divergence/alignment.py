@@ -304,6 +304,7 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
     counters: dict[tuple[tuple[str, ...], str, str | None], int] = defaultdict(int)
     group_streams: dict[tuple[tuple[str, ...], str, str | None], set[str]] = defaultdict(set)
     group_members: dict[tuple[tuple[str, ...], str, str | None], list[int]] = defaultdict(list)
+    group_concurrent: set[tuple[tuple[str, ...], str, str | None]] = set()
     gaps: list[str] = []
 
     for event in ordered:
@@ -323,6 +324,13 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
             kind = _REQUEST_TYPES[event_type]
             name = _name_of(payload)
             key = (enclosing, kind, name)
+            # A group is concurrent when a new member starts while an earlier member is
+            # still pending — i.e. the invocations overlap rather than chain sequentially.
+            if any(
+                invocations[idx].identity in pending
+                for idx in group_members[key]
+            ):
+                group_concurrent.add(key)
             ordinal = counters[key]
             counters[key] += 1
             invocation_id = event.get("invocation_id")
@@ -357,7 +365,7 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
 
         if event_type in _RESOLUTION_TYPES:
             kind, status = _RESOLUTION_TYPES[event_type]
-            target = _resolve_target(invocations, by_invocation_id, event, enclosing, kind)
+            target = _resolve_target(invocations, by_invocation_id, event, enclosing, kind, owner)
             if target is None:
                 gaps.append(f"{event_id}: {event_type} without a matching request")
                 owner[event_id] = enclosing
@@ -374,13 +382,14 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
         # requests underneath it inherit the right parent.
         owner[event_id] = enclosing
 
-    # Siblings that share a name but span streams have no causal order, so
-    # their ordinals are a deterministic tie-break rather than an identity.
+    # Siblings that share a name but span streams, or that overlap in time
+    # (a new one starts while a sibling is still pending), have no causal
+    # order, so their ordinals are a deterministic tie-break rather than
+    # an identity.
     for key, streams in group_streams.items():
-        if len(streams) < 2:
-            continue
-        for index in group_members[key]:
-            invocations[index] = replace(invocations[index], concurrent=True)
+        if len(streams) >= 2 or key in group_concurrent:
+            for index in group_members[key]:
+                invocations[index] = replace(invocations[index], concurrent=True)
 
     for identity in pending:
         gaps.append(f"{'/'.join(identity)}: invocation never resolved")
@@ -419,12 +428,21 @@ def _resolve_target(
     event: Mapping[str, Any],
     enclosing: tuple[str, ...],
     kind: str,
+    owner: Mapping[str, tuple[str, ...]] | None = None,
 ) -> Invocation | None:
     """Find the pending invocation a resolution event closes."""
     invocation_id = event.get("invocation_id")
+    parents = [str(p) for p in event.get("parent_event_ids") or []]
     if invocation_id is not None:
         candidate = by_invocation_id.get(str(invocation_id))
         if candidate is not None and candidate.status == "pending":
+            # Verify at least one parent event is owned by this invocation.
+            # If all parents belong to a different invocation, the resolution
+            # event is causally disconnected from its own request (structural gap).
+            if owner is not None and parents:
+                parent_owners = {owner.get(p) for p in parents}
+                if candidate.identity not in parent_owners:
+                    return None
             return candidate
         if candidate is not None:
             return None
@@ -434,6 +452,10 @@ def _resolve_target(
         if invocation.status != "pending" or invocation.kind != kind:
             continue
         if invocation.identity == enclosing or invocation.parent == enclosing:
+            if owner is not None and parents:
+                parent_owners = {owner.get(p) for p in parents}
+                if invocation.identity not in parent_owners:
+                    continue
             return invocation
     return None
 
