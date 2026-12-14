@@ -61,6 +61,7 @@ jobs:
       - run: psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -f migrations/0007_comparisons.sql
       - run: psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -f migrations/0008_privacy_deletion.sql
       - run: psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -f migrations/0008_attempt_evidence.sql
+      - run: psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -f migrations/0009_fault_reports.sql
       - run: psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -f migrations/0010_background_jobs.sql
       - run: psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -f migrations/0011_capture_quota.sql
       - run: psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -f migrations/0012_scrub_key_secrets.sql
