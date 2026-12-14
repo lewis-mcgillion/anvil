@@ -23,6 +23,7 @@ def capture_server():
     calls = []
     responses = []
     run_id = uuid7()
+    stream_id = uuid7()
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
@@ -31,7 +32,7 @@ def capture_server():
             if responses:
                 status, payload, extra = responses.pop(0)
             elif self.path.endswith("/runs"):
-                status, payload, extra = 201, json.dumps({"id": run_id}).encode(), {}
+                status, payload, extra = 201, json.dumps({"id": run_id, "stream_id": stream_id}).encode(), {}
             else:
                 count = len(json.loads(body)["events"])
                 status, payload, extra = 200, json.dumps({"accepted": count, "duplicates": 0}).encode(), {}
@@ -53,7 +54,7 @@ def capture_server():
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{server.server_port}/v1", calls, responses, run_id
+        yield f"http://127.0.0.1:{server.server_port}/v1", calls, responses, (run_id, stream_id)
     finally:
         server.shutdown()
         server.server_close()
@@ -61,7 +62,7 @@ def capture_server():
 
 
 def test_real_http_creation_ingest_auth_and_idempotency(capture_server) -> None:
-    endpoint, calls, _, run_id = capture_server
+    endpoint, calls, _, (run_id, stream_id) = capture_server
     project_id = uuid7()
     with AnvilClient(endpoint, "test-capture-key", project_id=project_id) as sdk:
         with sdk.run("agent") as run:
@@ -71,7 +72,8 @@ def test_real_http_creation_ingest_auth_and_idempotency(capture_server) -> None:
     assert all(c[1]["Authorization"] == "Bearer test-capture-key" for c in calls)
     assert all(8 <= len(c[1]["Idempotency-Key"]) <= 128 for c in calls)
     assert "do-not-export" not in repr(calls)
-    assert all(c[0] == f"/v1/runs/{run_id}/events:batch" for c in calls[1:])
+    assert {e["stream_id"] for c in calls[1:] for e in c[2]["events"]} == {stream_id}
+    assert all(c[0] == f"/v1/runs/{run_id}/events:batch?project_id={project_id}" for c in calls[1:])
 
 
 def test_real_http_retry_after_preserves_idempotency(capture_server) -> None:

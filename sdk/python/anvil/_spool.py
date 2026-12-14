@@ -55,7 +55,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from ._transport import CaptureError, Transport, acknowledged
+from ._transport import CaptureError, Transport, acknowledged, batch_path
 from ._types import uuid7
 
 __all__ = ["SPOOL_VERSION", "SpoolConfig", "SpoolStatus", "SpoolError", "Spool"]
@@ -303,8 +303,11 @@ class Spool:
     # -- draining ----------------------------------------------------------
 
     def drain(self, transport: Transport, *, timeout: float = 5.0,
-              max_batch: int = 100) -> int:
+              max_batch: int = 100, project_id: str | None = None) -> int:
         """Re-send recovered records and return how many were accepted.
+
+        ``project_id`` scopes the upload; the Anvil server rejects event
+        batches without it.
 
         Records are grouped per run, sent with an idempotency key and deleted
         only after the server acknowledges them, so a crash mid-drain
@@ -326,7 +329,7 @@ class Spool:
                 for _, event in batch
             ) + b"]}"
             try:
-                response = transport.post(f"/runs/{run_id}/events:batch", body,
+                response = transport.post(batch_path(run_id, project_id), body,
                                           uuid7(), timeout)
                 acknowledged(response, len(batch))
             except CaptureError:

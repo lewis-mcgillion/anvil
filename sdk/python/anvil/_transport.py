@@ -58,7 +58,7 @@ class HTTPTransport:
         self._api_key = api_key
 
     def post(self, path: str, body: bytes, idempotency_key: str, timeout: float) -> Response:
-        if not re.fullmatch(r"/(?:projects/[0-9a-f-]+/runs|runs/[0-9a-f-]+/events:batch)", path):
+        if not re.fullmatch(r"/(?:projects/[0-9a-f-]+/runs|runs/[0-9a-f-]+/events:batch(?:\?project_id=[0-9a-f-]+)?)", path):
             raise ValueError("transport permits only capture creation and ingestion")
         if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", idempotency_key):
             raise ValueError("invalid idempotency key")
@@ -79,6 +79,11 @@ class HTTPTransport:
             raise CaptureError("capture transport failed") from None
         finally:
             connection.close()
+
+
+def batch_path(run_id: str, project_id: str | None) -> str:
+    path = f"/runs/{run_id}/events:batch"
+    return path if project_id is None else f"{path}?project_id={project_id}"
 
 
 def retry_after(headers: Mapping[str, str]) -> float:
