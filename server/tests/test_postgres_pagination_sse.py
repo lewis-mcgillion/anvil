@@ -9,6 +9,7 @@ from sqlalchemy import text
 from starlette.requests import Request
 
 from anvil_server.app import app
+from anvil_server.auth import key_hash
 from anvil_server.capture import create_run, ingest, seal_run
 from anvil_server.database import project_connection
 from anvil_server.events import Event
@@ -221,6 +222,26 @@ async def test_sse_resume_from_last_event_id_joins_without_loss_or_duplicates(en
         unknown = await client.get(path, headers={**headers, "Last-Event-ID": str(new_uuid7())})
     assert unknown.status_code == 409
     assert unknown.json()["code"] == "resume_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_sse_ends_without_new_events_once_the_key_is_revoked(engine):
+    run_id, stream_id = await create_run(engine, PROJECT)
+    app.state.engine = engine
+    token = await _key(engine, ["runs:read"])
+    watch = _SSEConnection(f"/v1/projects/{PROJECT}/runs/{run_id}/watch",
+                           {"Authorization": f"Bearer {token}"})
+    assert await asyncio.wait_for(watch.chunks.get(), timeout=10) == ": keepalive\n\n"
+
+    async with project_connection(engine, PROJECT) as connection:
+        await connection.execute(text("""
+            UPDATE api_keys SET revoked_at = clock_timestamp()
+            WHERE project_id = :project AND key_hash = :hash
+        """), {"project": PROJECT, "hash": key_hash(token)})
+    await ingest(engine, PROJECT, run_id, stream_id, _events(run_id, stream_id, 0, 1))
+
+    assert await watch.frame_ids() == []
+    await watch.close()
 
 
 @pytest.mark.asyncio
