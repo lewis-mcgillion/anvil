@@ -32,12 +32,17 @@ def unreached_fault_ids(report: FaultReport) -> tuple[str, ...]:
 def fault_report_payload(report: FaultReport) -> dict:
     """Return serializable conditions without treating unreached faults as success."""
     return {
+        "mode": "fault_injection",
         "plan_hash": report.plan_hash,
         "seed": report.seed,
         "execution_status": report.status,
         "calls_consumed": report.calls_consumed,
         "simulated_time_ms": report.simulated_time_ms,
         "applied_fault_ids": [item.fault_id for item in report.evidence if item.status == "applied"],
+        "applied_faults": [
+            {"fault_id": item.fault_id, "injected": True}
+            for item in report.evidence if item.status == "applied"
+        ],
         "unreached_fault_ids": list(unreached_fault_ids(report)),
         "unused_fixture_paths": list(report.unused_fixture_paths),
         "all_faults_applied": report.all_faults_applied,
