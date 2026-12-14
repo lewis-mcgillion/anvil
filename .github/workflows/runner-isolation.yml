@@ -73,7 +73,10 @@ jobs:
           ANVIL_TEST_DATABASE_URL: postgresql+asyncpg://anvil_runtime:anvil_runtime_test@localhost:5432/postgres
         run: |
           set -o pipefail
-          sudo --preserve-env env "PATH=$PATH" python -m pytest -q -rs -p no:cacheprovider \
+          sudo env "PATH=$PATH" "ANVIL_TEST_DATABASE_URL=$ANVIL_TEST_DATABASE_URL" \
+            "ANVIL_RUNNER_IMAGE=$ANVIL_RUNNER_IMAGE" \
+            "ANVIL_RUNNER_SECCOMP_PROFILE=$ANVIL_RUNNER_SECCOMP_PROFILE" \
+            python -m pytest -q -rs -p no:cacheprovider \
             --basetemp=/tmp/anvil-e2e server/tests/test_reexecution_e2e.py | tee /tmp/e2e.log
           if grep -q '^SKIPPED' /tmp/e2e.log; then
             echo "End-to-end re-execution skipped on a job that has a container runtime" >&2
@@ -81,7 +84,7 @@ jobs:
           fi
       - name: Runner startup and cancellation latency
         run: |
-          sudo --preserve-env env "PATH=$PATH" python benchmarks/runner_latency.py \
+          sudo env "PATH=$PATH" python benchmarks/runner_latency.py \
             --image "$ANVIL_RUNNER_IMAGE" --seccomp "$ANVIL_RUNNER_SECCOMP_PROFILE" \
             --environment github-actions-ubuntu-latest \
             --output /tmp/runner-latency/runner-latency-github-actions.json
