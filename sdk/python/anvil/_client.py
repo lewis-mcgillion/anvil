@@ -9,6 +9,7 @@ import re
 import secrets
 import warnings
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Iterator, Literal, Mapping
 
 from anvil_schema import ValidationError, validate
@@ -25,6 +26,13 @@ _SCOPE: contextvars.ContextVar[tuple[str, str, tuple[str, ...]] | None] = contex
 
 class CaptureWarning(RuntimeWarning):
     """Ancillary capture lost evidence; inspect status and flush explicitly."""
+
+
+@dataclass(frozen=True)
+class Invocation:
+    span_id: str
+    invocation_id: str
+    parent_event_ids: tuple[str, ...]
 
 
 def current_run() -> RunCapture:
@@ -149,9 +157,17 @@ class RunCapture:
         } | ({"input": input} if input is not None else {}))
         self._check_payload("run.started", self._start)
 
-    def _event(self, event_type: EventType, payload: dict[str, JSON], sequence: int) -> Event:
-        scope = _SCOPE.get() if _CURRENT.get() is self else None
-        span_id, invocation_id, parents = scope or self._root_scope
+    def _event(
+        self, event_type: EventType, payload: dict[str, JSON], sequence: int,
+        invocation: Invocation | None = None,
+    ) -> Event:
+        scope = invocation or (_SCOPE.get() if _CURRENT.get() is self else None)
+        if isinstance(scope, Invocation):
+            span_id, invocation_id, parents = (
+                scope.span_id, scope.invocation_id, scope.parent_event_ids,
+            )
+        else:
+            span_id, invocation_id, parents = scope or self._root_scope
         return {
             "schema_version": "1", "event_id": uuid7(), "run_id": self.run_id or uuid7(),
             "stream_id": self.stream_id, "sequence": sequence, "type": event_type,
@@ -159,9 +175,12 @@ class RunCapture:
             "parent_event_ids": list(parents), "invocation_id": invocation_id, "payload": payload,
         }
 
-    def _check_payload(self, event_type: EventType, payload: dict[str, JSON]) -> None:
+    def _check_payload(
+        self, event_type: EventType, payload: dict[str, JSON],
+        invocation: Invocation | None = None,
+    ) -> None:
         try:
-            validate("event", encode(self._event(event_type, payload, 0)))
+            validate("event", encode(self._event(event_type, payload, 0, invocation)))
         except ValidationError:
             raise CaptureError("capture payload violates frozen event schema v1") from None
 
@@ -209,18 +228,31 @@ class RunCapture:
             } | {"trace_id": self.trace_id}))
         return self._begin()
 
-    def _emit_clean(self, event_type: EventType, payload: dict[str, JSON]) -> str:
-        event = self._event(event_type, payload, self._sequence.next())
+    def _emit_clean(
+        self, event_type: EventType, payload: dict[str, JSON],
+        invocation: Invocation | None = None,
+    ) -> str:
+        event = self._event(event_type, payload, self._sequence.next(), invocation)
         if not self.client._exporter.submit(event, self._sequence):
             warnings.warn("capture event dropped; capture is incomplete", CaptureWarning, stacklevel=3)
         return event["event_id"]
 
-    def emit(self, event_type: EventType, payload: Mapping[str, JSON]) -> str:
+    def emit(
+        self, event_type: EventType, payload: Mapping[str, JSON], *,
+        invocation: Invocation | None = None,
+    ) -> str:
         if not self._started or self._ended:
             raise CaptureError("capture requires an active run")
         cleaned = self.client.redaction.apply(event_type, payload)
-        self._check_payload(event_type, cleaned)
-        return self._emit_clean(event_type, cleaned)
+        self._check_payload(event_type, cleaned, invocation)
+        return self._emit_clean(event_type, cleaned, invocation)
+
+    def invocation(self, *, parent_event_ids: tuple[str, ...] = ()) -> Invocation:
+        if _CURRENT.get() is not self or self._ended:
+            raise CaptureError("invocation requires the current active run")
+        for parent in parent_event_ids:
+            check_uuid7(parent)
+        return Invocation(secrets.token_hex(8), uuid7(), parent_event_ids)
 
     def message(self, role: Literal["user", "assistant", "system", "tool"], content: JSON) -> str:
         return self.emit("message.created", {"role": role, "content": content})
