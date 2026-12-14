@@ -66,22 +66,37 @@ on sign out, replacement or unmount, and late responses cannot enter a new
 session. There are no persistent subscriptions, timers or background services.
 React render failures have a reload boundary; reload clears the in-memory key.
 
-## Current API blockers
+## Server API used by the dashboard
 
-The checked-in Python API currently does **not** implement `GET /v1/projects`.
-It exposes a project-scoped get-run route that is not the published run-list
-contract. Thus the shell builds and its API integration is browser-tested, but
-the current server produces an explicit unavailable-API error, not a functioning
-project list. Tests intercept API traffic to verify the published contract;
-they are not proof of end-to-end Python server integration.
+The Python API serves every read the dashboard needs. Each one names its
+project in the path or in a required `project_id` query parameter:
 
-ANVIL-062 (#74) and ANVIL-063 (#75) are deferred: the Python API needs published
-run-list filters, run detail, paginated events, authenticated SSE/resumption and
-recording/projection endpoints. Once available, the explorer must independently
-display capture completeness, execution outcome and eligibility; absent evidence
-must never appear complete or successful. Timeline virtualization, 10k-event
-scrolling and projection seek are not implemented or claimed here. The dashboard
-has no execution controls and makes no execution requests.
+- `GET /v1/projects?project_id=...` returns a single page holding the one
+  project the key is bound to. Without `project_id` it returns
+  `400 invalid_request`.
+- `GET /v1/runs?project_id=...` lists runs, newest first, with
+  `capture_state` and `execution_state` filters and keyset cursors.
+- `GET /v1/runs/{run_id}/events?project_id=...` pages events in
+  `(stream_id, sequence, event_id)` order, with `stream_id` and `type`
+  filters, up to 500 per page.
+- `GET /v1/runs/{run_id}/watch?project_id=...` is an authenticated SSE stream
+  that resumes with `Last-Event-ID`.
+- `GET /v1/recordings/{recording_id}?project_id=...` returns manifest
+  eligibility. `GET /v1/projects/{project_id}/runs/{run_id}/projection?cursor=...`
+  seeks a recorded projection through cached checkpoints.
+
+Known gap: the dashboard requests `GET /v1/projects` without `project_id`, so
+sign-in against the real server fails with HTTP 400. The intercepted browser
+tests do not catch this.
+
+The run explorer (#74) and read-only event inspector (#75) are implemented.
+The inspector loads event pages explicitly and renders only a bounded window of
+rows (`web/src/timeline-window.ts`). It offers stream and model-chunk filters,
+seek by event number, parent-event navigation and observed causal branches.
+Capture completeness, execution outcome and eligibility are shown separately;
+absent evidence never appears complete or successful. No seek or scroll latency
+has been measured against a real server. The dashboard has no execution
+controls and makes no execution requests.
 
 ## Browser checks
 
