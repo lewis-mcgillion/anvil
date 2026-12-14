@@ -1,22 +1,30 @@
 # Retention, deletion and storage
 
-Projects retain data for **30 days by default**. A project policy may choose a
-different non-negative duration; setting a policy to zero restores the default.
-Protected resources are not removed by the retention sweep.
+Each project keeps data for `retention_days`, 30 by default and settable from
+1 to 365 through `PATCH /v1/projects/{id}`.
 
-Deleting a run is a graph operation. The request's project is checked before
-anything is changed, then the run and every project-owned recording, artifact,
-re-execution result, comparison or other derived resource that references it
-(directly or transitively) are removed. A missing root, cross-project reference,
-quota violation or cancelled request fails without a partial deletion.
+The worker enforces it. On every tick, `sweep_retention` finds the project's
+sealed runs whose seal time (`finished_at`, else `created_at`) is older than
+the window, and queues a deletion for each one with reason `retention`. It
+skips:
 
-Project quotas count active resource payload bytes and are checked before an
-insert. Deletion writes immutable audit evidence containing the project, roots,
-all removed resource IDs, byte total, reason and timestamp. Audit records do not
-contain raw prompts or payloads.
+- runs that are not sealed yet: an open or sealing run is never expired;
+- runs with `retention_hold` set: the hold covers the run and the recording
+  sealed from it;
+- runs that already have a deletion request, so repeated sweeps queue nothing
+  new.
 
-Backups are independent retention objects. They default to the same 30-day
-retention but are not resurrected by restoring an expired active resource.
-Operators must run backup pruning; an expired backup remains accounted for until
-that operation succeeds. A cancelled prune leaves the unvisited backups in
-place.
+The deletion job is the same one a user request queues, so retention has no
+second way to destroy data. It removes the run's graph, as described in
+[audit and deletion](audit-and-deletion.md), and writes an audit row with
+reason `retention`. One project's window never selects another project's
+runs: the sweep and the deletion both run under that project's row-level
+security.
+
+A retention deletion that is cancelled, or that fails until it runs out of
+attempts, is not queued again. Its request stays as the record, and the run
+stays until a user deletes it.
+
+Backups are outside this sweep. Data removed from the live database remains
+in earlier backups until those backups expire under the operator's backup
+policy.

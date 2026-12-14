@@ -340,3 +340,87 @@ async def test_one_projects_retention_does_not_touch_another(engine):
     assert (await surviving(engine, short, short_run))["runs"] == 0
     assert (await surviving(engine, long, long_run))["runs"] == 1
     assert await delete_audits(engine, long) == []
+
+
+async def assert_cancelled_and_released(engine, project_id, job_id):
+    job = await JobQueue(engine, timedelta(seconds=30)).get(project_id, job_id)
+    assert (job["status"], job["outcome"]) == ("cancelled", "cancelled")
+    assert job["lease_token"] is None and job["lease_expires_at"] is None
+    assert job["result_url"] is None
+
+
+async def cancel_from_another_transaction(engine, project_id, job_id):
+    assert (await JobQueue(engine, timedelta(seconds=30)).cancel(
+        project_id, job_id))["status"] == "cancelling"
+
+
+@pytest.mark.asyncio
+async def test_an_export_cancelled_mid_build_stores_no_archive(engine, monkeypatch):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["runs:read"])
+    _, recording_id = await sealed_recording(engine, project_id, artifact=b"cancelled export")
+    job_id = await queue_export(engine, project_id, recording_id, token)
+    import anvil_server.exports as exports
+    build = exports._archive
+
+    async def build_then_cancel(*args):
+        archive = await build(*args)
+        await cancel_from_another_transaction(engine, project_id, job_id)
+        return archive
+
+    monkeypatch.setattr(exports, "_archive", build_then_cancel)
+
+    assert await work_once(engine, project_id)
+
+    await assert_cancelled_and_released(engine, project_id, job_id)
+    [stored] = await stored_exports(engine, project_id, job_id)
+    assert stored["content"] is None and stored["sha256_hash"] is None
+    assert not await work_once(engine, project_id)
+
+
+@pytest.mark.asyncio
+async def test_a_deletion_cancelled_mid_transaction_leaves_the_graph_whole(engine, monkeypatch):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["admin"])
+    run_id, _ = await sealed_recording(engine, project_id, artifact=b"cancelled deletion")
+    before = await surviving(engine, project_id, run_id)
+    _, job_id = await request_deletion(engine, project_id, token, "run", run_id)
+    import anvil_server.deletion as deletion
+    destroy = deletion._destroy
+
+    async def destroy_then_cancel(*args):
+        await destroy(*args)
+        await cancel_from_another_transaction(engine, project_id, job_id)
+
+    monkeypatch.setattr(deletion, "_destroy", destroy_then_cancel)
+
+    assert await work_once(engine, project_id)
+
+    await assert_cancelled_and_released(engine, project_id, job_id)
+    assert await surviving(engine, project_id, run_id) == before
+    assert await delete_audits(engine, project_id) == []
+    assert not await work_once(engine, project_id)
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_retention_deletion_is_not_requeued(engine):
+    project_id = await fresh_project(engine)
+    await set_retention(engine, project_id, 1)
+    run_id, _ = await sealed_recording(engine, project_id)
+    await age(engine, project_id, run_id, 3)
+    assert await sweep_retention(engine, project_id) == 1
+    async with project_connection(engine, project_id) as connection:
+        job_id = (await connection.execute(text("""
+            SELECT job_id FROM deletion_requests WHERE project_id = :project AND target_id = :run
+        """), {"project": project_id, "run": run_id})).scalar_one()
+    queue = JobQueue(engine, timedelta(seconds=30))
+    lease = new_uuid7()
+    assert await queue.acquire_job(project_id, job_id, lease) is not None
+    await cancel_from_another_transaction(engine, project_id, job_id)
+
+    assert not await run_deletion(engine, project_id, job_id, lease)
+
+    await assert_cancelled_and_released(engine, project_id, job_id)
+    await drain(engine, project_id)
+    assert (await surviving(engine, project_id, run_id))["runs"] == 1
+    assert await delete_audits(engine, project_id) == []
