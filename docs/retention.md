@@ -14,12 +14,20 @@ skips:
 - runs that already have a deletion request, so repeated sweeps queue nothing
   new.
 
+The deletion worker locks the run and checks `retention_hold` again before
+executing a queued retention deletion. Setting the hold after the sweep has
+queued the deletion therefore preserves the run and its recording and
+completes the deletion job without deleting data.
+
 The deletion job is the same one a user request queues, so retention has no
 second way to destroy data. It removes the run's graph, as described in
 [audit and deletion](audit-and-deletion.md), and writes an audit row with
 reason `retention`. One project's window never selects another project's
 runs: the sweep and the deletion both run under that project's row-level
 security.
+
+The hold applies only to retention. An explicit user deletion of a held run
+continues to proceed.
 
 A retention deletion that is cancelled, or that fails until it runs out of
 attempts, is not queued again. Its request stays as the record, and the run
