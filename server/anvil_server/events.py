@@ -122,8 +122,6 @@ async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
         """), {"project": project_id, "run": run_id})).scalar_one()
         sizes = {event.event_id: len(json.dumps(event.payload, separators=(",", ":")).encode())
                  for event in events}
-        if current_bytes + sum(sizes.values()) > MAX_RUN_BYTES:
-            raise PayloadTooLarge("Run storage limit exceeded")
         sequence = row.next_sequence
         for event in events:
             digest = event_hash(event)
@@ -137,6 +135,8 @@ async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
                 continue
             if event.sequence != sequence:
                 raise Conflict("Sequence mismatch")
+            if current_bytes + sizes[event.event_id] > MAX_RUN_BYTES:
+                raise PayloadTooLarge("Run storage limit exceeded")
             await connection.execute(text("""
                 INSERT INTO events (event_id, project_id, run_id, stream_id, sequence,
                   schema_version, event_type, occurred_at, trace_id, span_id,
@@ -153,6 +153,7 @@ async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
             sequence += 1
             accepted += 1
             charged += sizes[event.event_id]
+            current_bytes += sizes[event.event_id]
         await charge_open_bytes(connection, project_id, run_id, charged, limits)
         if accepted:
             await connection.execute(text("""
