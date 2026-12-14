@@ -217,7 +217,7 @@ paths:
           schema:
             $ref: '#/components/schemas/CaptureState'
         - $ref: '#/components/parameters/Cursor'
-        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/PageLimit'
       responses:
         '200':
           description: Page of runs.
@@ -311,7 +311,7 @@ paths:
           schema:
             $ref: '#/components/schemas/EventType'
         - $ref: '#/components/parameters/Cursor'
-        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/PageLimit'
       responses:
         '200':
           description: Page of events.
@@ -385,10 +385,26 @@ paths:
       summary: |
         Server-sent events stream of run updates. Reconnect with
         `Last-Event-ID` to resume; event identities are preserved.
+      description: |
+        Frames are ordered by server receipt time, then event ID. With
+        `Last-Event-ID` the stream resumes strictly after that stored event.
+        The stream ends once the run is no longer open and every stored event
+        has been sent, or when the client disconnects. While idle it sends a
+        `: keepalive` comment every two seconds.
       security:
         - bearerAuth: [runs:read]
       parameters:
         - $ref: '#/components/parameters/RunId'
+        - name: project_id
+          in: query
+          required: true
+          schema:
+            $ref: '#/components/schemas/Uuid'
+        - name: Last-Event-ID
+          in: header
+          description: UUIDv7 event ID of the last frame received.
+          schema:
+            $ref: '#/components/schemas/Uuid'
       responses:
         '200':
           description: SSE stream of run events.
@@ -399,10 +415,28 @@ paths:
                 description: |
                   SSE frames. `event` is the capture event type, `id` is the
                   event ID (usable as `Last-Event-ID` on reconnect) and
-                  `data` is the JSON `Event`.
+                  `data` is the JSON `payload` of that event, not the full
+                  `Event` envelope.
+        '400':
+          description: |
+            `invalid_request` when `project_id` is missing or `Last-Event-ID`
+            is not a UUIDv7.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: |
+            `resume_unavailable` when `Last-Event-ID` is a well-formed UUIDv7
+            that is not a stored event of this run. No stream is opened;
+            reconnect without the header to replay from the start.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '429': { $ref: '#/components/responses/Throttled' }
   /recordings/{recording_id}:
     get:
@@ -728,7 +762,7 @@ paths:
           schema:
             $ref: '#/components/schemas/DivergenceCategory'
         - $ref: '#/components/parameters/Cursor'
-        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/PageLimit'
       responses:
         '200':
           description: Page of divergences.
@@ -1035,6 +1069,14 @@ components:
         minimum: 1
         maximum: 1000
         default: 100
+    PageLimit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 500
+        default: 100
     ProjectId:
       name: project_id
       in: path
@@ -1232,6 +1274,8 @@ components:
           description: Stable machine-readable error code.
           enum:
             - invalid_request
+            - invalid_cursor
+            - resume_unavailable
             - unauthenticated
             - forbidden
             - not_found

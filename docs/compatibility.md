@@ -24,6 +24,19 @@ Run summaries alone continue to establish no replay eligibility.
 matching the existing project-scoped runtime authorization. Unscoped reads
 remain rejected rather than inferring a project from the recording ID.
 
+Pagination and run-watch documentation now matches existing runtime
+behavior; no server behavior changed. `limit` on runs, run events and
+comparison divergences is capped at 500 (projects stay at 1000), as the server
+already enforces. Run-event cursor failures use `invalid_cursor`; run and
+divergence cursor failures use `invalid_request`. `GET /runs/{run_id}/watch`
+requires `project_id`, sends each event's `payload` (not the full `Event`) as
+SSE `data`, returns `400 invalid_request` for a `Last-Event-ID` that is not a
+UUIDv7, and returns `409 resume_unavailable` for a UUIDv7 that is not a stored
+event of the run. The two codes are added to the `Problem.code` enum. Clients
+generated from the older contract that sent `limit` above 500 or expected the
+full event in `data` were already failing against the server and should follow
+the corrected contract.
+
 Anvil's public contracts are:
 
 - the REST API (`api/openapi.yaml`, base path `/v1`),
