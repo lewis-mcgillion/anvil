@@ -49,6 +49,10 @@ class Conflict(ValueError):
     pass
 
 
+class PayloadTooLarge(ValueError):
+    pass
+
+
 def event_hash(event: Event) -> bytes:
     payload = event.model_dump(mode="json", exclude_none=True)
     return hashlib.sha256(json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode()).digest()
@@ -66,7 +70,7 @@ def validate_batch(run_id: UUID, stream_id: UUID, events: list[Event]) -> None:
         size = len(event.model_dump_json().encode())
         total += size
         if size > MAX_EVENT_BYTES or total > MAX_BATCH_BYTES:
-            raise ValueError("Event payload exceeds ingest limit")
+            raise PayloadTooLarge("Event payload exceeds ingest limit")
 
 
 def apply_policy(events: list[Event]) -> list[Event]:
@@ -114,7 +118,7 @@ async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
         """), {"project": project_id, "run": run_id})).scalar_one()
         new_bytes = sum(len(json.dumps(event.payload, separators=(",", ":")).encode()) for event in events)
         if current_bytes + new_bytes > MAX_RUN_BYTES:
-            raise ValueError("Run storage limit exceeded")
+            raise PayloadTooLarge("Run storage limit exceeded")
         sequence = row.next_sequence
         for event in events:
             digest = event_hash(event)

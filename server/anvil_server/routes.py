@@ -25,7 +25,7 @@ from . import audit
 from .bundles import MAX_ARTIFACT, MAX_BUNDLE, export_bundle, validate_recording_archive
 from .identifiers import new_uuid7
 from .database import project_connection
-from .events import Conflict, Event, MAX_RUN_BYTES
+from .events import Conflict, Event, MAX_RUN_BYTES, PayloadTooLarge
 from .jobs import JobQueue, LeaseLost
 from .metric_labels import resource_gauge
 from .pagination import CursorCodec
@@ -383,6 +383,8 @@ async def ingest_events(request: Request, project_id: UUID, run_id: UUID, payloa
         return await ingest(engine, project_id, run_id, next(iter(streams)), payload.events)
     except (Conflict, CaptureConflict):
         return failure(request, 409, "conflict")
+    except PayloadTooLarge:
+        return failure(request, 413, "payload_too_large")
     except ValueError:
         return failure(request, 400, "invalid_request")
 
