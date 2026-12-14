@@ -116,15 +116,13 @@ class JobQueue:
             lease_expires_at = clock_timestamp() + (:seconds * interval '1 second')
         """, {"seconds": self.lease_duration.total_seconds()})
 
-    async def complete(self, project_id: UUID, job_id: UUID, lease_token: UUID, status: str,
-                       error: str | None = None) -> None:
+    async def complete(self, project_id: UUID, job_id: UUID, lease_token: UUID, status: str) -> None:
         if status not in {"succeeded", "failed", "cancelled"}:
             raise ValueError("Invalid terminal status")
         await self._leased_update(project_id, job_id, lease_token, """
             status = :status, outcome = :status, finished_at = clock_timestamp(),
-            error = COALESCE(:error, error),
             lease_token = NULL, lease_expires_at = NULL, heartbeat_at = NULL
-        """, {"status": status, "error": error},
+        """, {"status": status},
             allowed_states=("running",) if status != "cancelled" else ("running", "cancelling"),
             reopen_seal=status != "succeeded")
 
@@ -146,7 +144,7 @@ class JobQueue:
     async def release(self, project_id: UUID, job_id: UUID, lease_token: UUID,
                       error: str) -> str | None:
         async with project_connection(self.engine, project_id) as connection:
-            status = (await connection.execute(text("""
+            return (await connection.execute(text("""
                 UPDATE jobs SET
                   status = CASE WHEN status = 'cancelling' THEN 'cancelled' ELSE 'failed' END,
                   outcome = CASE WHEN status = 'cancelling' THEN 'cancelled' ELSE 'failed' END,
@@ -159,9 +157,6 @@ class JobQueue:
                 RETURNING status
             """), {"project": project_id, "id": job_id, "token": lease_token,
                    "error": error})).scalar_one_or_none()
-            if status is not None:
-                await _reopen_seal_run(connection, project_id, job_id)
-            return status
 
     async def recover_expired(self, project_id: UUID) -> int:
         async with project_connection(self.engine, project_id) as connection:

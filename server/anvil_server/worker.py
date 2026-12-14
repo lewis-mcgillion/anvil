@@ -33,9 +33,13 @@ async def process_seal(engine: AsyncEngine, project_id: UUID, job_id: UUID) -> b
                        entry["acknowledge_incomplete"], from_worker=True,
                        job_id=job_id, lease_token=token)
     except ValueError:
+        async with project_connection(engine, project_id) as connection:
+            await connection.execute(text("""
+                UPDATE jobs SET error = 'sealing validation failed'
+                WHERE id = :job AND project_id = :project AND lease_token = :token
+            """), {"job": job_id, "project": project_id, "token": token})
         try:
-            await queue.complete(project_id, job_id, token, "failed",
-                                 error="sealing validation failed")
+            await queue.complete(project_id, job_id, token, "failed")
         except ValueError:
             return False
         return False

@@ -398,6 +398,12 @@ async def test_cancelled_seal_does_not_create_recording(engine):
         assert (await connection.execute(text("""
             SELECT capture_status FROM runs WHERE id = :run
         """), {"run": run_id})).scalar_one() == "open"
+    await queue_seal(engine, PROJECT, run_id)
+    assert (await queue.cancel(PROJECT, job_id))["status"] == "cancelled"
+    async with project_connection(engine, PROJECT) as connection:
+        assert (await connection.execute(text("""
+            SELECT capture_status FROM runs WHERE id = :run
+        """), {"run": run_id})).scalar_one() == "sealing"
 
 
 @pytest.mark.asyncio
