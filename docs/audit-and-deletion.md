@@ -21,6 +21,11 @@ Implementation: `server/anvil_server/audit.py` and
 replay even though it executes no production tool: it reconstructs what an
 agent did, and that is the thing worth knowing someone asked for.
 
+Verified recording imports also run the mandatory capture policy on every
+event. If an event would be redacted, the import is rejected with `400` rather
+than rewriting the archive, preserving its hashes and preventing unsafe
+payloads from being persisted.
+
 Each row is written in the same transaction as the action it describes. An
 audit row written afterwards is a row that survives a rolled-back deletion or
 is lost to a crash between two commits — in both cases the trail disagrees
