@@ -199,7 +199,8 @@ Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
 `0002_administration`, `0003_run_metadata`, `0004_seal_jobs`,
 `0005_agent_versions`, `0006_archive_jobs`, `0007_comparisons`,
 `0008_privacy_deletion`, `0008_attempt_evidence`, `0009_fault_reports`,
-`0010_background_jobs`, `0011_capture_quota`, then `0012_scrub_key_secrets`.
+`0010_background_jobs`, `0011_capture_quota`, `0012_scrub_key_secrets`, then
+`0013_reexecutions`.
 
 ## OpenTelemetry span mapping
 

@@ -8,21 +8,59 @@ permissions:
   contents: read
 
 jobs:
-  runner-tests:
+  runner:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: anvil_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      ANVIL_POSTGRES_RUNTIME_PASSWORD: anvil_runtime_test
+      ANVIL_RUNNER_SECCOMP_PROFILE: ${{ github.workspace }}/deploy/containers/runner-seccomp.json
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: actions/setup-python@v5.3.0
         with:
           python-version: '3.12'
       - run: python -m pip install -e './sdk/python' -e './server[test]'
-      - run: docker version
-      - name: Pin a local probe image by digest
+      - name: Apply migrations
+        env:
+          PGPASSWORD: anvil_test
+          PGHOST: localhost
+          POSTGRES_USER: postgres
+          POSTGRES_DB: postgres
         run: |
-          docker pull python:3.12-slim
-          echo "ANVIL_RUNNER_PROBE_IMAGE=$(docker image inspect --format '{{index .RepoDigests 0}}' python:3.12-slim)" >> "$GITHUB_ENV"
+          for migration in 0001_core 0002_authorization 0002_jobs 0002_administration \
+            0003_run_metadata 0004_seal_jobs 0005_agent_versions 0006_archive_jobs \
+            0007_comparisons 0008_privacy_deletion 0008_attempt_evidence 0009_fault_reports \
+            0010_background_jobs 0011_capture_quota 0012_scrub_key_secrets \
+            0013_reexecutions; do
+            psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
+              -f "migrations/${migration}.sql" || exit 1
+          done
+          deploy/compose/init-runtime-role.sh
+      - name: Build the runner image and pin it by registry digest
+        # RunnerLaunch accepts only `name@sha256:` references and checks the
+        # digest against the image's RepoDigests, which only a registry push
+        # records. The registry listens on port 80 because the digest pattern
+        # has no room for a port.
+        run: |
+          docker run -d --name registry -p 127.0.0.1:80:5000 registry:2
+          docker build --file deploy/containers/runner.Dockerfile --tag localhost/anvil/runner:ci .
+          for attempt in $(seq 30); do curl -fs http://127.0.0.1/v2/ && break; sleep 1; done
+          docker push localhost/anvil/runner:ci
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' localhost/anvil/runner:ci)
+          echo "ANVIL_RUNNER_IMAGE=$digest" >> "$GITHUB_ENV"
+          echo "ANVIL_RUNNER_PROBE_IMAGE=$digest" >> "$GITHUB_ENV"
       - name: Runner policy, supervisor and real-container isolation tests
         run: |
+          set -o pipefail
           python -m pytest -q -rs --basetemp=/tmp/anvil-runner \
             server/tests/test_runner_policy.py \
             server/tests/test_runner_supervisor.py \
@@ -31,3 +69,28 @@ jobs:
             echo "Runner tests skipped on a job that has a container runtime" >&2
             exit 1
           fi
+      - name: End-to-end re-execution in the isolated runner
+        # The supervisor runs as root to hand the socket directory to the
+        # sandbox user (65534).
+        env:
+          ANVIL_TEST_DATABASE_URL: postgresql+asyncpg://anvil_runtime:anvil_runtime_test@localhost:5432/postgres
+        run: |
+          set -o pipefail
+          sudo --preserve-env env "PATH=$PATH" python -m pytest -q -rs -p no:cacheprovider \
+            --basetemp=/tmp/anvil-e2e server/tests/test_reexecution_e2e.py | tee /tmp/e2e.log
+          if grep -q '^SKIPPED' /tmp/e2e.log; then
+            echo "End-to-end re-execution skipped on a job that has a container runtime" >&2
+            exit 1
+          fi
+      - name: Runner startup and cancellation latency
+        run: |
+          sudo --preserve-env env "PATH=$PATH" python benchmarks/runner_latency.py \
+            --image "$ANVIL_RUNNER_IMAGE" --seccomp "$ANVIL_RUNNER_SECCOMP_PROFILE" \
+            --environment github-actions-ubuntu-latest \
+            --output /tmp/runner-latency/runner-latency-github-actions.json
+      - if: always()
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: runner-latency
+          path: /tmp/runner-latency/
+          if-no-files-found: ignore
