@@ -673,6 +673,9 @@ async def import_verified_recording(request: Request, project_id: UUID, payload:
     engine, error = await scoped(request, project_id, "replay:write")
     if error is not None:
         return error
+    key = request.headers.get("Idempotency-Key")
+    if key is not None and re.fullmatch(r"[A-Za-z0-9_-]{8,128}", key) is None:
+        return failure(request, 400, "invalid_request")
     if len(payload.archive_base64) > (MAX_BUNDLE + 2) // 3 * 4:
         return failure(request, 413, "payload_too_large")
     try:
@@ -687,7 +690,20 @@ async def import_verified_recording(request: Request, project_id: UUID, payload:
     if (recording["manifest"]["capture_completeness"] != "sealed_complete" or
             recording["manifest"]["replay_eligibility"] != "eligible"):
         return failure(request, 409, "conflict")
+    digest = hashlib.sha256(archive).hexdigest()
     async with project_connection(engine, project_id) as connection:
+        if key is not None:
+            await connection.execute(text("""
+                SELECT pg_advisory_xact_lock(hashtextextended(:lock, 0))
+            """), {"lock": str(project_id) + ":" + key})
+            previous = (await connection.execute(text("""
+                SELECT request_hash, response FROM idempotency_keys
+                WHERE project_id = :project AND key = :key
+            """), {"project": project_id, "key": key})).mappings().first()
+            if previous is not None:
+                if previous["request_hash"] != digest:
+                    return failure(request, 409, "conflict")
+                return previous["response"]
         existing = (await connection.execute(text("""
             SELECT id FROM runs WHERE id = :run AND project_id = :project
         """), {"run": run_id, "project": project_id})).scalar_one_or_none()
@@ -743,7 +759,14 @@ async def import_verified_recording(request: Request, project_id: UUID, payload:
             VALUES (:id, :project, :run, '1', CAST(:manifest AS jsonb), :hash)
         """), {"id": recording_id, "project": project_id, "run": run_id,
                "manifest": json.dumps(recording["manifest"]), "hash": recording["manifest_sha256"]})
-    return {"recording_id": str(recording_id), "run_id": str(run_id), "status": "imported"}
+        result = {"recording_id": str(recording_id), "run_id": str(run_id), "status": "imported"}
+        if key is not None:
+            await connection.execute(text("""
+                INSERT INTO idempotency_keys(project_id, key, request_hash, status_code, response)
+                VALUES (:project, :key, :hash, 201, CAST(:response AS jsonb))
+            """), {"project": project_id, "key": key, "hash": digest,
+                   "response": json.dumps(result)})
+    return result
 
 
 @router.get("/projects/{project_id}/runs/{run_id}/events")

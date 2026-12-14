@@ -44,10 +44,10 @@ failed request does not skip that lifecycle cleanup.
 |---|---|---|
 | 400 | `invalid_request` | Unknown field, bad type, invalid enum, out-of-range `limit`, malformed run or divergence cursor, malformed `Last-Event-ID`, unsafe suite YAML. |
 | 400 | `invalid_cursor` | Malformed, tampered or filter-mismatched run-event cursor; any cursor on the single-page projects list. |
-| 401 | `unauthenticated` | Missing or invalid API key. `WWW-Authenticate` header set. |
-| 403 | `forbidden` | Authenticated but missing the required scope. |
+| 401 | `unauthenticated` | Missing or invalid API key, or a key not bound to the requested project. `WWW-Authenticate` header set. |
+| 403 | `forbidden` | Key bound to the project but missing the required scope, or an import archive whose manifest names another project. |
 | 404 | `not_found` | Resource absent or outside the caller's project scope. |
-| 409 | `conflict` | Duplicate idempotency key with a different payload; conflicting event identity/sequence (no partial insertion); invalid state transition (sealed run, finished job). |
+| 409 | `conflict` | Duplicate idempotency key with a different payload; conflicting event identity/sequence (no partial insertion); invalid state transition (sealed run, finished job); an import whose run or artifact content already exists. |
 | 409 | `resume_unavailable` | `Last-Event-ID` is a UUIDv7 that is not a stored event of the watched run. |
 | 413 | `payload_too_large` | A documented size bound was exceeded. |
 | 429 | `throttled` | Quota or rate limit; honor `Retry-After`. |
@@ -57,6 +57,26 @@ Failures are explicit: any unmatched or ambiguous replay fixture, missing
 evidence or malformed input is an error, never a silent pass or a fallback
 to production systems.
 
+## Project-scoped access
+
+Every project-scoped operation names its project in the path or in a
+required `project_id` query parameter. A request without one fails with
+`400 invalid_request`. The server authorizes the key against that project
+before it reads the body or any resource.
+
+A key belongs to exactly one project. The server looks the key up within
+the requested project, so it gives the same answer in both of these cases:
+
+- the key is valid but bound to a different project,
+- the project does not exist.
+
+Both return `401 unauthenticated` with `WWW-Authenticate: Bearer` and an
+identical problem body apart from `request_id`. A caller therefore cannot
+use status codes to learn whether another project exists. `403 forbidden`
+means the key is bound to the requested project but lacks the scope.
+Resources inside an authorized project that do not exist, or that
+PostgreSQL row-level security hides, return `404 not_found`.
+
 ## Authentication and scopes
 
 API keys are bearer tokens bound to a project and a scope set. Only the
@@ -65,11 +85,11 @@ key hash is stored; the secret is returned once at creation.
 | Scope | Permits |
 |---|---|
 | `capture:write` | Create runs, ingest event batches, upload artifacts, seal runs. Cannot read or replay. |
-| `runs:read` | Read projects, runs, events, recordings, projections, jobs, comparisons; export recordings. |
-| `replay:write` | Register agent versions, request re-executions, imports, comparisons, job cancellation. |
+| `runs:read` | Read projects, runs, events, recordings, projections, comparisons; export and download recordings. |
+| `replay:write` | Register agent versions, request re-executions, imports, comparisons. |
 | `suites:write` | Create suites, compile versions, start suite runs. |
 | `suites:read` | Read suite runs and reports. |
-| `admin` | Manage projects, API keys and deletions. |
+| `admin` | Manage project settings, API keys and deletions; read and cancel jobs. |
 | `metrics:read` | Operator `/metrics`. |
 
 Capture keys are intentionally write-only so a compromised agent host
@@ -130,28 +150,49 @@ between polls.
 
 ## Idempotency
 
-Creating resources requires an `Idempotency-Key` header (8–128 chars,
-`[A-Za-z0-9_-]`; UUIDv7 recommended). The first request's response is
-stored; retries with the same key and identical payload return that
-original response; reusing the key with a different payload returns `409`.
+An `Idempotency-Key` is 8 to 128 characters from `[A-Za-z0-9_-]`. UUIDv7
+is recommended. Keys are scoped to the project. When the server reads a
+key, it stores the first response. A retry with the same key and an
+identical payload returns that response. Reusing the key with a different
+payload returns `409 conflict`. A malformed key returns `400`.
 
-Event ingestion is additionally idempotent by event identity plus content
-hash: identical events in a retried batch are acknowledged as duplicates
-without re-insertion, and any conflicting event identity or sequence
-fails the whole batch with `409` — batches are atomic, never partial.
+Each mutating operation handles retries in one of four ways.
+
+| Operation | `Idempotency-Key` | Retry behavior |
+|---|---|---|
+| `createRun`, `createApiKey`, `registerAgentVersion`, `exportRecording`, `createComparison`, `requestDeletion` | Required | Stored response replayed; changed payload is `409`. |
+| `importRecording` | Optional | With a key, stored response replayed and a changed archive is `409`. Without a key, a repeat import is `409` because the run already exists. |
+| `ingestEventBatch` | Not read | Deduplicated by event identity plus content hash. |
+| `uploadArtifact` | Not read | Deduplicated by SHA-256 content hash within the project. |
+| `sealRun` | Not read | Only an open run can be sealed. A repeat is `409`; poll the job from the first response. |
+| `updateProject`, `revokeApiKey`, `cancelJob` | None | Naturally idempotent: repeating the request converges on the same state. |
+
+`requestDeletion` also converges without a key match: a second deletion of
+the same target under a new key returns the existing deletion job.
+
+Event ingestion is idempotent by event identity plus content hash.
+Identical events in a retried batch are acknowledged as duplicates without
+re-insertion. Any conflicting event identity or sequence fails the whole
+batch with `409`. Batches are atomic, never partial.
 
 ## Asynchronous jobs, cancellation and cleanup
 
-Long-running work (sealing, export, import, re-execution, comparison,
-suite runs, deletion) returns `202` with a job handle
-(`job_id`, `job_url`, `status`). Poll `GET /jobs/{id}` until a terminal
-state (`succeeded`, `failed`, `cancelled`).
+Long-running work (sealing, export, re-execution, comparison, suite
+runs, deletion) returns `202` with a job handle (`job_id`, `job_url`,
+`status`). Poll `GET /jobs/{id}` until a terminal state (`succeeded`,
+`failed`, `cancelled`). Verified import and the recording archive download
+are synchronous. They return `201` and `200` and create no job.
 
-Cancel with `POST /jobs/{id}:cancel`:
+Reading and cancelling a job requires `admin`. Cancel with
+`POST /jobs/{id}:cancel?project_id=...`, which returns `id`, `status` and
+`outcome`:
 
-- Cancellation is asynchronous and idempotent: the job moves to
-  `cancelling`, then `cancelled`; repeating cancel returns `200`.
-- Cancelling a finished job is a `409` conflict.
+- A queued job becomes `cancelled` at once.
+- A running job becomes `cancelling`. Its worker finishes the cancel, or
+  lease recovery marks it `cancelled` when the lease expires.
+- Repeating cancel returns `200` with the current state.
+- Cancelling a `succeeded` or `failed` job is a `409` conflict and leaves
+  the job unchanged.
 - The supervisor terminates the runner (target: 10 seconds) and always
   reclaims resources — container, Unix socket, fixture mounts, job lease —
   on cancellation, failure or timeout. Cleanup is the supervisor's duty,

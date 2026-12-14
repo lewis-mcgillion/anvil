@@ -37,6 +37,34 @@ generated from the older contract that sent `limit` above 500 or expected the
 full event in `data` were already failing against the server and should follow
 the corrected contract.
 
+`POST /projects/{project_id}/imports:verified` replaces the unimplemented
+`POST /projects/{project_id}/imports` entry in the contract. The route,
+its synchronous `201` result and its `replay:write` scope already existed;
+the contract now describes them. The operation gains an optional
+`Idempotency-Key`: a keyed retry with the same archive returns the
+original result, and the same key with a different archive returns `409`.
+Requests without a key behave as before. A malformed key returns `400`;
+clients that never sent the header are unaffected.
+
+`GET /projects/{project_id}/recordings/{recording_id}/archive` is now
+published. It already existed at runtime with `runs:read`.
+
+`GET /jobs/{job_id}` and `POST /jobs/{job_id}:cancel` require `admin` and a
+`project_id` query parameter. The contract previously listed `runs:read`
+and `replay:write`. The runtime has always required `admin`, so the
+contract now records it; no scope was loosened. Cancel returns `id`,
+`status` and `outcome`, now published as `JobCancellation`.
+
+The short-form `events:batch`, `artifacts`, `:seal`, `exports` and
+`comparisons` operations now list the `project_id` query parameter that
+the runtime already required. `ingestEventBatch`, `uploadArtifact` and
+`sealRun` mark `Idempotency-Key` as optional and not read, because those
+operations deduplicate by event identity, content hash or run state.
+
+A key bound to another project, and a project that does not exist, both
+return `401 unauthenticated`. This documents existing behavior; see
+[api-contract.md](api-contract.md#project-scoped-access).
+
 Anvil's public contracts are:
 
 - the REST API (`api/openapi.yaml`, base path `/v1`),

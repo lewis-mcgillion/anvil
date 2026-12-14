@@ -12,9 +12,14 @@ info:
     - Errors use RFC 9457 `application/problem+json`. Throttling returns
       `429` with a `Retry-After` header; asynchronous work returns `202`
       with a job.
-    - Creating resources is idempotent: pass a unique `Idempotency-Key`
-      header. Replays of the same key return the original result;
-      conflicting payloads under a reused key return `409`.
+    - Operations that declare a required `Idempotency-Key` header store
+      the first result: replays of the same key return it and a reused
+      key with a different payload returns `409`. Operations that declare
+      the header as optional say how they deduplicate.
+    - Authentication is checked against the path or `project_id` project.
+      A key that is not bound to that project is `401 unauthenticated`
+      whether or not the project exists, so project identifiers cannot be
+      probed.
     - Listing endpoints use stable opaque cursors (`cursor`, `limit`,
       `next_cursor`).
     - Authentication is a scoped bearer API key (`Authorization: Bearer`).
@@ -261,12 +266,14 @@ paths:
         succeeds without re-inserting; any conflicting event identity or
         sequence returns `409` and no partial insertion occurs. Batches are
         bounded (4 MiB or 500 events) and each event is bounded (256 KiB);
-        larger payloads return `413`.
+        larger payloads return `413`. The server does not read
+        `Idempotency-Key` here; deduplication is by event identity.
       security:
         - bearerAuth: [capture:write]
       parameters:
         - $ref: '#/components/parameters/RunId'
-        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/ProjectIdQuery'
+        - $ref: '#/components/parameters/IgnoredIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -329,12 +336,18 @@ paths:
     post:
       tags: [capture]
       operationId: uploadArtifact
-      summary: Upload a bounded artifact (8 MiB max) for a run.
+      summary: |
+        Upload a bounded artifact (8 MiB max) for a run. The server does not
+        read `Idempotency-Key` here; artifacts deduplicate by SHA-256
+        content hash. Re-uploading the same content, name and type to the
+        same run returns the stored artifact; the same content under a
+        different run, name or type returns `409`.
       security:
         - bearerAuth: [capture:write]
       parameters:
         - $ref: '#/components/parameters/RunId'
-        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/ProjectIdQuery'
+        - $ref: '#/components/parameters/IgnoredIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -364,11 +377,20 @@ paths:
         Seal a run: validate causal parents and stream terminals, then
         freeze an immutable recording manifest. Sealing is asynchronous and
         returns a job; a sealed run rejects further ingestion with `409`.
+        The server does not read `Idempotency-Key` here. Only an open run
+        can be sealed, so a repeated seal returns `409` rather than the
+        original job; poll the job from the first response instead.
       security:
         - bearerAuth: [capture:write]
       parameters:
         - $ref: '#/components/parameters/RunId'
-        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/ProjectIdQuery'
+        - name: acknowledge_incomplete
+          in: query
+          schema:
+            type: boolean
+            default: false
+        - $ref: '#/components/parameters/IgnoredIdempotencyKey'
       responses:
         '202':
           $ref: '#/components/responses/AcceptedJob'
@@ -512,6 +534,7 @@ paths:
         - bearerAuth: [runs:read]
       parameters:
         - $ref: '#/components/parameters/RecordingId'
+        - $ref: '#/components/parameters/ProjectIdQuery'
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         content:
@@ -528,19 +551,29 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '429': { $ref: '#/components/responses/Throttled' }
 
-  /projects/{project_id}/imports:
+  /projects/{project_id}/imports:verified:
     post:
       tags: [playback]
       operationId: importRecording
       summary: |
-        Import a portable `.anvil` archive. Archives are untrusted data:
-        parsing is strict, schema-manifested and hash-checked; traversal,
-        bombs, oversized and tampered archives are rejected.
+        Import a portable `.anvil` archive synchronously. Archives are
+        untrusted data: parsing is strict, schema-manifested and
+        hash-checked; traversal, bombs, oversized and tampered archives
+        are rejected with `400` or `413`. The archive manifest must name
+        this project (`403` otherwise) and must be a sealed-complete,
+        replay-eligible recording (`409` otherwise). The run identity is
+        preserved, so importing an archive whose run or artifact content
+        already exists in the project returns `409`.
+
+        `Idempotency-Key` is optional. With a key, a retry carrying the
+        same archive returns the original `201` body and a different
+        archive under the same key returns `409`. Without a key, a
+        repeated import returns `409`.
       security:
         - bearerAuth: [replay:write]
       parameters:
         - $ref: '#/components/parameters/ProjectId'
-        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -548,12 +581,48 @@ paths:
             schema:
               $ref: '#/components/schemas/ImportRequest'
       responses:
-        '202':
-          $ref: '#/components/responses/AcceptedJob'
+        '201':
+          description: Archive verified and imported as a new recording.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportResult'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '429': { $ref: '#/components/responses/Throttled' }
+
+  /projects/{project_id}/recordings/{recording_id}/archive:
+    get:
+      tags: [playback]
+      operationId: downloadRecordingArchive
+      summary: |
+        Download a recording as a portable `.anvil` archive, built
+        synchronously from the stored events, manifest and artifacts.
+        Read-only; the download is audited as an export.
+      security:
+        - bearerAuth: [runs:read]
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/RecordingId'
+      responses:
+        '200':
+          description: The archive.
+          headers:
+            Content-Disposition:
+              description: '`attachment; filename="{recording_id}.anvil"`.'
+              schema:
+                type: string
+          content:
+            application/vnd.anvil.archive+zip:
+              schema:
+                type: string
+                format: binary
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '413': { $ref: '#/components/responses/TooLarge' }
         '429': { $ref: '#/components/responses/Throttled' }
 
@@ -644,11 +713,12 @@ paths:
     get:
       tags: [jobs]
       operationId: getJob
-      summary: Get a job's state, progress and outcome.
+      summary: Get a job's state, progress and outcome. Requires `admin`.
       security:
-        - bearerAuth: [runs:read]
+        - bearerAuth: [admin]
       parameters:
         - $ref: '#/components/parameters/JobId'
+        - $ref: '#/components/parameters/ProjectIdQuery'
       responses:
         '200':
           description: Job state.
@@ -666,23 +736,26 @@ paths:
       tags: [jobs]
       operationId: cancelJob
       summary: |
-        Cancel a queued or running job. Cancellation is asynchronous and
-        idempotent: the job transitions to `cancelling` then `cancelled`
-        (runner termination target is 10 seconds); repeating cancel on a
-        cancelled job returns `200` with the job. Cancelling a finished job
-        returns `409`. The supervisor always reclaims runner resources
-        (container, sockets, fixtures) on cancellation.
+        Cancel a queued or running job. Requires `admin`. Cancellation is
+        asynchronous and idempotent: a queued job becomes `cancelled`
+        immediately, a running job becomes `cancelling` until its worker
+        stops (runner termination target is 10 seconds), and repeating
+        cancel returns `200` with the current state. Cancelling a
+        `succeeded` or `failed` job returns `409` and leaves it unchanged.
+        The supervisor always reclaims runner resources (container,
+        sockets, fixtures) on cancellation.
       security:
-        - bearerAuth: [replay:write]
+        - bearerAuth: [admin]
       parameters:
         - $ref: '#/components/parameters/JobId'
+        - $ref: '#/components/parameters/ProjectIdQuery'
       responses:
         '200':
           description: Cancellation accepted; job is cancelling/cancelled.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Job'
+                $ref: '#/components/schemas/JobCancellation'
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -697,6 +770,7 @@ paths:
       security:
         - bearerAuth: [replay:write]
       parameters:
+        - $ref: '#/components/parameters/ProjectIdQuery'
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
@@ -1054,6 +1128,36 @@ components:
         minLength: 8
         maxLength: 128
         pattern: '^[A-Za-z0-9_-]+$'
+    OptionalIdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Optional client-generated key (UUIDv7 recommended). When present,
+        retrying with the same key and an identical payload returns the
+        original response and reusing it with a different payload returns
+        `409`. A malformed key returns `400`.
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 128
+        pattern: '^[A-Za-z0-9_-]+$'
+    IgnoredIdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Accepted for client uniformity but not read by the server. See the
+        operation description for how retries deduplicate.
+      schema:
+        type: string
+    ProjectIdQuery:
+      name: project_id
+      in: query
+      required: true
+      description: Project that authorizes the request. Missing returns `400`.
+      schema:
+        $ref: '#/components/schemas/Uuid'
     Cursor:
       name: cursor
       in: query
@@ -1153,7 +1257,9 @@ components:
             code: invalid_request
             request_id: 018f3c4a-9c6b-7c2e-9f5a-2d1f0b9a8c7d
     Unauthorized:
-      description: Missing or invalid API key.
+      description: |
+        Missing or invalid API key, or a key that is not bound to the
+        requested project. A nonexistent project returns the same response.
       headers:
         WWW-Authenticate:
           schema:
@@ -1666,6 +1772,19 @@ components:
           format: byte
           description: Portable .anvil archive with schema manifest.
 
+    ImportResult:
+      type: object
+      additionalProperties: false
+      required: [recording_id, run_id, status]
+      properties:
+        recording_id: { $ref: '#/components/schemas/Uuid' }
+        run_id:
+          $ref: '#/components/schemas/Uuid'
+          description: Run identity preserved from the archive.
+        status:
+          type: string
+          enum: [imported]
+
     OciDigest:
       type: string
       description: Digest-pinned OCI reference; mutable tags are rejected.
@@ -1833,6 +1952,16 @@ components:
     JobOutcome:
       type: string
       enum: [none, succeeded, failed, cancelled, interrupted]
+    JobCancellation:
+      type: object
+      additionalProperties: false
+      required: [id, status, outcome]
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        status:
+          $ref: '#/components/schemas/JobStatus'
+        outcome:
+          $ref: '#/components/schemas/JobOutcome'
     Job:
       type: object
       additionalProperties: false
