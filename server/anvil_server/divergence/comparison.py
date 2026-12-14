@@ -256,7 +256,16 @@ def _has_redactions(graph_events: Mapping[str, Mapping[str, Any]]) -> bool:
     return False
 
 
-def _has_terminal_event(graph_events: Mapping[str, Mapping[str, Any]]) -> bool:
+def _has_disconnected_events(graph_events: Mapping[str, Mapping[str, Any]]) -> bool:
+    for event in graph_events.values():
+        if str(event["type"]) == "run.started":
+            continue
+        if not event.get("parent_event_ids"):
+            return True
+    return False
+
+
+
     for event in graph_events.values():
         if str(event["type"]) in ("run.completed", "run.failed", "run.cancelled"):
             return True
@@ -280,8 +289,6 @@ def compare_recording(
     if not isinstance(candidate, Recording):
         candidate = Recording(tuple(candidate), "unknown")
 
-    _validate_branches(baseline)
-    _validate_branches(candidate)
     _validate_recording(baseline)
     _validate_recording(candidate)
 
@@ -329,9 +336,14 @@ def compare_recording(
         if _has_redactions(graph.events):
             issues[side].append("recording contains redacted payloads")
 
-    # Missing terminal event is an evidence gap
+    # Disconnected events (non-start events with no causal parents) are evidence gaps
     for side, graph in (("baseline", left), ("candidate", right)):
-        if graph.events and not _has_terminal_event(graph.events):
+        if _has_disconnected_events(graph.events):
+            issues[side].append("recording contains events with no causal parents")
+
+    # Missing terminal event or empty recording is an evidence gap
+    for side, graph in (("baseline", left), ("candidate", right)):
+        if not _has_terminal_event(graph.events):
             issues[side].append("recording has no terminal event (run.completed/run.failed)")
 
     # Normalize all event payloads
