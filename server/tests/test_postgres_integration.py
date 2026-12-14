@@ -22,6 +22,7 @@ from anvil_server.bundles import validate_recording_archive
 from anvil_server.exports import _archive as export_archive
 from anvil_server.worker import process_seal
 from anvil_server.deletion import process_deletion
+from anvil_server import comparisons as comparisons_module
 from anvil_server.comparisons import (ComparisonError, create_comparison, get_comparison,
                                       get_report, list_divergences, process_comparison)
 from anvil_server.auth import issue_key, key_hash
@@ -946,6 +947,31 @@ async def test_a_second_worker_cannot_resolve_an_already_finished_comparison(eng
                                      candidate_run_id=candidate_run)
     assert await process_comparison(engine, PROJECT, queued["job_id"])
     assert not await process_comparison(engine, PROJECT, queued["job_id"])
+
+
+@pytest.mark.asyncio
+async def test_a_comparison_cancelled_while_running_publishes_no_report(engine, monkeypatch):
+    baseline_recording = await _sealed_baseline(engine, {"sku": "ABC"})
+    candidate_run, candidate_stream = await create_run(engine, PROJECT)
+    await ingest(engine, PROJECT, candidate_run, candidate_stream,
+                 _tool_events(candidate_run, candidate_stream, arguments={"sku": "XYZ"}))
+    queued = await create_comparison(engine, PROJECT,
+                                     baseline_recording_id=baseline_recording,
+                                     candidate_run_id=candidate_run)
+    read_events = comparisons_module._events
+
+    async def cancel_while_reading(connection, project_id, run_id):
+        if run_id == candidate_run:
+            await JobQueue(engine, timedelta(seconds=60)).cancel(PROJECT, queued["job_id"])
+        return await read_events(connection, project_id, run_id)
+
+    monkeypatch.setattr(comparisons_module, "_events", cancel_while_reading)
+    assert not await process_comparison(engine, PROJECT, queued["job_id"])
+
+    assert await get_report(engine, PROJECT, queued["comparison_id"]) is None
+    assert await list_divergences(engine, PROJECT, queued["comparison_id"]) == ([], None)
+    resolved = await get_comparison(engine, PROJECT, queued["comparison_id"])
+    assert (resolved["status"], resolved["deterministic"]) == ("cancelled", "inconclusive")
 
 
 async def _job_count(engine):

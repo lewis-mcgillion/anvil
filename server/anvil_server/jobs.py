@@ -40,6 +40,19 @@ async def claim_success(connection, project_id: UUID, job_id: UUID, lease_token:
         raise LeaseLost("Lease expired, was cancelled or does not belong to this worker")
 
 
+async def claim_failure(connection, project_id: UUID, job_id: UUID, lease_token: UUID,
+                        error: str) -> None:
+    result = await connection.execute(text("""
+        UPDATE jobs SET status = 'failed', outcome = 'failed', error = :error,
+          finished_at = clock_timestamp(),
+          lease_token = NULL, lease_expires_at = NULL, heartbeat_at = NULL
+        WHERE project_id = :project AND id = :id AND lease_token = :token
+          AND status = 'running' AND lease_expires_at > clock_timestamp()
+    """), {"project": project_id, "id": job_id, "token": lease_token, "error": error})
+    if result.rowcount != 1:
+        raise LeaseLost("Lease expired, was cancelled or does not belong to this worker")
+
+
 class JobQueue:
     def __init__(self, engine: AsyncEngine, lease_duration: timedelta):
         if lease_duration.total_seconds() <= 0:

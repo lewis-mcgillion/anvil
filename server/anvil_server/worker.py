@@ -7,6 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from .capture import seal_run
+from .comparisons import process_comparison
 from .database import engine_for, project_connection
 from .identifiers import new_uuid7
 from .deletion import process_deletion
@@ -46,7 +47,8 @@ async def process_seal(engine: AsyncEngine, project_id: UUID, job_id: UUID) -> b
     return True
 
 
-PROCESSORS = {"seal": process_seal, "export": process_export, "deletion": process_deletion}
+PROCESSORS = {"seal": process_seal, "export": process_export, "deletion": process_deletion,
+              "comparison": process_comparison}
 
 
 async def work_once(engine: AsyncEngine, project_id: UUID) -> bool:
