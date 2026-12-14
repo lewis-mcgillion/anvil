@@ -13,6 +13,10 @@ export async function readComparison(client: ReturnType<typeof dashboardClient>,
   if (!data || data.id !== comparisonId || typeof data.deterministic !== "string" ||
       typeof data.judge !== "string" || typeof data.infrastructure !== "string") {
     throw new Error("Invalid comparison summary; no result was accepted.");
+  }
+  return data;
+}
+
 export type Run = components["schemas"]["Run"];
 export type Recording = components["schemas"]["Recording"];
 
