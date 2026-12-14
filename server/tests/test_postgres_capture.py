@@ -258,7 +258,7 @@ async def test_event_retries_ignore_existing_bytes_at_run_cap(engine, api):
                 INSERT INTO artifacts(id, project_id, run_id, name, media_type,
                                       sha256_hash, size_bytes, content)
                 VALUES (:id, :project, :run, :name, 'application/octet-stream',
-                        :hash, :size, repeat(decode('00', 'hex'), :size))
+                        :hash, :size, decode(repeat('00', CAST(:size AS integer)), 'hex'))
             """), {"id": new_uuid7(), "project": project, "run": run_id,
                    "name": f"part-{index}", "hash": f"{index:064x}",
                    "size": size})
