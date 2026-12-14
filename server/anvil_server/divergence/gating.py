@@ -208,21 +208,24 @@ def aggregate(
 
         if deterministic == "fail":
             return "failed", "deterministic comparison failed"
-        if deterministic == "inconclusive":
-            return "inconclusive", "deterministic comparison had incomplete evidence"
-
-        # Legacy: a non-exact alignment_confidence means evidence is incomplete.
-        if alignment_confidence is not None and alignment_confidence != "exact":
-            return "inconclusive", f"alignment confidence is {alignment_confidence}"
 
         if gate.judge:
             if judge == "fail":
                 return "failed", "the judge gate failed"
+
+        if deterministic == "inconclusive":
+            return "inconclusive", "deterministic comparison had incomplete evidence"
+
+        if gate.judge:
             if judge == "inconclusive":
                 return "inconclusive", "the judge was inconclusive"
             if judge == "not_run":
                 # Asking a gate for an opinion it does not have is not a pass.
                 return "inconclusive", "judge gating is enabled but no judge ran"
+
+        # Legacy: a non-exact alignment_confidence means evidence is incomplete.
+        if alignment_confidence is not None and alignment_confidence != "exact":
+            return "inconclusive", f"alignment confidence is {alignment_confidence}"
 
         if judge == "fail":
             return "passed", "deterministic comparison passed; judge failed but is not gating"

@@ -385,11 +385,15 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
     # Siblings that share a name but span streams, or that overlap in time
     # (a new one starts while a sibling is still pending), have no causal
     # order, so their ordinals are a deterministic tie-break rather than
-    # an identity.
+    # an identity. Skip this for invocations that have an explicit branch
+    # label from logical_branches — those are identified by name, not ordinal.
     for key, streams in group_streams.items():
         if len(streams) >= 2 or key in group_concurrent:
             for index in group_members[key]:
-                invocations[index] = replace(invocations[index], concurrent=True)
+                inv = invocations[index]
+                if inv.invocation_id and inv.invocation_id in logical_branches:
+                    continue
+                invocations[index] = replace(inv, concurrent=True)
 
     for identity in pending:
         gaps.append(f"{'/'.join(identity)}: invocation never resolved")
