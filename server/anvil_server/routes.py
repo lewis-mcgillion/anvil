@@ -25,7 +25,7 @@ from . import audit
 from .bundles import MAX_ARTIFACT, MAX_BUNDLE, export_bundle, validate_recording_archive
 from .identifiers import new_uuid7
 from .database import project_connection
-from .events import Conflict, Event, MAX_RUN_BYTES, PayloadTooLarge
+from .events import Conflict, Event, MAX_RUN_BYTES, PayloadTooLarge, RunNotFound
 from .jobs import JobQueue, LeaseLost
 from .metric_labels import resource_gauge
 from .pagination import CursorCodec
@@ -395,6 +395,8 @@ async def ingest_events(request: Request, project_id: UUID, run_id: UUID, payloa
                             capture_limits_for(request))
     except Throttled as throttle:
         return throttled(request, throttle)
+    except RunNotFound:
+        return failure(request, 404, "not_found")
     except (Conflict, CaptureConflict):
         return failure(request, 409, "conflict")
     except PayloadTooLarge:
@@ -418,6 +420,8 @@ async def finish_run(request: Request, project_id: UUID, run_id: UUID, acknowled
         return error
     try:
         job_id = await queue_seal(engine, project_id, run_id, acknowledge_incomplete)
+    except RunNotFound:
+        return failure(request, 404, "not_found")
     except CaptureConflict:
         return failure(request, 409, "conflict")
     job_url = f"/v1/projects/{project_id}/jobs/{job_id}"
