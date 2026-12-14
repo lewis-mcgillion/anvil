@@ -162,18 +162,23 @@ async def test_job_status_is_limited_to_the_scope_that_created_it(engine):
     await queue.create(PROJECT, export_job, "export")
     await queue.create(PROJECT, deletion_job, "deletion")
 
-    async with client() as http:
-        seal = await http.get(f"/v1/projects/{PROJECT}/jobs/{seal_job}", headers=capture)
-        assert seal.status_code == 200, seal.text
-        assert seal.json()["kind"] == "seal"
-        assert (await http.get(f"/v1/projects/{PROJECT}/jobs/{export_job}",
-                               headers=capture)).status_code == 403
-        assert (await http.get(f"/v1/projects/{PROJECT}/jobs/{deletion_job}",
-                               headers=capture)).status_code == 403
-        assert (await http.get(f"/v1/projects/{PROJECT}/jobs/{seal_job}",
-                               headers=reader)).status_code == 403
-        assert (await http.get(f"/v1/projects/{PROJECT}/jobs/{new_uuid7()}",
-                               headers=capture)).status_code == 404
+    try:
+        async with client() as http:
+            seal = await http.get(f"/v1/projects/{PROJECT}/jobs/{seal_job}", headers=capture)
+            assert seal.status_code == 200, seal.text
+            assert seal.json()["kind"] == "seal"
+            assert (await http.get(f"/v1/projects/{PROJECT}/jobs/{export_job}",
+                                   headers=capture)).status_code == 403
+            assert (await http.get(f"/v1/projects/{PROJECT}/jobs/{deletion_job}",
+                                   headers=capture)).status_code == 403
+            assert (await http.get(f"/v1/projects/{PROJECT}/jobs/{seal_job}",
+                                   headers=reader)).status_code == 403
+            assert (await http.get(f"/v1/projects/{PROJECT}/jobs/{new_uuid7()}",
+                                   headers=capture)).status_code == 404
+    finally:
+        # Leave no queued jobs behind for tests that claim the next job by kind.
+        for job in (seal_job, export_job, deletion_job):
+            await queue.cancel(PROJECT, job)
 
 
 @pytest.mark.asyncio

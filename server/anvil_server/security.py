@@ -59,6 +59,8 @@ async def authorize_job(engine: AsyncEngine, request: Request, project_id: UUID,
         """), {"project": project_id, "hash": key_hash(token)})).first()
     if row is None:
         raise Unauthenticated("Missing or invalid credentials")
+    if job_kind is None:
+        return  # no such job in this project; the caller reports 404
     required = JOB_SCOPES.get(job_kind)
     if not allows(row.scopes, "admin") and (required is None or not allows(row.scopes, required)):
         raise AccessDenied("Permission denied")
