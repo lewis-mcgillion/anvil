@@ -15,12 +15,14 @@ is the human-readable policy behind it. Changes to either follow
   batch 4 MiB or 500 events, artifact 8 MiB, run 64 MiB. Over-limit
   payloads fail with `413` and no partial writes. A batch with more than 500
   events fails schema validation with `400`.
-- Capture is bounded per project. Bytes held by open (unsealed) runs are
-  capped by `ANVIL_CAPTURE_MAX_OPEN_BYTES` (default 1 GiB) and concurrent
-  event-batch and artifact requests by `ANVIL_CAPTURE_MAX_IN_FLIGHT`
-  (default 8). A breach fails with `429 throttled`, a `Retry-After` header and
-  no partial writes. Sealing or deleting a run frees its bytes. One project's
-  quota never throttles another project.
+- Capture is bounded per project. Bytes held by unsealed runs (`open` or
+  `sealing`) are capped by `ANVIL_CAPTURE_MAX_OPEN_BYTES` (default 1 GiB) and
+  concurrent event-batch and artifact requests by
+  `ANVIL_CAPTURE_MAX_IN_FLIGHT` (default 8). A breach fails with
+  `429 throttled`, a `Retry-After` header and no partial writes. A run's bytes
+  stay charged until its recording exists or the run is deleted. Queueing a
+  seal does not free them. One project's quota never throttles another
+  project.
 
 ## Errors
 
