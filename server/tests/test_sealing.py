@@ -34,3 +34,11 @@ def test_sequence_must_begin_at_zero_and_gap_event_is_incomplete():
             "type": "capture.gap", "replay_safe": True}]
     with pytest.raises(IncompleteCapture):
         seal("run", "project", gap, terminal, [])
+
+
+def test_schema_two_requires_event_content_hashes():
+    event = {"event_id": "one", "stream_id": "main", "sequence": 0,
+             "type": "run.completed", "replay_safe": True}
+    with pytest.raises(ValueError, match="content hash"):
+        seal("run", "project", [event], [{"stream_id": "main", "terminal": True}], [],
+             schema_version="2")
