@@ -21,7 +21,7 @@ from ._transport import CaptureError, HTTPTransport, Transport
 from ._types import Event, EventType, JSON, Sequence, check_uuid7, timestamp, uuid7
 
 _CURRENT: contextvars.ContextVar[RunCapture | None] = contextvars.ContextVar("anvil_run", default=None)
-_SCOPE: contextvars.ContextVar[tuple[str, str, tuple[str, ...]] | None] = contextvars.ContextVar("anvil_scope", default=None)
+_SCOPE: contextvars.ContextVar[Invocation | None] = contextvars.ContextVar("anvil_scope", default=None)
 
 
 class CaptureWarning(RuntimeWarning):
@@ -30,6 +30,8 @@ class CaptureWarning(RuntimeWarning):
 
 @dataclass(frozen=True)
 class Invocation:
+    """Span and invocation identity shared by every event emitted with it."""
+
     span_id: str
     invocation_id: str
     parent_event_ids: tuple[str, ...]
@@ -149,8 +151,8 @@ class RunCapture:
         self._started = False
         self._ended = False
         self._token: contextvars.Token[RunCapture | None] | None = None
-        self._scope_token: contextvars.Token[tuple[str, str, tuple[str, ...]] | None] | None = None
-        self._root_scope = (secrets.token_hex(8), uuid7(), ())
+        self._scope_token: contextvars.Token[Invocation | None] | None = None
+        self._root_scope = Invocation(secrets.token_hex(8), uuid7(), ())
         # Redact immediately: the context must not retain raw input before entry.
         self._start = client.redaction.apply("run.started", {
             "agent_name": agent_name, "adapter": adapter, "adapter_version": adapter_version,
@@ -161,18 +163,13 @@ class RunCapture:
         self, event_type: EventType, payload: dict[str, JSON], sequence: int,
         invocation: Invocation | None = None,
     ) -> Event:
-        scope = invocation or (_SCOPE.get() if _CURRENT.get() is self else None)
-        if isinstance(scope, Invocation):
-            span_id, invocation_id, parents = (
-                scope.span_id, scope.invocation_id, scope.parent_event_ids,
-            )
-        else:
-            span_id, invocation_id, parents = scope or self._root_scope
+        scope = invocation or (_SCOPE.get() if _CURRENT.get() is self else None) or self._root_scope
         return {
             "schema_version": "1", "event_id": uuid7(), "run_id": self.run_id or uuid7(),
             "stream_id": self.stream_id, "sequence": sequence, "type": event_type,
-            "occurred_at": timestamp(), "trace_id": self.trace_id, "span_id": span_id,
-            "parent_event_ids": list(parents), "invocation_id": invocation_id, "payload": payload,
+            "occurred_at": timestamp(), "trace_id": self.trace_id, "span_id": scope.span_id,
+            "parent_event_ids": list(scope.parent_event_ids),
+            "invocation_id": scope.invocation_id, "payload": payload,
         }
 
     def _check_payload(
@@ -248,11 +245,13 @@ class RunCapture:
         return self._emit_clean(event_type, cleaned, invocation)
 
     def invocation(self, *, parent_event_ids: tuple[str, ...] = ()) -> Invocation:
-        if _CURRENT.get() is not self or self._ended:
-            raise CaptureError("invocation requires the current active run")
+        """A scope for events that one ``with`` block cannot cover, such as a
+        request and its completion reported from separate framework callbacks."""
+        if not self._started or self._ended:
+            raise CaptureError("invocation requires an active run")
         for parent in parent_event_ids:
             check_uuid7(parent)
-        return Invocation(secrets.token_hex(8), uuid7(), parent_event_ids)
+        return Invocation(secrets.token_hex(8), uuid7(), tuple(parent_event_ids))
 
     def message(self, role: Literal["user", "assistant", "system", "tool"], content: JSON) -> str:
         return self.emit("message.created", {"role": role, "content": content})
@@ -287,10 +286,10 @@ class RunCapture:
             raise CaptureError("span requires the current active run")
         for parent in parent_event_ids:
             check_uuid7(parent)
-        invocation_id = uuid7()
-        token = _SCOPE.set((secrets.token_hex(8), invocation_id, parent_event_ids))
+        scope = Invocation(secrets.token_hex(8), uuid7(), tuple(parent_event_ids))
+        token = _SCOPE.set(scope)
         try:
-            yield invocation_id
+            yield scope.invocation_id
         finally:
             _SCOPE.reset(token)
 
