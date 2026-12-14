@@ -284,6 +284,11 @@ class TestPaginatingFindings:
         assert client.get(divergences_url() + "?cursor=not-a-cursor",
                           headers=AUTH).status_code == 400
 
+    def test_an_empty_cursor_is_rejected(self, client):
+        response = client.get(divergences_url() + "?cursor=", headers=AUTH)
+        assert response.status_code == 400
+        assert response.json()["code"] == "invalid_request"
+
     @pytest.mark.parametrize("limit", [0, -1, 501, 100000])
     def test_out_of_range_limits_are_rejected(self, client, limit):
         assert client.get(divergences_url() + f"?limit={limit}",

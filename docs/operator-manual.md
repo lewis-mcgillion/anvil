@@ -17,6 +17,13 @@ public contracts. Interface changes require schema and compatibility tests.
 - Validate and apply PostgreSQL migrations in version order in a disposable
   instance before upgrading production. Create and verify a backup before
   schema changes. Preserve immutable recording evidence and hashes.
+- Use separate PostgreSQL roles. A migration-owner role owns the schema and
+  applies migrations but is never used by the API or worker. Configure both
+  services with a distinct `LOGIN NOSUPERUSER NOBYPASSRLS` runtime role that
+  owns no tables and has only schema usage plus required table
+  `SELECT`, `INSERT`, `UPDATE` and `DELETE` privileges. Reapply these grants
+  after migrations. This ensures project RLS policies apply even when an
+  application query omits its project predicate.
 - Treat 429 as throttling: honor `Retry-After` and retry only safe/idempotent
   operations with the original idempotency key. Cancellation must fence the
   worker and leave a terminal, auditable outcome.
@@ -42,7 +49,8 @@ These commands require a **new, empty, disposable** restore database with
 matching PostgreSQL major version and installed extensions. Never point
 `ANVIL_RESTORE_DATABASE_URL` at production. Do not automatically reapply
 migrations already included in a logical backup: first inspect the restored
-schema and migration history. The `migrations/` directory contains several
+schema and migration history. Restore as the migration owner, then reapply
+runtime grants before starting the API or worker. The `migrations/` directory contains several
 `0002_*.sql` files; numeric prefixes alone do not establish a safe upgrade
 order. Confirm the applied migration set and dependencies with the release
 operator before running any SQL. `pg_restore` success alone does not prove
