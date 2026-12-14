@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from typing import Any, Iterable, Mapping
 
 from .alignment import Recording, align, build_graph, digest
 from .normalization import NormalizationPolicy, escape
@@ -77,10 +78,15 @@ def _differences(before: object, after: object, path: str = ""):
         yield path, True, before, True, after
 
 
-def compare(baseline: Recording, candidate: Recording, *,
+def compare_recording(baseline: "Recording | Iterable[Mapping[str, Any]]",
+            candidate: "Recording | Iterable[Mapping[str, Any]]", *,
             policy: NormalizationPolicy | None = None,
             judge: str = "not_run", infrastructure: str = "ok",
             judge_required: bool = False) -> dict:
+    if not isinstance(baseline, Recording):
+        baseline = Recording(tuple(baseline), "unknown")
+    if not isinstance(candidate, Recording):
+        candidate = Recording(tuple(candidate), "unknown")
     policy = policy if policy is not None else NormalizationPolicy()
     left, right = build_graph(baseline), build_graph(candidate)
     alignment = align(left, right)

@@ -208,8 +208,8 @@ def _capture_gaps(events: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
 
 def compare(
-    baseline_events: "Recording | Iterable[Mapping[str, Any]]",
-    candidate_events: "Recording | Iterable[Mapping[str, Any]]",
+    baseline_events: Iterable[Mapping[str, Any]],
+    candidate_events: Iterable[Mapping[str, Any]],
     *,
     policy: NormalizationPolicy | None = None,
 ) -> Comparison:
@@ -221,11 +221,6 @@ def compare(
     non-deterministic.
     """
     policy = policy or NormalizationPolicy()
-    from .alignment import Recording
-    if isinstance(baseline_events, Recording):
-        baseline_events = baseline_events.events
-    if isinstance(candidate_events, Recording):
-        candidate_events = candidate_events.events
     baseline = list(baseline_events)
     candidate = list(candidate_events)
 

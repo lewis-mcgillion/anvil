@@ -134,6 +134,7 @@ class InvocationGraph:
 
     invocations: tuple[Invocation, ...]
     gaps: tuple[str, ...] = ()
+    events: dict[str, Mapping[str, Any]] = field(default_factory=dict)
 
     @property
     def by_identity(self) -> dict[tuple[str, ...], Invocation]:
@@ -367,7 +368,11 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
     for identity in pending:
         gaps.append(f"{'/'.join(identity)}: invocation never resolved")
 
-    return InvocationGraph(tuple(invocations), tuple(gaps))
+    return InvocationGraph(
+        tuple(invocations),
+        tuple(gaps),
+        {str(event["event_id"]): event for event in ordered},
+    )
 
 
 def _resolved(invocation: Invocation, status: str, payload: Mapping[str, Any]) -> Invocation:

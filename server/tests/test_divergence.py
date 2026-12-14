@@ -12,7 +12,7 @@ import pytest
 from anvil_schema import ValidationError
 
 from anvil_server.canonical import CanonicalizationError, canonical_bytes
-from anvil_server.divergence import NormalizationPolicy, Recording, aggregate, compare
+from anvil_server.divergence import NormalizationPolicy, Recording, aggregate, compare_recording as compare
 
 
 ROOT = Path(__file__).resolve().parents[2]

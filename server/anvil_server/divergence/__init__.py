@@ -50,6 +50,7 @@ from .detect import (
 from .comparison import (
     Gate,
     aggregate,
+    compare_recording,
 )
 from .normalization import NormalizationPolicy
 
@@ -90,6 +91,7 @@ __all__ = [
     "build_graph",
     "compare",
     "compare_graphs",
+    "compare_recording",
     "digest",
     "NormalizationPolicy",
 ]
