@@ -39,7 +39,7 @@
     "stream_count": { "type": "integer", "minimum": 1 },
     "artifact_count": { "type": "integer", "minimum": 0 },
     "payload_sha256": {
-      "description": "SHA-256 over the canonical (RFC 8785) recording payload.",
+      "description": "SHA-256 over the canonical JSON list of event metadata (identity, stream, sequence, type, causal parents, invocation, replay safety). It does not cover event payloads; schema version 2 (../v2/manifest.schema.json) also attests each event's content hash.",
       "$ref": "defs.json#/$defs/sha256"
     },
     "artifact_manifest": {

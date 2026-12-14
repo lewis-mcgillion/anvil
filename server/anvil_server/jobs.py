@@ -45,6 +45,20 @@ async def run_with_heartbeat(
         await asyncio.gather(process_task, heartbeat_task, return_exceptions=True)
 
 
+async def _reopen_seal_run(connection, project_id: UUID, job_id: UUID) -> None:
+    result = await connection.execute(text("""
+        UPDATE runs SET capture_status = 'open'
+        FROM seal_requests
+        WHERE runs.project_id = :project AND runs.capture_status = 'sealing'
+          AND seal_requests.project_id = runs.project_id
+          AND seal_requests.run_id = runs.id AND seal_requests.job_id = :job
+    """), {"project": project_id, "job": job_id})
+    if result.rowcount:
+        await connection.execute(text("""
+            DELETE FROM seal_requests WHERE project_id = :project AND job_id = :job
+        """), {"project": project_id, "job": job_id})
+
+
 async def claim_success(connection, project_id: UUID, job_id: UUID, lease_token: UUID,
                         result_url: str | None = None) -> None:
     result = await connection.execute(text("""
@@ -54,6 +68,19 @@ async def claim_success(connection, project_id: UUID, job_id: UUID, lease_token:
         WHERE project_id = :project AND id = :id AND lease_token = :token
           AND status = 'running' AND lease_expires_at > clock_timestamp()
     """), {"project": project_id, "id": job_id, "token": lease_token, "url": result_url})
+    if result.rowcount != 1:
+        raise LeaseLost("Lease expired, was cancelled or does not belong to this worker")
+
+
+async def claim_failure(connection, project_id: UUID, job_id: UUID, lease_token: UUID,
+                        error: str) -> None:
+    result = await connection.execute(text("""
+        UPDATE jobs SET status = 'failed', outcome = 'failed', error = :error,
+          finished_at = clock_timestamp(),
+          lease_token = NULL, lease_expires_at = NULL, heartbeat_at = NULL
+        WHERE project_id = :project AND id = :id AND lease_token = :token
+          AND status = 'running' AND lease_expires_at > clock_timestamp()
+    """), {"project": project_id, "id": job_id, "token": lease_token, "error": error})
     if result.rowcount != 1:
         raise LeaseLost("Lease expired, was cancelled or does not belong to this worker")
 
@@ -140,10 +167,12 @@ class JobQueue:
         await self._leased_update(project_id, job_id, lease_token, """
             status = :status, outcome = :status, finished_at = clock_timestamp(),
             lease_token = NULL, lease_expires_at = NULL, heartbeat_at = NULL
-        """, {"status": status}, allowed_states=("running",) if status != "cancelled" else ("running", "cancelling"))
+        """, {"status": status},
+            allowed_states=("running",) if status != "cancelled" else ("running", "cancelling"),
+            reopen_seal=status != "succeeded")
 
     async def _leased_update(self, project_id, job_id, lease_token, updates, extra,
-                             allowed_states=("running",)):
+                             allowed_states=("running",), reopen_seal=False):
         async with project_connection(self.engine, project_id) as connection:
             result = await connection.execute(text(f"""
                 UPDATE jobs SET {updates}
@@ -154,6 +183,8 @@ class JobQueue:
                    "allowed_states": list(allowed_states), **extra})
             if result.rowcount != 1:
                 raise LeaseLost("Lease expired or does not belong to this worker")
+            if reopen_seal:
+                await _reopen_seal_run(connection, project_id, job_id)
 
     async def release(self, project_id: UUID, job_id: UUID, lease_token: UUID,
                       error: str) -> str | None:
@@ -174,7 +205,7 @@ class JobQueue:
 
     async def recover_expired(self, project_id: UUID) -> int:
         async with project_connection(self.engine, project_id) as connection:
-            result = await connection.execute(text("""
+            rows = (await connection.execute(text("""
                 UPDATE jobs
                 SET status = CASE WHEN status = 'cancelling' THEN 'cancelled'
                                   WHEN attempts < max_attempts THEN 'queued' ELSE 'failed' END,
@@ -186,8 +217,12 @@ class JobQueue:
                     lease_token = NULL, lease_expires_at = NULL, heartbeat_at = NULL
                 WHERE project_id = :project AND status IN ('running', 'cancelling')
                   AND lease_expires_at < clock_timestamp()
-            """), {"project": project_id})
-            return result.rowcount
+                RETURNING id, status
+            """), {"project": project_id})).mappings().all()
+            for row in rows:
+                if row["status"] in {"failed", "cancelled"}:
+                    await _reopen_seal_run(connection, project_id, row["id"])
+            return len(rows)
 
     async def get(self, project_id: UUID, job_id: UUID) -> dict | None:
         async with project_connection(self.engine, project_id) as connection:
@@ -218,4 +253,6 @@ class JobQueue:
                   AND status IN ('queued', 'running', 'cancelling', 'cancelled')
                 RETURNING id, status, outcome
             """), {"project": project_id, "job": job_id})).mappings().first()
+            if row is not None and row["status"] == "cancelled":
+                await _reopen_seal_run(connection, project_id, job_id)
             return dict(row) if row else None
