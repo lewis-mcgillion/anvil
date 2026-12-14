@@ -12,6 +12,13 @@ test("deletion status enforces project scope and confirmation never submits", as
     if (url.pathname.endsWith("/projects")) return route.fulfill({ json: { items: [project], next_cursor: null } });
     if (url.searchParams.get("project_id") !== project.id) return route.fulfill({ status: 403, json: {} });
     return route.fulfill({ json: { id: deletionId, project_id: project.id, status: "queued" } });
+test("re-execution preview requires authorization and never submits jobs", async ({ page }) => {
+  const project = { id: "0199b167-0000-7000-8000-000000000011", name: "Alpha",
+    retention_days: 30, created_at: "2026-01-01T12:00:00Z" };
+  let submissions = 0;
+  await page.route("**/v1/**", (route) => {
+    if (route.request().method() !== "GET") submissions++;
+    return route.fulfill({ json: { items: [project], next_cursor: null } });
   });
   await page.goto("/");
   await page.getByLabel("API key", { exact: true }).fill("test-read-key");
@@ -25,6 +32,14 @@ test("deletion status enforces project scope and confirmation never submits", as
   await expect(page.getByRole("status")).toContainText("Confirmed locally");
   await expect(page.getByRole("button", { name: "Deletion submission unavailable" })).toBeDisabled();
   expect(writes).toBe(0);
+  await expect(page.getByRole("button", { name: "Re-execution unavailable" })).toBeDisabled();
+  await page.getByLabel("Pinned agent version").fill("agent-v1");
+  await page.getByLabel("Model mode").selectOption("live");
+  await expect(page.getByRole("status")).toContainText("Isolated runner is unavailable");
+  await page.getByLabel("I explicitly authorize live model requests").check();
+  await expect(page.getByRole("button", { name: "Re-execution unavailable" })).toBeDisabled();
+  await expect(page.getByText("Production tools remain mocked", { exact: false })).toBeVisible();
+  expect(submissions).toBe(0);
 });
 
 const first = {
