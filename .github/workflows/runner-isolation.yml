@@ -67,14 +67,6 @@ jobs:
             echo "Runner tests skipped on a job that has a container runtime" >&2
             exit 1
           fi
-      - name: Debug runner launch (temporary)
-        run: |
-          set -x
-          docker run --rm --pull=never --network=none --read-only --cap-drop=ALL --ipc=private --pid=private --uts=private --cgroupns=private --env=PATH=/usr/bin:/bin --security-opt=no-new-privileges "--security-opt=seccomp=$ANVIL_RUNNER_SECCOMP_PROFILE" --pids-limit=64 --memory=512m --cpus=1 --user=65534:65534 --ulimit=nofile=64:64 --ulimit=core=0:0 --env=HOME=/tmp --tmpfs=/tmp:rw,noexec,nosuid,size=16m "$ANVIL_RUNNER_IMAGE" /usr/local/bin/python3 -c 'print("all flags ok")' || true
-          docker run --rm --pull=never "--security-opt=seccomp=$ANVIL_RUNNER_SECCOMP_PROFILE" "$ANVIL_RUNNER_IMAGE" /usr/local/bin/python3 -c 'print("seccomp ok")' || true
-          docker run --rm --pull=never --network=none --read-only --cap-drop=ALL --ipc=private --pid=private --uts=private --cgroupns=private --pids-limit=64 --memory=512m --cpus=1 --user=65534:65534 --ulimit=nofile=64:64 --ulimit=core=0:0 --tmpfs=/tmp:rw,noexec,nosuid,size=16m "$ANVIL_RUNNER_IMAGE" /usr/local/bin/python3 -c 'print("no seccomp ok")' || true
-          sudo mkdir -m 700 /tmp/dbg-uds && sudo chown 65534:65534 /tmp/dbg-uds
-          docker run --rm --pull=never --user=65534:65534 --mount=type=bind,src=/tmp/dbg-uds,dst=/run/anvil,readonly "$ANVIL_RUNNER_IMAGE" /usr/local/bin/python3 -c 'print("mount ok")' || true
       - name: End-to-end re-execution in the isolated runner
         # The supervisor runs as root to hand the socket directory to the
         # sandbox user (65534).
