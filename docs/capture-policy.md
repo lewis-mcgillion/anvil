@@ -11,9 +11,11 @@ Implementation: `server/anvil_server/policy.py`, applied by
 ## Where it runs
 
 `accept_batch()` applies the policy as its first action, before validation and
-before the content hash is computed. Every write path reaches storage through
-`accept_batch()`, so there is no route, worker or helper that can store a
-payload the policy has not seen.
+before the content hash is computed. Verified imports are the deliberate
+exception to that write path: they run the same policy against every event and
+reject the archive with `400` if anything would be redacted. Imports never
+rewrite an event, because doing so would invalidate the archive's hashes.
+Thus no route, worker or helper can store a payload the policy has not seen.
 
 Hashing after redaction matters: a recording's identity must attest to what was
 actually stored, not to bytes the server deliberately discarded. Hashing first
