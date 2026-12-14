@@ -14,6 +14,7 @@ from anvil_server.auth import issue_key, key_hash
 from anvil_server.bundles import validate_recording_archive
 from anvil_server.capture import create_run, ingest, seal_run
 from anvil_server.database import project_connection
+from anvil_server.deletion import run_deletion
 from anvil_server.events import Event
 from anvil_server.exports import process_export, run_export
 from anvil_server.jobs import JobQueue, LeaseLost
@@ -169,3 +170,100 @@ async def test_an_export_whose_manifest_does_not_verify_fails_closed(engine):
         "failed", "export integrity check failed", None)
     [stored] = await stored_exports(engine, project_id, job_id)
     assert stored["content"] is None and stored["sha256_hash"] is None
+
+
+async def request_deletion(engine, project_id, token, target_kind, target_id):
+    app.state.engine = engine
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            f"/v1/projects/{project_id}/deletions",
+            json={"target_kind": target_kind, "target_id": str(target_id)},
+            headers={"Authorization": f"Bearer {token}", "Idempotency-Key": str(new_uuid7())})
+    assert response.status_code == 202, response.text
+    return UUID(response.json()["deletion_id"]), UUID(response.json()["job_id"])
+
+
+async def surviving(engine, project_id, run_id):
+    async with project_connection(engine, project_id) as connection:
+        counts = {}
+        for table, column in (("runs", "id"), ("events", "run_id"), ("recordings", "run_id"),
+                              ("artifacts", "run_id")):
+            counts[table] = (await connection.execute(text(
+                f"SELECT count(*) FROM {table} WHERE project_id = :project AND {column} = :run"
+            ), {"project": project_id, "run": run_id})).scalar_one()
+        counts["archive_exports"] = (await connection.execute(text("""
+            SELECT count(*) FROM archive_exports JOIN recordings
+              ON recordings.id = archive_exports.recording_id
+            WHERE archive_exports.project_id = :project AND recordings.run_id = :run
+        """), {"project": project_id, "run": run_id})).scalar_one()
+    return counts
+
+
+async def delete_audits(engine, project_id):
+    async with project_connection(engine, project_id) as connection:
+        return (await connection.execute(text("""
+            SELECT id, reason, root_ids, resource_ids, bytes FROM audit_events
+            WHERE project_id = :project AND kind = 'delete' ORDER BY id
+        """), {"project": project_id})).mappings().all()
+
+
+@pytest.mark.asyncio
+async def test_worker_carries_a_requested_deletion_to_its_terminal_state(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["runs:read", "admin"])
+    run_id, recording_id = await sealed_recording(engine, project_id, artifact=b"to be deleted")
+    kept_run, _ = await sealed_recording(engine, project_id, artifact=b"kept")
+    export_job = await queue_export(engine, project_id, recording_id, token)
+    assert await work_once(engine, project_id)
+    _, job_id = await request_deletion(engine, project_id, token, "run", run_id)
+    assert (await surviving(engine, project_id, run_id))["archive_exports"] == 1
+
+    assert await work_once(engine, project_id)
+
+    job = await JobQueue(engine, timedelta(seconds=30)).get(project_id, job_id)
+    assert (job["status"], job["outcome"]) == ("succeeded", "succeeded")
+    assert await surviving(engine, project_id, run_id) == {
+        "runs": 0, "events": 0, "recordings": 0, "artifacts": 0, "archive_exports": 0}
+    assert (await surviving(engine, project_id, kept_run))["recordings"] == 1
+    [evidence] = await delete_audits(engine, project_id)
+    assert evidence["reason"] == "user_request"
+    assert evidence["root_ids"] == [str(run_id)]
+    assert {str(run_id), str(recording_id)} <= set(evidence["resource_ids"])
+    assert evidence["bytes"] > 0
+    assert await stored_exports(engine, project_id, export_job) == []
+    async with project_connection(engine, project_id) as connection:
+        with pytest.raises(Exception, match="immutable row cannot be changed"):
+            async with connection.begin_nested():
+                await connection.execute(text("""
+                    DELETE FROM audit_events WHERE project_id = :project AND id = :id
+                """), {"project": project_id, "id": evidence["id"]})
+
+    assert not await work_once(engine, project_id)
+    async with project_connection(engine, project_id) as connection:
+        await connection.execute(text("""
+            UPDATE jobs SET status = 'queued', outcome = 'none', finished_at = NULL
+            WHERE project_id = :project AND id = :job
+        """), {"project": project_id, "job": job_id})
+    assert await work_once(engine, project_id)
+    assert (await JobQueue(engine, timedelta(seconds=30)).get(project_id, job_id))["status"] == "succeeded"
+    assert len(await delete_audits(engine, project_id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_reclaimed_deletion_lease_cannot_delete_or_audit(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["admin"])
+    run_id, _ = await sealed_recording(engine, project_id)
+    _, job_id = await request_deletion(engine, project_id, token, "run", run_id)
+    queue = JobQueue(engine, timedelta(seconds=30))
+    crashed = new_uuid7()
+    assert await queue.acquire_job(project_id, job_id, crashed) is not None
+    await expire(engine, project_id, job_id)
+
+    assert not await run_deletion(engine, project_id, job_id, crashed)
+    assert (await surviving(engine, project_id, run_id))["runs"] == 1
+    assert await delete_audits(engine, project_id) == []
+
+    assert await work_once(engine, project_id)
+    assert (await surviving(engine, project_id, run_id))["runs"] == 0
+    assert len(await delete_audits(engine, project_id)) == 1
