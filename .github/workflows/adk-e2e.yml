@@ -25,25 +25,18 @@ jobs:
           --health-cmd "pg_isready -U postgres" --health-interval 5s
           --health-timeout 5s --health-retries 10
     env:
+      PGDATABASE: postgres
+      PGHOST: localhost
+      PGPASSWORD: anvil_test
+      PGUSER: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
       ANVIL_POSTGRES_RUNTIME_PASSWORD: anvil_runtime_test
     steps:
       - uses: actions/checkout@v4.2.2
-      - name: Apply all migrations in order and seed PostgreSQL
-        env:
-          PGPASSWORD: anvil_test
-          PGHOST: localhost
-          POSTGRES_USER: postgres
-          POSTGRES_DB: postgres
-        run: |
-          for migration in 0001_core 0002_authorization 0002_jobs 0002_administration \
-            0003_run_metadata 0004_seal_jobs 0005_agent_versions 0006_archive_jobs \
-            0007_comparisons 0008_privacy_deletion 0008_attempt_evidence 0009_fault_reports \
-            0010_background_jobs 0011_capture_quota 0012_scrub_key_secrets; do
-            psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
-              -f "migrations/${migration}.sql" || exit 1
-          done
-          deploy/compose/init-runtime-role.sh
-          psql -U postgres -d postgres -v ON_ERROR_STOP=1 -f tests/tenant-isolation.sql
+      - run: python scripts/apply_migrations.py
+      - run: deploy/compose/init-runtime-role.sh
+      - run: psql -v ON_ERROR_STOP=1 -f tests/tenant-isolation.sql
       - uses: actions/setup-python@v5.3.0
         with:
           python-version: '3.12'
