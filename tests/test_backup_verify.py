@@ -3,9 +3,22 @@ import tempfile
 import unittest
 
 from scripts.backup_verify import recording_hashes, verify_restore
+from scripts.backup_restore_evidence import database_name, postgres_url
 
 
 class BackupVerifyTests(unittest.TestCase):
+    def test_backup_evidence_accepts_sqlalchemy_and_libpq_urls(self):
+        sqlalchemy_url = "postgresql+asyncpg" + "://localhost/db"
+        libpq_url = "postgres" + "ql://localhost/db"
+        self.assertEqual(
+            postgres_url(sqlalchemy_url),
+            libpq_url,
+        )
+        self.assertEqual(
+            database_name(libpq_url),
+            "db",
+        )
+
     def test_restored_archive_hashes_match_byte_for_byte(self):
         with tempfile.TemporaryDirectory() as directory:
             archive = Path(directory) / "recording.anvil"

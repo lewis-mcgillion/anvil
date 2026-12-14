@@ -10,7 +10,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from .database import project_connection
-from .events import Event, RunNotFound, accept_batch
+from .bundles import sealed_summary
+from .events import Event, RunNotFound, accept_batch, stored_event
 from .identifiers import new_uuid7
 from .quota import CaptureLimits
 from .sealing import IncompleteCapture, seal
@@ -103,16 +104,12 @@ async def seal_run(engine: AsyncEngine, project_id: UUID, run_id: UUID,
             SELECT id FROM run_streams WHERE run_id = :run AND project_id = :project
         """), {"run": run_id, "project": project_id})).mappings().all()
         rows = (await connection.execute(text("""
-            SELECT event_id, stream_id, sequence, event_type, parent_event_ids,
-                   invocation_id, replay_safe
+            SELECT event_id, run_id, stream_id, sequence, schema_version, event_type,
+                   occurred_at, trace_id, span_id, parent_event_ids, invocation_id, payload, replay_safe
             FROM events WHERE run_id = :run AND project_id = :project
             ORDER BY stream_id, sequence
         """), {"run": run_id, "project": project_id})).mappings().all()
-        events = [{"event_id": str(item["event_id"]), "stream_id": str(item["stream_id"]),
-                   "sequence": item["sequence"], "type": item["event_type"],
-                   "parent_event_ids": item["parent_event_ids"],
-                   "invocation_id": str(item["invocation_id"]) if item["invocation_id"] else None,
-                   "replay_safe": item["replay_safe"]} for item in rows]
+        events = sealed_summary([Event.model_validate(stored_event(item)) for item in rows], "2")
         terminal_types = {"run.completed", "run.failed"}
         stream_details = [{"stream_id": str(item["id"]),
                            "terminal": any(event["stream_id"] == str(item["id"]) and
@@ -121,7 +118,8 @@ async def seal_run(engine: AsyncEngine, project_id: UUID, run_id: UUID,
             SELECT id, name, media_type, sha256_hash, size_bytes FROM artifacts
             WHERE project_id = :project AND run_id = :run ORDER BY id
         """), {"project": project_id, "run": run_id})).mappings().all()
-        manifest = seal(str(run_id), str(project_id), events, stream_details, [], acknowledge_incomplete)
+        manifest = seal(str(run_id), str(project_id), events, stream_details, [],
+                        acknowledge_incomplete, schema_version="2")
         manifest["artifacts"] = [{"id": str(item["id"]), "name": item["name"],
                                   "content_type": item["media_type"], "sha256": item["sha256_hash"],
                                   "size_bytes": item["size_bytes"]} for item in artifacts]
@@ -129,9 +127,10 @@ async def seal_run(engine: AsyncEngine, project_id: UUID, run_id: UUID,
         recording_id = new_uuid7()
         await connection.execute(text("""
             INSERT INTO recordings (id, project_id, run_id, schema_version, manifest, sha256_hash)
-            VALUES (:id, :project, :run, '1', CAST(:manifest AS jsonb), :hash)
+            VALUES (:id, :project, :run, :schema, CAST(:manifest AS jsonb), :hash)
         """), {"id": recording_id, "project": project_id, "run": run_id,
-               "manifest": manifest_bytes.decode(), "hash": hashlib.sha256(manifest_bytes).hexdigest()})
+               "schema": manifest["schema_version"], "manifest": manifest_bytes.decode(),
+               "hash": hashlib.sha256(manifest_bytes).hexdigest()})
         await connection.execute(text("""
             UPDATE runs SET capture_status = :capture, execution_outcome = :outcome,
               finished_at = clock_timestamp()
