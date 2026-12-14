@@ -148,6 +148,12 @@ See [playback.md](playback.md).
   `server/tests/test_replay_fixtures.py::test_no_provider_tool_files_network_or_subprocess_capability`
 - Cancelling a session releases its payloads and rejects reuse. — proof:
   `server/tests/test_replay_fixtures.py::test_terminal_cleanup_releases_payloads_and_rejects_reuse`
+- Agent code re-executed in the isolated runner is served every model and
+  tool call from the recording, and the supervisor's own counts are the
+  budget evidence. — proof:
+  `server/tests/test_reexecution_e2e.py::test_worker_replays_captured_run_with_zero_production_calls`
+- A changed agent fails on its first unrecorded call. — proof:
+  `server/tests/test_reexecutions.py::test_changed_agent_fails_closed_on_the_first_unrecorded_call`
 
 See [recorded-reexecution.md](recorded-reexecution.md).
 

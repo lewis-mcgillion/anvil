@@ -206,7 +206,20 @@ Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
 `0002_administration`, `0003_run_metadata`, `0004_seal_jobs`,
 `0005_agent_versions`, `0006_archive_jobs`, `0007_comparisons`,
 `0008_privacy_deletion`, `0008_attempt_evidence`, `0009_fault_reports`,
-`0010_background_jobs`, `0011_capture_quota`, then `0012_scrub_key_secrets`.
+`0010_background_jobs`, `0011_capture_quota`, `0012_scrub_key_secrets`, then
+`0013_reexecutions`.
+
+## Re-execution routes
+
+`createReexecution` and `getReexecution` are now served. This is additive:
+the published contract is unchanged, and the routes need `0013_reexecutions`.
+The server accepts only what the runner can honour today and answers
+`400 invalid_request` for `model_mode: live`, `fault_plan`,
+`provider_profile_id` and a non-empty `initial_state`. A recording that
+sealing marked replay-ineligible is `409 conflict`. `candidate_run_id` is
+always `null`, because the runner's events are not yet stored as a candidate
+run. Attempt evidence call budgets may now be `0`, as the `Budgets` schema
+already allowed. See [Recorded re-execution](recorded-reexecution.md).
 
 ## OpenTelemetry span mapping
 
