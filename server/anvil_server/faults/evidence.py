@@ -16,8 +16,6 @@ def fault_applied_payload(evidence: Evidence, invocation_id: UUID) -> dict:
     if evidence.status != "applied" or invocation_id.version != 7:
         raise ValueError("Only applied faults with UUIDv7 invocations emit events")
     return {
-        "mode": "fault_injection",
-        "injected": True,
         "fault_id": evidence.fault_id,
         "fault_type": evidence.fault_type,
         "target_invocation_id": str(invocation_id),

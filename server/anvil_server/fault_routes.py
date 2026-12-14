@@ -14,6 +14,8 @@ async def _get_report(request: Request, project_id: UUID, run_id: UUID, report_i
     engine, error = await scoped(request, project_id, "runs:read")
     if error is not None:
         return error
+    if run_id.version != 7 or report_id.version != 7:
+        return failure(request, 404, "not_found")
     report = await load_fault_report(engine, project_id, run_id, report_id)
     if report is None:
         return failure(request, 404, "not_found")

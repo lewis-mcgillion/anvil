@@ -54,16 +54,13 @@ async def test_fault_reports_are_isolated_by_project_rls(engine):
     report_id = new_uuid7()
     await persist_fault_report(engine, PROJECT, run_id, report_id, _report())
     async with project_connection(engine, PROJECT) as connection:
-        await connection.execute(text("SET LOCAL ROLE anvil_test_app"))
         assert (await connection.execute(text(
             "SELECT count(*) FROM fault_reports WHERE id = :id"), {"id": report_id})).scalar_one() == 1
     async with project_connection(engine, OTHER_PROJECT) as connection:
-        await connection.execute(text("SET LOCAL ROLE anvil_test_app"))
         assert (await connection.execute(text(
             "SELECT count(*) FROM fault_reports WHERE id = :id"), {"id": report_id})).scalar_one() == 0
     with pytest.raises(DBAPIError):
         async with project_connection(engine, OTHER_PROJECT) as connection:
-            await connection.execute(text("SET LOCAL ROLE anvil_test_app"))
             await connection.execute(text("""
                 INSERT INTO fault_reports (id, project_id, run_id, report, report_digest)
                 VALUES (:id, :project, :run, '{}'::jsonb, :digest)
