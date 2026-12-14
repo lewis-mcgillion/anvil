@@ -279,7 +279,18 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
     clock. Any ordering failure is a :class:`playback.PlaybackError` and is
     allowed to propagate: an unorderable run cannot be aligned.
     """
+    logical_branches: dict[str, tuple[str, ...]] = {}
     if isinstance(events, Recording):
+        for invocation_id, path in events.logical_branches.items():
+            if not isinstance(path, tuple):
+                raise ValueError(
+                    f"logical_branches[{invocation_id!r}] must be a tuple, got {type(path).__name__}"
+                )
+            if len(path) == 0:
+                raise ValueError(
+                    f"logical_branches[{invocation_id!r}] path must not be empty"
+                )
+        logical_branches = events.logical_branches
         events = events.events
     ordered = playback.order_events(events)
 
@@ -313,9 +324,14 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
             key = (enclosing, kind, name)
             ordinal = counters[key]
             counters[key] += 1
-            label = f"{kind}:{name if name else '?'}#{ordinal}"
-            identity = enclosing + (label,)
             invocation_id = event.get("invocation_id")
+            inv_id_str = str(invocation_id) if invocation_id is not None else None
+            branch_path = logical_branches.get(inv_id_str) if inv_id_str else None
+            if branch_path is not None:
+                label = f"{kind}:{'/'.join(branch_path)}"
+            else:
+                label = f"{kind}:{name if name else '?'}#{ordinal}"
+            identity = enclosing + (label,)
             invocation = Invocation(
                 identity=identity,
                 kind=kind,
@@ -367,6 +383,14 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
 
     for identity in pending:
         gaps.append(f"{'/'.join(identity)}: invocation never resolved")
+
+    if logical_branches:
+        seen_inv_ids = {inv.invocation_id for inv in invocations if inv.invocation_id}
+        unknown = set(logical_branches) - seen_inv_ids
+        if unknown:
+            raise ValueError(
+                f"logical_branches references unknown invocation IDs: {sorted(unknown)}"
+            )
 
     return InvocationGraph(
         tuple(invocations),
