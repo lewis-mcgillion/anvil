@@ -10,7 +10,12 @@ class IncompleteCapture(ValueError):
 
 
 def seal(run_id: str, project_id: str, events: list[dict], streams: list[dict],
-         gaps: list[dict], acknowledge_incomplete: bool = False) -> dict:
+         gaps: list[dict], acknowledge_incomplete: bool = False,
+         schema_version: str = "1") -> dict:
+    if schema_version not in {"1", "2"}:
+        raise ValueError("Unsupported manifest schema version")
+    if schema_version == "2" and any("content_hash" not in event for event in events):
+        raise ValueError("Manifest schema version 2 requires every event content hash")
     issues = []
     terminals = {stream["stream_id"]: stream["terminal"] for stream in streams}
     if not terminals or not all(terminals.values()):
@@ -60,7 +65,7 @@ def seal(run_id: str, project_id: str, events: list[dict], streams: list[dict],
     event_types = {event["type"] for event in events}
     outcome = "failed" if "run.failed" in event_types else "succeeded" if "run.completed" in event_types else "unknown"
     payload = json.dumps(events, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-    return {"schema_version": "1", "run_id": run_id, "project_id": project_id,
+    return {"schema_version": schema_version, "run_id": run_id, "project_id": project_id,
             "capture_completeness": "sealed_incomplete" if issues else "sealed_complete",
             "execution_outcome": outcome,
             "replay_eligibility": "eligible" if not issues and all(event.get("replay_safe") is True for event in events) else "ineligible",

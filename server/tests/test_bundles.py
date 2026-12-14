@@ -1,10 +1,16 @@
+import hashlib
 import io
 import json
 import zipfile
+from datetime import datetime, timezone
 
 import pytest
 
-from anvil_server.bundles import MAX_ARTIFACT, MAX_BUNDLE, export_bundle, import_bundle, validate_recording_archive
+from anvil_server.bundles import (MAX_ARTIFACT, MAX_BUNDLE, export_bundle, import_bundle,
+                                  sealed_summary, validate_recording_archive)
+from anvil_server.events import Event
+from anvil_server.identifiers import new_uuid7
+from anvil_server.sealing import seal
 
 
 def test_bundle_round_trip():
@@ -38,6 +44,50 @@ def test_recording_round_trip_and_tamper_detection():
             modified.writestr(member, b'{}' if member == "recording.json" else contents)
     with pytest.raises(ValueError, match="integrity"):
         import_bundle(output.getvalue())
+
+
+RUN, PROJECT, STREAM, EVENT = new_uuid7(), new_uuid7(), new_uuid7(), new_uuid7()
+
+
+def sealed_run(text, schema_version="2"):
+    event = Event(schema_version="1", event_id=EVENT, run_id=RUN, stream_id=STREAM, sequence=0,
+                  type="run.completed", occurred_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                  payload={"text": text}, replay_safe=True)
+    manifest = seal(str(RUN), str(PROJECT), sealed_summary([event], schema_version),
+                    [{"stream_id": str(STREAM), "terminal": True}], [],
+                    schema_version=schema_version)
+    return manifest, [event.model_dump(mode="json")]
+
+
+def recording_archive(manifest, events):
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                         ensure_ascii=False).encode()).hexdigest()
+    return export_bundle(str(new_uuid7()), {}, {
+        "schema_version": "1", "run_id": str(RUN), "manifest": manifest, "events": events,
+        "manifest_sha256": digest(manifest), "events_sha256": digest(events)})
+
+
+def test_schema_two_digest_covers_payload_text():
+    assert sealed_run("original")[0]["payload_sha256"] != sealed_run("edited")[0]["payload_sha256"]
+    assert sealed_run("original", "1")[0]["payload_sha256"] == sealed_run("edited", "1")[0]["payload_sha256"]
+
+
+def test_schema_two_archive_rejects_payload_tampering():
+    manifest, events = sealed_run("original")
+    assert manifest["schema_version"] == "2"
+    recording, _, _ = validate_recording_archive(recording_archive(manifest, events))
+    assert recording["manifest"] == manifest
+    tampered = [{**events[0], "payload": {"text": "edited"}}]
+    with pytest.raises(ValueError, match="does not match manifest"):
+        validate_recording_archive(recording_archive(manifest, tampered))
+
+
+def test_schema_one_archive_stays_verifiable_and_unknown_versions_fail():
+    manifest, events = sealed_run("original", "1")
+    assert validate_recording_archive(recording_archive(manifest, events))[0]["manifest"] == manifest
+    with pytest.raises(ValueError, match="Unsupported manifest schema version"):
+        validate_recording_archive(recording_archive({**manifest, "schema_version": "3"}, events))
 
 
 def test_legacy_bundle_cannot_be_imported_as_recording():

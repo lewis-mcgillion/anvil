@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from .bundles import export_bundle, import_bundle, validate_recording_archive
 from .database import project_connection
+from .events import stored_event
 from .identifiers import new_uuid7
 from .jobs import JobQueue, LeaseLost, claim_success
 
@@ -36,15 +37,7 @@ async def _archive(connection, project_id: UUID, recording_id: UUID,
     """), {"project": project_id, "run": recording["run_id"]})).mappings().all() if include_artifacts else []
     payload = {"schema_version": "1", "run_id": str(recording["run_id"]),
                "manifest": recording["manifest"], "manifest_sha256": recording["sha256_hash"],
-               "events": [{"event_id": str(event["event_id"]), "run_id": str(event["run_id"]),
-                           "stream_id": str(event["stream_id"]), "sequence": event["sequence"],
-                           "schema_version": event["schema_version"], "type": event["event_type"],
-                           "occurred_at": event["occurred_at"].isoformat(),
-                           "trace_id": event["trace_id"], "span_id": event["span_id"],
-                           "parent_event_ids": event["parent_event_ids"],
-                           "invocation_id": str(event["invocation_id"]) if event["invocation_id"] else None,
-                           "payload": event["payload"], "replay_safe": event["replay_safe"]}
-                          for event in events]}
+               "events": [stored_event(event) for event in events]}
     payload["events_sha256"] = hashlib.sha256(json.dumps(
         payload["events"], sort_keys=True, separators=(",", ":"),
         ensure_ascii=False).encode()).hexdigest()
