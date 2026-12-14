@@ -367,7 +367,7 @@ async def test_seal_worker_recovers_expired_lease_without_duplicate_recording(en
 
 
 @pytest.mark.asyncio
-async def test_incomplete_seal_job_fails_without_recording(engine):
+async def test_incomplete_seal_job_can_be_retried_with_acknowledgement(engine):
     run_id, _ = await create_run(engine, PROJECT)
     job_id = await queue_seal(engine, PROJECT, run_id)
     assert not await process_seal(engine, PROJECT, job_id)
@@ -378,6 +378,18 @@ async def test_incomplete_seal_job_fails_without_recording(engine):
         assert (await connection.execute(text("""
             SELECT count(*) FROM recordings WHERE run_id = :run
         """), {"run": run_id})).scalar_one() == 0
+        assert (await connection.execute(text("""
+            SELECT capture_status FROM runs WHERE id = :run
+        """), {"run": run_id})).scalar_one() == "open"
+    retry_job = await queue_seal(engine, PROJECT, run_id, acknowledge_incomplete=True)
+    assert await process_seal(engine, PROJECT, retry_job)
+    async with project_connection(engine, PROJECT) as connection:
+        assert (await connection.execute(text("""
+            SELECT capture_status FROM runs WHERE id = :run
+        """), {"run": run_id})).scalar_one() == "sealed_incomplete"
+        assert (await connection.execute(text("""
+            SELECT count(*) FROM recordings WHERE run_id = :run
+        """), {"run": run_id})).scalar_one() == 1
 
 
 @pytest.mark.asyncio
@@ -391,6 +403,15 @@ async def test_cancelled_seal_does_not_create_recording(engine):
         assert (await connection.execute(text("""
             SELECT count(*) FROM recordings WHERE run_id = :run
         """), {"run": run_id})).scalar_one() == 0
+        assert (await connection.execute(text("""
+            SELECT capture_status FROM runs WHERE id = :run
+        """), {"run": run_id})).scalar_one() == "open"
+    await queue_seal(engine, PROJECT, run_id)
+    assert (await queue.cancel(PROJECT, job_id))["status"] == "cancelled"
+    async with project_connection(engine, PROJECT) as connection:
+        assert (await connection.execute(text("""
+            SELECT capture_status FROM runs WHERE id = :run
+        """), {"run": run_id})).scalar_one() == "sealing"
 
 
 @pytest.mark.asyncio

@@ -136,6 +136,25 @@ async def test_expired_lease_is_recovered_as_interrupted(engine):
 
 
 @pytest.mark.asyncio
+async def test_exhausted_seal_lease_reopens_run(engine):
+    project_id = await fresh_project(engine)
+    run_id, _ = await create_run(engine, project_id)
+    job_id = await queue_seal(engine, project_id, run_id)
+    queue = JobQueue(engine, timedelta(seconds=30))
+    token = new_uuid7()
+    async with project_connection(engine, project_id) as connection:
+        await connection.execute(text("""
+            UPDATE jobs SET max_attempts = 1 WHERE project_id = :project AND id = :job
+        """), {"project": project_id, "job": job_id})
+    await queue.acquire_job(project_id, job_id, token)
+    await expire_lease(engine, project_id, job_id)
+    assert await queue.recover_expired(project_id) == 1
+    assert (await queue.get(project_id, job_id))["status"] == "failed"
+    assert await scalar(engine, project_id,
+                        "SELECT capture_status FROM runs WHERE id = :run", run=run_id) == "open"
+
+
+@pytest.mark.asyncio
 async def test_killed_seal_worker_restart_seals_once(engine):
     project_id = await fresh_project(engine)
     run_id = await sealable_run(engine, project_id)
