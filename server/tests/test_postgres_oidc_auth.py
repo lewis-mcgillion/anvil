@@ -26,11 +26,12 @@ def keys():
 
 
 @pytest.fixture
-def jwks_file(tmp_path, monkeypatch, keys):
+def jwks_file(tmp_path, keys):
     path = tmp_path / "jwks.json"
     path.write_text(json.dumps({"keys": [jwk(keys[0], "current")]}))
-    monkeypatch.setattr(app.state, "oidc", (ISSUER, AUDIENCE, path), raising=False)
-    return path
+    app.state.oidc = (ISSUER, AUDIENCE, path)
+    yield path
+    app.state.oidc = None
 
 
 def bearer(key, *, kid="current", project=PROJECT, subject="user-a", **overrides):
@@ -74,7 +75,7 @@ async def test_a_granted_subject_authenticates_and_an_api_key_still_works(engine
 
 
 @pytest.mark.asyncio
-async def test_every_rejected_token_gets_the_api_key_401(engine, jwks_file, keys, monkeypatch):
+async def test_every_rejected_token_gets_the_api_key_401(engine, jwks_file, keys):
     app.state.engine = engine
     viewer = await grant(engine, "viewer")
     now = int(datetime.now(timezone.utc).timestamp())
@@ -98,7 +99,7 @@ async def test_every_rejected_token_gets_the_api_key_401(engine, jwks_file, keys
             assert response.status_code == 401, case
             assert response.headers["WWW-Authenticate"] == "Bearer", case
             assert without_request_id(response) == without_request_id(expected), case
-        monkeypatch.setattr(app.state, "oidc", None)
+        app.state.oidc = None
         unconfigured = await list_projects(http, {"Authorization": valid})
         assert unconfigured.status_code == 401
         assert without_request_id(unconfigured) == without_request_id(expected)
