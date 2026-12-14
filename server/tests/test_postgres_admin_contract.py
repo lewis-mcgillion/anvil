@@ -102,3 +102,204 @@ async def test_verified_import_honors_an_optional_idempotency_key(engine):
     assert await count(engine, PROJECT, """
         SELECT count(*) FROM runs WHERE project_id = :project AND id = :run
     """, run=other_run) == 0
+
+
+@pytest.mark.asyncio
+async def test_cancel_is_repeatable_and_rejects_finished_jobs(engine):
+    from datetime import timedelta
+    from anvil_server.jobs import JobQueue
+    app.state.engine = engine
+    admin = await project_key(engine, PROJECT, ["admin"])
+    replay = await project_key(engine, PROJECT, ["replay:write"])
+    queue = JobQueue(engine, timedelta(seconds=30))
+    queued, running, finished = new_uuid7(), new_uuid7(), new_uuid7()
+    for job in (queued, running, finished):
+        await queue.create(PROJECT, job, "export")
+    await queue.acquire_job(PROJECT, running, new_uuid7())
+    token = new_uuid7()
+    await queue.acquire_job(PROJECT, finished, token)
+    await queue.complete(PROJECT, finished, token, "succeeded")
+    async with client() as http:
+        def cancel(job, headers=admin):
+            return http.post(f"/v1/projects/{PROJECT}/jobs/{job}:cancel", headers=headers)
+        assert (await cancel(queued, replay)).status_code == 403
+        for job, state in ((queued, "cancelled"), (running, "cancelling")):
+            first = await cancel(job)
+            assert first.status_code == 200, first.text
+            assert first.json()["status"] == state
+            repeated = await cancel(job)
+            assert repeated.status_code == 200, repeated.text
+            assert repeated.json() == first.json()
+        rejected = await cancel(finished)
+        assert rejected.status_code == 409
+        assert rejected.json()["code"] == "conflict"
+        assert (await cancel(new_uuid7())).status_code == 404
+    assert (await queue.get(PROJECT, finished))["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_project_settings_validate_and_require_admin(engine):
+    app.state.engine = engine
+    admin = await project_key(engine, PROJECT, ["admin"])
+    reader = await project_key(engine, PROJECT, ["runs:read"])
+    url = f"/v1/projects/{PROJECT}"
+    async with client() as http:
+        for body in ({}, {"name": None}, {"retention_days": 0}, {"unknown": 1}):
+            response = await http.patch(url, json=body, headers=admin)
+            assert response.status_code == 400, body
+            assert response.json()["code"] == "invalid_request"
+        denied = await http.patch(url, json={"retention_days": 7}, headers=reader)
+        assert denied.status_code == 403
+        assert denied.json()["code"] == "forbidden"
+        foreign = await http.patch(f"/v1/projects/{OTHER_PROJECT}", json={"retention_days": 7},
+                                   headers=admin)
+        assert foreign.status_code == 401
+        assert foreign.json()["code"] == "unauthenticated"
+        updated = await http.patch(url, json={"retention_days": 45}, headers=admin)
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["retention_days"] == 45
+        await http.patch(url, json={"retention_days": 30}, headers=admin)
+    assert await count(engine, OTHER_PROJECT, """
+        SELECT count(*) FROM projects WHERE id = :project AND retention_days = 7
+    """) == 0
+
+
+@pytest.mark.asyncio
+async def test_create_run_replays_a_key_and_rejects_a_changed_body(engine):
+    app.state.engine = engine
+    headers = {**await project_key(engine, PROJECT, ["capture:write"]),
+               "Idempotency-Key": str(new_uuid7())}
+    url = f"/v1/projects/{PROJECT}/runs"
+    body = {"agent_name": "agent", "adapter": "adk", "adapter_version": "1"}
+    async with client() as http:
+        created = await http.post(url, json=body, headers=headers)
+        assert created.status_code == 201, created.text
+        replayed = await http.post(url, json=body, headers=headers)
+        assert replayed.status_code == 201, replayed.text
+        assert replayed.json()["id"] == created.json()["id"]
+        conflict = await http.post(url, json={**body, "agent_name": "other"}, headers=headers)
+        assert conflict.status_code == 409
+        assert conflict.json()["code"] == "conflict"
+    assert await count(engine, PROJECT, """
+        SELECT count(*) FROM runs WHERE project_id = :project AND agent_name = 'other'
+    """) == 0
+
+
+@pytest.mark.asyncio
+async def test_create_api_key_replays_a_key_and_rejects_a_changed_body(engine):
+    app.state.engine = engine
+    headers = {**await project_key(engine, PROJECT, ["admin"]),
+               "Idempotency-Key": str(new_uuid7())}
+    url = f"/v1/projects/{PROJECT}/keys"
+    name = str(new_uuid7())
+    async with client() as http:
+        created = await http.post(url, json={"name": name, "scopes": ["runs:read"]}, headers=headers)
+        assert created.status_code == 201, created.text
+        replayed = await http.post(url, json={"name": name, "scopes": ["runs:read"]}, headers=headers)
+        assert replayed.status_code == 201, replayed.text
+        assert replayed.json()["id"] == created.json()["id"]
+        conflict = await http.post(url, json={"name": name, "scopes": ["metrics:read"]},
+                                   headers=headers)
+        assert conflict.status_code == 409
+        assert conflict.json()["code"] == "conflict"
+    assert await count(engine, PROJECT, """
+        SELECT count(*) FROM api_keys WHERE project_id = :project AND name = :name
+    """, name=name) == 1
+
+
+@pytest.mark.asyncio
+async def test_create_comparison_replays_a_key_and_rejects_a_changed_body(engine):
+    from anvil_server.capture import create_run, ingest, seal_run
+    app.state.engine = engine
+    headers = {**await project_key(engine, PROJECT, ["replay:write"]),
+               "Idempotency-Key": str(new_uuid7())}
+    run_id, stream_id = await create_run(engine, PROJECT)
+    await ingest(engine, PROJECT, run_id, stream_id, [Event(
+        schema_version="1", event_id=new_uuid7(), run_id=run_id, stream_id=stream_id,
+        sequence=0, type="run.completed", occurred_at=datetime.now(timezone.utc),
+        payload={}, replay_safe=True)])
+    recording = (await seal_run(engine, PROJECT, run_id))["recording_id"]
+    candidate, _ = await create_run(engine, PROJECT)
+    url = f"/v1/projects/{PROJECT}/comparisons"
+    body = {"baseline_recording_id": recording, "candidate_run_id": str(candidate)}
+    async with client() as http:
+        queued = await http.post(url, json=body, headers=headers)
+        assert queued.status_code == 202, queued.text
+        replayed = await http.post(url, json=body, headers=headers)
+        assert replayed.status_code == 202, replayed.text
+        assert replayed.json() == queued.json()
+        assert replayed.headers["Location"] == queued.headers["Location"]
+        conflict = await http.post(url, json={**body, "candidate_run_id": str(run_id)},
+                                   headers=headers)
+        assert conflict.status_code == 409
+        assert conflict.json()["code"] == "conflict"
+    assert await count(engine, PROJECT, """
+        SELECT count(*) FROM comparisons WHERE project_id = :project AND baseline_recording_id = :recording
+    """, recording=UUID(recording)) == 1
+
+
+def cross_project_mutations(project):
+    run, job, key = new_uuid7(), new_uuid7(), new_uuid7()
+    event = {"schema_version": "1", "event_id": str(new_uuid7()), "run_id": str(run),
+             "stream_id": str(new_uuid7()), "sequence": 0, "type": "run.completed",
+             "occurred_at": datetime.now(timezone.utc).isoformat(), "payload": {}}
+    scoped = {"project_id": str(project)}
+    return [
+        ("admin", "PATCH", f"/v1/projects/{project}", None, {"retention_days": 7}),
+        ("admin", "POST", f"/v1/projects/{project}/keys", None, {"name": "x", "scopes": ["runs:read"]}),
+        ("admin", "DELETE", f"/v1/projects/{project}/keys/{key}", None, None),
+        ("admin", "POST", f"/v1/projects/{project}/deletions", None,
+         {"target_kind": "run", "target_id": str(run)}),
+        ("admin", "POST", f"/v1/projects/{project}/jobs/{job}:cancel", None, None),
+        ("admin", "POST", f"/v1/jobs/{job}:cancel", scoped, None),
+        ("capture:write", "POST", f"/v1/projects/{project}/runs", None,
+         {"agent_name": "a", "adapter": "adk", "adapter_version": "1"}),
+        ("capture:write", "POST", f"/v1/projects/{project}/runs/{run}/events:batch", None,
+         {"events": [event]}),
+        ("capture:write", "POST", f"/v1/runs/{run}/events:batch", scoped, {"events": [event]}),
+        ("capture:write", "POST", f"/v1/projects/{project}/runs/{run}:seal", None, None),
+        ("capture:write", "POST", f"/v1/runs/{run}:seal", scoped, None),
+        ("capture:write", "POST", f"/v1/projects/{project}/runs/{run}/artifacts", None,
+         {"name": "a", "content_type": "text/plain", "content_base64": "YQ=="}),
+        ("capture:write", "POST", f"/v1/runs/{run}/artifacts", scoped,
+         {"name": "a", "content_type": "text/plain", "content_base64": "YQ=="}),
+        ("runs:read", "POST", f"/v1/recordings/{new_uuid7()}/exports", scoped, {}),
+        ("replay:write", "POST", f"/v1/projects/{project}/imports:verified", None,
+         {"archive_base64": "YQ=="}),
+        ("replay:write", "POST", f"/v1/projects/{project}/agent-versions", None,
+         {"image": "registry.example/agent@sha256:" + "a" * 64, "entrypoint": "/app",
+          "adapter": "adk", "adapter_version": "1"}),
+        ("replay:write", "POST", f"/v1/projects/{project}/comparisons", None,
+         {"baseline_recording_id": str(new_uuid7()), "candidate_run_id": str(run)}),
+        ("replay:write", "POST", "/v1/comparisons", scoped,
+         {"baseline_recording_id": str(new_uuid7()), "candidate_run_id": str(run)}),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["granted_elsewhere", "nonexistent"])
+async def test_every_project_scoped_mutation_rejects_a_foreign_key_identically(engine, target):
+    app.state.engine = engine
+    keys = {scope: await project_key(engine, PROJECT, [scope])
+            for scope in ("admin", "capture:write", "runs:read", "replay:write")}
+    project = OTHER_PROJECT if target == "granted_elsewhere" else new_uuid7()
+    tables = ("runs", "api_keys", "deletion_requests", "agent_versions", "comparisons", "jobs")
+    before = {table: await count(engine, OTHER_PROJECT,
+                                 f"SELECT count(*) FROM {table} WHERE project_id = :project")
+              for table in tables}
+    async with client() as http:
+        for scope, method, path, params, body in cross_project_mutations(project):
+            headers = {**keys[scope], "Idempotency-Key": str(new_uuid7())}
+            response = await http.request(method, path, params=params, json=body, headers=headers)
+            label = f"{method} {path}"
+            assert response.status_code == 401, (label, response.text)
+            assert response.headers["WWW-Authenticate"] == "Bearer", label
+            assert response.headers["content-type"] == "application/problem+json", label
+            problem = response.json()
+            assert {key: problem[key] for key in ("type", "title", "status", "code", "detail")} == {
+                "type": "https://anvil.dev/problems/unauthenticated", "title": "Unauthenticated",
+                "status": 401, "code": "unauthenticated", "detail": "unauthenticated"}, label
+            assert problem["request_id"] == response.headers["X-Request-ID"], label
+    assert before == {table: await count(engine, OTHER_PROJECT,
+                                         f"SELECT count(*) FROM {table} WHERE project_id = :project")
+                      for table in tables}
