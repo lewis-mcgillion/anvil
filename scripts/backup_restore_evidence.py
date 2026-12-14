@@ -13,12 +13,8 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import asyncpg
-
-from anvil_server.bundles import export_bundle, validate_recording_archive
-from anvil_server.events import Event, event_hash
-from anvil_server.playback import project, projection_hash
-from anvil_server.sealing import seal
+# asyncpg and anvil_server are imported inside the functions that need them so
+# the URL helpers stay importable from the SDK-only unit test environment.
 
 RUN_ID = "00000000-0000-7000-8000-000000000501"
 STREAM_ID = "00000000-0000-7000-8000-000000000502"
@@ -59,6 +55,8 @@ def fixture_events() -> list[dict]:
 
 
 def recording_manifest(events: list[dict]) -> dict:
+    from anvil_server.sealing import seal
+
     summary = [{
         "event_id": event["event_id"], "stream_id": event["stream_id"],
         "sequence": event["sequence"], "type": event["type"],
@@ -72,7 +70,15 @@ def recording_manifest(events: list[dict]) -> dict:
     return manifest
 
 
+def as_json(value):
+    """asyncpg returns jsonb columns as text unless a codec is registered."""
+    return json.loads(value) if isinstance(value, (str, bytes)) else value
+
+
 async def populate(url: str, events: list[dict], manifest: dict) -> None:
+    import asyncpg
+    from anvil_server.events import Event, event_hash
+
     connection = await asyncpg.connect(url)
     try:
         await connection.execute(
@@ -127,6 +133,10 @@ async def populate(url: str, events: list[dict], manifest: dict) -> None:
 
 
 async def evidence(url: str) -> tuple[str, str]:
+    import asyncpg
+    from anvil_server.bundles import export_bundle, validate_recording_archive
+    from anvil_server.playback import project, projection_hash
+
     connection = await asyncpg.connect(url)
     try:
         recording = await connection.fetchrow(
@@ -148,12 +158,12 @@ async def evidence(url: str) -> tuple[str, str]:
             "sequence": row["sequence"], "type": row["event_type"],
             "occurred_at": row["occurred_at"].isoformat().replace("+00:00", "Z"),
             "trace_id": row["trace_id"], "span_id": row["span_id"],
-            "parent_event_ids": [str(item) for item in row["parent_event_ids"]],
+            "parent_event_ids": [str(item) for item in as_json(row["parent_event_ids"])],
             "invocation_id": str(row["invocation_id"]) if row["invocation_id"] else None,
-            "payload": row["payload"], "replay_safe": row["replay_safe"],
+            "payload": as_json(row["payload"]), "replay_safe": row["replay_safe"],
         }
         events.append({key: value for key, value in event.items() if value is not None})
-    manifest = dict(recording["manifest"])
+    manifest = as_json(recording["manifest"])
     manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
     recording_document = {
         "schema_version": "1", "run_id": RUN_ID, "manifest": manifest,
