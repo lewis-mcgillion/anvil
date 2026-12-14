@@ -9,7 +9,7 @@ from sqlalchemy import text
 
 from anvil_server.app import app
 from anvil_server.auth import issue_key, key_hash
-from anvil_server.bundles import validate_recording_archive
+from anvil_server.bundles import import_bundle, validate_recording_archive
 from anvil_server.capture import create_run, ingest, seal_run
 from anvil_server.database import project_connection
 from anvil_server.deletion import run_deletion
@@ -112,7 +112,7 @@ async def test_worker_turns_a_queued_export_into_a_verified_archive(engine):
 
     job = await JobQueue(engine, timedelta(seconds=30)).get(project_id, job_id)
     assert (job["status"], job["outcome"], job["error"]) == ("succeeded", "succeeded", None)
-    archive_url = f"/v1/projects/{project_id}/recordings/{recording_id}/archive"
+    archive_url = f"/v1/projects/{project_id}/exports/{job_id}/archive"
     assert job["result_url"] == archive_url
     [stored] = await stored_exports(engine, project_id, job_id)
     content = bytes(stored["content"])
@@ -124,6 +124,39 @@ async def test_worker_turns_a_queued_export_into_a_verified_archive(engine):
     assert served.status_code == 200, served.text
     assert hashlib.sha256(served.content).hexdigest() == stored["sha256_hash"]
     assert not await work_once(engine, project_id)
+
+
+@pytest.mark.asyncio
+async def test_export_without_artifacts_downloads_the_stored_archive(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["runs:read"])
+    _, recording_id = await sealed_recording(engine, project_id, artifact=b"excluded bytes")
+    job_id = await queue_export(engine, project_id, recording_id, token,
+                                include_artifacts=False)
+
+    assert await work_once(engine, project_id)
+
+    job = await JobQueue(engine, timedelta(seconds=30)).get(project_id, job_id)
+    [stored] = await stored_exports(engine, project_id, job_id)
+    content = bytes(stored["content"])
+    headers = {"Authorization": "Bearer " + token}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        served = await client.get(job["result_url"], headers=headers)
+
+    assert served.status_code == 200, served.text
+    assert served.content == content
+    assert hashlib.sha256(served.content).hexdigest() == stored["sha256_hash"]
+    _, artifacts = import_bundle(served.content)
+    assert artifacts == {}
+    async with project_connection(engine, project_id) as connection:
+        audit_row = (await connection.execute(text("""
+            SELECT root_ids, resource_ids, bytes FROM audit_events
+            WHERE project_id = :project AND reason = 'archive_download'
+            ORDER BY created_at DESC LIMIT 1
+        """), {"project": project_id})).mappings().one()
+    assert audit_row["root_ids"] == [str(recording_id)]
+    assert audit_row["resource_ids"] == [str(job_id)]
+    assert audit_row["bytes"] == len(served.content)
 
 
 @pytest.mark.asyncio
