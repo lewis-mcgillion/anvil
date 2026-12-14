@@ -156,6 +156,38 @@ reference format in PostgreSQL. The registration endpoint does not execute
 images or grant execution permissions. Any future replay runner must enforce
 isolation and fixture requirements independently before launching a workload.
 
+## Capture contract corrections and quotas
+
+These changes are additive or correct the server to match the contract
+already documented in `docs/api-contract.md`:
+
+- **400 to 413 for oversized capture.** An event over 256 KiB, a batch over
+  4 MiB or a run over 64 MiB now fails event ingestion with `413
+  payload_too_large` instead of `400 invalid_request`. The contract always
+  promised `413`; the `400` was a server bug. Clients that branched on `400`
+  for size should branch on `413`.
+- **`project_id` query parameter.** `POST /runs/{run_id}/events:batch`,
+  `/runs/{run_id}/artifacts` and `/runs/{run_id}:seal` already required it
+  at runtime; `api/openapi.yaml` now declares it.
+- **`Run.stream_id`.** `createRun` already returned the stream registered for
+  the run; the schema now declares it. The Python SDK records on that stream
+  and sends `project_id` on every batch, which it previously omitted.
+- **Capture quotas (`429 throttled`, `Retry-After`).** Event batches and
+  artifact uploads are bounded per project by bytes held by open runs and by
+  concurrent capture requests. Both are optional operator configuration with
+  defaults: `ANVIL_CAPTURE_MAX_OPEN_BYTES` (1 GiB) and
+  `ANVIL_CAPTURE_MAX_IN_FLIGHT` (8). Sealing or deleting a run frees its
+  bytes. A throttled request writes nothing and is safe to retry.
+- **Migration `0010_capture_quota`** adds `runs.capture_bytes` (defaulted to
+  0 and backfilled for open runs) and a partial index. It is additive; old
+  rows stay valid.
+
+Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
+`0002_administration`, `0003_run_metadata`, `0004_seal_jobs`,
+`0005_agent_versions`, `0006_archive_jobs`, `0007_comparisons`,
+`0008_privacy_deletion`, `0008_attempt_evidence`, `0009_fault_reports`, then
+`0010_capture_quota`.
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one
