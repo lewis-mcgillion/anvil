@@ -18,6 +18,8 @@ from anvil_server.events import Conflict, Event, accept_batch, event_hash
 from anvil_server.jobs import JobQueue, LeaseLost
 from anvil_server.capture import create_run, ingest, seal_run
 from anvil_server.capture import queue_seal
+from anvil_server.bundles import validate_recording_archive
+from anvil_server.exports import _archive as export_archive
 from anvil_server.worker import process_seal
 from anvil_server.deletion import process_deletion
 from anvil_server.comparisons import (ComparisonError, create_comparison, get_comparison,
@@ -301,14 +303,20 @@ async def test_exhausted_lease_is_terminal_and_fenced(engine):
 @pytest.mark.asyncio
 async def test_recorded_capture_to_immutable_seal(engine):
     run_id, stream_id = await create_run(engine, PROJECT)
+    # A non-UTC offset and an exponent float both read back from PostgreSQL in
+    # another form, so the sealed digest must hash the stored event.
     event = Event(schema_version="1", event_id=new_uuid7(),
                   run_id=run_id, stream_id=stream_id, sequence=0,
-                  type="run.completed", occurred_at=datetime.now(timezone.utc),
-                  payload={"outcome": "succeeded"}, replay_safe=True)
+                  type="run.completed", occurred_at=datetime.now(timezone(timedelta(hours=2))),
+                  payload={"outcome": "succeeded", "score": 1e20}, replay_safe=True)
     assert (await ingest(engine, PROJECT, run_id, stream_id, [event]))["accepted"] == 1
     recording = await seal_run(engine, PROJECT, run_id)
+    assert recording["manifest"]["schema_version"] == "2"
     assert recording["manifest"]["capture_completeness"] == "sealed_complete"
     assert recording["manifest"]["replay_eligibility"] == "eligible"
+    async with project_connection(engine, PROJECT) as connection:
+        archive = await export_archive(connection, PROJECT, UUID(recording["recording_id"]), True)
+    assert validate_recording_archive(archive)[0]["manifest"] == recording["manifest"]
     with pytest.raises(Exception):
         await ingest(engine, PROJECT, run_id, stream_id, [event])
 

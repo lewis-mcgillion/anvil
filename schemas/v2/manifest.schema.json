@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://anvil.dev/schemas/v2/manifest.json",
+  "title": "Anvil recording manifest (schema version 2)",
+  "description": "Immutable manifest of a sealed recording bundle. Identical to schema version 1 except that payload_sha256 also attests each event's canonical content hash. Version 1 manifests stay valid under v1/manifest.schema.json and keep their metadata-only attestation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "recording_id",
+    "run_id",
+    "project_id",
+    "created_at",
+    "capture_completeness",
+    "execution_outcome",
+    "adapter",
+    "adapter_version",
+    "event_count",
+    "stream_count",
+    "artifact_count",
+    "payload_sha256",
+    "source"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "2"
+    },
+    "recording_id": {
+      "$ref": "https://anvil.dev/schemas/v1/defs.json#/$defs/uuidv7"
+    },
+    "run_id": {
+      "$ref": "https://anvil.dev/schemas/v1/defs.json#/$defs/uuidv7"
+    },
+    "project_id": {
+      "$ref": "https://anvil.dev/schemas/v1/defs.json#/$defs/uuidv7"
+    },
+    "created_at": {
+      "$ref": "https://anvil.dev/schemas/v1/defs.json#/$defs/timestamp"
+    },
+    "capture_completeness": {
+      "description": "A sealed recording is either sealed_complete or sealed_incomplete.",
+      "type": "string",
+      "enum": [
+        "sealed_complete",
+        "sealed_incomplete"
+      ]
+    },
+    "execution_outcome": {
+      "$ref": "https://anvil.dev/schemas/v1/defs.json#/$defs/executionOutcome"
+    },
+    "adapter": {
+      "type": "string",
+      "minLength": 1
+    },
+    "adapter_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "event_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "stream_count": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "artifact_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "payload_sha256": {
+      "description": "SHA-256 over the canonical JSON list of event metadata (identity, stream, sequence, type, causal parents, invocation, replay safety) plus each event's content_hash, the SHA-256 of the canonical JSON of the event as stored. Editing any event payload changes this digest.",
+      "$ref": "https://anvil.dev/schemas/v1/defs.json#/$defs/sha256"
+    },
+    "artifact_manifest": {
+      "description": "Hashes of every artifact included in the bundle.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "artifact_id",
+          "name",
+          "sha256"
+        ],
+        "properties": {
+          "artifact_id": {
+            "$ref": "https://anvil.dev/schemas/v1/defs.json#/$defs/uuidv7"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "sha256": {
+            "$ref": "https://anvil.dev/schemas/v1/defs.json#/$defs/sha256"
+          }
+        }
+      }
+    },
+    "capture_gaps": {
+      "description": "Gaps acknowledged at seal time. Empty for sealed_complete recordings.",
+      "type": "array",
+      "items": {
+        "$ref": "https://anvil.dev/schemas/v1/capture-gap.json"
+      }
+    },
+    "source": {
+      "description": "Provenance: a direct capture, or a candidate produced by re-execution. Re-execution provenance (image digest, adapter, fixtures, model mode, fault plan, budgets) is mandatory for re-execution candidates.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "capture"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "reexecution"
+          ],
+          "properties": {
+            "kind": {
+              "const": "reexecution"
+            },
+            "reexecution": {
+              "$ref": "https://anvil.dev/schemas/v1/manifest.json#/$defs/reexecutionProvenance"
+            }
+          }
+        }
+      ]
+    },
+    "redaction_policy": {
+      "description": "Redaction policy evidence recorded at seal time.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sdk_policy_version",
+        "server_policy_version"
+      ],
+      "properties": {
+        "sdk_policy_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "server_policy_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pointers": {
+          "type": "array",
+          "items": {
+            "$ref": "https://anvil.dev/schemas/v1/defs.json#/$defs/jsonPointer"
+          },
+          "uniqueItems": true
+        }
+      }
+    }
+  }
+}
