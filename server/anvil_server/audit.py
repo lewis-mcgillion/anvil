@@ -32,7 +32,7 @@ REASONS: dict[str, frozenset[str]] = {
     "read": frozenset({"recording_read", "projection_read", "comparison_read",
                        "divergence_read"}),
     "export": frozenset({"archive_download", "export_queued"}),
-    "replay": frozenset({"comparison_queued", "projection_built"}),
+    "replay": frozenset({"comparison_queued", "projection_built", "reexecution_queued"}),
     "delete": frozenset({"user_request", "retention"}),
 }
 

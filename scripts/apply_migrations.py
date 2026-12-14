@@ -26,6 +26,7 @@ MIGRATIONS = (
     "0010_background_jobs",
     "0011_capture_quota",
     "0012_scrub_key_secrets",
+    "0013_reexecutions",
 )
 
 

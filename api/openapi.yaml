@@ -1182,6 +1182,33 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '429': { $ref: '#/components/responses/Throttled' }
 
+  /runs/{run_id}/fault-reports/{report_id}:
+    get:
+      tags: [replay]
+      operationId: getFaultReport
+      summary: Read an injected fault report.
+      security:
+        - bearerAuth: [runs:read]
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - name: report_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/Uuid'
+        - $ref: '#/components/parameters/ProjectIdQuery'
+      responses:
+        '200':
+          description: Fault injection evidence.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FaultReport'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
 components:
   securitySchemes:
     bearerAuth:
@@ -1449,6 +1476,44 @@ components:
     Sha256:
       type: string
       pattern: '^sha256:[0-9a-f]{64}$'
+    FaultReport:
+      type: object
+      additionalProperties: false
+      description: >-
+        Evidence from an offline fault-injection replay. `mode` is always
+        `fault_injection` and every applied fault is marked `injected`; these
+        results never describe a production tool or provider outcome.
+      required: [mode, plan_hash, seed, execution_status, calls_consumed,
+                 simulated_time_ms, applied_fault_ids, applied_faults,
+                 unreached_fault_ids, unused_fixture_paths, all_faults_applied,
+                 report_sha256]
+      properties:
+        mode: { type: string, enum: [fault_injection] }
+        plan_hash: { type: string, pattern: '^[0-9a-f]{64}$' }
+        seed: { type: integer, minimum: 0 }
+        execution_status: { type: string, enum: [open, completed, cancelled, error] }
+        calls_consumed: { type: integer, minimum: 0 }
+        simulated_time_ms: { type: integer, minimum: 0 }
+        applied_fault_ids:
+          type: array
+          items: { type: string }
+        unreached_fault_ids:
+          type: array
+          items: { type: string }
+        unused_fixture_paths:
+          type: array
+          items: { type: string }
+        all_faults_applied: { type: boolean }
+        report_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        applied_faults:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [fault_id, injected]
+            properties:
+              fault_id: { type: string }
+              injected: { type: boolean, enum: [true] }
     Problem:
       type: object
       additionalProperties: false

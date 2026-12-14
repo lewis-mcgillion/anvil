@@ -30,6 +30,7 @@ from .playback import (
 from .repositories import EventRepository, RunRepository
 from .security import AccessDenied, Unauthenticated, authorize
 from .routes import router
+from .fault_routes import router as fault_router
 from .streaming import StreamingError, reconstruct_streams
 
 #: Recorded playback is a pure read. These labels are returned on every
@@ -76,6 +77,7 @@ async def lifespan(application: FastAPI):
 
 app = FastAPI(title="Anvil API", version="1.0.0", lifespan=lifespan)
 app.include_router(router)
+app.include_router(fault_router)
 
 
 class BodyLimitMiddleware:
