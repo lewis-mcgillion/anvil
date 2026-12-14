@@ -44,12 +44,12 @@ from .detect import (
     DETECTION_VERSION,
     Comparison,
     Finding,
+    compare,
     compare_graphs,
 )
 from .comparison import (
     Gate,
     aggregate,
-    compare,
 )
 from .normalization import NormalizationPolicy
 
