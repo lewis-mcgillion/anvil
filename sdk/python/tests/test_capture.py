@@ -91,6 +91,33 @@ def test_nested_runs_spans_and_copy_on_capture() -> None:
     assert_contract(events)
 
 
+def test_explicit_invocation_handles_are_stable_and_distinct() -> None:
+    transport = RecordingTransport()
+    with client(transport) as sdk:
+        with sdk.run("agent", run_id=uuid7()) as run:
+            parent = run.message("user", "hello")
+            first = run.invocation(parent_event_ids=(parent,))
+            second = run.invocation()
+            run.emit("tool.requested", {
+                "tool_name": "lookup", "arguments": {},
+            }, invocation=first)
+            run.emit("tool.completed", {
+                "tool_name": "lookup", "arguments": {}, "result": {},
+            }, invocation=first)
+            run.emit("model.requested", {
+                "model": "offline", "request": {},
+            }, invocation=second)
+    requested, completed, model = [
+        event for event in transport.events
+        if event["type"] in {"tool.requested", "tool.completed", "model.requested"}
+    ]
+    assert requested["span_id"] == completed["span_id"] == first.span_id
+    assert requested["invocation_id"] == completed["invocation_id"] == first.invocation_id
+    assert requested["parent_event_ids"] == completed["parent_event_ids"] == [parent]
+    assert model["invocation_id"] == second.invocation_id != first.invocation_id
+    assert model["span_id"] == second.span_id != first.span_id
+
+
 def test_run_creation_is_typed_and_redacted_before_http() -> None:
     transport = RecordingTransport()
     with client(transport, project_id=uuid7(), redaction=RedactionPolicy(patterns=(CANARY,))) as sdk:
