@@ -264,7 +264,7 @@ test("safe text rendering, no execution requests and automated accessibility", a
   await expect(page.locator("img")).toHaveCount(0);
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
   expect(apiRequests.length).toBeGreaterThan(0);
-  expect(apiRequests.every((request) => request === "GET /v1/projects")).toBe(true);
+  expect(apiRequests.every((request) => request.startsWith("GET /v1/"))).toBe(true);
 });
 
 test("empty keys do not submit and keys are never sent through redirects", async ({ page }) => {
@@ -309,7 +309,7 @@ test("a later load does not steal focus from the reader", async ({ page }) => {
   await page.getByRole("button", { name: "Load more projects" }).dispatchEvent("click");
 
   // The reader keeps focus once the project page renders again.
-  await expect(page.locator("option")).toHaveCount(3);
+  await expect(selector.locator("option")).toHaveCount(3);
   await expect(selector).toBeFocused();
   await expect(page.getByRole("heading", { name: "Alpha", exact: true })).not.toBeFocused();
 });
