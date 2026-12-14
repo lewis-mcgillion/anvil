@@ -9,7 +9,7 @@ from sqlalchemy import text
 
 from anvil_server.app import app
 from anvil_server.auth import issue_key, key_hash
-from anvil_server.bundles import validate_recording_archive
+from anvil_server.bundles import import_bundle, validate_recording_archive
 from anvil_server.capture import create_run, ingest, seal_run
 from anvil_server.database import project_connection
 from anvil_server.deletion import run_deletion
@@ -146,7 +146,7 @@ async def test_export_without_artifacts_downloads_the_stored_archive(engine):
     assert served.status_code == 200, served.text
     assert served.content == content
     assert hashlib.sha256(served.content).hexdigest() == stored["sha256_hash"]
-    _, _, artifacts = validate_recording_archive(served.content)
+    _, artifacts = import_bundle(served.content)
     assert artifacts == {}
     async with project_connection(engine, project_id) as connection:
         audit_row = (await connection.execute(text("""
