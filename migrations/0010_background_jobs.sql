@@ -3,8 +3,6 @@
 
 BEGIN;
 
--- Audit rows are the evidence that a deletion happened, so unlike events and
--- recordings they have no deletion exception: anvil.deletion does not apply.
 CREATE OR REPLACE FUNCTION reject_audit_change()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -19,8 +17,6 @@ CREATE TRIGGER audit_events_are_immutable
     BEFORE UPDATE OR DELETE ON audit_events
     FOR EACH ROW EXECUTE FUNCTION reject_audit_change();
 
--- A held run, and the recording sealed from it, is skipped by the retention
--- sweep. A user-requested deletion still removes it.
 ALTER TABLE runs ADD COLUMN retention_hold boolean NOT NULL DEFAULT false;
 
 ALTER TABLE deletion_requests

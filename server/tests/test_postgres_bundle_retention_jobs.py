@@ -1,5 +1,3 @@
-"""Background export, deletion and retention jobs on real PostgreSQL."""
-
 import hashlib
 import secrets
 from datetime import datetime, timedelta, timezone

@@ -15,7 +15,6 @@ class LeaseLost(ValueError):
 
 async def claim_success(connection, project_id: UUID, job_id: UUID, lease_token: UUID,
                         result_url: str | None = None) -> None:
-    """Mark the job succeeded inside the caller's transaction, so its result commits with it or not at all."""
     result = await connection.execute(text("""
         UPDATE jobs SET status = 'succeeded', outcome = 'succeeded',
           finished_at = clock_timestamp(), result_url = :url,
@@ -126,10 +125,6 @@ class JobQueue:
 
     async def release(self, project_id: UUID, job_id: UUID, lease_token: UUID,
                       error: str) -> str | None:
-        """Settle a lease without success: cancelling becomes cancelled, running becomes failed.
-
-        An expired running lease is left for recover_expired, which retries it.
-        """
         async with project_connection(self.engine, project_id) as connection:
             return (await connection.execute(text("""
                 UPDATE jobs SET

@@ -1,5 +1,3 @@
-"""Lease-bound export of a sealed recording into a stored, verified archive."""
-
 import hashlib
 import json
 from datetime import timedelta
@@ -65,11 +63,6 @@ async def _archive(connection, project_id: UUID, recording_id: UUID,
 
 async def run_export(engine: AsyncEngine, project_id: UUID, job_id: UUID,
                      lease_token: UUID) -> bool:
-    """Build, verify and store one export under an already-held lease.
-
-    The archive and the job's success commit in one transaction fenced by the
-    lease, so a cancelled or reclaimed lease stores nothing.
-    """
     queue = JobQueue(engine, timedelta(seconds=30))
     try:
         async with project_connection(engine, project_id) as connection:

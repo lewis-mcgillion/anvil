@@ -1,5 +1,3 @@
-"""Lease-bound background worker for stored-data jobs; no replay or external tool execution."""
-
 import asyncio
 import os
 from datetime import timedelta
@@ -52,10 +50,6 @@ PROCESSORS = {"seal": process_seal, "export": process_export, "deletion": proces
 
 
 async def work_once(engine: AsyncEngine, project_id: UUID) -> bool:
-    """Recover expired leases, queue expired retention, then run the oldest runnable job.
-
-    Returns False when there was nothing to run.
-    """
     await JobQueue(engine, timedelta(seconds=30)).recover_expired(project_id)
     await sweep_retention(engine, project_id)
     async with project_connection(engine, project_id) as connection:

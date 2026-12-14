@@ -118,12 +118,6 @@ async def _destroy(connection, project_id: UUID, graph: dict) -> None:
 
 
 async def run_deletion(engine, project_id: UUID, job_id: UUID, lease_token: UUID) -> bool:
-    """Carry out one deletion under an already-held lease.
-
-    The graph removal, its audit row and the job's success are one
-    transaction fenced by the lease: a cancelled or reclaimed lease rolls back
-    the whole deletion, so a graph is either intact or gone.
-    """
     queue = JobQueue(engine, timedelta(seconds=30))
     try:
         async with project_connection(engine, project_id) as connection:
@@ -156,8 +150,6 @@ async def run_deletion(engine, project_id: UUID, job_id: UUID, lease_token: UUID
         await queue.release(project_id, job_id, lease_token, "deletion lease lost")
         return False
     except Exception as failure:
-        # The recorded error names the failure's type and not its message,
-        # because a database error message can quote the row that caused it.
         await queue.release(project_id, job_id, lease_token,
                             "deletion failed: " + type(failure).__name__)
         return False

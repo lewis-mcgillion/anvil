@@ -1,5 +1,3 @@
-"""Durable retention: queue deletion of sealed runs older than the project's window."""
-
 from uuid import UUID
 
 from sqlalchemy import text
@@ -10,12 +8,6 @@ from .identifiers import new_uuid7
 
 
 async def sweep_retention(engine: AsyncEngine, project_id: UUID, limit: int = 100) -> int:
-    """Queue a retention deletion for each expired, sealed, unheld run.
-
-    The deletion is carried out by the deletion job, so retention has no
-    second way to destroy data. A run that already has a deletion request is
-    skipped, which makes repeated sweeps converge.
-    """
     async with project_connection(engine, project_id) as connection:
         await connection.execute(text("""
             SELECT pg_advisory_xact_lock(hashtextextended(:lock, 0))
