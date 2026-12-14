@@ -382,21 +382,6 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
         for index in group_members[key]:
             invocations[index] = replace(invocations[index], concurrent=True)
 
-    # Siblings that share a name and have no logical_branches entry cannot be
-    # distinguished by identity across runs (ordinal is not stable across
-    # independent captures), so they are marked ambiguous.
-    for key, members in group_members.items():
-        if len(members) < 2:
-            continue
-        all_branched = all(
-            invocations[i].invocation_id is not None
-            and invocations[i].invocation_id in logical_branches
-            for i in members
-        )
-        if not all_branched:
-            for index in members:
-                invocations[index] = replace(invocations[index], concurrent=True)
-
     for identity in pending:
         gaps.append(f"{'/'.join(identity)}: invocation never resolved")
 
