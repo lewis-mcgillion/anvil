@@ -1,13 +1,16 @@
 # Local-only Compose foundation
 
-Set `ANVIL_POSTGRES_PASSWORD` to a URL-safe strong value and
-`ANVIL_CURSOR_SECRET` to a distinct random value of at least 16 characters.
+Set `ANVIL_POSTGRES_PASSWORD` and `ANVIL_POSTGRES_RUNTIME_PASSWORD` to
+distinct, URL-safe strong values, and `ANVIL_CURSOR_SECRET` to another
+distinct random value of at least 16 characters.
 From `deploy/compose`, run `docker compose up --build`. API access is bound to
 `127.0.0.1:8080`, and PostgreSQL is not published to the host.
 
 This is **not yet** a complete Anvil installation. On a new, empty database,
-start PostgreSQL with `docker compose up -d postgres`, then apply the SQL
-migrations explicitly, stopping on any failure:
+PostgreSQL initializes `anvil` as the migration owner. The API and worker use
+`anvil_runtime`, a separate non-owner, non-superuser role with no RLS bypass.
+Start PostgreSQL with `docker compose up -d postgres`, apply the SQL migrations
+as `anvil`, then provision the runtime role and grants, stopping on any failure:
 
 ```sh
 for migration in 0001_core 0002_jobs 0002_authorization 0002_administration \
@@ -17,6 +20,7 @@ for migration in 0001_core 0002_jobs 0002_authorization 0002_administration \
   docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U anvil -d anvil \
     -f "/anvil-migrations/${migration}.sql" || exit 1
 done
+docker compose exec -T postgres /anvil-init-runtime-role.sh
 docker compose up -d --build api
 ```
 
@@ -25,10 +29,13 @@ Start the dashboard with `docker compose up -d --build web` and open
 the dashboard does not embed API credentials. Both exposed ports bind only to
 loopback. This is a local development deployment, not a public TLS endpoint.
 
-Do not rerun these commands against an existing database without inspecting
-`schema_migrations` and confirming the required upgrade path. The mounted
-migration directory is read-only. The worker requires an explicitly
-configured project ID (`ANVIL_WORKER_PROJECT_ID`) and is opt-in via
+The provisioning script is safe to rerun after every migration. It grants the
+runtime role schema usage and table CRUD, excluding `schema_migrations`; the
+role receives no ownership or DDL privileges. Do not rerun migrations against
+an existing database without inspecting `schema_migrations` and confirming the
+required upgrade path. The mounted migration directory is read-only. The
+worker requires an explicitly configured project ID
+(`ANVIL_WORKER_PROJECT_ID`) and is opt-in via
 `docker compose --profile worker up --build`. An absent or invalid worker ID
 causes the worker to fail closed at startup; it does not prevent starting the
 default API/PostgreSQL profile. The worker does not perform

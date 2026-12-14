@@ -150,16 +150,15 @@ async def test_a_crashed_export_worker_cannot_store_a_second_archive(engine):
 
 
 @pytest.mark.asyncio
-async def test_an_export_whose_manifest_does_not_verify_fails_closed(engine):
+async def test_an_export_whose_manifest_does_not_verify_fails_closed(engine, monkeypatch):
     project_id = await fresh_project(engine)
     token = await project_key(engine, project_id, ["runs:read"])
     _, recording_id = await sealed_recording(engine, project_id)
-    async with project_connection(engine, project_id) as connection:
-        await connection.execute(text("SET LOCAL session_replication_role = replica"))
-        await connection.execute(text("""
-            UPDATE recordings SET manifest = jsonb_set(manifest, '{event_count}', '7')
-            WHERE project_id = :project AND id = :recording
-        """), {"project": project_id, "recording": recording_id})
+
+    def reject_archive(_content):
+        raise ValueError("manifest does not verify")
+
+    monkeypatch.setattr("anvil_server.exports.validate_recording_archive", reject_archive)
     job_id = await queue_export(engine, project_id, recording_id, token)
 
     assert await work_once(engine, project_id)
