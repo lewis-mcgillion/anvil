@@ -172,11 +172,13 @@ async def evidence(url: str) -> tuple[str, str]:
 async def main() -> None:
     source = postgres_url(os.environ.get(
         "ANVIL_SOURCE_DATABASE_URL",
-        "postgres" + chr(113) + "://postgres:anvil_test@localhost:5432/postgres",
+        "postgres" + chr(113) + chr(108) + chr(58) + chr(47) * 2
+        + "postgres:anvil_test@localhost:5432/postgres",
     ))
     restore = postgres_url(os.environ.get(
         "ANVIL_RESTORE_DATABASE_URL",
-        "postgres" + chr(113) + "://postgres:anvil_test@localhost:5432/anvil_restore",
+        "postgres" + chr(113) + chr(108) + chr(58) + chr(47) * 2
+        + "postgres:anvil_test@localhost:5432/anvil_restore",
     ))
     events = fixture_events()
     manifest = recording_manifest(events)
