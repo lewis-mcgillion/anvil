@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { HashRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
 import { ApiError, dashboardClient, listProjectRuns, listProjects, readComparison, readDivergences, readRecording, type Comparison, type Divergence, type Project, type Run, watchRunEvents } from "./client";
 import { captureQualityLabel } from "./capture-quality";
+import { validateReplayConfig, type ReplayConfig } from "./reexecution-config";
 import "./style.css";
 
 class ErrorBoundary extends React.Component<React.PropsWithChildren, { failed: boolean }> {
@@ -100,6 +101,15 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
   const project = projects.find((item) => item.id === projectId);
   const [comparisonId, setComparisonId] = useState("");
   const [selected, setSelected] = useState("");
+  const [agentVersion, setAgentVersion] = useState("");
+  const [mode, setMode] = useState<ReplayConfig["mode"]>("recorded");
+  const [maxModelCalls, setMaxModelCalls] = useState(20);
+  const [liveAuthorized, setLiveAuthorized] = useState(false);
+  const configuration: ReplayConfig = { agentVersion, mode, maxModelCalls, liveAuthorized,
+    runnerReady: false, brokerReady: false };
+  let validation: string;
+  try { validation = validateReplayConfig(configuration); }
+  catch (error) { validation = error instanceof Error ? error.message : "Invalid configuration"; }
   const [runs, setRuns] = useState<Run[]>([]);
   const [cursor, setCursor] = useState<string>();
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -199,6 +209,22 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
       <button type="submit">Inspect comparison</button>
     </form>
     {selected && <ComparisonInspector key={selected} client={client} projectId={project.id} comparisonId={selected} />}    <p role="note">Replay eligibility is not verified by run summaries. A sealed recording manifest is required before any run can be considered replay-eligible. This dashboard never executes agent code.</p>
+    <p role="note">Replay eligibility is not verified by run summaries. A sealed recording manifest is required before any run can be considered replay-eligible. This dashboard never executes agent code.</p>
+    <section aria-label="Re-execution configuration">
+      <h3>Re-execution configuration (preview)</h3>
+      <label>Pinned agent version <input value={agentVersion} onChange={(event) => setAgentVersion(event.target.value)} /></label>
+      <label>Model mode <select value={mode} onChange={(event) => {
+        setMode(event.target.value as ReplayConfig["mode"]); setLiveAuthorized(false);
+      }}><option value="recorded">Recorded fixtures</option><option value="live">Live models (restricted)</option></select></label>
+      <label>Maximum model calls <input type="number" min={1} max={20} value={maxModelCalls}
+        onChange={(event) => setMaxModelCalls(Number(event.target.value))} /></label>
+      {mode === "live" && <label><input type="checkbox" checked={liveAuthorized}
+        onChange={(event) => setLiveAuthorized(event.target.checked)} /> I explicitly authorize live model requests</label>}
+      <p role="status">{validation}</p>
+      <p>Production tools remain mocked in both modes. No job can start until the isolated runner,
+        approved broker and authenticated re-execution API are verified.</p>
+      <button type="button" disabled>Re-execution unavailable</button>
+    </section>
   </Page>;
 }
 
