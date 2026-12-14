@@ -761,7 +761,7 @@ async def test_verified_archive_import_is_scoped_and_immutable(engine):
         assert imported_row.content_hash == event_hash(imported)
         recording_row = (await connection.execute(text(
             "SELECT sha256_hash FROM recordings WHERE run_id = :run"), {"run": imported_run})).one()
-        assert recording_row.sha256_hash == bytes.fromhex(prepared["manifest_sha256"])
+        assert recording_row.sha256_hash == prepared["manifest_sha256"]
 
 
 @pytest.mark.asyncio
