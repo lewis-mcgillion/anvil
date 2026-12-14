@@ -7,7 +7,6 @@ import yaml
 from anvil_server.app import app
 
 KNOWN_MISSING = {
-    "POST /projects/{project_id}/imports",
     "POST /reexecutions",
     "GET /reexecutions/{reexecution_id}",
     "POST /projects/{project_id}/suites", "POST /suites/{suite_id}/versions",

@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 import pytest
+import yaml
+from pathlib import Path
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
@@ -40,6 +42,13 @@ async def project_key(engine, project_id, scopes):
                "principal": principal, "name": str(key_id), "prefix": token[:16],
                "hash": key_hash(token), "scopes": scopes})
     return {"Authorization": f"Bearer {token}"}
+
+
+def published_properties(name):
+    contract = yaml.safe_load((Path(__file__).parents[2] / "api/openapi.yaml").read_text())
+    schema = contract["components"]["schemas"][name]
+    assert schema.get("additionalProperties") is False, name
+    return set(schema["properties"])
 
 
 def client():
@@ -87,6 +96,7 @@ async def test_verified_import_honors_an_optional_idempotency_key(engine):
         created = await http.post(url, json=body, headers=keyed)
         assert created.status_code == 201, created.text
         assert created.json()["run_id"] == str(run_id)
+        assert set(created.json()) == published_properties("ImportResult")
         replayed = await http.post(url, json=body, headers=keyed)
         assert replayed.status_code == 201, replayed.text
         assert replayed.json() == created.json()
@@ -127,6 +137,7 @@ async def test_cancel_is_repeatable_and_rejects_finished_jobs(engine):
             first = await cancel(job)
             assert first.status_code == 200, first.text
             assert first.json()["status"] == state
+            assert set(first.json()) == published_properties("JobCancellation")
             repeated = await cancel(job)
             assert repeated.status_code == 200, repeated.text
             assert repeated.json() == first.json()
