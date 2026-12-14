@@ -45,6 +45,7 @@ from .detect import (
     compare,
     compare_graphs,
 )
+from .normalization import NormalizationPolicy
 
 __all__ = [
     "AGGREGATION_VERSION",
@@ -82,4 +83,5 @@ __all__ = [
     "build_graph",
     "compare",
     "compare_graphs",
+    "NormalizationPolicy",
 ]
