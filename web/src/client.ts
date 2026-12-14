@@ -43,6 +43,8 @@ export async function readDivergences(client: ReturnType<typeof dashboardClient>
     throw new Error("Invalid divergence page; no findings were accepted.");
   }
   return data;
+}
+
 export async function watchRunEvents(token: string, projectId: string, runId: string,
                                      signal: AbortSignal, onEvent: () => void): Promise<void> {
   const response = await fetch(`/v1/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/watch`, {

@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { HashRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
 import { ApiError, dashboardClient, listProjectRuns, listProjects, readComparison, readDivergences, readRecording, type Comparison, type Divergence, type Project, type Run, watchRunEvents } from "./client";
-import { ApiError, dashboardClient, listProjects, readComparison, readDivergences,
 import { captureQualityLabel } from "./capture-quality";
 import "./style.css";
 
