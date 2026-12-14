@@ -43,15 +43,28 @@ from ..canonical import canonical_hash
 __all__ = [
     "ALIGNMENT_VERSION",
     "AlignmentError",
+    "Recording",
     "Invocation",
     "InvocationGraph",
     "AlignedPair",
     "Alignment",
     "build_graph",
     "align",
+    "digest",
 ]
 
 ALIGNMENT_VERSION = "1"
+
+
+@dataclass(frozen=True)
+class Recording:
+    events: tuple[Mapping[str, Any], ...]
+    capture_completeness: str
+    logical_branches: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+
+def digest(value: Any) -> str:
+    return canonical_hash(value)
 
 # Alignment reuses playback's event vocabulary rather than restating it, so a
 # new event type cannot be understood by one and ignored by the other.
@@ -257,7 +270,7 @@ def _arguments_of(payload: Mapping[str, Any]) -> Any:
     return None
 
 
-def build_graph(events: Iterable[Mapping[str, Any]]) -> InvocationGraph:
+def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGraph:
     """Derive the causal invocation graph of one run.
 
     Events are ordered with :func:`playback.order_events`, so the ordering is
@@ -265,6 +278,8 @@ def build_graph(events: Iterable[Mapping[str, Any]]) -> InvocationGraph:
     clock. Any ordering failure is a :class:`playback.PlaybackError` and is
     allowed to propagate: an unorderable run cannot be aligned.
     """
+    if isinstance(events, Recording):
+        events = events.events
     ordered = playback.order_events(events)
 
     # Map each event to the invocation that caused it, so an invocation's

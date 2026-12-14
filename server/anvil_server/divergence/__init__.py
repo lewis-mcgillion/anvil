@@ -22,8 +22,10 @@ from .alignment import (
     AlignmentError,
     Invocation,
     InvocationGraph,
+    Recording,
     align,
     build_graph,
+    digest,
 )
 from .judge import (
     JUDGE_VERSION,
@@ -42,8 +44,12 @@ from .detect import (
     DETECTION_VERSION,
     Comparison,
     Finding,
-    compare,
     compare_graphs,
+)
+from .comparison import (
+    Gate,
+    aggregate,
+    compare,
 )
 from .normalization import NormalizationPolicy
 
@@ -70,6 +76,7 @@ __all__ = [
     "JUDGE_STATUSES",
     "JUDGE_VERSION",
     "JudgeRequest",
+    "Recording",
     "RESPONSE_FIELDS",
     "Rubric",
     "VERDICTS",
@@ -83,5 +90,6 @@ __all__ = [
     "build_graph",
     "compare",
     "compare_graphs",
+    "digest",
     "NormalizationPolicy",
 ]
