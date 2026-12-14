@@ -136,8 +136,8 @@ def compare_recording(baseline: "Recording | Iterable[Mapping[str, Any]]",
     for pair in alignment.extra:
         identifier = pair.candidate.event_id
         finding("extra_event", "", None, identifier, False, None, True, right.events[identifier])
-    issues = {"baseline": list(left.issues), "candidate": list(right.issues)}
-    if alignment.confidence == "ambiguous" or left.issues or right.issues:
+    issues = {"baseline": list(left.gaps), "candidate": list(right.gaps)}
+    if alignment.confidence == "ambiguous" or left.gaps or right.gaps:
         deterministic = "inconclusive"
     else:
         deterministic = "fail" if findings else "pass"
