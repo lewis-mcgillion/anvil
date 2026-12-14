@@ -25,7 +25,7 @@ from . import audit
 from .bundles import MAX_ARTIFACT, MAX_BUNDLE, export_bundle, validate_recording_archive
 from .identifiers import new_uuid7
 from .database import project_connection
-from .events import Conflict, Event, MAX_RUN_BYTES, PayloadTooLarge, RunNotFound
+from .events import Conflict, EVENT_TYPES, Event, MAX_RUN_BYTES, PayloadTooLarge, RunNotFound
 from .jobs import JobQueue, LeaseLost
 from .metric_labels import resource_gauge
 from .policy import enforce
@@ -210,7 +210,9 @@ async def list_project_runs(request: Request, project_id: UUID, limit: int = 100
     codec = CursorCodec(secret)
     filters = {"execution_state": execution_state or "", "capture_state": capture_state or ""}
     try:
-        after = UUID(codec.decode(cursor, "runs", str(project_id), filters)) if cursor else None
+        if cursor == "":
+            return failure(request, 400, "invalid_request")
+        after = UUID(codec.decode(cursor, "runs", str(project_id), filters)) if cursor is not None else None
     except ValueError:
         return failure(request, 400, "invalid_request")
     async with project_connection(engine, project_id) as connection:
@@ -827,15 +829,19 @@ async def list_events(request: Request, project_id: UUID, run_id: UUID, limit: i
     engine, error = await scoped(request, project_id, "runs:read")
     if error is not None:
         return error
-    if limit < 1 or limit > 500:
+    if limit < 1 or limit > 500 or (
+            type is not None and type != "" and type not in EVENT_TYPES):
         return failure(request, 400, "invalid_request")
     secret = getattr(request.app.state, "cursor_secret", None)
     if secret is None:
         return failure(request, 503, "not_ready")
     codec = CursorCodec(secret)
-    filters = {"run": str(run_id), "stream": str(stream_id) if stream_id else "", "type": type or ""}
+    filters = {"run": str(run_id), "stream": str(stream_id) if stream_id else "", "type": type}
     try:
-        after = json.loads(codec.decode(cursor, "events", str(project_id), filters)) if cursor else None
+        if cursor == "":
+            return failure(request, 400, "invalid_request")
+        after = (json.loads(codec.decode(cursor, "events", str(project_id), filters))
+                 if cursor is not None else None)
         position = event_cursor_position(after) if after is not None else None
     except (ValueError, TypeError):
         return failure(request, 400, "invalid_cursor")
@@ -898,7 +904,7 @@ async def watch_run(request: Request, project_id: UUID, run_id: UUID):
         return error
     resume_id = request.headers.get("Last-Event-ID")
     try:
-        resume_uuid = UUID(resume_id) if resume_id else None
+        resume_uuid = UUID(resume_id) if resume_id is not None else None
         if resume_uuid is not None and resume_uuid.version != 7:
             raise ValueError("Invalid resume event identity")
     except ValueError:
@@ -1220,7 +1226,10 @@ async def list_comparison_divergences(request: Request, project_id: UUID, compar
     codec = CursorCodec(secret)
     filters = {"category": category or "", "comparison": str(comparison_id)}
     try:
-        after = int(codec.decode(cursor, "divergences", str(project_id), filters)) if cursor else None
+        if cursor == "":
+            return failure(request, 400, "invalid_request")
+        after = (int(codec.decode(cursor, "divergences", str(project_id), filters))
+                 if cursor is not None else None)
     except ValueError:
         return failure(request, 400, "invalid_request")
     page = await list_divergences(engine, project_id, comparison_id,
