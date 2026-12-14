@@ -251,6 +251,11 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
       </button></li>)}</ul>
     {nextCursor && <button disabled={loadingRuns} onClick={() => setCursor(nextCursor)}>Load more runs</button>}
     <p role="note">Replay eligibility is not verified by run summaries. A sealed recording manifest is required before any run can be considered replay-eligible. This dashboard never executes agent code.</p>
+    <form onSubmit={(event) => { event.preventDefault(); setSelectedRun(runId); }}>
+      <label>Run ID <input required pattern="[0-9a-fA-F-]{36}" value={runId}
+        onChange={(event) => setRunId(event.target.value)} /></label>
+      <button type="submit">Inspect run</button>
+    </form>
     {selectedRun && <EventInspector key={selectedRun} client={client} projectId={project.id} runId={selectedRun} />}
     <p>No capture completeness, execution outcome or replay eligibility is inferred from missing evidence. This page never schedules execution.</p>
     <section aria-label="Re-execution configuration">
