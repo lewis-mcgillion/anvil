@@ -1214,12 +1214,16 @@ components:
     bearerAuth:
       type: http
       scheme: bearer
-      bearerFormat: API key
+      bearerFormat: API key or OIDC JWT
       description: |
-        Scoped API key. Scopes: `capture:write`, `runs:read`,
-        `replay:write`, `suites:write`, `suites:read`, `admin`,
+        Scoped API key (`anv_` prefix) or, when the deployment configures
+        OIDC, an RS256 JWT from the trusted issuer. Scopes: `capture:write`,
+        `runs:read`, `replay:write`, `suites:write`, `suites:read`, `admin`,
         `metrics:read`. Capture keys can write capture data only and are
-        denied read and replay permissions.
+        denied read and replay permissions. A JWT's `sub` must hold a project
+        grant: `viewer` permits `runs:read` and `suites:read`; `editor` and
+        `owner` also permit `replay:write` and `suites:write`. A JWT never
+        carries `admin`, `capture:write` or `metrics:read`.
 
   parameters:
     IdempotencyKey:
