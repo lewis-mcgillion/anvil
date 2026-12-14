@@ -34,6 +34,12 @@ All errors use RFC 9457 `application/problem+json`:
 on. `detail` is human-readable, redacted, and may change. `request_id`
 correlates with server logs and audit events.
 
+`/v1/health/live` reports process liveness. `/v1/health/ready` fails with a
+problem response when persistence is unavailable. Requests receive an
+`X-Request-ID` header, including validation and size-limit failures. On
+graceful shutdown, the API disposes its database engine; a cancelled or
+failed request does not skip that lifecycle cleanup.
+
 | HTTP | `code` | Meaning |
 |---|---|---|
 | 400 | `invalid_request` | Unknown field, bad type, invalid enum, malformed cursor, unsafe suite YAML. |
@@ -66,6 +72,11 @@ key hash is stored; the secret is returned once at creation.
 
 Capture keys are intentionally write-only so a compromised agent host
 cannot exfiltrate recordings or trigger execution.
+The server validates the entire stored scope set on every authorization,
+rejecting invalid or mixed capture/read permissions even if a credential
+was provisioned outside the API. Revoked and expired keys cannot authorize
+requests. Rotation consists of creating a replacement key and then revoking
+the old key; secrets are only returned when created.
 
 ## Retries and throttling
 

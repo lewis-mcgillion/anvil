@@ -187,6 +187,26 @@ async def test_replay_miss_propagates_without_fallback(failure):
         await execute(agent)
 
 
+async def test_replay_missing_fixture_cannot_run_original_fatal_tool(tmp_path):
+    marker = tmp_path / "unexpected-production-call"
+
+    class Reject(FixtureResolver):
+        async def tool(self, *args):
+            raise Ineligible("missing recorded tool response")
+
+    def lookup(sku: str) -> dict:
+        marker.write_text("called")
+        raise AssertionError("production tool executed")
+
+    resolver = Reject()
+    agent = LlmAgent(name="sample", model=ReplayModel(model="offline", resolver=resolver), tools=[
+        ReplayTool(declaration={"name": lookup.__name__}, resolver=resolver),
+    ])
+    with pytest.raises(Ineligible, match="missing recorded tool response"):
+        await execute(agent)
+    assert not marker.exists()
+
+
 async def test_parallel_nested_agents_have_distinct_causal_branches():
     def lookup(sku: str) -> dict:
         return {"available": True}
@@ -241,6 +261,37 @@ async def test_model_error_and_sink_failure_are_explicit():
         await execute(LlmAgent(name="broken", model=Broken()), [CapturePlugin(broken_sink)])
 
 
+async def test_model_request_sink_failure_cleans_pending_bookkeeping():
+    def broken_sink(kind, payload, correlation):
+        if kind == "model.requested":
+            raise RuntimeError("sink unavailable")
+
+    plugin = CapturePlugin(broken_sink)
+    with pytest.raises(RuntimeError, match="sink unavailable"):
+        await execute(sample(lambda sku: {"available": True}), [plugin])
+    assert not plugin._models and not plugin._chunks
+
+
+@pytest.mark.parametrize("failed_kind", ["model.completed", "model.failed"])
+async def test_model_terminal_sink_failure_cleans_pending_bookkeeping(failed_kind):
+    def broken_sink(kind, payload, correlation):
+        if kind == failed_kind:
+            raise RuntimeError("sink unavailable")
+
+    plugin = CapturePlugin(broken_sink)
+    class Broken(BaseLlm):
+        model: str = "offline"
+
+        async def generate_content_async(self, llm_request, stream=False):
+            if failed_kind == "model.failed":
+                raise RuntimeError("offline model failed")
+            yield LlmResponse(content=types.Content(role="model", parts=[types.Part(text="ok")]))
+
+    with pytest.raises(Exception, match="sink unavailable"):
+        await execute(LlmAgent(name="broken", model=Broken()), [plugin])
+    assert not plugin._models and not plugin._chunks
+
+
 async def test_cancellation_releases_capture_bookkeeping():
     entered = asyncio.Event()
 
@@ -280,6 +331,49 @@ async def test_streaming_chunks_preserve_sequence():
     assert sum(kind == "model.completed" for kind, _, _ in captured) == 1
 
 
+async def test_overlapping_identical_model_calls_fail_with_explicit_ambiguity():
+    from unittest.mock import Mock
+
+    from anvil_adk.plugin import CapturePlugin
+
+    class Context:
+        invocation_id = "same-invocation"
+        branch = "same-branch"
+        agent_name = "same-agent"
+        function_call_id = None
+
+    captured = []
+    plugin = CapturePlugin(lambda *event: captured.append(event))
+    request = Mock(spec=LlmRequest)
+    request.model = "offline"
+    request.model_dump.return_value = {"model": "offline"}
+    context = Context()
+    await plugin.before_model_callback(callback_context=context, llm_request=request)
+    with pytest.raises(Ineligible, match="ambiguous causal identity"):
+        await plugin.before_model_callback(callback_context=context, llm_request=request)
+    assert len(captured) == 1
+    assert len(plugin._models) == 1
+    await plugin.close()
+    assert not plugin._models and not plugin._chunks
+
+
+async def test_unmatched_streaming_callback_is_explicitly_ineligible():
+    from unittest.mock import Mock
+
+    class Context:
+        invocation_id = "missing-invocation"
+        branch = "branch"
+        agent_name = "agent"
+        function_call_id = None
+
+    plugin = CapturePlugin(lambda *event: None)
+    response = Mock(spec=LlmResponse)
+    response.partial = True
+    with pytest.raises(Ineligible, match="no unambiguous pending request"):
+        await plugin.after_model_callback(callback_context=Context(), llm_response=response)
+    assert not plugin._models and not plugin._chunks
+
+
 @pytest.mark.parametrize("bad", [
     object(), b"pickle", (1, 2), {1: "not a string key"}, {"x": float("nan")},
     {"x": float("inf")}, {"x": object()},
@@ -309,12 +403,26 @@ def test_state_roundtrip_is_detached_and_cycles_rejected():
         export_state(state)
 
 
-def test_unsupported_version_rejected(monkeypatch):
-    monkeypatch.setattr("anvil_adk.version", lambda _: "2.12.0")
+@pytest.mark.parametrize("installed", ["2.12.0", "2.14.0", "3.0.0"])
+def test_unsupported_version_rejected(monkeypatch, installed):
+    monkeypatch.setattr("anvil_adk.version", lambda _: installed)
     with pytest.raises(Ineligible, match="unsupported google-adk"):
         CapturePlugin(lambda *event: None)
     with pytest.raises(Ineligible, match="unsupported google-adk"):
         ReplayModel(model="offline", resolver=FixtureResolver())
+    with pytest.raises(Ineligible, match="unsupported google-adk"):
+        ReplayTool(declaration={"name": "lookup"}, resolver=FixtureResolver())
+
+
+def test_missing_adk_distribution_rejected_explicitly(monkeypatch):
+    from importlib.metadata import PackageNotFoundError
+
+    def missing(_):
+        raise PackageNotFoundError("google-adk")
+
+    monkeypatch.setattr("anvil_adk.version", missing)
+    with pytest.raises(Ineligible, match="google-adk 2.13.0 is required"):
+        CapturePlugin(lambda *event: None)
 
 
 async def test_real_session_reconstructed_from_explicit_snapshot():
@@ -369,6 +477,16 @@ async def test_invalid_tool_resolver_result_is_rejected(result):
         await execute(LlmAgent(name="sample", model=ReplayModel(model="offline", resolver=resolver), tools=[
             ReplayTool(declaration={"name": "lookup"}, resolver=resolver),
         ]))
+
+
+async def test_replay_tool_rejects_nonobject_arguments_before_resolver():
+    class Fatal(FixtureResolver):
+        async def tool(self, *args):
+            raise AssertionError("resolver must not receive malformed arguments")
+
+    tool = ReplayTool(declaration={"name": "lookup"}, resolver=Fatal())
+    with pytest.raises(Ineligible, match="tool arguments must be an explicit object"):
+        await tool.run_async(args=["not an object"], tool_context=None)
 
 
 async def test_streaming_replay_is_explicitly_rejected():
