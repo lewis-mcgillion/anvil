@@ -6,9 +6,11 @@ services:
       POSTGRES_USER: anvil
       POSTGRES_PASSWORD: ${ANVIL_POSTGRES_PASSWORD:?Set ANVIL_POSTGRES_PASSWORD}
       POSTGRES_DB: anvil
+      ANVIL_POSTGRES_RUNTIME_PASSWORD: ${ANVIL_POSTGRES_RUNTIME_PASSWORD:?Set ANVIL_POSTGRES_RUNTIME_PASSWORD}
     volumes:
       - database:/var/lib/postgresql
       - ../../migrations:/anvil-migrations:ro
+      - ./init-runtime-role.sh:/anvil-init-runtime-role.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U anvil -d anvil"]
       interval: 5s
@@ -24,7 +26,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      ANVIL_DATABASE_URL: postgresql+asyncpg://anvil:${ANVIL_POSTGRES_PASSWORD:?Set ANVIL_POSTGRES_PASSWORD}@postgres:5432/anvil
+      ANVIL_DATABASE_URL: postgresql+asyncpg://anvil_runtime:${ANVIL_POSTGRES_RUNTIME_PASSWORD:?Set ANVIL_POSTGRES_RUNTIME_PASSWORD}@postgres:5432/anvil
       ANVIL_CURSOR_SECRET: ${ANVIL_CURSOR_SECRET:?Set ANVIL_CURSOR_SECRET}
     ports:
       - "127.0.0.1:8080:8080"
@@ -66,7 +68,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      ANVIL_DATABASE_URL: postgresql+asyncpg://anvil:${ANVIL_POSTGRES_PASSWORD:?Set ANVIL_POSTGRES_PASSWORD}@postgres:5432/anvil
+      ANVIL_DATABASE_URL: postgresql+asyncpg://anvil_runtime:${ANVIL_POSTGRES_RUNTIME_PASSWORD:?Set ANVIL_POSTGRES_RUNTIME_PASSWORD}@postgres:5432/anvil
       ANVIL_WORKER_PROJECT_ID: ${ANVIL_WORKER_PROJECT_ID:-}
     read_only: true
     tmpfs:
