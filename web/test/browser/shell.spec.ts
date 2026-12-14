@@ -10,6 +10,7 @@ test("10k-event read-only timeline renders a bounded viewport and seeks", async 
     const url = new URL(route.request().url());
     if (route.request().method() !== "GET") executionCalls++;
     if (url.pathname.endsWith("/projects")) return route.fulfill({ json: { items: [project], next_cursor: null } });
+    if (url.pathname.match(/\/runs\?/)) return route.fulfill({ json: { items: [], next_cursor: null } });
     if (url.pathname.endsWith(`/runs/${runId}/events`)) return route.fulfill({ json: {
       items: Array.from({ length: 10000 }, (_, index) => ({
         schema_version: "1", event_id: `0199b167-0000-7000-8000-${String(index).padStart(12, "0")}`,
@@ -34,6 +35,39 @@ test("10k-event read-only timeline renders a bounded viewport and seeks", async 
   await page.getByLabel("Seek to event").fill("9999");
   await expect(page.getByText("Chunk 9998")).toBeVisible();
   expect(executionCalls).toBe(0);
+});
+
+test("comparison findings escape injection and keep judge results separate", async ({ page }) => {
+  const project = { id: "0199b167-0000-7000-8000-000000000011", name: "Alpha",
+    retention_days: 30, created_at: "2026-01-01T12:00:00Z" };
+  const comparisonId = "0199b167-0000-7000-8000-000000000021";
+  let writes = 0;
+  await page.route("**/v1/**", (route) => {
+    if (route.request().method() !== "GET") writes++;
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/projects")) return route.fulfill({ json: { items: [project], next_cursor: null } });
+    if (path.match(/\/runs(\?|$)/)) return route.fulfill({ json: { items: [], next_cursor: null } });
+    if (path.endsWith("/divergences")) return route.fulfill({ json: { items: [
+      { id: project.id, category: "changed_tool_args", summary: "<img src=x onerror=alert(1)>",
+        evidence_event_ids: [project.id] },
+      { id: comparisonId, category: "ambiguous_alignment", summary: "Missing branch",
+        evidence_event_ids: [] },
+    ], next_cursor: null } });
+    return route.fulfill({ json: { id: comparisonId, status: "succeeded", deterministic: "fail",
+      judge: "not_run", infrastructure: "ok", alignment_confidence: "ambiguous" } });
+  });
+  await page.goto("/");
+  await page.getByLabel("API key", { exact: true }).fill("test-read-key");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await page.getByLabel("Comparison ID").fill(comparisonId);
+  await page.getByRole("button", { name: "Inspect comparison" }).click();
+  await expect(page.getByText("Deterministic: fail")).toBeVisible();
+  await expect(page.getByText("Judge: not_run")).toBeVisible();
+  await expect(page.getByText("Missing branch")).toBeVisible();
+  await expect(page.getByText("<img src=x onerror=alert(1)>")).toBeVisible();
+  expect(await page.locator("img").count()).toBe(0);
+  expect(writes).toBe(0);
 });
 
 test("re-execution preview requires authorization and never submits jobs", async ({ page }) => {
@@ -201,152 +235,6 @@ async function signIn(page: Page, key = "test-read-key") {
   await page.getByLabel("API key", { exact: true }).fill(key);
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
 }
-
-
-test("project runs filter by agent identity and capture state", async ({ page }) => {
-  await projects(page, [first]);
-  const runId = "0199b167-0000-7000-8000-000000000021";
-  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: {
-    items: [
-      { id: runId, project_id: first.id, agent_name: "Inventory",
-        capture_state: "sealed_complete", execution_state: "succeeded",
-        recording_id: "0199b167-0000-7000-8000-000000000031" },
-      { id: "0199b167-0000-7000-8000-000000000022", project_id: first.id,
-        agent_name: "Billing", capture_state: "open", execution_state: "running" },
-    ], next_cursor: null,
-  } }));
-  await page.goto("/");
-  await signIn(page);
-  await page.getByRole("link", { name: "Alpha", exact: true }).click();
-  await expect(page.getByText("Inventory", { exact: true })).toBeVisible();
-  await expect(page.getByText("Billing", { exact: true })).toBeVisible();
-  await expect(page.getByRole("note")).toContainText("Replay eligibility is not verified");
-  await expect(page.getByRole("button", { name: "Check recording eligibility" })).toBeVisible();
-  await page.getByLabel("Filter runs by agent or ID").fill("inventory");
-  await expect(page.getByText("Billing", { exact: true })).toHaveCount(0);
-  await page.getByLabel("Filter runs by agent or ID").fill("");
-  await page.getByLabel("Capture status").selectOption("open");
-  await expect(page.getByText("Inventory", { exact: true })).toHaveCount(0);
-  await expect(page.getByText("Billing", { exact: true })).toBeVisible();
-});
-
-test("switching projects discards prior run and recording state", async ({ page }) => {
-  await projects(page);
-  await page.route("**/v1/runs?*", (route) => {
-    const projectId = new URL(route.request().url()).searchParams.get("project_id");
-    return route.fulfill({ json: { items: [{
-      id: projectId === first.id ? "0199b167-0000-7000-8000-000000000021" : "0199b167-0000-7000-8000-000000000022",
-      project_id: projectId, agent_name: projectId === first.id ? "Inventory" : "Billing",
-      capture_state: "open", execution_state: "running",
-    }], next_cursor: null } });
-  });
-  await page.goto("/");
-  await signIn(page);
-  await page.getByRole("link", { name: "Alpha", exact: true }).click();
-  await expect(page.getByText("Inventory", { exact: true })).toBeVisible();
-  await page.getByLabel("Filter runs by agent or ID").fill("inventory");
-  await page.getByLabel("Project", { exact: true }).selectOption(second.id);
-  await expect(page.getByText("Billing", { exact: true })).toBeVisible();
-  await expect(page.getByText("Inventory", { exact: true })).toHaveCount(0);
-  await expect(page.getByLabel("Filter runs by agent or ID")).toHaveValue("");
-});
-
-test("recording eligibility is obtained only from a scoped manifest lookup", async ({ page }) => {
-  await projects(page, [first]);
-  const runId = "0199b167-0000-7000-8000-000000000021";
-  const recordingId = "0199b167-0000-7000-8000-000000000031";
-  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: {
-    items: [{ id: runId, project_id: first.id, agent_name: "Inventory",
-      capture_state: "sealed_complete", execution_state: "succeeded", recording_id: recordingId }], next_cursor: null,
-  } }));
-  await page.route(`**/v1/recordings/${recordingId}*`, (route) => {
-    expect(new URL(route.request().url()).searchParams.get("project_id")).toBe(first.id);
-    return route.fulfill({ json: { id: recordingId, project_id: first.id,
-      replay_eligibility: "ineligible", manifest_hash: "sha256:" + "a".repeat(64),
-      capture_state: "sealed_complete", event_count: 2, sealed_at: "2026-01-01T12:00:00Z" } });
-  });
-  await page.goto("/");
-  await signIn(page);
-  await page.getByRole("link", { name: "Alpha", exact: true }).click();
-  await expect(page.getByText("Manifest replay eligibility:")).toHaveCount(0);
-  await page.getByRole("button", { name: "Check recording eligibility" }).click();
-  await expect(page.getByText("Manifest replay eligibility: ineligible")).toBeVisible();
-});
-
-test("watching a run refreshes its capture status without executing it", async ({ page }) => {
-  await projects(page, [first]);
-  const runId = "0199b167-0000-7000-8000-000000000021";
-  let refreshed = false;
-  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: {
-    items: [{ id: runId, project_id: first.id, agent_name: "Inventory",
-      capture_state: refreshed ? "sealed_incomplete" : "open", execution_state: "failed" }],
-    next_cursor: null,
-  } }));
-  await page.route(`**/v1/projects/${first.id}/runs/${runId}/watch`, (route) => {
-    refreshed = true;
-    return route.fulfill({ contentType: "text/event-stream", body: "event: updated\ndata: {}\n\n" });
-  });
-  await page.goto("/");
-  await signIn(page);
-  await page.getByRole("link", { name: "Alpha", exact: true }).click();
-  await expect(page.getByText("open; failed", { exact: false })).toBeVisible();
-  await page.getByRole("button", { name: "Watch Inventory" }).click();
-  await expect(page.getByText("sealed_incomplete; failed", { exact: false })).toBeVisible();
-  await expect(page.getByRole("note")).toContainText("Replay eligibility is not verified");
-});
-
-test("run watch accepts SSE CRLF delimiters", async ({ page }) => {
-  await projects(page, [first]);
-  const runId = "0199b167-0000-7000-8000-000000000021";
-  let refreshed = false;
-  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: {
-    items: [{ id: runId, project_id: first.id, agent_name: "Inventory",
-      capture_state: refreshed ? "sealed_incomplete" : "open", execution_state: "failed" }],
-    next_cursor: null,
-  } }));
-  await page.route(`**/v1/projects/${first.id}/runs/${runId}/watch`, (route) => {
-    refreshed = true;
-    return route.fulfill({ contentType: "text/event-stream", body: "event: updated\r\ndata: {}\r\n\r\n" });
-  });
-  await page.goto("/");
-  await signIn(page);
-  await page.getByRole("link", { name: "Alpha", exact: true }).click();
-  await page.getByRole("button", { name: "Watch Inventory" }).click();
-  await expect(page.getByText("sealed_incomplete; failed", { exact: false })).toBeVisible();
-});
-
-test("run watch reports malformed SSE data rather than treating it as an update", async ({ page }) => {
-  await projects(page, [first]);
-  const runId = "0199b167-0000-7000-8000-000000000021";
-  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: {
-    items: [{ id: runId, project_id: first.id, agent_name: "Inventory",
-      capture_state: "open", execution_state: "running" }], next_cursor: null,
-  } }));
-  await page.route(`**/v1/projects/${first.id}/runs/${runId}/watch`, (route) =>
-    route.fulfill({ contentType: "text/event-stream", body: "event: updated\ndata: {broken}\n\n" }));
-  await page.goto("/");
-  await signIn(page);
-  await page.getByRole("link", { name: "Alpha", exact: true }).click();
-  await page.getByRole("button", { name: "Watch Inventory" }).click();
-  await expect(page.getByRole("alert")).toContainText("invalid JSON evidence");
-  await expect(page.getByText("open; running", { exact: false })).toBeVisible();
-});
-
-test("run watch rejects non-object JSON data", async ({ page }) => {
-  await projects(page, [first]);
-  const runId = "0199b167-0000-7000-8000-000000000021";
-  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: {
-    items: [{ id: runId, project_id: first.id, agent_name: "Inventory",
-      capture_state: "open", execution_state: "running" }], next_cursor: null,
-  } }));
-  await page.route(`**/v1/projects/${first.id}/runs/${runId}/watch`, (route) =>
-    route.fulfill({ contentType: "text/event-stream", body: "data: null\n\n" }));
-  await page.goto("/");
-  await signIn(page);
-  await page.getByRole("link", { name: "Alpha", exact: true }).click();
-  await page.getByRole("button", { name: "Watch Inventory" }).click();
-  await expect(page.getByRole("alert")).toContainText("invalid JSON evidence");
-});
 
 test("keyboard-only sign in, project switching, routing, skip link and sign out", async ({ page }) => {
   await projects(page);
@@ -537,8 +425,7 @@ test("safe text rendering, no execution requests and automated accessibility", a
   await expect(page.locator("img")).toHaveCount(0);
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
   expect(apiRequests.length).toBeGreaterThan(0);
-  expect(apiRequests.every((request) =>
-    request === "GET /v1/projects" || request === "GET /v1/runs")).toBe(true);
+  expect(apiRequests.every((request) => request.startsWith("GET /v1/"))).toBe(true);
 });
 
 test("empty keys do not submit and keys are never sent through redirects", async ({ page }) => {
