@@ -386,6 +386,30 @@ async def test_retention_deletes_only_expired_sealed_unheld_runs(engine):
 
 
 @pytest.mark.asyncio
+async def test_retention_honors_a_hold_set_after_deletion_is_queued(engine):
+    project_id = await fresh_project(engine)
+    await set_retention(engine, project_id, 1)
+    run_id, _ = await sealed_recording(engine, project_id)
+    await age(engine, project_id, run_id, 3)
+
+    assert await sweep_retention(engine, project_id) == 1
+    async with project_connection(engine, project_id) as connection:
+        job_id = (await connection.execute(text("""
+            SELECT job_id FROM deletion_requests
+            WHERE project_id = :project AND target_id = :run
+        """), {"project": project_id, "run": run_id})).scalar_one()
+    await age(engine, project_id, run_id, 3, hold=True)
+
+    assert await work_once(engine, project_id)
+    job = await JobQueue(engine, timedelta(seconds=30)).get(project_id, job_id)
+    assert (job["status"], job["outcome"]) == ("succeeded", "succeeded")
+    assert (await surviving(engine, project_id, run_id))["runs"] == 1
+    assert (await surviving(engine, project_id, run_id))["recordings"] == 1
+    assert await delete_audits(engine, project_id) == []
+    assert await sweep_retention(engine, project_id) == 0
+
+
+@pytest.mark.asyncio
 async def test_one_projects_retention_does_not_touch_another(engine):
     short = await fresh_project(engine)
     long = await fresh_project(engine)
