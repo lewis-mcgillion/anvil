@@ -28,6 +28,7 @@ from .database import project_connection
 from .events import Conflict, Event, MAX_RUN_BYTES, PayloadTooLarge
 from .jobs import JobQueue, LeaseLost
 from .metric_labels import resource_gauge
+from .policy import enforce
 from .pagination import CursorCodec
 from .quota import CaptureLimits, Throttled, charge_open_bytes, claim_in_flight_slot
 from .security import AccessDenied, Unauthenticated, authorize
@@ -703,6 +704,9 @@ async def import_verified_recording(request: Request, project_id: UUID, payload:
     try:
         archive = base64.b64decode(payload.archive_base64, validate=True)
         recording, events, artifacts = validate_recording_archive(archive)
+        policy_results = [enforce(event.type, event.payload) for event in events]
+        if any(redacted for _, redacted in policy_results):
+            return failure(request, 400, "invalid_request")
     except (ValueError, binascii.Error, OSError, KeyError, TypeError):
         return failure(request, 400, "invalid_request")
     if recording["manifest"]["project_id"] != str(project_id):
