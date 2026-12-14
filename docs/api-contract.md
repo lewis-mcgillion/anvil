@@ -42,11 +42,13 @@ failed request does not skip that lifecycle cleanup.
 
 | HTTP | `code` | Meaning |
 |---|---|---|
-| 400 | `invalid_request` | Unknown field, bad type, invalid enum, malformed cursor, unsafe suite YAML. |
+| 400 | `invalid_request` | Unknown field, bad type, invalid enum, out-of-range `limit`, malformed run or divergence cursor, malformed `Last-Event-ID`, unsafe suite YAML. |
+| 400 | `invalid_cursor` | Malformed, tampered or filter-mismatched run-event cursor; any cursor on the single-page projects list. |
 | 401 | `unauthenticated` | Missing or invalid API key. `WWW-Authenticate` header set. |
 | 403 | `forbidden` | Authenticated but missing the required scope. |
 | 404 | `not_found` | Resource absent or outside the caller's project scope. |
 | 409 | `conflict` | Duplicate idempotency key with a different payload; conflicting event identity/sequence (no partial insertion); invalid state transition (sealed run, finished job). |
+| 409 | `resume_unavailable` | `Last-Event-ID` is a UUIDv7 that is not a stored event of the watched run. |
 | 413 | `payload_too_large` | A documented size bound was exceeded. |
 | 429 | `throttled` | Quota or rate limit; honor `Retry-After`. |
 | 500 | `internal` | Unexpected server fault; safe to retry idempotent requests. |
@@ -94,18 +96,37 @@ the old key; secrets are only returned when created.
 List endpoints use keyset pagination. A cursor is opaque, versioned and
 authenticated by the server; it contains the resource scope, ordering key and
 all filters used to create it. Clients must pass a cursor only to the same
-resource query. A malformed, expired or filter-mismatched cursor returns
-`400 invalid_request`. Results are ordered by a deterministic key and the
-server fetches one extra row to decide whether `next_cursor` is present, so
-inserts do not cause an item to appear on two adjacent pages.
+resource query. A malformed, tampered or filter-mismatched cursor returns
+`400`. The code is `invalid_cursor` for run events and `invalid_request` for
+runs and comparison divergences. The projects list is a single page and
+rejects any cursor with `invalid_cursor`. Results are ordered by a
+deterministic key and the server fetches one extra row to decide whether
+`next_cursor` is present, so inserts do not cause an item to appear on two
+adjacent pages. Run events are ordered by `(stream_id, sequence, event_id)`;
+runs by descending `id`. `limit` defaults to 100 and is capped at 500 for runs,
+run events and divergences, and at 1000 for projects. A value outside that
+range returns `400 invalid_request`.
 
-`GET /runs/{run_id}/watch` returns `text/event-stream`. Each frame uses the
-immutable capture `event_id` as its SSE `id`; clients reconnect with
-`Last-Event-ID` to receive events strictly after that identity. The server
-retains a bounded replay window. If the requested identity is outside that
-window it closes the request with an explicit resume error rather than
-silently dropping events. Disconnects and request cancellation remove the
-subscriber and release its resources.
+`GET /runs/{run_id}/watch` returns `text/event-stream` and requires
+`project_id`. Frames are ordered by server receipt time, then `event_id`. Each
+frame uses the immutable capture `event_id` as its SSE `id`, the event type as
+its SSE `event`, and the event's JSON `payload` as `data`; fetch the full event
+from `GET /runs/{run_id}/events` when the envelope is needed. Clients
+reconnect with `Last-Event-ID` to receive events strictly after that identity.
+
+Errors are returned before the stream opens. A `Last-Event-ID` that is not a
+UUIDv7 returns `400 invalid_request`. A well-formed UUIDv7 that is not a stored
+event of the run returns `409 resume_unavailable`; the server never silently
+skips to a later event, and the client must reconnect without the header to
+replay from the start. Every stored event of the run remains resumable; there
+is no shorter replay window.
+
+The stream ends on its own once the run is no longer open and every stored
+event has been sent. While idle it emits a `: keepalive` comment every two
+seconds. The server checks for client disconnect before each poll, so closing
+the connection or cancelling the request ends the generator, and each poll
+returns its database connection before frames are written. Nothing is held
+between polls.
 
 ## Idempotency
 
