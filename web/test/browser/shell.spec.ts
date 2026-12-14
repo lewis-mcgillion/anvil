@@ -63,6 +63,7 @@ test("event inspector rejects malformed event pages without displaying them", as
   const project = { id: "0199b167-0000-7000-8000-000000000011", name: "Alpha",
     retention_days: 30, created_at: "2026-01-01T12:00:00Z" };
   await page.route("**/v1/projects?*", (route) => route.fulfill({ json: { items: [project], next_cursor: null } }));
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
   await page.route("**/v1/runs/*/events?*", (route) => route.fulfill({ json: {
     items: [{ event_id: project.id, run_id: project.id, stream_id: project.id,
       type: "run.started", sequence: 0 }], next_cursor: null,
@@ -82,6 +83,7 @@ test("event inspector rejects invalid payloads even with matching run IDs", asyn
     retention_days: 30, created_at: "2026-01-01T12:00:00Z" };
   const runId = "0199b167-0000-7000-8000-000000000021";
   await page.route("**/v1/projects?*", (route) => route.fulfill({ json: { items: [project], next_cursor: null } }));
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
   await page.route("**/v1/runs/*/events?*", (route) => route.fulfill({ json: {
     items: [{ schema_version: "1", event_id: project.id, run_id: runId, stream_id: project.id,
       type: "run.started", sequence: 0, occurred_at: "2026-01-01T12:00:00Z", payload: null }],
@@ -102,6 +104,7 @@ test("event pagination rejects a repeated cursor", async ({ page }) => {
     retention_days: 30, created_at: "2026-01-01T12:00:00Z" };
   const runId = "0199b167-0000-7000-8000-000000000021";
   await page.route("**/v1/projects?*", (route) => route.fulfill({ json: { items: [project], next_cursor: null } }));
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
   await page.route("**/v1/runs/*/events?*", (route) => route.fulfill({ json: {
     items: [{ schema_version: "1", event_id: project.id, run_id: runId, stream_id: project.id,
       type: "run.started", sequence: 0, occurred_at: "2026-01-01T12:00:00Z", payload: {} }],
