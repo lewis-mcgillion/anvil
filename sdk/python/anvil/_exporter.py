@@ -55,6 +55,14 @@ class ExportStatus:
         return bool(self.dropped_events or self.failed_batches or (self.closed and (self.buffered_events or self.pending_gaps)))
 
 
+class _Refused(CaptureError):
+    """Every attempt was answered 429 or 503, so the server stored none of the batch."""
+
+
+# Statuses that mean the server refused the request before writing anything.
+_REFUSALS = (429, 503)
+
+
 @dataclass(frozen=True)
 class _Entry:
     event: Event
@@ -167,6 +175,9 @@ class Exporter:
     def _send(self, entries: list[_Entry]) -> None:
         body = b'{"events":[' + b",".join(e.wire for e in entries) + b"]}"
         key = uuid7()
+        # Stays true only while every attempt got a refusal response; any
+        # transport error or other status leaves the outcome ambiguous.
+        refused = True
         for attempt in range(self.config.max_attempts):
             if self._stop.is_set():
                 raise CaptureIncomplete("capture export stopped")
@@ -178,16 +189,19 @@ class Exporter:
             except CaptureError:
                 if attempt + 1 == self.config.max_attempts:
                     raise
+                refused = False
                 delay = min(self.config.max_retry_delay, 0.1 * 2**attempt)
             else:
                 if response.status != 429 and response.status < 500:
                     acknowledged(response, len(entries))
                     return
+                refused = refused and response.status in _REFUSALS
+                failure = _Refused if refused else CaptureError
                 if attempt + 1 == self.config.max_attempts:
-                    raise CaptureError("capture retry budget exhausted")
+                    raise failure("capture retry budget exhausted")
                 delay = max(retry_after(response.headers), 0.1 * 2**attempt + random.uniform(0, 0.05))
                 if delay > self.config.max_retry_delay:
-                    raise CaptureError("Retry-After exceeds capture retry budget")
+                    raise failure("Retry-After exceeds capture retry budget")
             if self._stop.wait(delay):
                 raise CaptureIncomplete("capture export stopped")
 
@@ -224,7 +238,12 @@ class Exporter:
                         event["payload"] = {**event["payload"], "after_sequence": event["sequence"] - 1}
                     sending.append(_Entry(event, encode(event), entry.sequence))
                 self._send(sending)
-            except CaptureError:
+            except CaptureError as error:
+                if isinstance(error, _Refused):
+                    # The server stored nothing, so its numbers go back to the
+                    # stream; otherwise the gap and every later event would
+                    # leave a hole the server rejects with 409.
+                    entries[0].sequence.release_export(sending[0].event["sequence"])
                 with self._condition:
                     self._failed += 1
                     if not control:
