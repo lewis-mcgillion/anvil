@@ -61,7 +61,7 @@ async def test_baseline_passes_and_a_regressed_image_fails_the_gate(engine, tmp_
         assert 'tests="1"' in report and 'failures="0"' in report and 'errors="0"' in report
 
         code, report, log = await gate(engine, project, api, token, regressed, "--format", "junit")
-        print(log)
+        print(log, *errors, sep="\n")
         assert code == 1, (log, errors)
         assert 'failures="1"' in report and 'errors="0"' in report
         assert "attempt failed: fixture_mismatch; outcome: fail (mismatch)" in log
