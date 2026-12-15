@@ -119,6 +119,10 @@ def apply_policy(events: list[Event]) -> list[Event]:
 async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
                        stream_id: UUID, events: list[Event],
                        limits: CaptureLimits | None = None) -> dict[str, int]:
+    # Limits first: the policy scans every string, so an oversized batch must be
+    # refused before it can spend CPU on the event loop. Checked again after,
+    # because redacting a credential-named field can grow the payload.
+    validate_batch(run_id, stream_id, events)
     events = apply_policy(events)
     validate_batch(run_id, stream_id, events)
     accepted = duplicates = charged = 0

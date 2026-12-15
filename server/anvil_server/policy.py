@@ -69,9 +69,42 @@ CREDENTIAL_VALUES = (
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"),
     re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"(?i)\b(?:api[_-]?key|password|secret|token)\s*[:=]\s*[^\s,;\"']{6,}"),
 )
+
+# PEM private-key blocks are matched in two steps rather than with one
+# `BEGIN[\s\S]*?END` regex. That regex rescans to the end of the string for
+# every unterminated header, so a payload of repeated headers costs quadratic
+# time on the event loop. Here each header looks for its footer once, and if
+# the first header has no footer then no later one can either, so the scan
+# stops: the whole string is read a bounded number of times.
+_PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+_PRIVATE_KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
+
+
+def _redact_private_keys(value: str) -> str:
+    parts: list[str] = []
+    position = 0
+    while (begin := _PRIVATE_KEY_BEGIN.search(value, position)) is not None:
+        end = _PRIVATE_KEY_END.search(value, begin.end())
+        if end is None:
+            break
+        parts.append(value[position:begin.start()])
+        parts.append(MARKER)
+        position = end.end()
+    if not parts:
+        return value
+    parts.append(value[position:])
+    return "".join(parts)
+
+
+def _redact_values(value: str) -> str:
+    # Private keys are removed after the token patterns and before the
+    # key=value pattern, the order the single-regex version applied them in.
+    for pattern in CREDENTIAL_VALUES[:-1]:
+        value = pattern.sub(MARKER, value)
+    value = _redact_private_keys(value)
+    return CREDENTIAL_VALUES[-1].sub(MARKER, value)
 
 
 class PolicyError(ValueError):
@@ -99,9 +132,7 @@ def enforce(event_type: str, payload: dict) -> tuple[dict, list[str]]:
         if depth > MAX_DEPTH:
             raise PolicyError("payload exceeds maximum nesting depth")
         if isinstance(value, str):
-            result = value
-            for pattern in CREDENTIAL_VALUES:
-                result = pattern.sub(MARKER, result)
+            result = _redact_values(value)
             if result != value:
                 redacted.add(path)
             return result
