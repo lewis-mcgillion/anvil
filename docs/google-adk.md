@@ -7,8 +7,7 @@ package, not a local imitation of ADK. The supported/tested runtime is Python
 is pinned in `adapters/google-adk/requirements.lock`. Other ADK versions are
 rejected by constructors with `Ineligible`, rather than assumed compatible.
 
-Verified versions: `google-adk==2.13.0` with `google-genai==2.34.0` on Python
-3.12 and Linux, the matrix in `.github/workflows/adk-e2e.yml`. That job runs
+`.github/workflows/adk-e2e.yml` verifies this matrix. That job runs
 the adapter suite and a persisted-capture test against PostgreSQL 18.
 
 ## Installation and offline conformance

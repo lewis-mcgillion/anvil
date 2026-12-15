@@ -2,11 +2,11 @@
 
 Playback answers one question: *what did this run actually do?* It is a pure
 read over immutable stored events. Playback never loads an agent, calls a
-tool, contacts a model provider or schedules a job — see
-[`docs/threat-model.md`](threat-model.md) objective **O1**.
+tool, contacts a model provider or schedules a job (see
+[`docs/threat-model.md`](threat-model.md) objective **O1**).
 
-Because that guarantee is invisible in a payload, every playback response —
-REST and CLI alike — carries explicit mode labels:
+Because that guarantee is invisible in a payload, every playback response,
+REST and CLI alike, carries explicit mode labels:
 
 ```json
 {
@@ -116,7 +116,7 @@ anvil playback verify --recording run.json --expect <sha256>
 Read from a live server instead of a file with `--api`, `--project` and
 `--run`. The CLI issues `GET` requests only; it has no code path that writes.
 The list-events endpoint is paginated, so the CLI follows `next_cursor` to the
-end of the recording — projecting a single page would silently truncate the
+end of the recording. Projecting a single page would silently truncate the
 result. A repeated or non-string cursor is treated as a server fault rather
 than looped on, and paging is bounded.
 

@@ -315,8 +315,8 @@ See [dashboard.md](dashboard.md).
 
 ## Not guaranteed
 
-These are the honest gaps. They are listed because a reader who assumes the
-opposite will be wrong in a way that matters.
+These are known gaps. They are listed because a reader who assumes the
+opposite will be wrong.
 
 - **Isolation.** Re-execution has no sandboxed runner. The replay package is
   capability-free, which is a strong property for the replay path itself,
