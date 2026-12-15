@@ -1,0 +1,49 @@
+from uuid import UUID
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from .database import project_connection
+from .identifiers import new_uuid7
+
+
+async def sweep_retention(engine: AsyncEngine, project_id: UUID, limit: int = 100) -> int:
+    async with project_connection(engine, project_id) as connection:
+        await connection.execute(text("""
+            SELECT pg_advisory_xact_lock(hashtextextended(:lock, 0))
+        """), {"lock": f"retention:{project_id}"})
+        expired = (await connection.execute(text("""
+            SELECT runs.id FROM runs
+            JOIN projects ON projects.id = runs.project_id
+            WHERE runs.project_id = :project
+              AND runs.capture_status IN ('sealed_complete', 'sealed_incomplete')
+              AND NOT runs.retention_hold
+              AND coalesce(runs.finished_at, runs.created_at)
+                  < clock_timestamp() - projects.retention_days * interval '1 day'
+              AND NOT EXISTS (
+                SELECT 1 FROM deletion_requests
+                WHERE deletion_requests.project_id = runs.project_id
+                  AND deletion_requests.target_kind = 'run'
+                  AND deletion_requests.target_id = runs.id)
+            ORDER BY runs.created_at, runs.id LIMIT :limit
+        """), {"project": project_id, "limit": limit})).scalars().all()
+        queued = 0
+        for run_id in expired:
+            await connection.execute(text("""
+                SELECT pg_advisory_xact_lock(hashtextextended(:lock, 0))
+            """), {"lock": f"deletion:{project_id}:run:{run_id}"})
+            if (await connection.execute(text("""
+                SELECT 1 FROM deletion_requests
+                WHERE project_id = :project AND target_kind = 'run' AND target_id = :run
+            """), {"project": project_id, "run": run_id})).first() is not None:
+                continue
+            job_id = new_uuid7()
+            await connection.execute(text("""
+                INSERT INTO jobs(id, project_id, kind) VALUES (:job, :project, 'deletion')
+            """), {"job": job_id, "project": project_id})
+            await connection.execute(text("""
+                INSERT INTO deletion_requests(id, project_id, target_kind, target_id, job_id, reason)
+                VALUES (:id, :project, 'run', :run, :job, 'retention')
+            """), {"id": new_uuid7(), "project": project_id, "run": run_id, "job": job_id})
+            queued += 1
+    return queued

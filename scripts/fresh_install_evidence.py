@@ -98,6 +98,7 @@ def main() -> int:
         report["install_seconds"] = round(time.monotonic() - started, 2)
         report["containers"] = output(["docker", "compose", "ps", "--all", "--format", "json"], environment)
         report["images"] = output(["docker", "compose", "images", "--format", "json"], environment)
+        report["log_tail"] = output(["docker", "compose", "logs", "--no-color", "--tail", "60"], environment)
         subprocess.run(["docker", "compose", "--profile", "worker", "down", "--volumes"], cwd=COMPOSE,
                        env=environment, capture_output=True)
     args.output.parent.mkdir(parents=True, exist_ok=True)
