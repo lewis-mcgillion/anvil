@@ -1,0 +1,33 @@
+{
+  "drill": "high_load",
+  "duration_seconds": 21.369,
+  "evidence_path": "docs/release/drills/high_load.json",
+  "observations": {
+    "accepted": 10000,
+    "achieved_events_per_second": 487.7,
+    "batches": 100,
+    "elapsed_seconds": 20.506,
+    "lanes": 8,
+    "latency_from_due_ms": {
+      "max": 14726.4862,
+      "p50": 4218.4241,
+      "p95": 13454.2248
+    },
+    "process_rss_bytes": {
+      "before": 114429952,
+      "max": 124194816
+    },
+    "retry_after_seconds": {
+      "1": 88
+    },
+    "scheduled_seconds": 10,
+    "target_events_per_second": 1000,
+    "throttled": 88
+  },
+  "orphan_runners": 0,
+  "passed": true,
+  "peak_memory_bytes": 124215296,
+  "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.43; AMD EPYC 7763 64-Core Processor; 4 CPUs",
+  "revision": "76fa09596736556567dd20268996b42a5226e80e",
+  "test": "server/tests/test_postgres_failure_drills.py::test_capture_overload_throttles_with_retry_after_and_bounded_memory"
+}

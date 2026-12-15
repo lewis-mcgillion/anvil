@@ -168,6 +168,13 @@ Initial targets, to be benchmarked and refined through ADR rather than represent
 
 Measured 2026-12-14 on a GitHub-hosted `ubuntu-latest` runner (4 vCPU AMD EPYC 9V74, 16 GiB RAM, Docker 29.4.2 with runc and cgroup v2), smaller than the reference environment below: runner startup to `RunnerHello` p95 0.31 s and cancellation to container removal at most 0.32 s, over 50 launches each with the cached runner image. Raw samples and host details are in `benchmarks/results/runner-latency-github-actions.json`; the `Runner isolation` workflow reruns `benchmarks/runner_latency.py` on every push.
 
+The `Benchmarks and install evidence` workflow reruns the ingest and SDK benchmarks on every push; raw samples and host details for the numbers below are in `benchmarks/results/`. All were measured on the same GitHub-hosted runner type (4 vCPU AMD EPYC 9V74, 16 GiB RAM, Python 3.12, PostgreSQL 18 in a service container, one uvicorn process).
+
+INGEST_NUMBERS
+
+- **SDK hot path** (`benchmarks/sdk_hot_path.py`, `sdk-hot-path-github-actions.json`): unmet. Over 10,000 calls each, p95 is 3.52 ms for a short `model_chunk` and 4.66 ms for a 2 KiB `tool_completed`, against a 1 ms target. Schema validation sets this: every call validates the whole event against the v1 event schema, whose `oneOf` evaluates every event type through `$ref` lookups. Replacing the validator with a no-op on a development laptop (Ryzen 7 3700U) took the `model_chunk` p50 from 5.46 ms to 0.06 ms.
+- **Seek** (`seek-github-actions.json`, from the `Dashboard real-server E2E` run at commit `b8731fa`, 50 samples on a 10,000-event run): the dashboard's seek p95 was 33.5 ms, within the 250 ms target, because the dashboard seeks among events it has already loaded. The projection API's seek p95 was 855 ms, unmet: each request reloads every event and rebuilds its checkpoints, so the cost grows with run length. These are the numbers as measured at that commit; a projection change after it is not reflected here.
+
 Reference benchmark environment: Linux x86-64, 8 vCPU, 16 GiB RAM, local SSD, single PostgreSQL, documented fixture distribution. Record hardware and raw measurements. Do not claim simulated fault delays are deterministic wall-time guarantees.
 
 ## Milestones and rollout

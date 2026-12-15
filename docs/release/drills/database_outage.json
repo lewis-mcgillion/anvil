@@ -1,0 +1,40 @@
+{
+  "drill": "database_outage",
+  "duration_seconds": 1.045,
+  "evidence_path": "docs/release/drills/database_outage.json",
+  "observations": {
+    "after_recovery": {
+      "capture_status": "open",
+      "events": 20,
+      "recordings": 0
+    },
+    "during_outage": {
+      "ingest": {
+        "code": "not_ready",
+        "status": 503
+      },
+      "ready": {
+        "code": "not_ready",
+        "status": 503
+      },
+      "seal": {
+        "code": "not_ready",
+        "status": 503
+      }
+    },
+    "restart_to_accepted_seconds": 0.466,
+    "retry": {
+      "body": {
+        "accepted": 10,
+        "duplicates": 0
+      },
+      "status": 200
+    }
+  },
+  "orphan_runners": 0,
+  "passed": true,
+  "peak_memory_bytes": 116367360,
+  "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.43; AMD EPYC 7763 64-Core Processor; 4 CPUs",
+  "revision": "76fa09596736556567dd20268996b42a5226e80e",
+  "test": "server/tests/test_postgres_failure_drills.py::test_database_outage_fails_explicitly_and_recovers"
+}

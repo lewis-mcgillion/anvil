@@ -330,9 +330,11 @@ opposite will be wrong in a way that matters.
 - **Projection seek latency.** The projection API reloads every event and
   rebuilds its checkpoints on each request. Its seek time on a 10,000-event
   run is recorded in CI but has no target.
-- **Deployment.** There is no packaged installation, no backup/restore
-  procedure and no published benchmark; nothing here is a statement about
-  behaviour under production load.
+- **Deployment.** The Compose installation is installed from scratch in CI
+  on one host type only, and the benchmarks run on that same small runner,
+  where most targets are unmet; see
+  [architecture.md](architecture.md#testing-and-quality-gates). Nothing here
+  is a statement about behaviour under production load.
 - **Redaction completeness.** The capture policy removes what it recognises.
   It is a reduction in exposure, not a proof that no secret can ever reach
   storage; see [capture-policy.md](capture-policy.md).

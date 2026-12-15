@@ -1,0 +1,18 @@
+{
+  "drill": "worker_crash",
+  "duration_seconds": 1.176,
+  "evidence_path": "docs/release/drills/worker_crash.json",
+  "observations": {
+    "job_attempts": 2,
+    "lease_expiry_backdated": true,
+    "recordings": 1,
+    "restart_to_sealed_seconds": 0.535,
+    "stale_lease_completion": "rejected"
+  },
+  "orphan_runners": 0,
+  "passed": true,
+  "peak_memory_bytes": 112369664,
+  "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.43; AMD EPYC 7763 64-Core Processor; 4 CPUs",
+  "revision": "76fa09596736556567dd20268996b42a5226e80e",
+  "test": "server/tests/test_postgres_job_queue.py::test_killed_seal_worker_restart_seals_once"
+}

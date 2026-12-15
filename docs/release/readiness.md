@@ -30,7 +30,20 @@ containers and image IDs and the last log lines, then removes the deployment
 and its volume. The `fresh-install` job in
 `.github/workflows/benchmarks-and-install.yml` runs it on every push.
 
-INSTALL_OUTCOME
+Recorded result: passed at commit `05303fe` on a GitHub-hosted `ubuntu-latest`
+runner with Docker 29.4.2 and Compose 5.1.3, in 52 s from `docker compose up`
+to a served dashboard, with the API ready and connected to PostgreSQL 18
+([evidence](install/fresh-install-github-actions.json)). The first runs of this
+script failed, and each failure was a real installation bug, fixed in the same
+change:
+
+- the API image installed the server without the SDK's `anvil_schema`, which
+  the server imports, so the API restarted forever;
+- with every capability dropped, the root nginx master could not chown its
+  temp directories and the dashboard container exited; it now runs from the
+  unprivileged nginx image;
+- the dashboard's nginx server had no document root, so every request looped
+  on `/index.html` and returned 500.
 
 The second environment is unmet. The machine this evidence was prepared on has
 no container runtime, so no second install was run, and none is recorded here.

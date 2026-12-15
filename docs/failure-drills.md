@@ -40,7 +40,35 @@ mark of the pytest process that ran the drill (which also hosts the API in the
 outage and load drills) or of its child processes, whichever is larger.
 `orphan_runners` counts child processes still alive when the drill ends.
 
-DRILL_OUTCOMES
+Outcomes recorded at commit `76fa095` on a GitHub-hosted runner (4 vCPU AMD
+EPYC 7763):
+
+- **Database outage.** After one accepted batch, the drill stops the
+  PostgreSQL container. Ingest, seal and readiness each answer 503
+  `not_ready`, and the run is not sealed. The first retry after restart, 0.47 s
+  after the start command, stores the pending batch once (`accepted: 10,
+  duplicates: 0`), leaving 20 events in an open run with no recording. The
+  first execution of this drill found that ingest answered a bare 500 and the
+  seal request's connection was dropped, because a refused connect reached the
+  client as an unhandled `OSError`. The API now maps failed database connects
+  and lost connections to 503 `not_ready`.
+- **Worker crash.** The test sends SIGKILL to a real
+  `python -m anvil_server.worker` that holds the seal lease while it waits
+  inside the seal transaction. Lease recovery requeues the job as
+  `interrupted` with no recording; a restarted worker seals the run once, the
+  job ends `succeeded` after 2 attempts, and the killed worker's lease token
+  can no longer complete it. The lease expiry is backdated instead of waited
+  out, so the recorded 0.54 s from restart to sealed excludes the 30-second
+  lease.
+- **High load.** Eight lanes send 100-event batches of 2 KiB events on a
+  1,000 events/s schedule for 10 s, against an API allowed one capture
+  transaction at a time. The API refused 88 batches with 429 and
+  `Retry-After: 1`; each lane waited and retried, and all 10,000 events were
+  stored exactly once, in 20.5 s (488 events/s). The resident memory of the
+  process running client and API went from 114 MB to at most 124 MB. This is a
+  ceiling over a 10-second drill, not proof that memory stays bounded for
+  hours. With two slots, the same load on a runner of this type produced no 429:
+  the API never had more than two capture transactions open at once.
 
 ## What is not yet exercised
 
