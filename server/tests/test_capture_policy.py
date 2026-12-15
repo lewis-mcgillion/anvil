@@ -158,6 +158,67 @@ class TestReplayEligibility:
             enforce("tool.requested", {"arguments": {}, "redactions": "/result"})
 
 
+class TestDeclaredRedactions:
+    """Declared redactions are JSON pointers, never a side channel for data."""
+
+    SECRET = "sk-live-AAAAAAAAAAAAAAAAAAAA"
+
+    @pytest.mark.parametrize("declared", [
+        [SECRET],
+        [f"/{SECRET}"],
+        ["/messages/0", f"/note/{SECRET}"],
+        ["/headers/Bearer abcdefghijklmnop"],
+        [{"a": 1}],
+        [1, "x"],
+        [None],
+        [["/a"]],
+        ["messages/0"],
+        [""],
+        ["/bad~2escape"],
+        ["/trailing~"],
+    ])
+    def test_a_declared_entry_that_is_not_a_clean_pointer_is_refused(self, declared):
+        with pytest.raises(PolicyError) as raised:
+            enforce("message.created", {"content": "hi", "redactions": declared})
+        assert "sk-" not in str(raised.value)
+        assert "Bearer" not in str(raised.value)
+
+    def test_a_secret_declared_as_a_redaction_is_refused_without_quoting_it(self):
+        with pytest.raises(PolicyError) as raised:
+            enforce("message.created", {"redactions": [self.SECRET]})
+        assert "sk-live-" not in str(raised.value)
+
+    def test_the_batch_path_refuses_it_too(self):
+        with pytest.raises(PolicyError):
+            apply_policy([event({"content": "hi", "redactions": [{"a": 1}]},
+                                event_type="message.created")])
+
+    def test_a_valid_declared_pointer_is_kept(self):
+        result, redacted = enforce("message.created",
+                                   {"content": "hi", "redactions": ["/messages/0/content"]})
+        assert result["redactions"] == ["/messages/0/content"]
+        assert redacted == []
+
+    def test_escaped_and_credential_named_pointers_are_kept(self):
+        declared = ["/a~1b/c~0d", "/arguments/api_key"]
+        result, _ = enforce("tool.requested", {"arguments": {}, "redactions": declared})
+        assert result["redactions"] == sorted(declared)
+
+    def test_declared_pointers_merge_with_the_servers_own(self):
+        result, redacted = enforce("message.created", {
+            "redactions": ["/messages/0/content"], "note": self.SECRET})
+        assert result["redactions"] == ["/messages/0/content", "/note"]
+        assert result["note"] == MARKER
+        assert redacted == ["/note"]
+
+    def test_without_declared_pointers_the_server_records_its_own(self):
+        stored = apply_policy([event({"note": self.SECRET}, event_type="message.created")])[0]
+        assert stored.payload["note"] == MARKER
+        assert stored.payload["redactions"] == ["/note"]
+        assert stored.replay_safe is False
+        assert self.SECRET not in json.dumps(stored.payload)
+
+
 class TestBatchEnforcement:
     """No write path reaches storage around the policy."""
 
