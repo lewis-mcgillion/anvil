@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # The one gate. CI runs this exact script, and so does every factory build.
+# F1 live test B: this edit needs owner review.
 # Exits nonzero on any failure. Creates .venv and installs dependencies on first run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
