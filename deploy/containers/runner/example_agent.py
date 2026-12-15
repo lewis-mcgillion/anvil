@@ -9,7 +9,7 @@ import hashlib
 import json
 
 ADAPTER = "anvil-example"
-ADAPTER_VERSION = "1"
+ADAPTER_VERSION = "1.0.0"
 MODEL = "example-model"
 SYSTEM = "Answer inventory questions. Call inventory.lookup before answering."
 TOOL_NAME = "inventory.lookup"

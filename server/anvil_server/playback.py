@@ -331,45 +331,34 @@ def projection_hash(projection: Mapping[str, Any]) -> str:
 
 
 class ProjectionIndex:
-    """Seekable projection with cached checkpoints.
+    """Seekable projection over events ordered once.
 
-    The index orders events once and stores a projection snapshot every
-    ``interval`` events. :meth:`at` replays only the events after the nearest
-    snapshot, so a random seek returns exactly the projection that folding the
-    same prefix from scratch would produce.
+    :meth:`at` folds the ordered prefix, so a seek returns exactly the
+    projection that folding the same prefix from scratch would produce. The
+    index holds no state snapshots: the projection at a position holds an entry
+    for nearly every event before it, so copying a snapshot costs as much as
+    folding the prefix again, and keeping one per checkpoint grows with the
+    square of the recording length.
     """
 
     def __init__(
         self,
         events: Iterable[Mapping[str, Any]],
         *,
-        interval: int = 100,
         version: str = PROJECTION_VERSION,
         run_id: str | None = None,
     ) -> None:
-        if interval < 1:
-            raise ValueError("Checkpoint interval must be at least 1")
         if version not in SUPPORTED_PROJECTION_VERSIONS:
             raise PlaybackError(f"Unsupported projection version {version!r}")
         self.version = version
-        self.interval = interval
         self._run_id = run_id
         self.events: list[Mapping[str, Any]] = order_events(events)
-        self._checkpoints: list[tuple[int, dict[str, Any]]] = []
-
-        state = _initial_state(run_id, version)
-        self._checkpoints.append((0, _copy(state)))
-        for position, event in enumerate(self.events, start=1):
-            _apply(state, event)
-            if position % interval == 0:
-                self._checkpoints.append((position, _copy(state)))
+        self._positions = {
+            str(event["event_id"]): position for position, event in enumerate(self.events, start=1)
+        }
 
     def __len__(self) -> int:
         return len(self.events)
-
-    @property
-    def checkpoint_positions(self) -> list[int]:
-        return [position for position, _ in self._checkpoints]
 
     def cursor(self, position: int) -> str | None:
         """Return the opaque event cursor at ``position`` (1-based count)."""
@@ -381,23 +370,17 @@ class ProjectionIndex:
 
     def position_of(self, cursor: str) -> int:
         """Return the prefix length that ends at ``cursor``."""
-        for position, event in enumerate(self.events, start=1):
-            if str(event["event_id"]) == cursor:
-                return position
-        raise PlaybackError(f"Cursor {cursor!r} is not part of this recording")
+        try:
+            return self._positions[cursor]
+        except KeyError:
+            raise PlaybackError(f"Cursor {cursor!r} is not part of this recording") from None
 
     def at(self, position: int) -> dict[str, Any]:
         """Return the projection of the first ``position`` ordered events."""
         if position < 0 or position > len(self.events):
             raise IndexError(f"Position {position} is outside the recording")
-        base_position, base_state = 0, None
-        for checkpoint_position, snapshot in self._checkpoints:
-            if checkpoint_position <= position:
-                base_position, base_state = checkpoint_position, snapshot
-            else:
-                break
-        state = _copy(base_state) if base_state is not None else _initial_state(self._run_id, self.version)
-        for event in self.events[base_position:position]:
+        state = _initial_state(self._run_id, self.version)
+        for event in self.events[:position]:
             _apply(state, event)
         return _finalize(state)
 
@@ -407,11 +390,3 @@ class ProjectionIndex:
 
     def full(self) -> dict[str, Any]:
         return self.at(len(self.events))
-
-
-def _copy(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {key: _copy(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_copy(item) for item in value]
-    return value

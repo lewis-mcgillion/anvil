@@ -70,9 +70,8 @@ versions are pinned, not claimed installed. Recording/fault-plan snapshots
 are opaque, checksum-verified bytes, not yet validated engine inputs.
 Runner integration must validate their published formats and supported
 adapter availability before execution. Use lock snapshots, never reopen
-paths during a case. Persist the canonical bytes and reference snapshots
-atomically in the future suite-version repository; this package does not
-implement database persistence.
+paths during a case. This package does not persist anything. The server
+stores versions in `suite_versions`, as described below.
 
 ## Evidence and assertions
 
@@ -118,8 +117,39 @@ These synchronous, bounded foundations do not spawn workers or allocate
 external resources; async callers should run compilation off the event loop
 and own cancellation before scheduling any execution.
 
-ANVIL-055 through ANVIL-057 foundations are implemented here. ANVIL-058
-case scheduling, quotas, retry/cancellation and real runner isolation,
-ANVIL-059 CLI/report exporters/exit codes, and ANVIL-060 reusable CI workflow
-remain separate integrations. In particular, compilation is **not** a
-test run and must never be reported as a passing suite.
+ANVIL-055 through ANVIL-057 foundations are implemented here. Compilation
+is **not** a test run and must never be reported as a passing suite.
+
+## Server suite runs
+
+`anvil_server.suite_runs` runs suites on the server, and `anvil test run`
+drives it from CI. The [suite cookbook](cookbook/offline-suites-and-faults.md)
+shows the workflow and the exit codes.
+
+- `POST /v1/projects/{id}/suites` creates a suite. `POST
+  /v1/suites/{id}/versions?project_id=` parses the YAML with `parse_suite`
+  and stores the normalized definition. Its `hash` is the SHA-256 of the
+  definition's RFC 8785 bytes, so a reformatted document is the same version.
+  It is not the `CompiledSuite` hash, which also covers local file sizes.
+- The server never reads `recording.file`. It resolves `recording.sha256` to
+  the project's replay-eligible recording with that `manifest_hash`, and
+  answers `409` when there is none. Cases with a fault plan, initial state,
+  an image reference with a registry port, or budgets beyond the runner's
+  limits are rejected with `400`.
+- `POST /v1/suite-runs?project_id=` registers each case's agent version and
+  queues a recorded re-execution job per case, plus one `suite_run` job.
+  The worker leaves the `suite_run` job queued until every case job has
+  finished. It then evaluates each case's assertions against the case's
+  latest attempt evidence and stores the results in `case_results`.
+- Evidence comes from the supervisor alone. A succeeded attempt reports the
+  outcome, `fixtures.unmatched: 0` and measured budgets. An attempt stopped
+  by `fixture_mismatch` or `resource_budget_exceeded` is the agent's own
+  `failed` outcome. Any other failure, a timeout and a missing attempt are
+  case `error`, and a cancelled job is `cancelled`. The runner does not yet
+  return output, tool calls or model requests, so those assertions are
+  `inconclusive`.
+- `GET /v1/suite-runs/{id}?project_id=` reports `running` while cases execute
+  and lists cases once they are evaluated. `GET .../report?format=` renders
+  the finished run with the exporters in `suites/exporters.py`.
+- Deleting a suite removes its versions, runs and case results. The case
+  re-executions derive from recordings and are deleted with those.

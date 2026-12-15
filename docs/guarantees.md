@@ -305,7 +305,8 @@ See [audit-and-deletion.md](audit-and-deletion.md).
   shows the stored events. — proof:
   `web/test/e2e/real-server.spec.ts::lists, inspects and live-refreshes a run captured by the real server`
 - A 10,000-event run renders a bounded window of rows while scrolling, and
-  dashboard seek p95 stays under 250 ms in CI. — proof:
+  both dashboard seek p95 and projection API seek p95 stay under 250 ms in
+  CI. — proof:
   `web/test/e2e/real-server.spec.ts::scrolls and seeks a 10,000-event run in the dashboard within the seek target`
 
 See [dashboard.md](dashboard.md).
@@ -327,9 +328,9 @@ opposite will be wrong in a way that matters.
 - **End-to-end runs.** Only the capture-API-to-dashboard path runs end to
   end against the real server. No SDK or agent adapter takes part in that
   test, and a full agent-to-dashboard run is not covered.
-- **Projection seek latency.** The projection API reloads every event and
-  rebuilds its checkpoints on each request. Its seek time on a 10,000-event
-  run is recorded in CI but has no target.
+- **Projection seek latency on open runs.** Only a sealed run's index is
+  kept between requests. A run that is still open is read and ordered on
+  every request, so its seek time grows with run length and has no target.
 - **Deployment.** The Compose installation is installed from scratch in CI
   on one host type only, and the benchmarks run on that same small runner,
   where most targets are unmet; see

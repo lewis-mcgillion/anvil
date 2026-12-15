@@ -8,6 +8,13 @@ from .runner_pb2 import SupervisorMessage
 from .runner_policy import IsolationUnavailable
 
 
+class FixtureMismatch(IsolationUnavailable):
+    """The agent asked for something the recording does not hold, or left
+    recorded calls unmade: its behaviour changed, the isolation did not fail."""
+
+    failure_code = "fixture_mismatch"
+
+
 class RecordedToolResolver:
     def __init__(self, fixtures: FixtureSession, ordinals: dict[str, int] | None = None):
         self.fixtures = fixtures
@@ -27,7 +34,7 @@ class RecordedToolResolver:
             )
             self.ordinals[request.invocation_id] += 1
         except (ReplayError, ValueError, UnicodeError) as error:
-            raise IsolationUnavailable("Recorded tool request did not match fixtures") from error
+            raise FixtureMismatch("Recorded tool request did not match fixtures") from error
         if response["status"] != "completed":
             raise IsolationUnavailable("Recorded tool fault requires explicit mediation")
         return SupervisorMessage(tool_response={
@@ -65,7 +72,7 @@ class RecordedModelResolver:
             )
             self.ordinals[request.invocation_id] += 1
         except (ReplayError, ValueError, UnicodeError) as error:
-            raise IsolationUnavailable("Recorded model request did not match fixtures") from error
+            raise FixtureMismatch("Recorded model request did not match fixtures") from error
         if response["status"] == "completed":
             return SupervisorMessage(model_response={
                 "request_id": request.request_id,
@@ -115,4 +122,4 @@ class RecordedRunnerFixtures:
         try:
             self.evidence = self.fixtures.finish()
         except ReplayError as error:
-            raise IsolationUnavailable("Runner left recorded fixtures unconsumed") from error
+            raise FixtureMismatch("Runner left recorded fixtures unconsumed") from error

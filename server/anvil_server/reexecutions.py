@@ -110,28 +110,7 @@ async def create_reexecution(engine: AsyncEngine, project_id: UUID, request: Ree
         """), {"project": project_id, "key": idempotency_key})).mappings().first()
         if previous is not None:
             return previous["response"] if previous["request_hash"] == digest else None
-        recording = (await connection.execute(text("""
-            SELECT recordings.manifest FROM recordings
-            WHERE recordings.project_id = :project AND recordings.id = :recording
-        """), {"project": project_id, "recording": request.recording_id})).scalar_one_or_none()
-        agent = (await connection.execute(text("""
-            SELECT id FROM agent_versions WHERE project_id = :project AND id = :agent
-        """), {"project": project_id, "agent": request.agent_version_id})).scalar_one_or_none()
-        if recording is None or agent is None:
-            raise ReexecutionError("Recording or agent version not found")
-        if recording.get("replay_eligibility") != "eligible":
-            raise RecordingNotReplayable("Recording is not eligible for replay")
-        reexecution_id, job_id = new_uuid7(), new_uuid7()
-        await connection.execute(text("""
-            INSERT INTO jobs (id, project_id, kind) VALUES (:job, :project, 'reexecution')
-        """), {"job": job_id, "project": project_id})
-        await connection.execute(text("""
-            INSERT INTO reexecution_requests (id, project_id, job_id, recording_id,
-              agent_version_id, request, request_digest)
-            VALUES (:id, :project, :job, :recording, :agent, CAST(:request AS jsonb), :digest)
-        """), {"id": reexecution_id, "project": project_id, "job": job_id,
-               "recording": request.recording_id, "agent": request.agent_version_id,
-               "request": json.dumps(stored), "digest": digest})
+        reexecution_id, job_id = await queue_reexecution(connection, project_id, request)
         response = {"job_id": str(job_id), "job_url": f"/v1/projects/{project_id}/jobs/{job_id}",
                     "status": "queued", "reexecution_id": str(reexecution_id)}
         await connection.execute(text("""
@@ -143,6 +122,41 @@ async def create_reexecution(engine: AsyncEngine, project_id: UUID, request: Ree
                            root_ids=[request.recording_id],
                            resource_ids=[request.agent_version_id, reexecution_id])
     return response
+
+
+async def queue_reexecution(connection, project_id: UUID,
+                            request: ReexecutionRequest) -> tuple[UUID, UUID]:
+    """Store a request and its job in the caller's transaction.
+
+    Returns the re-execution and job IDs. Raises ``ReexecutionError`` when the
+    recording or agent version is not in the project, and
+    ``RecordingNotReplayable`` when sealing found the recording ineligible.
+    """
+    stored = request.model_dump(mode="json", exclude_none=True)
+    recording = (await connection.execute(text("""
+        SELECT recordings.manifest FROM recordings
+        WHERE recordings.project_id = :project AND recordings.id = :recording
+    """), {"project": project_id, "recording": request.recording_id})).scalar_one_or_none()
+    agent = (await connection.execute(text("""
+        SELECT id FROM agent_versions WHERE project_id = :project AND id = :agent
+    """), {"project": project_id, "agent": request.agent_version_id})).scalar_one_or_none()
+    if recording is None or agent is None:
+        raise ReexecutionError("Recording or agent version not found")
+    if recording.get("replay_eligibility") != "eligible":
+        raise RecordingNotReplayable("Recording is not eligible for replay")
+    reexecution_id, job_id = new_uuid7(), new_uuid7()
+    await connection.execute(text("""
+        INSERT INTO jobs (id, project_id, kind) VALUES (:job, :project, 'reexecution')
+    """), {"job": job_id, "project": project_id})
+    await connection.execute(text("""
+        INSERT INTO reexecution_requests (id, project_id, job_id, recording_id,
+          agent_version_id, request, request_digest)
+        VALUES (:id, :project, :job, :recording, :agent, CAST(:request AS jsonb), :digest)
+    """), {"id": reexecution_id, "project": project_id, "job": job_id,
+           "recording": request.recording_id, "agent": request.agent_version_id,
+           "request": json.dumps(stored),
+           "digest": hashlib.sha256(canonical_bytes(stored)).hexdigest()})
+    return reexecution_id, job_id
 
 
 async def get_reexecution(engine: AsyncEngine, project_id: UUID, reexecution_id: UUID) -> dict | None:

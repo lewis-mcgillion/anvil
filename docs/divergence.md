@@ -15,11 +15,19 @@ No third-party canonicalization library is needed. The server package declares t
 local SDK distribution before the server so its frozen schemas are available.
 
 The library addresses ANVIL-043 (#52), ANVIL-044 (#53), ANVIL-045 (#54), and
-ANVIL-048 (#57). REST comparison jobs, persistence, pagination, CLI wiring (#55),
-and model-broker/schema-constrained judge execution (#56) are not implemented
-here. The library only accepts an already-established judge/infrastructure status.
-Those adapters must preserve the independent statuses and authenticate evidence
-before constructing a `Recording`.
+ANVIL-048 (#57). It only accepts an already-established judge or infrastructure
+status. Adapters must preserve the independent statuses and authenticate
+evidence before constructing a `Recording`. `anvil_server.comparisons` is that
+adapter for the REST comparison jobs: it persists reports and serves paginated
+divergences (#55), as [Comparing two runs](comparison.md) describes. Optional
+judge verdicts are validated in `anvil_server.divergence.judge` (#56).
+
+The CLI gate is `anvil test run`, described in the
+[suite cookbook](cookbook/offline-suites-and-faults.md). It gates on regression
+suite case results, not on a comparison report, and exits with the codes in
+the table below. A case is `fail` when the re-executed agent's evidence
+contradicts an assertion, `error` when the runner failed, and `inconclusive`
+when evidence is missing.
 
 ## Version-1 input and normalization
 
@@ -120,8 +128,8 @@ precedence order. Every status combination is covered by the tests.
 Judges are optional/off by default. Their pass never overrides deterministic
 failure, ambiguous/incomplete evidence, or infrastructure failure. A disabled
 judge gate has no effect, even if the separately reported judge failed. Invalid
-input raises an explicit exception; the eventual CLI adapter should map it to
-exit 2. Invalid/refused judge responses must be mapped by the judge adapter to
+input raises an explicit exception. `anvil test run` exits 2 for an invalid
+suite. Invalid/refused judge responses must be mapped by the judge adapter to
 `inconclusive`, never supplied as `pass`.
 
 ## Checks

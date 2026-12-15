@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 import os
 import json
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -32,6 +33,7 @@ from .repositories import EventRepository, RunRepository
 from .security import AccessDenied, Unauthenticated, authorize
 from .routes import router
 from .fault_routes import router as fault_router
+from .suite_routes import router as suite_router
 from .streaming import StreamingError, reconstruct_streams
 
 #: Recorded playback is a pure read. These labels are returned on every
@@ -79,6 +81,7 @@ async def lifespan(application: FastAPI):
 app = FastAPI(title="Anvil API", version="1.0.0", lifespan=lifespan)
 app.include_router(router)
 app.include_router(fault_router)
+app.include_router(suite_router)
 
 
 class BodyLimitMiddleware:
@@ -229,6 +232,37 @@ async def get_run(request: Request, run_id: uuid.UUID, project_id: uuid.UUID | N
     return await get_project_run(request, project_id, run_id)
 
 
+class SealedIndexCache:
+    """Least recently used projection indexes of sealed runs.
+
+    A sealed run accepts no more events and stored events are immutable, so its
+    index never goes stale. Callers still authorize and look the run up first,
+    so a cached index is never served for a run that was deleted or denied.
+    """
+
+    def __init__(self, max_events: int):
+        self.max_events = max_events
+        self._indexes: OrderedDict[tuple, ProjectionIndex] = OrderedDict()
+
+    def get(self, key: tuple) -> ProjectionIndex | None:
+        index = self._indexes.get(key)
+        if index is not None:
+            self._indexes.move_to_end(key)
+        return index
+
+    def put(self, key: tuple, index: ProjectionIndex) -> None:
+        if len(index) > self.max_events:
+            return
+        self._indexes[key] = index
+        self._indexes.move_to_end(key)
+        while sum(len(cached) for cached in self._indexes.values()) > self.max_events:
+            self._indexes.popitem(last=False)
+
+
+SEALED_CAPTURE_STATES = frozenset({"sealed_complete", "sealed_incomplete"})
+sealed_indexes = SealedIndexCache(max_events=200_000)
+
+
 async def _playback_index(request: Request, project_id: uuid.UUID, run_id: uuid.UUID,
                           version: str) -> ProjectionIndex | JSONResponse:
     """Authorize, load and order a recording, or return a problem response.
@@ -249,13 +283,21 @@ async def _playback_index(request: Request, project_id: uuid.UUID, run_id: uuid.
         return response
     except AccessDenied:
         return problem(request, 403, "forbidden", "Access denied")
-    if await RunRepository(engine).get(project_id, run_id) is None:
+    run = await RunRepository(engine).get(project_id, run_id)
+    if run is None:
         return problem(request, 404, "not_found", "Run not found")
+    key = (project_id, run_id, version)
+    sealed = run.get("capture_status") in SEALED_CAPTURE_STATES
+    if sealed and (index := sealed_indexes.get(key)) is not None:
+        return index
     events = await EventRepository(engine).list_for_run(project_id, run_id)
     try:
-        return ProjectionIndex(events, version=version, run_id=str(run_id))
+        index = ProjectionIndex(events, version=version, run_id=str(run_id))
     except PlaybackError as error:
         return problem(request, 422, "unprojectable_recording", str(error))
+    if sealed:
+        sealed_indexes.put(key, index)
+    return index
 
 
 @app.get("/v1/projects/{project_id}/runs/{run_id}/projection")
@@ -276,7 +318,9 @@ async def get_projection(request: Request, project_id: uuid.UUID, run_id: uuid.U
         return problem(request, 400, "invalid_cursor",
                        "Cursor does not identify an event in this recording")
     projection = index.at(position)
-    return {
+    # The projection holds JSON values only, so it skips FastAPI's per-value
+    # encoder walk, which costs more than the serialization itself.
+    return JSONResponse({
         **PLAYBACK_MODE,
         "run_id": str(run_id),
         "projection_version": projection_version,
@@ -284,10 +328,9 @@ async def get_projection(request: Request, project_id: uuid.UUID, run_id: uuid.U
         "event_count": len(index),
         "cursor": index.cursor(position),
         "next_cursor": index.cursor(position + 1) if position < len(index) else None,
-        "checkpoint_positions": index.checkpoint_positions,
         "projection_hash": projection_hash(projection),
         "projection": projection,
-    }
+    })
 
 
 @app.get("/v1/projects/{project_id}/runs/{run_id}/streams")

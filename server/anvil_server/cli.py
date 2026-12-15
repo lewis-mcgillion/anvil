@@ -17,17 +17,25 @@ Code  Meaning
 3     The API rejected the request or could not be reached.
 130   Interrupted by the operator (SIGINT).
 ====  ==========================================================
+
+``anvil test run`` is the exception: it schedules a suite run on the server
+and exits with the suite's gate. 0 every case passed, 1 a case failed, 2 the
+suite or command line is invalid, 3 infrastructure or API error, 4
+cancelled, 5 inconclusive.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pathlib
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from typing import Any, Iterable, Mapping
 
 import typer
@@ -300,7 +308,6 @@ def projection_command(
             "event_count": len(index),
             "cursor": index.cursor(position),
             "next_cursor": index.cursor(position + 1) if position < len(index) else None,
-            "checkpoint_positions": index.checkpoint_positions,
             "projection_hash": projection_hash(projection),
             "projection": projection,
         }
@@ -421,6 +428,161 @@ def verify_command(
         )
 
 
+#: ``anvil test run`` exits with the suite's gate.
+GATE_EXIT_CODES = {"pass": 0, "fail": 1, "error": EXIT_API, "cancelled": 4, "inconclusive": 5}
+EXIT_INVALID = 2
+
+test_app = typer.Typer(
+    help="Run regression suites on an Anvil server.",
+    no_args_is_help=True,
+)
+app.add_typer(test_app, name="test")
+
+
+def _send(
+    method: str,
+    url: str,
+    token: str | None,
+    timeout: float,
+    body: Mapping[str, Any] | None = None,
+    key: str | None = None,
+    invalid: frozenset[int] = frozenset(),
+) -> tuple[Any, bytes]:
+    """Make one API call. A status in ``invalid`` is the suite's fault (exit 2)."""
+    request = urllib.request.Request(
+        url, data=None if body is None else json.dumps(body).encode(), method=method
+    )
+    request.add_header("Accept", "application/json")
+    if body is not None:
+        request.add_header("Content-Type", "application/json")
+    if token:
+        request.add_header("Authorization", f"Bearer {token}")
+    if key:
+        request.add_header("Idempotency-Key", key)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.headers, response.read()
+    except urllib.error.HTTPError as error:
+        try:
+            detail = json.loads(error.read()).get("detail", "")
+        except (ValueError, AttributeError):
+            detail = ""
+        raise CliError(
+            f"API returned {error.code} for {method} {urllib.parse.urlparse(url).path}"
+            + (f": {detail}" if detail else ""),
+            EXIT_INVALID if error.code in invalid else EXIT_API,
+        )
+    except urllib.error.URLError as error:
+        raise CliError(f"Cannot reach {url}: {error.reason}", EXIT_API)
+    except TimeoutError:
+        raise CliError(f"Timed out after {timeout}s contacting {url}", EXIT_API)
+
+
+def _object(body: bytes) -> dict[str, Any]:
+    try:
+        document = json.loads(body)
+    except ValueError as error:
+        raise CliError(f"API returned invalid JSON: {error}", EXIT_API)
+    if not isinstance(document, dict):
+        raise CliError("API returned a non-object response", EXIT_API)
+    return document
+
+
+def _key(*parts: str) -> str:
+    """A stable idempotency key, so a rerun finds what an earlier run created."""
+    return "anvil-cli-" + hashlib.sha256("\0".join(parts).encode()).hexdigest()[:48]
+
+
+@test_app.command("run")
+def test_run_command(
+    suite: pathlib.Path = typer.Argument(..., help="RegressionSuite YAML file."),
+    api: str = _API,
+    project: str = typer.Option(None, "--project", help="Project id."),
+    token: str = _TOKEN,
+    timeout: float = _TIMEOUT,
+    format: str = typer.Option(
+        "markdown", "--format", help="Report format: json, junit or markdown."
+    ),
+    report: pathlib.Path = typer.Option(
+        None, "--report", help="Write the report here instead of stdout."
+    ),
+    wait: float = typer.Option(
+        1800.0, "--wait", min=1.0, help="Seconds to wait for the run to finish."
+    ),
+    poll_interval: float = typer.Option(1.0, "--poll-interval", min=0.05),
+) -> None:
+    """Run a suite on the server and exit with its gate.
+
+    Exit codes: 0 every case passed, 1 a case failed (a regression), 2 the
+    suite or the command is invalid, 3 infrastructure or API error, 4
+    cancelled, 5 inconclusive.
+    """
+    from .suites import SuiteError, parse_suite
+    from .suites.status import aggregate_cases
+
+    if not api or not project:
+        raise CliError("--api and --project are required", EXIT_INVALID)
+    if urllib.parse.urlparse(api).scheme not in {"http", "https"}:
+        raise CliError("--api must be an http or https URL", EXIT_INVALID)
+    if format not in {"json", "junit", "markdown"}:
+        raise CliError("--format must be json, junit or markdown", EXIT_INVALID)
+    try:
+        source = suite.read_text(encoding="utf-8")
+        name = parse_suite(source).name
+    except (OSError, UnicodeError) as error:
+        raise CliError(f"Cannot read {suite}: {error}", EXIT_INVALID)
+    except SuiteError as error:
+        raise CliError(f"{suite}: {error}", EXIT_INVALID)
+    token = _token_or_env(token)
+    root = api.rstrip("/")
+    scoped = f"{root}/v1/projects/{urllib.parse.quote(project)}"
+
+    created = _object(_send("POST", f"{scoped}/suites", token, timeout, {"name": name},
+                            _key(project, "suite", name), frozenset({400}))[1])
+    version = _object(_send(
+        "POST", f"{scoped}/suites/{urllib.parse.quote(str(created.get('id')))}/versions",
+        token, timeout, {"yaml": source}, _key(project, "version", str(created.get("id")), source),
+        frozenset({400, 404, 409}))[1])
+    headers, _ = _send("POST", f"{scoped}/suite-runs", token, timeout,
+                       {"suite_version_id": version.get("id")}, uuid.uuid4().hex,
+                       frozenset({404, 409}))
+    location = headers.get("Location")
+    if not location or not location.startswith("/v1/projects/"):
+        raise CliError("API did not return the suite run location", EXIT_API)
+    run_url = root + location
+
+    deadline = time.monotonic() + wait
+    while True:
+        run = _object(_send("GET", run_url, token, timeout)[1])
+        if run.get("status") in {"succeeded", "failed", "cancelled"}:
+            break
+        if time.monotonic() >= deadline:
+            raise CliError(f"Suite run {location} did not finish within {wait:g}s", EXIT_API)
+        time.sleep(poll_interval)
+    if run["status"] == "failed":
+        raise CliError(f"Suite run {location} could not evaluate its cases", EXIT_API)
+    cases = run.get("cases") or []
+    gate = "cancelled" if run["status"] == "cancelled" else aggregate_cases(
+        [case.get("status") for case in cases])
+
+    if run["status"] == "succeeded":
+        _, body = _send("GET", f"{run_url}/report?format={format}", token, timeout)
+        content = _object(body).get("content", "") if format == "json" else body.decode()
+        if report is None:
+            sys.stdout.write(content)
+        else:
+            try:
+                report.write_text(content, encoding="utf-8")
+            except OSError as error:
+                raise CliError(f"Cannot write {report}: {error.strerror or error}", EXIT_INVALID)
+    for case in cases:
+        line = f"{case.get('status')}: {case.get('name')}"
+        typer.echo(line + (f" ({case['detail']})" if case.get("detail") else ""), err=True)
+    typer.echo(f"suite {name}: {gate}", err=True)
+    if GATE_EXIT_CODES[gate]:
+        raise typer.Exit(GATE_EXIT_CODES[gate])
+
+
 def _click_modules() -> tuple[Any, ...]:
     """Return every Click implementation whose exceptions Typer might raise.
 
@@ -469,8 +631,14 @@ def _exit_code_of(error: BaseException) -> int | None:
 
 def main(argv: list[str] | None = None) -> int:
     """Entry point returning an exit code rather than raising."""
+    arguments = sys.argv[1:] if argv is None else argv
+    # Exit 1 is a failed gate for ``anvil test``, so its usage errors are
+    # invalid input (2) rather than the usual usage error.
+    usage = EXIT_INVALID if arguments[:1] == ["test"] else EXIT_USAGE
     try:
-        app(args=argv, standalone_mode=False)
+        # Click returns, rather than raises, an explicit exit code when it is
+        # not in standalone mode.
+        code = app(args=arguments, standalone_mode=False)
     except CliError as error:
         typer.echo(f"error: {error}", err=True)
         return error.code
@@ -490,7 +658,7 @@ def main(argv: list[str] | None = None) -> int:
         if type(error).__name__ == "NoArgsIsHelpError":
             # Click uses exit code 2 here, which this CLI reserves for an
             # unprojectable recording. Report it as a usage error instead.
-            return EXIT_USAGE
+            return usage
         if type(error).__name__ == "Exit":
             code = _exit_code_of(error)
             return code if code is not None else 0
@@ -498,8 +666,8 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_INTERRUPTED
         message = getattr(error, "format_message", lambda: str(error))()
         typer.echo(f"error: {message}", err=True)
-        return EXIT_USAGE
-    return 0
+        return usage
+    return code if type(code) is int else 0
 
 
 if __name__ == "__main__":  # pragma: no cover - module entry point

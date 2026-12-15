@@ -13,9 +13,8 @@ from anvil_server.policy import enforce
 from anvil_server.reexecutions import (ReexecutionError, ReexecutionRequest, fixtures_manifest,
                                        manifest_from_provenance, recorded_fixtures)
 from anvil_server.replay.fixtures import FixtureSession
-from anvil_server.runner_fixtures import RecordedRunnerFixtures
+from anvil_server.runner_fixtures import FixtureMismatch, RecordedRunnerFixtures
 from anvil_server.runner_pb2 import MODEL_MODE_RECORDED, SupervisorMessage
-from anvil_server.runner_policy import IsolationUnavailable
 from anvil_server.runner_supervisor import run_recorded_protocol
 
 RUNNER = Path(__file__).resolve().parents[2] / "deploy/containers/runner"
@@ -136,7 +135,7 @@ async def test_runner_replays_a_captured_run_from_fixtures_only(runner):
 async def test_changed_agent_fails_closed_on_the_first_unrecorded_call(runner, monkeypatch):
     fixtures = recorded_events(runner.example_agent)
     monkeypatch.setattr(runner.example_agent, "SYSTEM", "A changed prompt")
-    with pytest.raises(IsolationUnavailable, match="did not match"):
+    with pytest.raises(FixtureMismatch, match="did not match"):
         await replay(runner, recorded_fixtures(fixtures))
 
 

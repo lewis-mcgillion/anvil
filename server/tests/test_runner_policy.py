@@ -322,3 +322,49 @@ async def test_supervisor_reports_cleanup_deadline(tmp_path, monkeypatch):
     monkeypatch.setattr("anvil_server.runner_policy._reclaim_container", stalled_cleanup)
     with pytest.raises(IsolationUnavailable, match="cleanup exceeded"):
         await supervise_container(safe_launch(), tmp_path, tmp_path)
+
+
+@pytest.mark.parametrize("listings,reclaimed", [
+    ([b"c" * 64 + b"\n", b""], True),
+    ([None], False),
+])
+@pytest.mark.asyncio
+async def test_cleanup_waits_for_a_container_docker_is_already_removing(tmp_path, monkeypatch,
+                                                                       listings, reclaimed):
+    from anvil_server.runner_policy import _reclaim_container
+    container_id_file = tmp_path / "container-id"
+    container_id_file.write_text("c" * 64)
+    calls = []
+
+    class Docker:
+        def __init__(self, arguments):
+            calls.append(arguments[1])
+            if arguments[1] == "rm":
+                # `docker run --rm` is removing the exited container.
+                self.returncode, self.output = 1, b""
+            else:
+                listed = listings.pop(0)
+                self.returncode, self.output = (1, b"") if listed is None else (0, listed)
+
+        async def wait(self):
+            return 0
+
+        async def communicate(self):
+            return self.output, None
+
+    async def fake_spawn(*arguments, **kwargs):
+        return Docker(arguments)
+
+    class Exited:
+        returncode = 0
+
+        async def wait(self):
+            return 0
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+    if reclaimed:
+        await _reclaim_container(Exited(), container_id_file)
+        assert calls == ["rm", "ps", "rm", "ps"]
+    else:
+        with pytest.raises(IsolationUnavailable, match="cleanup failed"):
+            await _reclaim_container(Exited(), container_id_file)

@@ -70,7 +70,6 @@ def _describe(entry: dict) -> dict:
         "id": entry["id"],
         "projectable": True,
         "event_count": len(index),
-        "checkpoint_positions": index.checkpoint_positions,
         "projection_hash": projection_hash(index.full()),
         "position_hashes": [
             projection_hash(index.at(position)) for position in range(len(index) + 1)

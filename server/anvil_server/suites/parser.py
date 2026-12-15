@@ -19,17 +19,19 @@ class SuiteError(ValueError):
     """Invalid or unsafe suite input."""
 
 
-class _Loader(yaml.SafeLoader):
-    def construct_mapping(self, node, deep=False):
-        result = {}
+def _unique_string_keys(node) -> None:
+    if isinstance(node, yaml.SequenceNode):
+        for item in node.value:
+            _unique_string_keys(item)
+    elif isinstance(node, yaml.MappingNode):
+        keys = set()
         for key_node, value_node in node.value:
-            key = self.construct_object(key_node, deep=deep)
-            if not isinstance(key, str):
+            if not isinstance(key_node, yaml.ScalarNode) or key_node.tag != "tag:yaml.org,2002:str":
                 raise SuiteError("YAML object keys must be strings")
-            if key in result:
-                raise SuiteError(f"Duplicate YAML key: {key}")
-            result[key] = self.construct_object(value_node, deep=deep)
-        return result
+            if key_node.value in keys:
+                raise SuiteError(f"Duplicate YAML key: {key_node.value}")
+            keys.add(key_node.value)
+            _unique_string_keys(value_node)
 
 
 def _json_value(value):
@@ -79,7 +81,8 @@ def parse_suite(source: str | bytes) -> Suite:
                 depth -= 1
             if depth > MAX_DEPTH:
                 raise SuiteError("Suite exceeds nesting limit")
-        data = yaml.load(source, Loader=_Loader)
+        _unique_string_keys(yaml.compose(source, Loader=yaml.SafeLoader))
+        data = yaml.safe_load(source)
         _json_value(data)
         suite = Suite.model_validate(data)
         rfc8785.dumps(suite.model_dump())

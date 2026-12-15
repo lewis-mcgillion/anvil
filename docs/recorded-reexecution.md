@@ -27,7 +27,9 @@ profile in `deploy/containers/runner-seccomp.json` (Docker's default
 allowlist without `mount`, `umount2`, `ptrace`, `bpf`, `setns`, `unshare` or
 `keyctl`, and `clone` without namespace flags) and the supervisor socket as
 its only channel. Every model and tool request is answered from the fixtures
-or fails the attempt.
+or fails the attempt. A request that does not match the recording, or recorded
+calls the agent never made, fail it with `failure_code: fixture_mismatch`, which
+suite runs treat as a regression. Other runner failures are `runner_error`.
 
 The supervisor counts the calls and tokens it served. Those counts, not the
 agent's own, are checked against the budgets and stored in `attempt_evidence`

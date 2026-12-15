@@ -1005,9 +1005,7 @@ async def request_deletion(request: Request, project_id: UUID, payload: Deletion
     idempotency_key = require_idempotency_key(request)
     if idempotency_key is None:
         return failure(request, 400, "invalid_request")
-    if payload.target_kind == "suite":
-        return failure(request, 400, "invalid_request")
-    table = "runs" if payload.target_kind == "run" else "recordings"
+    table = {"run": "runs", "recording": "recordings", "suite": "suites"}[payload.target_kind]
     deletion_id, job_id = new_uuid7(), new_uuid7()
     digest = hashlib.sha256(payload.model_dump_json().encode()).hexdigest()
     async with project_connection(engine, project_id) as connection:
