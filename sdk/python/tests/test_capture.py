@@ -499,3 +499,34 @@ def test_ambiguous_or_terminal_failure_never_reuses_sequences(failures) -> None:
             and e["type"] != "run.started"] == [3, 4]
     # Each event_id owns its own wire sequence: nothing was renumbered onto a used slot.
     assert len({e["sequence"] for e in sent}) == len({e["event_id"] for e in sent})
+
+
+def test_refused_gap_marker_is_sent_later_so_the_loss_stays_visible() -> None:
+    # An outage long enough to refuse the lost batch and then its gap marker:
+    # the marker must still reach the server, or later events would be stored
+    # contiguously with nothing recording the loss (ADR 0003).
+    transport = ContiguousServer()
+    sdk = client(transport)
+    with sdk.run("agent", run_id=uuid7()) as run:
+        sdk.flush()
+        transport.responses = [Response(503, {}, b"")] * 6
+        run.message("user", "lost")
+        with pytest.raises(CaptureIncomplete):
+            sdk.flush()
+        for _ in range(2):
+            run.message("user", "kept")
+    with pytest.raises(CaptureIncomplete):
+        sdk.close()
+    assert 409 not in transport.statuses
+    stored = transport.stored
+    assert [e["sequence"] for e in stored] == list(range(len(stored)))
+    types = [e["type"] for e in stored]
+    assert types.count("capture.gap") == 1 and types.count("message.created") == 2
+    # Queued events go before gap markers, so a retried marker can follow
+    # run.completed; the server accepts it until the run is sealed.
+    assert types[0] == "run.started" and "run.completed" in types
+    assert sdk.status.failed_batches == 1 and sdk.status.dropped_events == 1
+    [gap] = [e for e in stored if e["type"] == "capture.gap"]
+    assert gap["payload"]["expected_count"] == 1
+    assert gap["payload"]["after_sequence"] == gap["sequence"] - 1
+    assert_contract(stored)

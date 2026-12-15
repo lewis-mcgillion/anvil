@@ -112,6 +112,19 @@ class Exporter:
             self._gaps[key] = _Entry(gap, encode(gap), sequence)
         self._condition.notify_all()
 
+    def _requeue_gap(self, entry: _Entry) -> None:
+        """Put back a gap marker the server refused, merged into any newer one for its stream."""
+        key = (entry.event["run_id"], entry.event["stream_id"])
+        newer = self._gaps.get(key)
+        if newer is not None:
+            count, extra = newer.event["payload"]["expected_count"], entry.event["payload"]["expected_count"]
+            if not isinstance(count, int) or not isinstance(extra, int):
+                raise AssertionError("invalid internal gap count")
+            newer.event["payload"]["expected_count"] = count + extra
+            entry = newer
+        self._gaps[key] = entry
+        self._condition.notify_all()
+
     def submit(self, event: Event, sequence: Sequence) -> bool:
         # Serialize first so callers cannot mutate queued evidence after admission.
         wire = encode(event)
@@ -230,8 +243,9 @@ class Exporter:
                         entries.append(self._queue.popleft())
                         size += len(candidate.wire) + 1
                 self._active = True
+            backoff = False
+            sending: list[_Entry] = []
             try:
-                sending: list[_Entry] = []
                 for entry in entries:
                     event: Event = {**entry.event, "sequence": entry.sequence.export_next()}
                     if control:
@@ -239,20 +253,28 @@ class Exporter:
                     sending.append(_Entry(event, encode(event), entry.sequence))
                 self._send(sending)
             except CaptureError as error:
-                if isinstance(error, _Refused):
+                refused = isinstance(error, _Refused)
+                if refused:
                     # The server stored nothing, so its numbers go back to the
                     # stream; otherwise the gap and every later event would
                     # leave a hole the server rejects with 409.
                     entries[0].sequence.release_export(sending[0].event["sequence"])
                 with self._condition:
-                    self._failed += 1
-                    if not control:
+                    if control and refused:
+                        # Dropping a refused marker would let later events be
+                        # stored with nothing recording the loss (ADR 0003).
+                        # Nothing is lost yet, so it is not a failed batch.
+                        self._requeue_gap(entries[0])
+                        backoff = True
+                    elif not control:
                         for entry in entries:
                             # Spooled evidence survives this process; the gap
                             # still stands, because the server has not accepted
                             # the event and may never be given it.
                             self._persist(entry.event)
                             self._gap(entry.event, "exporter_failure", entry.sequence)
+                    if not backoff:
+                        self._failed += 1
             finally:
                 with self._condition:
                     if not control:
@@ -260,3 +282,5 @@ class Exporter:
                         self._bytes -= sum(len(e.wire) for e in entries)
                     self._active = False
                     self._condition.notify_all()
+            if backoff:
+                self._stop.wait(self.config.max_retry_delay)
