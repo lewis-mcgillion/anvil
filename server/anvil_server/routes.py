@@ -1029,12 +1029,39 @@ async def request_deletion(request: Request, project_id: UUID, payload: Deletion
         if exists is None:
             return failure(request, 404, "not_found")
         existing = (await connection.execute(text("""
-            SELECT id, job_id FROM deletion_requests
-            WHERE project_id = :project AND target_kind = :kind AND target_id = :target
+            SELECT deletion_requests.id, deletion_requests.job_id, jobs.status
+            FROM deletion_requests JOIN jobs
+              ON jobs.project_id = deletion_requests.project_id
+             AND jobs.id = deletion_requests.job_id
+            WHERE deletion_requests.project_id = :project
+              AND deletion_requests.target_kind = :kind AND deletion_requests.target_id = :target
         """), {"project": project_id, "kind": payload.target_kind,
                "target": payload.target_id})).mappings().first()
-        if existing:
-            deletion_id, job_id = existing["id"], existing["job_id"]
+        status = "queued"
+        if existing and existing["status"] in ("queued", "running"):
+            # A job that may still delete the target is the deletion; a second
+            # one would race it. A queued one now answers to this user request,
+            # which a retention hold does not stop.
+            deletion_id, job_id, status = existing["id"], existing["job_id"], existing["status"]
+            if status == "queued":
+                await connection.execute(text("""
+                    UPDATE deletion_requests SET reason = 'user_request'
+                    WHERE project_id = :project AND id = :id
+                """), {"project": project_id, "id": deletion_id})
+        elif existing:
+            # The target still exists, so the earlier job ended without deleting
+            # it: cancelled, failed, or skipped for a retention hold. The one
+            # request row per target is pointed at a new job, and the old job
+            # no longer finds a request to act on.
+            deletion_id = existing["id"]
+            await connection.execute(text("""
+                INSERT INTO jobs(id, project_id, kind) VALUES (:job, :project, 'deletion')
+            """), {"job": job_id, "project": project_id})
+            await connection.execute(text("""
+                UPDATE deletion_requests
+                SET job_id = :job, reason = 'user_request'
+                WHERE project_id = :project AND id = :id
+            """), {"job": job_id, "project": project_id, "id": deletion_id})
         else:
             await connection.execute(text("""
                 INSERT INTO jobs(id, project_id, kind) VALUES (:job, :project, 'deletion')
@@ -1045,7 +1072,7 @@ async def request_deletion(request: Request, project_id: UUID, payload: Deletion
             """), {"id": deletion_id, "project": project_id, "kind": payload.target_kind,
                    "target": payload.target_id, "job": job_id})
         response = {"job_id": str(job_id), "job_url": f"/v1/projects/{project_id}/jobs/{job_id}",
-                    "status": "queued", "deletion_id": str(deletion_id)}
+                    "status": status, "deletion_id": str(deletion_id)}
         await connection.execute(text("""
             INSERT INTO idempotency_keys(project_id, key, request_hash, status_code, response)
             VALUES (:project, :key, :hash, 202, CAST(:response AS jsonb))

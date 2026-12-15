@@ -544,3 +544,231 @@ async def test_worker_resolves_a_comparison_created_through_the_api(engine):
     assert (summary.json()["status"], summary.json()["infrastructure"]) == ("succeeded", "ok")
     assert report.status_code == 200, report.text
     assert report.json()["report_version"] == "1"
+
+
+CURSOR_SECRET = b"0123456789abcdef0123456789abcdef"
+
+
+async def api(engine, token, method, path, body=None, key=None):
+    """Call the API as `token`, with the app state every route here needs."""
+    app.state.engine = engine
+    app.state.cursor_secret = CURSOR_SECRET
+    headers = {"Authorization": f"Bearer {token}"}
+    if key is not None:
+        headers["Idempotency-Key"] = key
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        return await client.request(method, path, json=body, headers=headers)
+
+
+async def post_deletion(engine, project_id, token, target_kind, target_id, key=None):
+    response = await api(engine, token, "POST", f"/v1/projects/{project_id}/deletions",
+                         {"target_kind": target_kind, "target_id": str(target_id)},
+                         key or str(new_uuid7()))
+    if response.status_code == 202:
+        job = await api(engine, token, "GET", response.json()["job_url"])
+        assert job.status_code == 200, job.text
+        assert response.json()["status"] == job.json()["status"]
+    return response
+
+
+async def deletion_jobs(engine, project_id):
+    async with project_connection(engine, project_id) as connection:
+        return (await connection.execute(text("""
+            SELECT count(*) FROM jobs WHERE project_id = :project AND kind = 'deletion'
+        """), {"project": project_id})).scalar_one()
+
+
+async def retention_job(engine, project_id, run_id):
+    async with project_connection(engine, project_id) as connection:
+        return (await connection.execute(text("""
+            SELECT job_id FROM deletion_requests WHERE project_id = :project AND target_id = :run
+        """), {"project": project_id, "run": run_id})).scalar_one()
+
+
+async def events_status(engine, project_id, token, run_id):
+    return (await api(engine, token, "GET",
+                      f"/v1/projects/{project_id}/runs/{run_id}/events")).status_code
+
+
+async def audit_event_id(engine, project_id, token, deletion_id):
+    response = await api(engine, token, "GET", f"/v1/projects/{project_id}/deletions/{deletion_id}")
+    assert response.status_code == 200, response.text
+    return response.json()["audit_event_id"]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_deletion_can_be_requested_again(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["runs:read", "admin"])
+    run_id, _ = await sealed_recording(engine, project_id)
+    first = await post_deletion(engine, project_id, token, "run", run_id)
+    assert first.status_code == 202, first.text
+    cancelled = await api(engine, token, "POST",
+                          f"/v1/projects/{project_id}/jobs/{first.json()['job_id']}:cancel")
+    assert cancelled.json()["status"] == "cancelled", cancelled.text
+
+    again = await post_deletion(engine, project_id, token, "run", run_id)
+
+    assert again.status_code == 202, again.text
+    assert again.json()["job_id"] != first.json()["job_id"]
+    assert again.json()["status"] == "queued"
+    assert await work_once(engine, project_id)
+    job = await api(engine, token, "GET", again.json()["job_url"])
+    assert job.json()["status"] == "succeeded"
+    assert await audit_event_id(engine, project_id, token, again.json()["deletion_id"]) is not None
+    assert await events_status(engine, project_id, token, run_id) == 404
+
+
+@pytest.mark.asyncio
+async def test_a_failed_deletion_can_be_requested_again(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["runs:read", "admin"])
+    run_id, _ = await sealed_recording(engine, project_id)
+    first = await post_deletion(engine, project_id, token, "run", run_id)
+    async with project_connection(engine, project_id) as connection:
+        await connection.execute(text("""
+            UPDATE jobs SET status = 'failed', outcome = 'failed', attempts = max_attempts,
+              error = 'deletion failed: OperationalError', finished_at = clock_timestamp()
+            WHERE project_id = :project AND id = :job
+        """), {"project": project_id, "job": UUID(first.json()["job_id"])})
+
+    again = await post_deletion(engine, project_id, token, "run", run_id)
+
+    assert again.status_code == 202, again.text
+    assert again.json()["job_id"] != first.json()["job_id"]
+    assert await work_once(engine, project_id)
+    job = await api(engine, token, "GET", again.json()["job_url"])
+    assert job.json()["status"] == "succeeded"
+    assert await events_status(engine, project_id, token, run_id) == 404
+
+
+async def held_and_skipped(engine, project_id):
+    await set_retention(engine, project_id, 1)
+    run_id, _ = await sealed_recording(engine, project_id)
+    await age(engine, project_id, run_id, 3)
+    assert await sweep_retention(engine, project_id) == 1
+    job_id = await retention_job(engine, project_id, run_id)
+    await age(engine, project_id, run_id, 3, hold=True)
+    assert await work_once(engine, project_id)
+    assert (await JobQueue(engine, timedelta(seconds=30)).get(
+        project_id, job_id))["status"] == "succeeded"
+    assert (await surviving(engine, project_id, run_id))["runs"] == 1
+    return run_id, job_id
+
+
+@pytest.mark.asyncio
+async def test_a_hold_skipped_retention_deletion_can_be_requested_after_the_hold_clears(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["runs:read", "admin"])
+    run_id, skipped = await held_and_skipped(engine, project_id)
+    await age(engine, project_id, run_id, 3, hold=False)
+
+    again = await post_deletion(engine, project_id, token, "run", run_id)
+
+    assert again.status_code == 202, again.text
+    assert UUID(again.json()["job_id"]) != skipped
+    assert await work_once(engine, project_id)
+    assert await events_status(engine, project_id, token, run_id) == 404
+    assert await audit_event_id(engine, project_id, token, again.json()["deletion_id"]) is not None
+
+
+@pytest.mark.asyncio
+async def test_a_user_deletion_of_a_held_run_goes_ahead_after_a_skipped_retention(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["runs:read", "admin"])
+    run_id, _ = await held_and_skipped(engine, project_id)
+
+    again = await post_deletion(engine, project_id, token, "run", run_id)
+
+    assert again.status_code == 202, again.text
+    assert await work_once(engine, project_id)
+    assert await events_status(engine, project_id, token, run_id) == 404
+    [evidence] = await delete_audits(engine, project_id)
+    assert evidence["reason"] == "user_request"
+
+
+@pytest.mark.asyncio
+async def test_a_queued_deletion_is_reused_for_a_new_request(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["runs:read", "admin"])
+    run_id, _ = await sealed_recording(engine, project_id)
+    first = await post_deletion(engine, project_id, token, "run", run_id)
+
+    again = await post_deletion(engine, project_id, token, "run", run_id)
+
+    assert again.status_code == 202, again.text
+    assert (again.json()["job_id"], again.json()["deletion_id"], again.json()["status"]) == (
+        first.json()["job_id"], first.json()["deletion_id"], "queued")
+    assert await deletion_jobs(engine, project_id) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_running_deletion_reports_running_to_a_new_request(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["runs:read", "admin"])
+    run_id, _ = await sealed_recording(engine, project_id)
+    first = await post_deletion(engine, project_id, token, "run", run_id)
+    assert await JobQueue(engine, timedelta(seconds=30)).acquire_job(
+        project_id, UUID(first.json()["job_id"]), new_uuid7()) is not None
+
+    again = await post_deletion(engine, project_id, token, "run", run_id)
+
+    assert again.status_code == 202, again.text
+    assert (again.json()["job_id"], again.json()["status"]) == (first.json()["job_id"], "running")
+    assert await deletion_jobs(engine, project_id) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_completed_deletion_cannot_be_requested_again(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["runs:read", "admin"])
+    run_id, _ = await sealed_recording(engine, project_id)
+    first = await post_deletion(engine, project_id, token, "run", run_id)
+    assert await work_once(engine, project_id)
+    assert await audit_event_id(engine, project_id, token, first.json()["deletion_id"]) is not None
+
+    again = await post_deletion(engine, project_id, token, "run", run_id)
+
+    assert again.status_code == 404, again.text
+    assert again.json()["code"] == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_deletion_returns_the_stored_response(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["runs:read", "admin"])
+    run_id, _ = await sealed_recording(engine, project_id)
+    key = str(new_uuid7())
+    first = await post_deletion(engine, project_id, token, "run", run_id, key)
+    await api(engine, token, "POST",
+              f"/v1/projects/{project_id}/jobs/{first.json()['job_id']}:cancel")
+
+    replay = await api(engine, token, "POST", f"/v1/projects/{project_id}/deletions",
+                       {"target_kind": "run", "target_id": str(run_id)}, key)
+
+    assert replay.status_code == 202, replay.text
+    assert replay.json() == first.json()
+    assert await deletion_jobs(engine, project_id) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_re_requested_retention_deletion_is_not_swept_again(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["runs:read", "admin"])
+    await set_retention(engine, project_id, 1)
+    run_id, _ = await sealed_recording(engine, project_id)
+    await age(engine, project_id, run_id, 3)
+    assert await sweep_retention(engine, project_id) == 1
+    retention = await retention_job(engine, project_id, run_id)
+    await api(engine, token, "POST", f"/v1/projects/{project_id}/jobs/{retention}:cancel")
+
+    again = await post_deletion(engine, project_id, token, "run", run_id)
+
+    assert again.status_code == 202, again.text
+    assert UUID(again.json()["job_id"]) != retention
+    assert await sweep_retention(engine, project_id) == 0
+    assert await deletion_jobs(engine, project_id) == 2
+    async with project_connection(engine, project_id) as connection:
+        assert (await connection.execute(text("""
+            SELECT count(*) FROM deletion_requests WHERE project_id = :project
+        """), {"project": project_id})).scalar_one() == 1
