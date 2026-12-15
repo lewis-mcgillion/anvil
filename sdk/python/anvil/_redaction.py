@@ -147,3 +147,10 @@ class RedactionPolicy:
         result["redactions"] = sorted(redactions)
         result["replay_safe"] = not redactions and payload.get("replay_safe", True) is True and event_type != "capture.gap"
         return result
+
+
+def redacted_fraction(redacted: int, total: int) -> float:
+    """Fraction of fields a policy redacted, 0.0 when there were none."""
+    if total <= 0:
+        return 0.0
+    return redacted / total
