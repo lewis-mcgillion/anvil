@@ -1,8 +1,9 @@
 """Failure injections and evidence records for the drills in docs/failure-drills.md.
 
-Each drill has one injector here. scripts/verify_failure_drills.py accepts an
-inventory entry only if the test it names calls that drill's injector, so a
-test that never causes the failure cannot stand in for the drill.
+Each executed drill has one injector here, named in
+scripts/verify_failure_drills.py, which accepts an inventory entry only if the
+test it names calls that drill's injector. A test that never causes the
+failure cannot stand in for the drill.
 
 `drill()` times a drill and, when ANVIL_DRILL_EVIDENCE_DIR is set, writes its
 inventory entry, with the test's own observations, to `<dir>/<drill>.json`.

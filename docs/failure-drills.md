@@ -85,9 +85,10 @@ EPYC 7763):
 ## Inventory and verifier
 
 Each inventory entry has `drill`, `test`, `passed`, `revision`, `platform`,
-`evidence_path`, `orphan_runners` and `peak_memory_bytes`. Every drill has one
-injector in `server/tests/failure_drills.py`: `stop_database`, `fill_disk`,
-`kill_worker`, `refuse_provider`, `drive_capture_load` and `cancel_runner`.
+`evidence_path`, `orphan_runners` and `peak_memory_bytes`. The verifier names
+one injector per drill. `stop_database`, `kill_worker` and `drive_capture_load`
+are in `server/tests/failure_drills.py`; `fill_disk`, `refuse_provider` and
+`cancel_runner` are the names reserved for the drills not yet written.
 `scripts/verify_failure_drills.py` parses the test an entry names and rejects
 the entry if that test does not exist or never calls its drill's injector, so
 a test that never causes the failure cannot stand in for the drill. It also
