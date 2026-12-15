@@ -1,6 +1,7 @@
 {
   "allowlist": ["lewis-mcgillion"],
   "verifyCommand": "scripts/verify.sh",
+  "mutationThreshold": 60,
   "attemptCap": 3,
   "ticketsInFlight": 1,
   "models": {
