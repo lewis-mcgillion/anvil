@@ -1,8 +1,11 @@
-# Default owners for all files.
-* @lewis-mcgillion
-
 # Governance and security changes require maintainer review.
 /CODE_OF_CONDUCT.md @lewis-mcgillion
 /CONTRIBUTING.md @lewis-mcgillion
 /SECURITY.md @lewis-mcgillion
 /.github/ @lewis-mcgillion
+
+# The factory's gates. Factory PRs that touch these wait for the owner.
+/.claude/ @lewis-mcgillion
+/CLAUDE.md @lewis-mcgillion
+/factory.config.json @lewis-mcgillion
+/scripts/verify.sh @lewis-mcgillion
