@@ -106,9 +106,9 @@ async def test_database_outage_fails_explicitly_and_recovers(engine, live_api, r
 @pytest.mark.asyncio
 async def test_capture_overload_throttles_with_retry_after_and_bounded_memory(engine, live_api, request):
     project, headers = await _project(engine)
-    # Eight paced lanes against two capture slots: the server must refuse the
-    # excess with 429 and Retry-After instead of queueing it.
-    live_api.setenv("ANVIL_CAPTURE_MAX_IN_FLIGHT", "2")
+    # Eight paced lanes against one capture slot: the server must refuse
+    # overlapping batches with 429 and Retry-After instead of queueing them.
+    live_api.setenv("ANVIL_CAPTURE_MAX_IN_FLIGHT", "1")
     with drill("high_load", request.node) as evidence, LiveServer(app) as endpoint:
         async with httpx.AsyncClient(base_url=endpoint, headers=headers, timeout=60,
                                      limits=httpx.Limits(max_connections=9)) as client:
