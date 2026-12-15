@@ -196,5 +196,5 @@ have stored the previous hash. See [`docs/compatibility.md`](compatibility.md).
   repair a recording.
 * `anvil playback play` renders text chunks. Non-text streamed content is
   rejected rather than rendered as a guess.
-* The CLI's `--api` source reads a run's events in one request and does not
-  page; very large recordings are better projected server-side.
+* The CLI's `--api` source follows at most 1000 pages of 500 events; a longer
+  recording exits 3 and must be projected server-side.

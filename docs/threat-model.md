@@ -148,8 +148,9 @@ injection rendered in the dashboard.
 - Replay never "executes" a recording: playback is a pure projection
   (ADR-0005), and re-execution runs pinned code with fixtures, never the
   recording's tools (ADR-0001, ADR-0004).
-- Browser surfaces apply CSP, CSRF and CORS controls plus escaping of
-  untrusted payload rendering (boundary B2,
+- Browser surfaces apply CSP and CORS controls plus escaping of
+  untrusted payload rendering, and remove CSRF rather than mitigate it:
+  requests authenticate only by bearer header and cookies carry no authority (boundary B2,
   [architecture.md](architecture.md)). Every response is
   `default-src 'none'` and `nosniff`, cross-origin access is deny by default
   with no credentials ever allowed, and a state-changing request from an
