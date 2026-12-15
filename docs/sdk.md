@@ -236,9 +236,12 @@ gaps, cleanup deadlines and loopback HTTP without production credentials.
 the real exporter to the real API over PostgreSQL and reads the same event
 identities back through the events API.
 
-An opt-in durable crash spool, OTLP ingestion or export, release
-publication and a CI Python-version matrix are **not implemented** here.
-There is no disk queue`anvil.otel.map_span(span)` maps one finished OpenTelemetry span to its
+CI runs the SDK tests on Python 3.11, 3.12 and 3.13. OTLP ingestion or export
+and release publication are **not implemented** here.
+
+## OpenTelemetry correlation
+
+`anvil.otel.map_span(span)` maps one finished OpenTelemetry span to its
 trace, span and parent-span identifiers, its name and the
 `gen_ai.operation.name` and `gen_ai.system` attributes. It accepts:
 
@@ -278,4 +281,3 @@ responsibility, as before.
 The supported surface is span-level mapping of `ReadableSpan` objects and
 their exported dictionaries. Anvil does not receive OTLP, run an OTLP
 exporter or install a tracer. OTLP ingestion is out of scope.
-an identities raise `ValueError`; no resources are allocated.
