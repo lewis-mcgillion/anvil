@@ -333,7 +333,7 @@ opposite will be wrong in a way that matters.
   every request, so its seek time grows with run length and has no target.
 - **Deployment.** The Compose installation is installed from scratch in CI
   on one host type only, and the benchmarks run on that same small runner,
-  where most targets are unmet; see
+  where the sustained-ingest and SDK hot-path targets are unmet; see
   [architecture.md](architecture.md#testing-and-quality-gates). Nothing here
   is a statement about behaviour under production load.
 - **Redaction completeness.** The capture policy removes what it recognises.
