@@ -962,11 +962,17 @@ paths:
         `anvil.dev/v1alpha1` `RegressionSuite` YAML document. Duplicate
         keys, unknown fields, executable expressions, network fixture URLs,
         unsafe aliases, out-of-directory paths and mutable image tags are
-        rejected with `400`.
+        rejected with `400`, as are cases the recorded runner cannot honour
+        (fault plans, initial state, budgets beyond the runner's limits).
+        Each case's `recording.sha256` must be the `manifest_hash` of a
+        replay-eligible recording in the project, else `409`; the server
+        never reads `recording.file`. Content identical to an existing
+        version of the suite returns that version.
       security:
         - bearerAuth: [suites:write]
       parameters:
         - $ref: '#/components/parameters/SuiteId'
+        - $ref: '#/components/parameters/ProjectIdQuery'
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
@@ -993,11 +999,16 @@ paths:
       tags: [suites]
       operationId: createSuiteRun
       summary: |
-        Run an immutable suite version. Cases use recorded responses or
-        stub providers; live models are never required CI oracles.
+        Run an immutable suite version. Each case is a recorded
+        re-execution job; the returned `suite_run` job evaluates the
+        cases' assertions once every case job has finished. Cases use
+        recorded responses; live models are never required CI oracles.
+        `Location` names the suite run. `409` when a case's recording is
+        gone or no longer replayable.
       security:
         - bearerAuth: [suites:write]
       parameters:
+        - $ref: '#/components/parameters/ProjectIdQuery'
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
@@ -1019,11 +1030,15 @@ paths:
     get:
       tags: [suites]
       operationId: getSuiteRun
-      summary: Get suite run status and per-case outcomes.
+      summary: |
+        Get suite run status and per-case outcomes. `status` is `running`
+        while case jobs execute; `cases` lists each case once the run's job
+        has evaluated it.
       security:
         - bearerAuth: [suites:read]
       parameters:
         - $ref: '#/components/parameters/SuiteRunId'
+        - $ref: '#/components/parameters/ProjectIdQuery'
       responses:
         '200':
           description: Suite run with case results.
@@ -1040,11 +1055,14 @@ paths:
     get:
       tags: [suites]
       operationId: getSuiteRunReport
-      summary: Render a suite run report as JSON, JUnit XML or Markdown.
+      summary: |
+        Render a finished suite run as JSON, JUnit XML or Markdown. `409`
+        until the run has succeeded.
       security:
         - bearerAuth: [suites:read]
       parameters:
         - $ref: '#/components/parameters/SuiteRunId'
+        - $ref: '#/components/parameters/ProjectIdQuery'
         - name: format
           in: query
           schema:
@@ -1068,6 +1086,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '429': { $ref: '#/components/responses/Throttled' }
 
   /projects/{project_id}/deletions:

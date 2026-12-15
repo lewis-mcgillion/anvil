@@ -6,18 +6,13 @@ import yaml
 
 from anvil_server.app import app
 
-KNOWN_MISSING = {
-    "POST /projects/{project_id}/suites", "POST /suites/{suite_id}/versions",
-    "POST /suite-runs", "GET /suite-runs/{suite_run_id}",
-    "GET /suite-runs/{suite_run_id}/report",
-}
 
 
 def contract():
     return yaml.safe_load((Path(__file__).parents[2] / "api/openapi.yaml").read_text())
 
 
-def test_contract_operations_have_explicit_implementation_status():
+def test_every_contract_operation_is_served():
     published = contract()
     runtime = app.openapi()["paths"]
     missing = []
@@ -27,7 +22,7 @@ def test_contract_operations_have_explicit_implementation_status():
                 continue
             if method.lower() not in runtime.get("/v1" + path, {}):
                 missing.append(f"{method.upper()} {path}")
-    assert set(missing) == KNOWN_MISSING, "Contract coverage changed; review missing operations: " + repr(missing)
+    assert missing == [], "Published operations the service does not serve: " + repr(missing)
 
 
 def test_export_redaction_profile_is_reserved():

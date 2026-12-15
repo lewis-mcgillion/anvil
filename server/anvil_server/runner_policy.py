@@ -213,14 +213,26 @@ async def _reclaim_container(process: asyncio.subprocess.Process, container_id_f
     container_id = container_id_file.read_text().strip()
     if not re.fullmatch(r"[0-9a-f]{64}", container_id):
         raise IsolationUnavailable("Runner container ID is invalid; cleanup cannot be verified")
+    # `docker run --rm` may already be removing a container that exited, and
+    # `docker rm` fails until it is gone. It is reclaimed once it is not listed.
+    while (await _docker("rm", "--force", container_id))[0] != 0:
+        status, listed = await _docker("ps", "--all", "--quiet", "--no-trunc",
+                                       "--filter", f"id={container_id}")
+        if status != 0:
+            raise IsolationUnavailable("Runner container cleanup failed")
+        if not listed.strip():
+            return
+        await asyncio.sleep(0.1)
+
+
+async def _docker(*arguments: str) -> tuple[int, bytes]:
     try:
-        cleanup = await asyncio.create_subprocess_exec(
-            "docker", "rm", "--force", container_id,
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+        process = await asyncio.create_subprocess_exec(
+            "docker", *arguments,
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL, env={"PATH": os.defpath},
         )
-        await cleanup.wait()
+        output, _ = await process.communicate()
     except OSError as error:
         raise IsolationUnavailable("Runner container cleanup unavailable") from error
-    if cleanup.returncode != 0:
-        raise IsolationUnavailable("Runner container cleanup failed")
+    return process.returncode, output

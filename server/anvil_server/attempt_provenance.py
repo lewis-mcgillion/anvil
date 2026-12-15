@@ -173,8 +173,10 @@ async def execute_attempt(
         outcome = "cancelled"
     except TimeoutError:
         outcome = "timed_out"
-    except Exception:
-        failure = "runner_error"
+    except Exception as error:
+        # A runner error that is the agent's doing names itself, such as a
+        # strict fixture mismatch; anything else is the runner's.
+        failure = getattr(error, "failure_code", "runner_error")
     evidence = {"provenance": dict(details), "outcome": outcome,
                 "duration_ms": max(0, int((time.monotonic() - started) * 1000)),
                 "failure_code": failure, "resources": resources}

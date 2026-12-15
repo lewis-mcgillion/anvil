@@ -738,3 +738,18 @@ async def test_registered_agent_must_match_candidate_manifest(monkeypatch):
     identifier = UUID("0199b167-0000-7000-8000-000000000011")
     with pytest.raises(InvalidAttempt, match="registered"):
         await validate_registered_agent(None, identifier, identifier, sample())
+
+
+@pytest.mark.asyncio
+async def test_a_changed_agent_is_recorded_as_a_fixture_mismatch():
+    from anvil_server.runner_fixtures import FixtureMismatch
+    sealed = []
+
+    async def seal(evidence):
+        sealed.append(evidence)
+
+    async def changed():
+        raise FixtureMismatch("Recorded model request did not match fixtures")
+
+    evidence = await execute_attempt(sample(), changed, seal)
+    assert (evidence["outcome"], evidence["failure_code"]) == ("failed", "fixture_mismatch")
