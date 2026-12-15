@@ -68,3 +68,42 @@ def test_size_limits_are_checked_before_the_capture_policy(monkeypatch):
     # so a run that does not exist still answers 413 rather than 404.
     with pytest.raises(events_module.PayloadTooLarge):
         asyncio.run(events_module.accept_batch(None, RUN, RUN, STREAM, [oversized]))
+
+
+@pytest.mark.parametrize("payload", [
+    {"a": "x\x00y"},
+    {"a\x00": 1},
+    {"a": ["ok", {"b": "x\x00"}]},
+    {"nested": {"k\x00ey": "v"}},
+    {"a": float("nan")},
+    {"a": float("inf")},
+    {"a": float("-inf")},
+    {"a": [1, {"b": float("inf")}]},
+])
+def test_event_rejects_values_postgres_jsonb_cannot_store(payload):
+    # A NUL or a non-finite number can never be stored as jsonb, so it must be
+    # refused as invalid input rather than crash the insert with a 500.
+    with pytest.raises(ValueError):
+        Event.model_validate({**sample().model_dump(), "payload": payload})
+
+
+def test_event_accepts_other_control_characters_and_large_finite_numbers():
+    event = Event.model_validate({**sample().model_dump(), "payload": {"a": "x\x01y", "b": 1.5e308}})
+    assert event.payload == {"a": "x\x01y", "b": 1.5e308}
+
+
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity", "1e999"])
+def test_raw_non_finite_number_is_400_before_any_database_access(literal):
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from anvil_server.app import app
+
+    event = {**sample().model_dump(mode="json"), "payload": {"a": "PLACEHOLDER"}}
+    body = json.dumps({"events": [event]}).replace('"PLACEHOLDER"', literal)
+    response = TestClient(app).post(f"/v1/projects/{UUID(int=1)}/runs/{RUN}/events:batch",
+                                    content=body, headers={"Content-Type": "application/json"})
+    assert response.status_code == 400, response.text
+    assert response.headers["content-type"].startswith("application/problem+json")
+    assert response.json()["code"] == "invalid_request"

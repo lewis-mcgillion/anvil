@@ -482,3 +482,100 @@ async def test_one_project_overload_does_not_throttle_another(engine, api, limit
         calm_response, _ = await _post_batch(api, calm, calm_headers, *calm_run, 0)
         assert calm_response.status_code == 200, calm_response.text
     _throttled((await _post_batch(api, busy, busy_headers, *busy_run, 1))[0])
+
+
+def _invalid(response):
+    assert response.status_code == 400, response.text
+    assert response.headers["content-type"].startswith("application/problem+json")
+    assert response.json()["code"] == "invalid_request"
+
+
+async def _listed_sequences(engine, api, project, run_id):
+    # Capture keys may not also read runs, so list through a separate reader key.
+    principal, key_id, token = new_uuid7(), new_uuid7(), issue_key()
+    async with engine.begin() as connection:
+        await connection.execute(text("""
+            INSERT INTO principals(id, organization_id, subject, kind)
+            VALUES (:id, :organization, :subject, 'service')
+        """), {"id": principal, "organization": ORGANIZATION, "subject": str(principal)})
+    async with project_connection(engine, project) as connection:
+        await connection.execute(text("""
+            INSERT INTO api_keys(id, organization_id, project_id, principal_id,
+              name, key_prefix, key_hash, scopes)
+            VALUES (:id, :organization, :project, :principal, :name, :prefix, :hash,
+              CAST(:scopes AS text[]))
+        """), {"id": key_id, "organization": ORGANIZATION, "project": project,
+               "principal": principal, "name": str(key_id), "prefix": token[:16],
+               "hash": key_hash(token), "scopes": ["runs:read"]})
+    response = await api.get(f"/v1/projects/{project}/runs/{run_id}/events",
+                             headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 200, response.text
+    return [item["sequence"] for item in response.json()["items"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payloads", [
+    [{"a": "x\x00y"}],
+    [{"a\x00": 1}],
+    [{"a": "xy"}, {"a": "x\x00y"}],
+])
+async def test_nul_in_payload_is_400_and_stores_nothing(engine, api, payloads):
+    project, headers = await _project(engine)
+    run_id, stream_id = await _open_run(api, project, headers)
+    events = [_event(run_id, stream_id, index, payload) for index, payload in enumerate(payloads)]
+    _invalid(await api.post(f"/v1/projects/{project}/runs/{run_id}/events:batch",
+                            headers=headers, json={"events": events}))
+    assert await _listed_sequences(engine, api, project, run_id) == []
+
+    clean = [_event(run_id, stream_id, index, {"a": "xy"}) for index in range(len(payloads))]
+    response = await api.post(f"/v1/projects/{project}/runs/{run_id}/events:batch",
+                              headers=headers, json={"events": clean})
+    assert response.status_code == 200, response.text
+    assert response.json()["accepted"] == len(payloads)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity", "1e999"])
+async def test_non_finite_number_in_raw_body_is_400(engine, api, literal):
+    project, headers = await _project(engine)
+    run_id, stream_id = await _open_run(api, project, headers)
+    body = json.dumps({"events": [_event(run_id, stream_id, 0, {"a": "PLACEHOLDER"})]})
+    response = await api.post(f"/v1/projects/{project}/runs/{run_id}/events:batch",
+                              headers={**headers, "Content-Type": "application/json"},
+                              content=body.replace('"PLACEHOLDER"', literal))
+    _invalid(response)
+    assert await _event_count(engine, project, run_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_other_control_characters_and_large_finite_numbers_are_stored(engine, api):
+    project, headers = await _project(engine)
+    run_id, stream_id = await _open_run(api, project, headers)
+    response = await api.post(f"/v1/projects/{project}/runs/{run_id}/events:batch", headers=headers,
+                              json={"events": [_event(run_id, stream_id, 0, {"a": "x\x01y", "b": 1.5e308})]})
+    assert response.status_code == 200, response.text
+    assert response.json()["accepted"] == 1
+
+
+@pytest.mark.asyncio
+async def test_nul_in_agent_name_is_400_and_creates_no_run(engine, api):
+    project, headers = await _project(engine)
+    response = await api.post(f"/v1/projects/{project}/runs", headers={
+        **headers, "Idempotency-Key": str(new_uuid7())},
+        json={"agent_name": "a\x00b", "adapter": "manual", "adapter_version": "1"})
+    _invalid(response)
+    async with project_connection(engine, project) as connection:
+        assert (await connection.execute(text("SELECT count(*) FROM runs WHERE project_id = :project"),
+                                         {"project": project})).scalar_one() == 0
+
+
+@pytest.mark.asyncio
+async def test_nul_in_artifact_name_is_400_and_stores_nothing(engine, api):
+    project, headers = await _project(engine)
+    run_id, _ = await _open_run(api, project, headers)
+    _invalid(await api.post(f"/v1/projects/{project}/runs/{run_id}/artifacts", headers=headers,
+                            json=_artifact(16, "log\x00.txt")))
+    async with project_connection(engine, project) as connection:
+        assert (await connection.execute(text(
+            "SELECT count(*) FROM artifacts WHERE project_id = :project AND run_id = :run"),
+            {"project": project, "run": run_id})).scalar_one() == 0
