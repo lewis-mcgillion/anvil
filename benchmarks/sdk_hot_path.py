@@ -27,7 +27,7 @@ from benchmarks.measurement import host, summary  # noqa: E402
 TARGET_P95_MS = 1.0
 # Words rather than one repeated character, because redaction scans the text.
 PROSE = ("the agent asked the search tool for recent results and the model returned "
-         "a summary of each source with a short quote and a link ") * 15
+         "a summary of each source with a brief quote and a link ") * 15
 # A short streamed model chunk, and a tool result sized like the 2 KiB events
 # of the ingestion target.
 SHAPES = {

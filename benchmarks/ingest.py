@@ -44,7 +44,7 @@ RUN_EVENTS = 25_000  # 25,000 2 KiB events stay well under the 64 MiB run limit.
 # Words, not one repeated character: the server's credential scrubber runs eight
 # regular expressions over every string, and their cost depends on the text.
 PROSE = ("the agent asked the search tool for recent results and the model returned "
-         "a summary of each source with a short quote and a link ") * 20
+         "a summary of each source with a brief quote and a link ") * 20
 
 
 class Lane:
