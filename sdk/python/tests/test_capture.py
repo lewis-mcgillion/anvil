@@ -406,3 +406,127 @@ def test_policy_rejects_invalid_pointers_patterns_and_json() -> None:
 def test_invalid_exporter_config(kwargs) -> None:
     with pytest.raises(ValueError):
         ExporterConfig(**kwargs)
+
+
+class ContiguousServer(RecordingTransport):
+    """Fake server that enforces strict per-stream sequence contiguity like the real one."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.expected: dict[str, int] = {}
+        self.stored: list[dict] = []
+        self.statuses: list[int] = []
+
+    def post(self, path: str, body: bytes, idempotency_key: str, timeout: float) -> Response:
+        if self.responses or not path.split("?")[0].endswith("events:batch"):
+            response = super().post(path, body, idempotency_key, timeout)
+            self.statuses.append(response.status)
+            return response
+        self.calls.append((path, body, idempotency_key, timeout))
+        events = json.loads(body)["events"]
+        start = self.expected.get(events[0]["stream_id"], 0)
+        if [e["sequence"] for e in events] != list(range(start, start + len(events))):
+            self.statuses.append(409)
+            return Response(409, {}, b'{"code":"conflict"}')
+        self.expected[events[0]["stream_id"]] = start + len(events)
+        self.stored.extend(events)
+        self.statuses.append(200)
+        return Response(200, {}, json.dumps({"accepted": len(events), "duplicates": 0}).encode())
+
+
+@pytest.mark.parametrize("refusals", [
+    [Response(503, {}, b"")] * 3,
+    [Response(429, {"Retry-After": "0"}, b""), Response(503, {}, b""),
+     Response(429, {"Retry-After": "0"}, b"")],
+    [Response(429, {"Retry-After": "30"}, b"")],
+    [Response(503, {}, b""), Response(429, {"Retry-After": "30"}, b"")],
+])
+def test_refused_batch_reuses_sequences_so_later_events_are_stored(refusals) -> None:
+    transport = ContiguousServer()
+    sdk = client(transport)
+    with sdk.run("agent", run_id=uuid7()) as run:
+        sdk.flush()
+        transport.responses = list(refusals)
+        run.message("user", "lost")
+        with pytest.raises(CaptureIncomplete):
+            sdk.flush()
+        for _ in range(5):
+            run.message("user", "kept")
+    with pytest.raises(CaptureIncomplete):
+        sdk.close()
+    assert 409 not in transport.statuses
+    assert sdk.status.failed_batches == 1
+    assert sdk.status.dropped_events == 1
+    stored = transport.stored
+    assert [e["sequence"] for e in stored] == list(range(len(stored)))
+    gaps = [e for e in stored if e["type"] == "capture.gap"]
+    assert len(gaps) == 1
+    assert gaps[0]["payload"]["reason"] == "exporter_failure"
+    assert gaps[0]["payload"]["expected_count"] == 1
+    assert gaps[0]["payload"]["after_sequence"] == gaps[0]["sequence"] - 1
+    assert [e["type"] for e in stored].count("message.created") == 5
+    assert stored[0]["type"] == "run.started" and stored[-1]["type"] == "run.completed"
+    assert_contract(stored)
+
+
+@pytest.mark.parametrize("failures", [
+    [CaptureError("network timeout"), Response(503, {}, b""), Response(503, {}, b"")],
+    [Response(503, {}, b""), Response(502, {}, b""), Response(503, {}, b"")],
+    [Response(503, {}, b""), CaptureError("network timeout"), Response(429, {"Retry-After": "30"}, b"")],
+    [Response(500, {}, b""), Response(503, {}, b""), Response(503, {}, b"")],
+    [Response(409, {}, b"")],
+    [Response(401, {}, b"")],
+])
+def test_ambiguous_or_terminal_failure_never_reuses_sequences(failures) -> None:
+    transport = RecordingTransport()
+    sdk = client(transport)
+    with sdk.run("agent", run_id=uuid7()) as run:
+        sdk.flush()
+        transport.responses = list(failures)
+        run.message("user", "lost")
+        with pytest.raises(CaptureIncomplete):
+            sdk.flush()
+        run.message("user", "later")
+    with pytest.raises(CaptureIncomplete):
+        sdk.close()
+    assert sdk.status.failed_batches == 1
+    sent = transport.events
+    failed = next(e for e in sent if e["type"] == "message.created")
+    gap = next(e for e in sent if e["type"] == "capture.gap")
+    assert failed["sequence"] == 1
+    assert gap["sequence"] > failed["sequence"]
+    assert [e["sequence"] for e in sent if e["event_id"] not in (failed["event_id"], gap["event_id"])
+            and e["type"] != "run.started"] == [3, 4]
+    # Each event_id owns its own wire sequence: nothing was renumbered onto a used slot.
+    assert len({e["sequence"] for e in sent}) == len({e["event_id"] for e in sent})
+
+
+def test_refused_gap_marker_is_sent_later_so_the_loss_stays_visible() -> None:
+    # An outage long enough to refuse the lost batch and then its gap marker:
+    # the marker must still reach the server, or later events would be stored
+    # contiguously with nothing recording the loss (ADR 0003).
+    transport = ContiguousServer()
+    sdk = client(transport)
+    with sdk.run("agent", run_id=uuid7()) as run:
+        sdk.flush()
+        transport.responses = [Response(503, {}, b"")] * 6
+        run.message("user", "lost")
+        with pytest.raises(CaptureIncomplete):
+            sdk.flush()
+        for _ in range(2):
+            run.message("user", "kept")
+    with pytest.raises(CaptureIncomplete):
+        sdk.close()
+    assert 409 not in transport.statuses
+    stored = transport.stored
+    assert [e["sequence"] for e in stored] == list(range(len(stored)))
+    types = [e["type"] for e in stored]
+    assert types.count("capture.gap") == 1 and types.count("message.created") == 2
+    # Queued events go before gap markers, so a retried marker can follow
+    # run.completed; the server accepts it until the run is sealed.
+    assert types[0] == "run.started" and "run.completed" in types
+    assert sdk.status.failed_batches == 1 and sdk.status.dropped_events == 1
+    [gap] = [e for e in stored if e["type"] == "capture.gap"]
+    assert gap["payload"]["expected_count"] == 1
+    assert gap["payload"]["after_sequence"] == gap["sequence"] - 1
+    assert_contract(stored)

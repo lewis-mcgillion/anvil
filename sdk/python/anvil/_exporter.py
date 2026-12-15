@@ -55,6 +55,14 @@ class ExportStatus:
         return bool(self.dropped_events or self.failed_batches or (self.closed and (self.buffered_events or self.pending_gaps)))
 
 
+class _Refused(CaptureError):
+    """Every attempt was answered 429 or 503, so the server stored none of the batch."""
+
+
+# Statuses that mean the server refused the request before writing anything.
+_REFUSALS = (429, 503)
+
+
 @dataclass(frozen=True)
 class _Entry:
     event: Event
@@ -102,6 +110,19 @@ class Exporter:
                 },
             }
             self._gaps[key] = _Entry(gap, encode(gap), sequence)
+        self._condition.notify_all()
+
+    def _requeue_gap(self, entry: _Entry) -> None:
+        """Put back a gap marker the server refused, merged into any newer one for its stream."""
+        key = (entry.event["run_id"], entry.event["stream_id"])
+        newer = self._gaps.get(key)
+        if newer is not None:
+            count, extra = newer.event["payload"]["expected_count"], entry.event["payload"]["expected_count"]
+            if not isinstance(count, int) or not isinstance(extra, int):
+                raise AssertionError("invalid internal gap count")
+            newer.event["payload"]["expected_count"] = count + extra
+            entry = newer
+        self._gaps[key] = entry
         self._condition.notify_all()
 
     def submit(self, event: Event, sequence: Sequence) -> bool:
@@ -167,6 +188,9 @@ class Exporter:
     def _send(self, entries: list[_Entry]) -> None:
         body = b'{"events":[' + b",".join(e.wire for e in entries) + b"]}"
         key = uuid7()
+        # Stays true only while every attempt got a refusal response; any
+        # transport error or other status leaves the outcome ambiguous.
+        refused = True
         for attempt in range(self.config.max_attempts):
             if self._stop.is_set():
                 raise CaptureIncomplete("capture export stopped")
@@ -178,16 +202,19 @@ class Exporter:
             except CaptureError:
                 if attempt + 1 == self.config.max_attempts:
                     raise
+                refused = False
                 delay = min(self.config.max_retry_delay, 0.1 * 2**attempt)
             else:
                 if response.status != 429 and response.status < 500:
                     acknowledged(response, len(entries))
                     return
+                refused = refused and response.status in _REFUSALS
+                failure = _Refused if refused else CaptureError
                 if attempt + 1 == self.config.max_attempts:
-                    raise CaptureError("capture retry budget exhausted")
+                    raise failure("capture retry budget exhausted")
                 delay = max(retry_after(response.headers), 0.1 * 2**attempt + random.uniform(0, 0.05))
                 if delay > self.config.max_retry_delay:
-                    raise CaptureError("Retry-After exceeds capture retry budget")
+                    raise failure("Retry-After exceeds capture retry budget")
             if self._stop.wait(delay):
                 raise CaptureIncomplete("capture export stopped")
 
@@ -216,24 +243,38 @@ class Exporter:
                         entries.append(self._queue.popleft())
                         size += len(candidate.wire) + 1
                 self._active = True
+            backoff = False
+            sending: list[_Entry] = []
             try:
-                sending: list[_Entry] = []
                 for entry in entries:
                     event: Event = {**entry.event, "sequence": entry.sequence.export_next()}
                     if control:
                         event["payload"] = {**event["payload"], "after_sequence": event["sequence"] - 1}
                     sending.append(_Entry(event, encode(event), entry.sequence))
                 self._send(sending)
-            except CaptureError:
+            except CaptureError as error:
+                refused = isinstance(error, _Refused)
+                if refused:
+                    # The server stored nothing, so its numbers go back to the
+                    # stream; otherwise the gap and every later event would
+                    # leave a hole the server rejects with 409.
+                    entries[0].sequence.release_export(sending[0].event["sequence"])
                 with self._condition:
-                    self._failed += 1
-                    if not control:
+                    if control and refused:
+                        # Dropping a refused marker would let later events be
+                        # stored with nothing recording the loss (ADR 0003).
+                        # Nothing is lost yet, so it is not a failed batch.
+                        self._requeue_gap(entries[0])
+                        backoff = True
+                    elif not control:
                         for entry in entries:
                             # Spooled evidence survives this process; the gap
                             # still stands, because the server has not accepted
                             # the event and may never be given it.
                             self._persist(entry.event)
                             self._gap(entry.event, "exporter_failure", entry.sequence)
+                    if not backoff:
+                        self._failed += 1
             finally:
                 with self._condition:
                     if not control:
@@ -241,3 +282,5 @@ class Exporter:
                         self._bytes -= sum(len(e.wire) for e in entries)
                     self._active = False
                     self._condition.notify_all()
+            if backoff:
+                self._stop.wait(self.config.max_retry_delay)

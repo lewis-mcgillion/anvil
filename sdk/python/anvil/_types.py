@@ -51,6 +51,17 @@ class Sequence:
             self._export_value += 1
             return value
 
+    def release_export(self, first: int) -> None:
+        """Hand wire sequences ``first..`` back after the server definitely refused them.
+
+        Only the single exporter worker assigns wire sequences, and it releases
+        the numbers of the batch it just sent, so nothing has used them since.
+        """
+        with self._lock:
+            if not 0 <= first <= self._export_value:
+                raise AssertionError("released wire sequence was never assigned")
+            self._export_value = first
+
 
 def uuid7() -> str:
     value = (int(time.time() * 1000) << 80) | (7 << 76)

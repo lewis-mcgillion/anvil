@@ -17,7 +17,8 @@ import uvicorn
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
-from anvil import AnvilClient, RedactionPolicy
+from anvil import AnvilClient, CaptureIncomplete, RedactionPolicy, Response
+from anvil._transport import HTTPTransport, batch_path
 from anvil_server.app import app
 from anvil_server.auth import issue_key, key_hash
 from anvil_server.bundles import MAX_ARTIFACT
@@ -101,6 +102,86 @@ async def test_sdk_exporter_uploads_fixture_to_real_server(engine, monkeypatch):
     assert [item["type"] for item in stored][0] == "run.started"
     assert [item["type"] for item in stored][-1] == "run.completed"
     assert [item["sequence"] for item in stored] == list(range(len(stored)))
+
+
+class OutageTransport:
+    """Real HTTP transport that serves scripted refusals to armed event batches."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.refusals: list[Response] = []
+        self.forwarded: list[int] = []
+
+    def post(self, path, body, idempotency_key, timeout):
+        # The SDK appends ?project_id=... to batch paths (anvil._transport.batch_path).
+        batch = path.split("?")[0].endswith("events:batch")
+        if batch and self.refusals:
+            return self.refusals.pop(0)
+        response = self.inner.post(path, body, idempotency_key, timeout)
+        if batch:
+            self.forwarded.append(response.status)
+        return response
+
+
+async def _capture_through_outage(engine, monkeypatch, refusals, later_messages):
+    capture = await _key(engine, ["capture:write"])
+    reader = await _key(engine, ["runs:read"])
+    monkeypatch.setenv("ANVIL_DATABASE_URL", os.environ["ANVIL_TEST_DATABASE_URL"])
+    monkeypatch.setenv("ANVIL_CURSOR_SECRET", CURSOR_SECRET.decode())
+    assert batch_path(str(new_uuid7()), str(PROJECT)).split("?")[0].endswith("events:batch")
+
+    def upload(endpoint):
+        transport = OutageTransport(HTTPTransport(endpoint, capture))
+        sdk = AnvilClient(project_id=str(PROJECT), transport=transport,
+                          redaction=RedactionPolicy(allow=("/content",)))
+        with sdk.run("outage-agent") as run:
+            sdk.flush(timeout=10)
+            transport.refusals = list(refusals)
+            run.message("user", "during outage")
+            with pytest.raises(CaptureIncomplete):
+                sdk.flush(timeout=10)
+            assert not transport.refusals
+            for index in range(later_messages):
+                run.message("user", f"after outage {index}")
+        with pytest.raises(CaptureIncomplete):
+            sdk.close(timeout=10)
+        return run.run_id, transport, sdk.status
+
+    with LiveServer(app) as endpoint:
+        run_id, transport, status = await asyncio.to_thread(upload, endpoint)
+    app.state.engine = engine
+    app.state.cursor_secret = CURSOR_SECRET
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/v1/runs/{run_id}/events",
+                                    params={"project_id": str(PROJECT), "limit": 500},
+                                    headers={"Authorization": f"Bearer {reader}"})
+    assert response.status_code == 200, response.text
+    stored = response.json()["items"]
+    assert [item["sequence"] for item in stored] == list(range(len(stored)))
+    gaps = [item for item in stored if item["type"] == "capture.gap"]
+    assert len(gaps) == 1
+    assert gaps[0]["payload"]["reason"] == "exporter_failure"
+    assert gaps[0]["payload"]["expected_count"] == 1
+    assert gaps[0]["payload"]["after_sequence"] == gaps[0]["sequence"] - 1
+    assert [item["type"] for item in stored].count("message.created") == later_messages
+    assert stored[0]["type"] == "run.started"
+    assert stored[-1]["type"] == "run.completed"
+    assert 409 not in transport.forwarded, transport.forwarded
+    assert status.failed_batches == 1
+    return status
+
+
+@pytest.mark.asyncio
+async def test_sdk_reuses_sequences_after_three_503s_so_the_run_is_stored(engine, monkeypatch):
+    status = await _capture_through_outage(
+        engine, monkeypatch, [Response(503, {}, b"")] * 3, later_messages=5)
+    assert status.dropped_events == 1
+
+
+@pytest.mark.asyncio
+async def test_sdk_reuses_sequences_after_long_retry_after_429(engine, monkeypatch):
+    await _capture_through_outage(
+        engine, monkeypatch, [Response(429, {"Retry-After": "30"}, b"")], later_messages=1)
 
 
 async def _project(engine, scopes=("capture:write",)):
