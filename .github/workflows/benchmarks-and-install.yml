@@ -3,6 +3,11 @@ name: Benchmarks and install evidence
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      sustained_seconds:
+        description: Length of the sustained ingest phase in seconds (the target is 1800)
+        default: '300'
 
 permissions:
   contents: read
@@ -16,3 +21,156 @@ jobs:
         with:
           python-version: '3.12'
       - run: python scripts/check_postgres_version.py
+
+  sdk-hot-path:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/setup-python@v5.3.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e './sdk/python'
+      - run: >-
+          python benchmarks/sdk_hot_path.py --environment github-actions-ubuntu-latest
+          --output /tmp/benchmarks/sdk-hot-path-github-actions.json
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: sdk-hot-path
+          path: /tmp/benchmarks/
+
+  ingest:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: anvil_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      PGDATABASE: postgres
+      PGHOST: localhost
+      PGPASSWORD: anvil_test
+      PGUSER: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      ANVIL_POSTGRES_RUNTIME_PASSWORD: anvil_runtime_test
+      ANVIL_DATABASE_URL: postgresql+asyncpg://anvil_runtime:anvil_runtime_test@localhost:5432/postgres
+      ANVIL_CURSOR_SECRET: ingest-benchmark-cursor-secret
+      # Nothing is sealed during the run, so unsealed bytes grow by 2 MB/s.
+      ANVIL_CAPTURE_MAX_OPEN_BYTES: '17179869184'
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - run: python scripts/apply_migrations.py
+      - run: deploy/compose/init-runtime-role.sh
+      - uses: actions/setup-python@v5.3.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e './sdk/python' -e './server[test]'
+      - name: Start the API as Compose does, then seed a project
+        run: |
+          nohup uvicorn anvil_server.app:app --host 127.0.0.1 --port 8080 > "$RUNNER_TEMP/api.log" 2>&1 &
+          echo "ANVIL_API_PID=$!" >> "$GITHUB_ENV"
+          for attempt in $(seq 30); do curl -sf http://127.0.0.1:8080/health/ready && break; sleep 1; done
+          python web/test/e2e/seed.py > "$RUNNER_TEMP/seed.json"
+      - name: Ingest latency and sustained throughput
+        run: >-
+          python benchmarks/ingest.py --api http://127.0.0.1:8080/v1 --seed "$RUNNER_TEMP/seed.json"
+          --server-pid "$ANVIL_API_PID" --seconds "${{ inputs.sustained_seconds || '300' }}"
+          --environment github-actions-ubuntu-latest --output /tmp/benchmarks/ingest-github-actions.json
+      - if: always()
+        run: psql -c "SELECT pg_size_pretty(pg_database_size('postgres')), (SELECT count(*) FROM events)"
+      - if: always()
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: ingest
+          path: |
+            /tmp/benchmarks/
+            ${{ runner.temp }}/api.log
+          if-no-files-found: ignore
+
+  failure-drills:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: anvil_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      PGDATABASE: postgres
+      PGHOST: localhost
+      PGPASSWORD: anvil_test
+      PGUSER: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      ANVIL_POSTGRES_RUNTIME_PASSWORD: anvil_runtime_test
+      ANVIL_TEST_DATABASE_URL: postgresql+asyncpg://anvil_runtime:anvil_runtime_test@localhost:5432/postgres
+      ANVIL_DRILL_EVIDENCE_DIR: /tmp/drills
+      # The outage drill stops and restarts this job's own PostgreSQL container.
+      ANVIL_DRILL_DATABASE_STOP: docker stop ${{ job.services.postgres.id }}
+      ANVIL_DRILL_DATABASE_START: >-
+        docker start ${{ job.services.postgres.id }} &&
+        until pg_isready -q; do sleep 0.2; done
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - run: python scripts/apply_migrations.py
+      - run: deploy/compose/init-runtime-role.sh
+      - run: psql -v ON_ERROR_STOP=1 -f tests/tenant-isolation.sql
+      - uses: actions/setup-python@v5.3.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e './sdk/python' -e './server[test]'
+      - name: Run each drill in its own process, so its peak memory is its own
+        run: |
+          set -o pipefail
+          for test in \
+            server/tests/test_postgres_job_queue.py::test_killed_seal_worker_restart_seals_once \
+            server/tests/test_postgres_failure_drills.py::test_database_outage_fails_explicitly_and_recovers \
+            server/tests/test_postgres_failure_drills.py::test_capture_overload_throttles_with_retry_after_and_bounded_memory; do
+            python -m pytest -q -rs "$test" | tee -a /tmp/drills.log
+          done
+          if grep -q '^SKIPPED' /tmp/drills.log; then
+            echo "A failure drill was skipped" >&2
+            exit 1
+          fi
+      - name: Check every recorded drill names a test that injects its failure
+        run: |
+          jq -s . /tmp/drills/*.json > /tmp/drills/inventory.json
+          python - <<'EOF'
+          import json
+          from scripts.verify_failure_drills import verify_record
+          for record in json.load(open("/tmp/drills/inventory.json")):
+              verify_record(record)
+              print(f"{record['drill']}: verified")
+          EOF
+      - if: always()
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: failure-drills
+          path: /tmp/drills/
+          if-no-files-found: ignore
+
+  fresh-install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/setup-python@v5.3.0
+        with:
+          python-version: '3.12'
+      - run: >-
+          python scripts/fresh_install_evidence.py --environment github-actions-ubuntu-latest
+          --output /tmp/install/fresh-install-github-actions.json
+      - if: always()
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: fresh-install
+          path: /tmp/install/
+          if-no-files-found: ignore

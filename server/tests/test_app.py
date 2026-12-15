@@ -123,3 +123,24 @@ def test_unscoped_run_list_is_rejected():
     response = client.get("/v1/runs")
     assert response.status_code == 400
     assert response.headers["content-type"] == "application/problem+json"
+
+
+def test_unreachable_database_is_an_explicit_503():
+    import socket
+
+    from anvil_server.auth import issue_key
+    from anvil_server.database import engine_for
+
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+    app.state.engine = engine_for(f"postgresql+asyncpg://anvil:x@127.0.0.1:{port}/anvil")
+    try:
+        response = client.post(
+            "/v1/projects/0199b167-0000-7000-8000-000000000011/runs",
+            headers={"Authorization": f"Bearer {issue_key()}", "Idempotency-Key": "drill-key-1"},
+            json={"agent_name": "test", "adapter": "adk", "adapter_version": "1"})
+    finally:
+        app.state.engine = None
+    assert response.status_code == 503
+    assert response.json()["code"] == "not_ready"

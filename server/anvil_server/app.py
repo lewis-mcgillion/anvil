@@ -13,6 +13,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 
 from .database import engine_for, project_connection
 from .secret_files import deployment_secret
@@ -141,6 +142,18 @@ app.add_middleware(SecurityMiddleware)
 @app.exception_handler(RequestValidationError)
 async def invalid_request(request: Request, exc: RequestValidationError):
     return problem(request, 400, "invalid_request", "Request failed schema validation")
+
+
+# asyncpg raises refused, reset and timed-out connects as Python errors that
+# SQLAlchemy does not wrap; a connection lost mid-statement arrives wrapped.
+@app.exception_handler(ConnectionError)
+@app.exception_handler(TimeoutError)
+@app.exception_handler(DBAPIError)
+async def database_unavailable(request: Request, exc: Exception):
+    if isinstance(exc, DBAPIError) and not (
+            exc.connection_invalidated or isinstance(exc, (InterfaceError, OperationalError))):
+        raise exc
+    return problem(request, 503, "not_ready", "Database unavailable")
 
 
 @app.middleware("http")
