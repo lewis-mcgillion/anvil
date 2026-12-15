@@ -33,6 +33,21 @@ A retention deletion that is cancelled, or that fails until it runs out of
 attempts, is not queued again. Its request stays as the record, and the run
 stays until a user deletes it.
 
+A target has one deletion request. When an admin requests a deletion of a
+target that still exists:
+
+- if the request's job is `queued` or `running`, that job is returned with its
+  current status and no new job is created. A queued job now carries reason
+  `user_request`, so a retention hold no longer stops it;
+- otherwise the earlier job ended without deleting: it was cancelled, failed,
+  or completed without deleting because of `retention_hold`. A new job is
+  queued, the request is pointed at it with reason `user_request`, and the
+  deletion goes ahead whether or not the run is held.
+
+The request row still exists afterwards, so the retention sweep queues nothing
+further for the run. A target that has already been deleted returns
+`404 not_found`.
+
 Backups are outside this sweep. Data removed from the live database remains
 in earlier backups until those backups expire under the operator's backup
 policy.
