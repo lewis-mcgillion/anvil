@@ -1,0 +1,1783 @@
+[Security] One capture request can stall the whole API: quadratic private-key regex runs before size limits
+factory
+## Outcome
+An oversized or adversarial capture payload is rejected quickly and no longer blocks the API for other projects. The capture policy's private-key pattern runs in linear time and size limits are checked before the policy runs.
+
+## Acceptance
+- Given a `capture:write` key and an open run, when it POSTs to `/v1/projects/{project_id}/runs/{run_id}/events:batch` one event whose `payload.content` is the string `-----BEGIN PRIVATE KEY-----` repeated to 300 KiB, then the response is `413` with `code` `payload_too_large` in under 2 seconds
+- Given that request is in flight, when another client calls `GET /health/live`, then it answers `200` in under 1 second
+- Given an event whose `payload.content` is the same header repeated to 200 KiB (under the 256 KiB event cap), when it is ingested, then the response arrives in under 2 seconds
+- Given an event whose `payload.content` contains one complete `-----BEGIN PRIVATE KEY-----`...`-----END PRIVATE KEY-----` block, when it is ingested and read back with `GET /v1/projects/{project_id}/runs/{run_id}/events`, then the block is replaced by `[REDACTED]` and `payload.redactions` contains `/content`
+
+## Out of scope
+- Moving the policy off the event loop
+- The import path (`imports:verified`) and new credential patterns
+
+## Size
+About 120 lines
+
+## Touches
+- `server/anvil_server/policy.py`
+- `server/anvil_server/events.py`
+- `server/tests/test_capture_policy.py`
+- `server/tests/test_events.py`
+
+## Evidence
+- `server/anvil_server/policy.py:72`: `-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END ...` rescans to the end of the string for every unterminated header.
+- `server/anvil_server/events.py:122-123`: `apply_policy(events)` runs before `validate_batch(...)`, so the 256 KiB event cap is checked after the regex.
+- Measured with `enforce("message.created", {"role":"user","content": header * n})`: 15 KiB 0.05 s, 31 KiB 0.21 s, 63 KiB 0.87 s, 127 KiB about 5 s (quadratic).
+- Live: one 300 KiB event from a `capture:write` key to a run that does not exist returned 413 after 28.7 s, and `GET /health/live` took 27.7 s during it. Contradicts `docs/threat-model.md:106-109` ("a runaway app cannot exhaust the server").
+=====
+[Security] Secrets placed in payload.redactions are stored and exported verbatim
+factory
+## Outcome
+The client-declared `payload.redactions` list can only hold JSON pointers, so it can no longer carry a secret past the mandatory capture policy into storage, reads and exports.
+
+## Acceptance
+- Given a `capture:write` key and an open run, when it ingests an event with `payload.redactions` equal to `["sk-live-AAAAAAAAAAAAAAAAAAAA"]`, then the response is `400` with `code` `invalid_request` and `GET .../events` returns no event
+- Given an event with `payload.redactions` equal to `[{"a":1}]` or `[1,"x"]`, when it is ingested, then the response is `400` with `code` `invalid_request`, not `500`
+- Given an event with `payload.redactions` equal to `["/messages/0/content"]`, when it is ingested and read back, then `payload.redactions` still contains `/messages/0/content`
+- Given an event with `payload.note` equal to `sk-live-AAAAAAAAAAAAAAAAAAAA` and no `redactions`, when it is ingested and read back, then `payload.note` is `[REDACTED]` and `payload.redactions` is `["/note"]`
+
+## Out of scope
+- New credential patterns
+- The verified import path
+
+## Size
+About 90 lines
+
+## Touches
+- `server/anvil_server/policy.py`
+- `server/tests/test_capture_policy.py`
+
+## Evidence
+- `server/anvil_server/policy.py:129-131` skips the `redactions` key when scrubbing, and `policy.py:141-149` writes the declared list back unchecked.
+- `enforce("message.created", {"role":"user","redactions":["sk-live-CANARY0123456789ABCDEFG","Bearer abcdefghijklmnop"],"content":"hi"})` returns the payload with both strings intact and reports nothing redacted.
+- Live: the canary came back from `GET .../events` and was present in the exported `.anvil` archive.
+- `enforce("message.created", {"redactions":[{"a":1}]})` raises `TypeError`, which the ingest route does not catch (500).
+- Contradicts `docs/capture-policy.md:17-18` and `:60-62` (declared entries are JSON pointers).
+=====
+A deletion that was cancelled, failed or skipped for a hold can never be requested again
+factory
+## Outcome
+An admin can always delete a run that still exists. A new deletion request after a cancelled, failed or hold-skipped one queues a real job, and the response reports the job's true status.
+
+## Acceptance
+- Given a sealed run whose deletion job was cancelled with `POST /v1/projects/{project_id}/jobs/{job_id}:cancel`, when an admin POSTs `/v1/projects/{project_id}/deletions` for the same run with a new `Idempotency-Key` and a worker runs, then the returned `job_id` differs from the cancelled one, that job reaches `succeeded`, `GET /v1/projects/{project_id}/deletions/{deletion_id}` has a non-null `audit_event_id`, and `GET .../runs/{run_id}/events` returns `404`
+- Given a retention deletion that completed without deleting because `retention_hold` was set, when the hold is cleared and an admin POSTs a deletion for that run and a worker runs, then the run is deleted and `audit_event_id` is non-null
+- Given a deletion request whose job is still `queued`, when the same target is requested again with a new `Idempotency-Key`, then the same `job_id` is returned and `status` is `queued`
+- Given any `POST /deletions` response, then its `status` equals the `status` of `GET` on its `job_url`
+
+## Out of scope
+- Re-queuing retention deletions automatically after a hold is lifted
+- Changing the 202 response shape
+
+## Size
+About 180 lines
+
+## Touches
+- `server/anvil_server/routes.py`
+- `server/anvil_server/deletion.py`
+- `server/tests/test_postgres_bundle_retention_jobs.py`
+
+## Evidence
+- `server/anvil_server/routes.py:1031-1037` reuses any existing `deletion_requests` row for the target whatever its job state; `routes.py:1047-1048` hard-codes `"status": "queued"`.
+- `migrations/0002_administration.sql:30`: `UNIQUE (project_id, target_kind, target_id)`, so there is one request per target forever.
+- Repro on Postgres: seal a run, POST deletion (202), cancel its job (`cancelled`), POST deletion again with key `del-key-0002`: 202, `status: queued`, same `job_id`; the worker has nothing to do; `GET .../events` still returns the 3 events.
+- `server/anvil_server/deletion.py:164-166`: a held retention deletion calls `claim_success` and leaves the request row, so a later user deletion returns `status: succeeded`, `audit_event_id: null` and deletes nothing. Contradicts `docs/retention.md:29-34`.
+=====
+SDK: one failed batch burns sequence numbers and the server rejects the rest of the run
+review-backlog
+## Outcome
+After a batch the server definitely did not accept, the SDK's gap marker and all later events are still accepted, so a short outage costs one batch and not the remainder of the run.
+
+## Acceptance
+- Given a real server and a transport that answers `503` to three consecutive `events:batch` POSTs and then recovers, when a run emits 1 event during the outage and 5 after and then completes, then `GET /v1/runs/{id}/events?project_id=...` returns contiguous sequences that include one `capture.gap`, the 5 later events and `run.completed`
+- Given the same scenario, then no later batch receives `409` and `client.status.failed_batches` is `1`
+- Given one `429` with `Retry-After: 30`, when later events are emitted, then they are stored
+
+## Out of scope
+- Ambiguous outcomes (timeouts, dropped connections), which keep today's behaviour
+- The crash-recovery spool
+
+## Size
+About 150 lines
+
+## Touches
+- `sdk/python/anvil/_exporter.py`
+- `sdk/python/anvil/_types.py`
+- `sdk/python/tests/test_capture.py`
+
+## Evidence
+- `sdk/python/anvil/_exporter.py:222` assigns the wire sequence with `export_next()` before sending and never returns it on failure; `:236` queues a gap that takes the next number.
+- `server/anvil_server/events.py:160-161` requires strict contiguity (`Sequence mismatch` -> 409).
+- Repro against the real server: sequences 0-1 accepted, three 503s, then the gap (sequence 3) and every later event got 409; `ExportStatus(dropped_events=7, failed_batches=14)`; the server stored only `run.started` and one message.
+- `server/anvil_server/quota.py:18` (`OPEN_BYTES_RETRY_SECONDS = 30`) exceeds the SDK's 5 s retry budget, so the server's own throttle triggers this. Contradicts `docs/guarantees.md:41-43`.
+=====
+NUL characters and non-finite numbers in a request crash the API with 500 instead of 400
+review-backlog
+## Outcome
+A request containing `\u0000` or `NaN`/`Infinity` gets a `400 invalid_request` problem, so clients stop retrying an input that can never be stored.
+
+## Acceptance
+- Given an open run, when a batch contains an event with `payload` `{"a": "x\u0000y"}` or `{"a\u0000": 1}`, then the response is `400` `application/problem+json` with `code` `invalid_request` and nothing is stored
+- Given a raw request body whose payload is `{"a": NaN}` or `{"a": 1e999}`, then the response is `400`, not `500`
+- Given `POST /v1/projects/{project_id}/runs` with `agent_name` `"a\u0000b"`, or an artifact upload whose `name` contains `\u0000`, then the response is `400`
+- Given the rejected batch, when the same sequences are resent with clean payloads, then the response is `200` with `accepted` equal to the batch size
+
+## Out of scope
+- Out-of-range timestamps and other admin fields (keys, suites, agent versions)
+- Escaping NUL in the SDK
+
+## Size
+About 140 lines
+
+## Touches
+- `server/anvil_server/events.py`
+- `server/anvil_server/routes.py`
+- `server/tests/test_events.py`
+- `server/tests/test_postgres_capture.py`
+
+## Evidence
+- `server/anvil_server/events.py:165-176` inserts `CAST(:payload AS jsonb)` from `json.dumps(event.payload)` with no validation; `routes.py:399-411` catches only `ValueError` subclasses.
+- Repro: `agent_name: "a\u0000b"` -> `500 text/plain "Internal Server Error"`; event payload `{"content": "x\u0000y"}` -> 500; `NaN` and `1e999` -> 500.
+- Through the SDK, one tool result containing `\u0000` lost the rest of the run: `dropped_events=5`, only `run.started` stored, because the SDK retries 5xx.
+- `docs/api-contract.md:12-13` promises strict decoding with 400.
+=====
+Unhandled server errors return a bare text/plain 500 with no security headers or request ID
+review-backlog
+## Outcome
+Every server fault returns an RFC 9457 problem with the security headers and an `X-Request-ID`, and a database outage is reported as `503 not_ready`.
+
+## Acceptance
+- Given the API started with `ANVIL_DATABASE_URL` pointing at a closed port, when `POST /v1/projects/{uuid}/runs` is sent with any `anv_` bearer token and a valid body, then the response is `503` `application/problem+json` with `code` `not_ready`, an `X-Request-ID` header equal to the body's `request_id`, and a `Content-Security-Policy` header
+- Given a request that makes a route raise an unexpected exception, then the response is `500` `application/problem+json` with `code` `internal`, `X-Request-ID`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`
+- Given that 500, then one server log record contains the same request id
+
+## Out of scope
+- 404 and 405 bodies for unknown routes
+- Validating inputs that currently cause 500s
+
+## Size
+About 130 lines
+
+## Touches
+- `server/anvil_server/app.py`
+- `server/anvil_server/http_security.py`
+- `server/tests/test_app.py`
+- `server/tests/test_http_security.py`
+
+## Evidence
+- `server/anvil_server/app.py:139-141` claims every response, "including ... an unhandled error", carries the headers; the only exception handler is for `RequestValidationError` (`app.py:144`). Starlette's `ServerErrorMiddleware` sits outside user middleware.
+- Repro: a request that hits a database error returns status 500 with headers exactly `content-length` and `content-type: text/plain; charset=utf-8`, body `Internal Server Error`.
+- With the database port closed, `/health/ready` is 503 but `POST .../runs` is the same bare 500.
+- Contradicts `docs/http-security.md:11`, `docs/guarantees.md:247` and `docs/api-contract.md:29,48,63-64`.
+=====
+Captures that follow the published schema, including everything the Python SDK sends, can never be replay-eligible
+review-backlog
+## Outcome
+A complete run captured with the Python SDK and nothing redacted seals as `replay_eligibility: eligible`, because the server reads the `replay_safe` flag from the event payload where the schema and SDK put it.
+
+## Acceptance
+- Given a run whose events each carry `payload.replay_safe: true` and no top-level `replay_safe`, ending in `run.completed`, when it is sealed, then `GET /v1/recordings/{id}?project_id=...` returns `replay_eligibility` `eligible`
+- Given the same run with one event carrying `payload.replay_safe: false`, then it returns `ineligible`
+- Given an event the server redacts, then the recording is `ineligible` whatever flags the client sent
+- Given events that send only the legacy top-level `replay_safe: true`, then behaviour is unchanged
+
+## Out of scope
+- Publishing a top-level `replay_safe` field in the contracts
+- The verified import path
+
+## Size
+About 90 lines
+
+## Touches
+- `server/anvil_server/events.py`
+- `server/tests/test_events.py`
+- `server/tests/test_postgres_capture.py`
+
+## Evidence
+- `server/anvil_server/events.py:46` declares a top-level `replay_safe: bool = False`; `events.py:114` and `sealing.py:71` use only that column.
+- `schemas/v1/event.schema.json` and `api/openapi.yaml:1784-1825` put `replay_safe` inside the payload and close the envelope; `sdk/python/anvil/_redaction.py:148` sets only `payload["replay_safe"]`.
+- Repro: two schema-valid events with `payload.replay_safe: true`, sealed: `capture_state: sealed_complete`, `replay_eligibility: ineligible`. A real `AnvilClient` capture gave the same, and `POST /v1/reexecutions` returned 409.
+- Contradicts `docs/guarantees.md:116-117` and `docs/sdk.md:93,161`.
+=====
+A comparison reports pass when the baseline is incomplete or the candidate run is still open
+review-backlog
+## Outcome
+A comparison only passes on complete evidence. If either side is not sealed complete, or has no terminal event, the result is `inconclusive`.
+
+## Acceptance
+- Given a baseline recording sealed with `acknowledge_incomplete=true` and no terminal event, and an open candidate run with the same single `run.started` event, when a comparison finishes, then `GET /v1/comparisons/{id}?project_id=...` shows `deterministic` `inconclusive`
+- Given that comparison, then `GET .../comparisons/{id}/divergences` contains an item with category `capture_gap`
+- Given two sealed-complete identical runs, then `deterministic` is still `pass`
+
+## Out of scope
+- Rejecting an open candidate at creation
+- Comparing `state.checkpoint` events
+
+## Size
+About 150 lines
+
+## Touches
+- `server/anvil_server/comparisons.py`
+- `server/anvil_server/divergence/detect.py`
+- `server/tests/test_comparisons_api.py`
+- `server/tests/test_divergence_detect.py`
+
+## Evidence
+- `server/anvil_server/comparisons.py:74-86` selects `capture_status` for both sides and never uses it; `divergence/detect.py:135-146` has no completeness input.
+- Repro on Postgres: baseline `sealed_incomplete` (one `run.started`), candidate still `open`: `{'status': 'succeeded', 'deterministic': 'pass', 'infrastructure': 'ok', 'alignment_confidence': 'exact'}`.
+- Contradicts `docs/comparison.md` ("Missing evidence alone ... is `inconclusive`. It is never a `pass`.") and `docs/architecture.md:122`.
+=====
+[Security] Server capture policy misses common credential shapes it documents
+review-backlog
+## Outcome
+Credentials in `NAME=value` strings with prefixed names, JSON-encoded strings, header name/value pairs and URL userinfo are redacted before storage.
+
+## Acceptance
+- Given an event with `payload` `{"env": "client_secret=abc123def456 AWS_SECRET_ACCESS_KEY=abcdefghijkl"}`, when it is ingested and read back, then neither value appears and `payload.redactions` contains `/env`
+- Given `payload` `{"arguments": "{\"password\": \"hunter2hunter2\"}"}`, then the stored string does not contain `hunter2hunter2`
+- Given `payload` `{"headers": [{"name": "X-Api-Key", "value": "abcd1234efgh"}]}`, then the stored value is `[REDACTED]`
+- Given `payload` `{"url": "https://admin:s3cretpw99@db.internal/x"}`, then the stored string does not contain `s3cretpw99`
+- Given `payload` `{"tokenizer": "bpe", "sort_key": "a"}`, then nothing is redacted
+
+## Out of scope
+- Artifact contents and run metadata
+- The SDK's own redaction
+
+## Size
+About 180 lines
+
+## Touches
+- `server/anvil_server/policy.py`
+- `server/tests/test_capture_policy.py`
+- `docs/capture-policy.md`
+
+## Evidence
+- `server/anvil_server/policy.py:73`: `(?i)\b(?:api[_-]?key|password|secret|token)\s*[:=]...`; `\b` fails after `_` and the keyword must touch the `=`.
+- `enforce("message.created", {"env":"client_secret=abc123def456 AWS_SECRET_ACCESS_KEY=abcdefghijkl","arguments":"{\"password\": \"hunter2hunter2\"}","headers":[{"name":"X-Api-Key","value":"abcd1234efgh"}]})` returns the payload unchanged with no redactions.
+- Live: these shapes were stored with `replay_safe: true` and appeared in the exported archive.
+- `docs/capture-policy.md:41-50` promises word-aware matching and "`key=value` assignments of credential-named variables".
+=====
+Playback projection reads field names the event schema never emits, so different runs hash the same
+review-backlog
+## Outcome
+A new projection version `2` carries message content, falsy tool results and gap/fault detail, so `anvil playback verify` detects a changed payload. Version `1` output is unchanged.
+
+## Acceptance
+- Given two recording files identical except `message.created.payload.content`, when `anvil playback verify -r B --expect <hash of A>` runs at projection version 2, then it exits `2` and prints `"matched": false`
+- Given a sealed run with a `message.created` payload `{"role":"user","content":"hi"}`, when `GET /v1/projects/{p}/runs/{run}/projection?projection_version=2` is called, then the first projected message contains the string `hi`
+- Given tool results `0` and `false` in otherwise identical recordings, then at version 2 the projected results are `0` and `false` and the hashes differ
+- Given any fixture in `fixtures/conformance/v1`, then its published version 1 hash is unchanged
+
+## Out of scope
+- Editing any published fixture
+- Changing the default projection version
+
+## Size
+About 300 lines
+
+## Touches
+- `server/anvil_server/playback.py`
+- `server/tests/test_playback.py`
+- `docs/playback.md`
+
+## Evidence
+- `server/anvil_server/playback.py:210` reads `payload.get("text")`; the schema and SDK (`sdk/python/anvil/_client.py:257`) use `content`. `playback.py:224` reads `dropped_events` (schema: `expected_count`); `:234-235` read `kind`/`target` (schema: `fault_type`/`target_invocation_id`).
+- `playback.py:247,263` use `payload.get("arguments") or ...`, which turns `0`, `false`, `""`, `[]` into `None`.
+- Repro on Postgres: a run with `message.created` content `transfer $10` projects `[{'role': 'user', 'text': None, ...}]`.
+- CLI: `anvil playback verify -r rec_b.json --expect <hash of rec_a.json>` printed `"matched": true` although the message text differed. Contradicts `docs/playback.md` ("mutating a payload ... must change the hash or fail closed").
+=====
+SDK redaction matches credential words as substrings and redacts token counts and max_tokens
+review-backlog
+## Outcome
+The SDK keeps `input_tokens`, `max_tokens`, `tokenizer` and similar fields, and still scrubs real credential keys, so model usage can be captured and model events can stay replay-safe.
+
+## Acceptance
+- Given `RedactionPolicy(allow=("/response", "/usage"))`, when a run emits `model.completed` with `usage` `{"input_tokens":12,"output_tokens":34}`, then no exception is raised and the exported payload has integers `12` and `34`
+- Given `allow=("/request",)` and request `{"max_tokens":256,"tokenizer":"x","access_token":"s","api_key":"k"}`, then `max_tokens` and `tokenizer` are unchanged, `access_token` and `api_key` are `[REDACTED]`, and `redactions` is `["/request/access_token","/request/api_key"]`
+- Given keys `secretary`, `cookie_banner_shown` and `passwordless`, then their values are unchanged
+
+## Out of scope
+- Value-pattern redaction
+- The server policy
+
+## Size
+About 120 lines
+
+## Touches
+- `sdk/python/anvil/_redaction.py`
+- `sdk/python/tests/test_capture.py`
+
+## Evidence
+- `sdk/python/anvil/_redaction.py:32-34,101`: `(authorization|cookie|password|passwd|secret|token|api[_-]?key|credential)` applied with `.search(key)`.
+- `RedactionPolicy(allow=("/usage","/request","/response")).apply("model.completed", {"model":"m","response":{},"usage":{"input_tokens":12,"output_tokens":34}})` returns `usage: {'input_tokens': '[REDACTED]', 'output_tokens': '[REDACTED]'}`, `replay_safe: False`.
+- `run.emit("model.completed", {... "usage": {...}})` raises `CaptureError: capture payload violates frozen event schema v1`, because the schema requires integers.
+- With real google-adk, every `model.requested` and `model.completed` had `max_output_tokens` and `*_token_count` redacted. `docs/capture-policy.md` says `token` "must not condemn `tokenizer`".
+=====
+A run whose started_at is ahead of the server clock can never be sealed
+review-backlog
+## Outcome
+A run created by a client whose clock runs ahead of the server still seals.
+
+## Acceptance
+- Given `POST /v1/projects/{p}/runs` with `started_at` five minutes in the future, then `run.started` and `run.completed` events, when the run is sealed and a worker runs once, then the seal job is `succeeded` and the run's `capture_state` is `sealed_complete`
+- Given that run, then `GET /v1/runs/{id}?project_id=...` has `ended_at` greater than or equal to `started_at`
+
+## Out of scope
+- Worker crash handling
+- Rejecting future timestamps
+
+## Size
+About 70 lines
+
+## Touches
+- `server/anvil_server/capture.py`
+- `server/tests/test_postgres_capture.py`
+
+## Evidence
+- `migrations/0001_core.sql:76`: `CHECK (finished_at IS NULL OR started_at IS NULL OR finished_at >= started_at)`; `server/anvil_server/capture.py:134-137` sets `finished_at = clock_timestamp()`; `routes.py:99` accepts any `started_at`.
+- Repro on Postgres: run opened with `started_at` = now + 5 min, sealed (202); the worker tick raised `IntegrityError` (check constraint `runs_check`); the job burns its attempts and ends `failed` with `worker lease expired`.
+=====
+One job that raises an unexpected error kills the worker process
+review-backlog
+## Outcome
+A job that hits an unexpected error is marked failed with a reason and the worker keeps serving the queue.
+
+## Acceptance
+- Given a seal job whose processing raises a database error (for example a run with `started_at` in the future), when the worker ticks, then the worker process stays alive and the job is `failed` within one tick with an `error` naming the failure class
+- Given that failed seal job, then the run's `capture_state` is back to `open`
+- Given a second queued job behind it, then the next tick processes it
+
+## Out of scope
+- Signal handling and logging
+- Fixing the causes of individual failures
+
+## Size
+About 110 lines
+
+## Touches
+- `server/anvil_server/worker.py`
+- `server/tests/test_postgres_job_queue.py`
+
+## Evidence
+- `server/anvil_server/worker.py:90-93`: `while True: if not await work_once(...)` has no exception handling; `process_seal` (`worker.py:46`) catches only `LeaseLost` and `ValueError`.
+- Repro on Postgres: `work_once` raised `IntegrityError` for a seal job; the job stayed `running` with `attempts: 1`, `error: null` until its 30 s lease expired.
+- `docs/api-contract.md` (jobs): "work is retried up to its attempt limit, then fails explicitly."
+=====
+SDK exporter thread dies on an unexpected error and later events vanish without incomplete being set
+review-backlog
+## Outcome
+An unexpected transport error costs one batch, is counted as a failure, and the exporter keeps delivering later events.
+
+## Acceptance
+- Given a custom transport that raises `ConnectionResetError` on one batch, when later events are emitted and `flush(5)` is called, then it raises `CaptureIncomplete`, `status.failed_batches` is at least `1`, and the later events reach the transport
+- Given a server that answers one batch with `200` and the body `"["` repeated 60000 times, then `status.incomplete` is `True` and the next batch is still POSTed
+
+## Out of scope
+- Sequence handling after a failed batch
+- Fork safety
+
+## Size
+About 90 lines
+
+## Touches
+- `sdk/python/anvil/_exporter.py`
+- `sdk/python/anvil/_transport.py`
+- `sdk/python/tests/test_capture.py`
+
+## Evidence
+- `sdk/python/anvil/_exporter.py:227` catches only `CaptureError`; the `finally` at `:237-243` subtracts the batch from the counters without recording a drop, and the thread exits.
+- Repro: a transport raising `ConnectionResetError` once -> `ExportStatus(buffered_events=0, dropped_events=0, failed_batches=0)`, `incomplete = False`, worker dead, later events and `run.completed` never delivered while `flush()` and `close()` succeed.
+- `RecursionError` from `json.loads` in `_transport.py:108` kills the thread the same way. Contradicts `docs/guarantees.md:41-43`.
+=====
+Crash-recovery spool cannot be drained into a real server after an outage of two or more batches
+review-backlog
+## Outcome
+Events spooled during an outage are accepted when the next process drains the spool.
+
+## Acceptance
+- Given a real server, a spool, and three single-event batches failed with `503` followed by the run completing, when a new process calls `Spool.drain(HTTPTransport(...), project_id=...)`, then it returns `4`, the spool has `0` records, and `GET .../events` shows contiguous sequences
+- Given the same drain run twice, then the second returns `0` and no event is duplicated
+
+## Out of scope
+- Permanent rejections during drain
+- Spooling events still queued at close
+
+## Size
+About 200 lines
+
+## Touches
+- `sdk/python/anvil/_spool.py`
+- `sdk/python/anvil/_exporter.py`
+- `sdk/python/tests/test_spool.py`
+
+## Evidence
+- `sdk/python/anvil/_exporter.py:235` spools events with their local sequence; `:97` gap creation also consumes sequence numbers, so spooled events have holes; `sdk/python/anvil/_spool.py:345-355` re-sends the numbers verbatim.
+- Repro against the real server: spooled `(2,'message.created'),(4,...),(6,...),(8,'run.completed')`; every drain POST got `409 conflict`; two drains accepted 0 and left 4 records, which expire unread after 24 h.
+- `sdk/python/tests/test_spool.py` only drains into fake transports. Contradicts `docs/sdk.md` ("re-sends rather than loses").
+=====
+Sealing pairs invocations by count only, so an unanswered tool call seals as complete and eligible
+review-backlog
+## Outcome
+A recording is only `sealed_complete` and `eligible` when every tool and model request is resolved by an event of the same kind that comes after it.
+
+## Acceptance
+- Given events `run.started`, `tool.requested` (invocation X), `model.completed` (invocation X), `run.completed`, when the run is sealed without acknowledgement, then the seal job is `failed`
+- Given the same events sealed with `acknowledge_incomplete=true`, then the recording is `sealed_incomplete` and `replay_eligibility` is `ineligible`
+- Given `tool.completed` (X) stored before `tool.requested` (X), then the same two outcomes
+- Given a normal run where each request is followed by its own completion, then it still seals `sealed_complete`
+
+## Out of scope
+- Events after the terminal event
+- `model.chunk` validation
+
+## Size
+About 140 lines
+
+## Touches
+- `server/anvil_server/sealing.py`
+- `server/tests/test_sealing.py`
+
+## Evidence
+- `server/anvil_server/sealing.py:55-58` counts requests against any of the four resolution types per `invocation_id`, ignoring kind and order.
+- Repro on Postgres: `tool.requested(X)` answered only by `model.completed(X)` sealed as `sealed_complete` / `eligible`, while `GET .../projection` for the same run returned `"replay_eligible": false` with blocker `tool invocation never resolved`.
+- Contradicts `docs/guarantees.md:125`. `server/tests/test_sealing.py` has no test of the invocation rule.
+=====
+The same artifact bytes cannot be attached to two runs, and concurrent uploads return 500
+review-backlog
+## Outcome
+An artifact belongs to its run. The same bytes can be uploaded to any number of runs, and a repeated identical upload to one run stays idempotent. This adds a migration (use the next free migration number if the one named under Touches is taken).
+
+## Acceptance
+- Given two open runs in one project, when the same bytes are uploaded to each with `POST .../runs/{run_id}/artifacts`, then both return `201` with different `id` values
+- Given one run, when the identical upload is repeated, then it returns `201` with the same `id`
+- Given two runs, when the same bytes are uploaded to both concurrently, then both return `201` and neither returns `500`
+- Given a database migrated with `python scripts/apply_migrations.py`, then the new migration is listed in `docs/compatibility.md` and applied last
+
+## Out of scope
+- Artifact name validation
+- Import conflict rules beyond scoping the lookup to the run
+
+## Size
+About 200 lines
+
+## Touches
+- `migrations/0015_artifact_run_scope.sql`
+- `scripts/apply_migrations.py`
+- `docs/compatibility.md`
+- `server/anvil_server/routes.py`
+- `server/tests/test_postgres_capture.py`
+
+## Evidence
+- `migrations/0001_core.sql:137`: `UNIQUE (project_id, sha256_hash)`; `server/anvil_server/routes.py:479-485` returns 409 when the existing row's run, name or media type differs.
+- Repro on Postgres: run 1 upload `201`; run 2 same bytes `409 conflict`; run 1 same bytes under another name `409`.
+- Same bytes to two runs concurrently, 10 trials: one `201` and one `500` every time.
+- `api/openapi.yaml` describes a per-run attachment and no project-wide uniqueness.
+=====
+Artifact names with a slash, or duplicate names, make a sealed recording unexportable
+review-backlog
+## Outcome
+An artifact name that cannot be exported is refused at upload, so every sealed recording can be downloaded and exported.
+
+## Acceptance
+- Given an open run, when an artifact named `a/b.png` or `a\b.png` is uploaded, then the response is `400` with `code` `invalid_request`
+- Given a run that has an artifact `log.txt`, when a second artifact named `log.txt` with different bytes is uploaded to the same run, then the response is `409`
+- Given a run with artifacts `a.txt` and `b.txt`, when it is sealed and `GET /v1/projects/{p}/recordings/{id}/archive` is called, then the zip has two `artifacts/` members and re-imports with `201` into an empty project
+
+## Out of scope
+- A database constraint on names
+- Recordings already stored with unsafe names
+
+## Size
+About 110 lines
+
+## Touches
+- `server/anvil_server/routes.py`
+- `server/anvil_server/bundles.py`
+- `server/tests/test_postgres_bundle_retention_jobs.py`
+
+## Evidence
+- `server/anvil_server/routes.py:107-111` accepts any 1-256 character name; `server/anvil_server/bundles.py:21-23` rejects `/` and `\` at export; `routes.py:706-707` maps that to `413 payload_too_large`.
+- Repro: upload `screenshots/step-1.png` (201), seal; `GET .../archive` -> `413` for a 64-byte artifact, and the export job fails with `export integrity check failed`.
+- Two artifacts named `log.txt`: `routes.py:704` and `exports.py:46` build a dict by name, so the download silently contains one member while the manifest lists two. Contradicts `docs/threat-model.md:171-172`.
+=====
+[Security] Reusing another project's event, run or stream ID returns 500 and reveals that the ID exists
+review-backlog
+## Outcome
+Ingest and import answer `409 conflict`, never `500`, when an identifier collides with a row the caller cannot see.
+
+## Acceptance
+- Given an event stored in project A, when project B's `capture:write` key ingests an event with the same `event_id` into B's own open run, then the response is `409` with `code` `conflict`
+- Given a run in project A, when project B imports a valid archive that uses that `run_id`, then the response is `409`
+- Given the same `event_id` reused in a different run of the same project, then the response is `409` as today
+- Given project A's event afterwards, then `GET .../events` in project A returns it unchanged
+
+## Out of scope
+- Making identifiers unique per project (a migration and a compatibility change)
+
+## Size
+About 110 lines
+
+## Touches
+- `server/anvil_server/events.py`
+- `server/anvil_server/routes.py`
+- `server/tests/test_postgres_capture.py`
+
+## Evidence
+- `migrations/0001_core.sql:96`: `event_id uuid PRIMARY KEY` is global; `server/anvil_server/events.py:152-154` looks for duplicates under row-level security, cannot see the other project's row, and the INSERT hits `events_pkey`.
+- Repro on Postgres: project 1 ingests event E (200); project 2 ingests the same `event_id` into its own run -> `500 Internal Server Error`; a fresh id -> 200.
+- Imports with another project's `run_id`, `event_id` or `stream_id` also return 500. Contradicts `docs/project-scoping.md:5-7`.
+=====
+[Security] Unauthenticated clients can make the API buffer 85 MiB per request on any path ending in /imports:verified
+review-backlog
+## Outcome
+The large import body allowance applies only to the real import route and only to requests that carry a bearer credential, and oversized zip directories are refused before they are parsed.
+
+## Acceptance
+- Given no `Authorization` header, when an 80 MiB body is POSTed to `/v1/projects/{p}/imports:verified`, then the response is `401` or `413` and the server process's peak memory grows by less than 20 MiB
+- Given `POST /v1/nonexistent/imports:verified` with a 5 MiB body, then the response is `413`
+- Given a valid `replay:write` key and a zip whose central directory declares 1,000,000 entries, then the response is `400` in under 1 second
+- Given a valid `replay:write` key and a valid 10 MiB archive, then the import still returns `201`
+
+## Out of scope
+- Verifying the key before reading the body
+- Streaming imports
+
+## Size
+About 140 lines
+
+## Touches
+- `server/anvil_server/app.py`
+- `server/anvil_server/bundles.py`
+- `server/tests/test_app.py`
+- `server/tests/test_bundles.py`
+
+## Evidence
+- `server/anvil_server/app.py:94-95` picks the limit with `path.endswith("/imports:verified")`; `app.py:105-116` buffers the body; the handler authorizes only after FastAPI has parsed it (`routes.py:717-718`).
+- Repro: unauthenticated 80 MiB import -> `401` after `VmHWM` rose from 108 MB to 434 MB; the same body to a non-existent `*/imports:verified` path -> `404` (accepted); 5 MiB to another unknown path -> `413`.
+- `server/anvil_server/bundles.py:79-82` enforces `MAX_FILES` after `zipfile.ZipFile()` parsed the directory: a 53 MB, 1,000,000-entry archive took 5.6 s and 579 MiB.
+- Contradicts `docs/http-security.md:74-80`.
+=====
+Concurrent comparison requests with the same Idempotency-Key each create a comparison
+review-backlog
+## Outcome
+Retrying `POST /comparisons` with one `Idempotency-Key`, even concurrently, creates exactly one comparison and every response names the same job.
+
+## Acceptance
+- Given a sealed baseline recording and a candidate run, when six `POST /v1/projects/{p}/comparisons` requests with the same body and the same `Idempotency-Key` are sent concurrently, then all return `202` with the same `job_id` and the same `Location`
+- Given those requests, then exactly one comparison exists for that key (a seventh sequential request returns the same `job_id`)
+- Given the same key with a different body, then the response is `409`
+
+## Out of scope
+- Other idempotent endpoints
+
+## Size
+About 90 lines
+
+## Touches
+- `server/anvil_server/routes.py`
+- `server/anvil_server/comparisons.py`
+- `server/tests/test_comparisons_api.py`
+
+## Evidence
+- `server/anvil_server/routes.py:1106-1119` checks the idempotency key in one transaction, `:1121` creates the comparison in another, and `:1133-1136` stores the key with `ON CONFLICT DO NOTHING`; the advisory lock is released between them.
+- Repro on Postgres with `asyncio.gather` of six identical requests (key `same-key-0001`): six `202` responses with six different `job_id` values, and `SELECT count(*) FROM comparisons` returned 6.
+=====
+The /streams endpoint repeats cumulative text in every frame: a 60 KB stream produces a 302 MB response
+review-backlog
+## Outcome
+Stream reconstruction responses grow linearly with the stream. Frames carry their delta and offset; the full text is returned once per stream.
+
+## Acceptance
+- Given a sealed run with one model invocation of 10,000 `model.chunk` events of 6 characters each, when `GET /v1/projects/{p}/runs/{run}/streams` is called, then the body is under 5 MB and the stream's `text` has 60,000 characters
+- Given the same run, when `anvil playback streams --api ...` runs, then stdout is under 5 MB and the exit code is `0`
+- Given `anvil playback streams -r rec --transcript`, then the output is the same as before the change
+
+## Out of scope
+- Paginating frames
+- Publishing the route in `api/openapi.yaml`
+
+## Size
+About 180 lines
+
+## Touches
+- `server/anvil_server/streaming.py`
+- `server/tests/test_streaming.py`
+- `server/tests/test_playback_api.py`
+- `docs/playback.md`
+
+## Evidence
+- `server/anvil_server/streaming.py:219-227`: each `Frame` stores the cumulative `text`; `app.py:338-340` and `cli.py:346-349` serialise every frame.
+- Measured: 2,000 chunks -> 12,365,237-byte response for 12,000 characters; 10,000 chunks -> 301,829,237 bytes in 2.2 s with the server's peak memory at 1.17 GB.
+=====
+A payload integer above 2^53 makes the projection endpoint return a bare 500
+review-backlog
+## Outcome
+A recording that cannot be hashed canonically fails closed with the documented `422 unprojectable_recording` problem and a clear CLI error.
+
+## Acceptance
+- Given a sealed run whose `tool.requested` arguments contain `1152921504606846976`, when `GET /v1/projects/{p}/runs/{run}/projection` is called, then the response is `422` `application/problem+json` with `code` `unprojectable_recording` and a `request_id`
+- Given a recording file with the same payload, when `anvil playback projection -r file` runs, then it exits `2` with a single `error:` line and no traceback
+- Given a comparison of two such runs, then the report's `error` mentions the unsupported integer
+
+## Out of scope
+- Rejecting such integers at ingest
+
+## Size
+About 100 lines
+
+## Touches
+- `server/anvil_server/app.py`
+- `server/anvil_server/cli.py`
+- `server/anvil_server/comparisons.py`
+- `server/tests/test_playback_api.py`
+- `server/tests/test_cli.py`
+
+## Evidence
+- `server/anvil_server/canonical.py:63-66` rejects integers outside the exact IEEE-754 range; `server/anvil_server/app.py:318` calls `projection_hash(projection)` with no handler.
+- Repro: tool arguments `{"user_id": 1152921504606846976}` ingest and seal fine; `GET .../projection` -> `500 Internal Server Error` (plain text); a comparison of two such runs ends `failed` with `comparison failed: CanonicalizationError`.
+- `docs/playback.md` lists 422 `unprojectable_recording` for recordings that fail closed.
+=====
+The API container image cannot start: anvil_server imports anvil_schema, which the image does not install
+review-backlog
+## Outcome
+The API and worker start from the image built by `deploy/containers/api.Dockerfile`, and the README install command works.
+
+## Acceptance
+- Given a clean Python 3.12 virtualenv that installs exactly what `deploy/containers/api.Dockerfile` installs, when `python -c "import anvil_server.app, anvil_server.worker"` runs from a directory outside the repository, then it exits `0`
+- Given the built SDK image, when it runs its default command, then it prints the SDK version and exits `0`
+- Given the install command printed in `README.md`, when it is run in a fresh virtualenv followed by `python -m pytest -q server/tests`, then collection has no errors
+
+## Out of scope
+- Running the built images in CI (`.github/` is owner-only)
+- Pinning base images
+
+## Size
+About 80 lines
+
+## Touches
+- `deploy/containers/api.Dockerfile`
+- `deploy/containers/sdk.Dockerfile`
+- `README.md`
+- `tests/test_container_contents.py`
+
+## Evidence
+- `deploy/containers/api.Dockerfile:3-4` copies and installs only `server`; `server/pyproject.toml` does not depend on `anvil-schema`; `server/anvil_server/divergence/comparison.py:11` has `import anvil_schema`, reached from `app.py`.
+- Repro: `python3 -m venv v && v/bin/pip install ./server`, then `python -c "import anvil_server.app"` from `/tmp` -> `ModuleNotFoundError: No module named 'anvil_schema'`; the same for `python -m anvil_server.worker`.
+- `README.md:16` install line then fails with `28 errors during collection`. `sdk.Dockerfile` runs no `pip install`, so `import anvil` fails with `No module named 'jsonschema'`.
+- `.github/workflows/ci.yml:153-154` only builds the images and never runs them.
+=====
+Compose README migration list omits 0014_suites, leaving a ready API with a crashing worker
+review-backlog
+## Outcome
+The install instructions apply every migration in the authoritative order, and the migration check fails if the compose README list drifts again.
+
+## Acceptance
+- Given the repository, when `python scripts/apply_migrations.py --check` runs, then it exits `0`
+- Given `0014_suites` removed from the migration list in `deploy/compose/README.md`, when the same command runs, then it exits `1` and names the mismatch
+- Given a fresh database migrated with the exact commands in `deploy/compose/README.md` and one seeded project, when `python -m anvil_server.worker` runs for 10 seconds, then the process is still alive
+
+## Out of scope
+- Making readiness check migrations
+- Making the migration script re-runnable
+
+## Size
+About 70 lines
+
+## Touches
+- `deploy/compose/README.md`
+- `scripts/apply_migrations.py`
+- `tests/test_migration_order.py`
+
+## Evidence
+- `deploy/compose/README.md:19-22` lists migrations through `0013_reexecutions` only and puts `0002_jobs` before `0002_authorization`; `scripts/apply_migrations.py:13-31` ends with `0014_suites`.
+- Repro: a database migrated with the README loop reports `GET /health/ready` 200; `python -m anvil_server.worker` exits 1 with `UndefinedTableError: relation "suite_runs" does not exist` (`server/anvil_server/worker.py:70-83`); `POST /v1/projects/{id}/suites` returns 500.
+- Same class as closed #221, in a different file.
+=====
+Readiness reports ok on an unmigrated database and without a cursor secret
+review-backlog
+## Outcome
+`/health/ready` returns 200 only when the schema is fully migrated and the cursor secret is configured, as the OpenAPI contract says.
+
+## Acceptance
+- Given a database migrated only through `0013_reexecutions`, when `GET /health/ready` is called, then the response is `503` `application/problem+json` with `code` `not_ready`
+- Given `ANVIL_CURSOR_SECRET` unset or shorter than 16 characters, then `GET /health/ready` returns `503`
+- Given a fully migrated database provisioned with `deploy/compose/init-runtime-role.sh` and a 32-character secret, then it returns `200` with `{"status":"ok"}`
+
+## Out of scope
+- Failing startup on a missing secret
+- Database timeouts
+
+## Size
+About 120 lines
+
+## Touches
+- `server/anvil_server/app.py`
+- `deploy/compose/init-runtime-role.sh`
+- `server/tests/test_app.py`
+- `tests/test_migration_order.py`
+
+## Evidence
+- `server/anvil_server/app.py:172-183` runs only `SELECT 1`; `app.py:70` silently sets the cursor secret to `None` when it is missing or short.
+- `api/openapi.yaml:1164`: "Readiness probe (storage reachable, migrations applied)".
+- Repro: empty database -> ready `200 {"status":"ok"}` while `GET /v1/runs` is a 500; `ANVIL_CURSOR_SECRET=tooshort10` -> ready 200 while `GET /v1/projects/{id}/runs` is `503 not_ready` with nothing logged.
+- `schema_migrations` is written by every migration and read by no code; `init-runtime-role.sh` excludes it from the runtime grants.
+=====
+scripts/apply_migrations.py cannot be re-run and cannot upgrade an existing database
+review-backlog
+## Outcome
+Operators can run the migration script on any database: it applies only the missing migrations and is a no-op when the schema is current.
+
+## Acceptance
+- Given a fully migrated database, when `python scripts/apply_migrations.py` runs again, then it exits `0`, prints that there is nothing to apply, and `select count(*) from schema_migrations` is unchanged
+- Given a database migrated through `0013_reexecutions`, when the script runs, then it exits `0` and `0014_suites` is in `schema_migrations`
+- Given a database with an unknown row in `schema_migrations`, when the script runs, then it exits `1` with a one-line message and no traceback
+
+## Out of scope
+- Down migrations
+- Changing any existing migration file
+
+## Size
+About 120 lines
+
+## Touches
+- `scripts/apply_migrations.py`
+- `tests/test_migration_order.py`
+
+## Evidence
+- `scripts/apply_migrations.py:60-66` loops over every migration unconditionally and never reads `schema_migrations`.
+- Repro: the second run on a migrated database fails with `psql:migrations/0001_core.sql:9: ERROR: relation "schema_migrations" already exists` and a Python `CalledProcessError` traceback, exit 1.
+- `docs/operator-manual.md:17-19` tells operators to apply migrations in version order before upgrading.
+=====
+GET /jobs/{id} returns the worker lease token and other undeclared fields, with non-RFC 3339 timestamps
+review-backlog
+## Outcome
+Job responses contain exactly the published `Job` fields with RFC 3339 timestamps, and never the worker's lease token.
+
+## Acceptance
+- Given a running seal job, when `GET /v1/projects/{p}/jobs/{id}` is called with the `capture:write` key, then the JSON keys are a subset of `id, kind, status, outcome, attempts, error, result_url, created_at, finished_at` and `lease_token` is absent
+- Given that response, then `created_at` matches `^\d{4}-\d{2}-\d{2}T`
+- Given `POST /v1/projects/{p}/jobs/{id}:cancel` on a queued job, then the body contains `id`, `kind`, `status`, `attempts` and `created_at`
+
+## Out of scope
+- Changing the `Job` schema
+
+## Size
+About 80 lines
+
+## Touches
+- `server/anvil_server/routes.py`
+- `server/anvil_server/jobs.py`
+- `server/tests/test_postgres_job_queue.py`
+
+## Evidence
+- `server/anvil_server/jobs.py:229-233` selects `lease_token, lease_expires_at, max_attempts, project_id`; `server/anvil_server/routes.py:971` returns the row with `json.dumps(result, default=str)`.
+- Repro: `{"id":...,"project_id":...,"kind":"seal","status":"queued","outcome":"none","attempts":0,"max_attempts":3,"lease_token":null,"lease_expires_at":null,...,"created_at":"2026-12-15 11:45:30.316913+00:00",...}`; while running, `lease_token` equals the worker's token.
+- Cancel returns only `{"id":...,"status":"cancelled","outcome":"cancelled"}`.
+- `api/openapi.yaml:2148-2178`: `Job` is `additionalProperties: false`, requires `kind`, `attempts`, `created_at`, and uses `format: date-time`.
+=====
+Verified import drops run metadata, and the imported run breaks the dashboard run list
+review-backlog
+## Outcome
+An imported run keeps its agent name, adapter, start and end times, so it satisfies the `Run` contract and the dashboard lists the project's runs.
+
+## Acceptance
+- Given an exported recording of a run created with `agent_name` `a`, `adapter` `x`, `adapter_version` `1`, when it is imported with `POST /v1/projects/{p}/imports:verified` after the original run was deleted, then `GET /v1/runs/{id}?project_id=...` returns the same three values as strings
+- Given that run, then `started_at` equals the original `run.started` event's `occurred_at` and `ended_at` is non-null
+- Given that project, when `GET /v1/runs?project_id=...` is called, then every item has string `agent_name`, `adapter` and `adapter_version`
+
+## Out of scope
+- Making the dashboard tolerate invalid rows
+- Changing the archive format
+
+## Size
+About 110 lines
+
+## Touches
+- `server/anvil_server/routes.py`
+- `server/tests/test_postgres_bundle_retention_jobs.py`
+
+## Evidence
+- `server/anvil_server/routes.py:767-772`: `INSERT INTO runs (id, project_id, capture_status, execution_outcome)` and nothing else; `migrations/0003_run_metadata.sql:3` leaves `agent_name` nullable.
+- Repro: export, delete, import (201); `GET /v1/runs/{id}` returns `agent_name: null, adapter: null, adapter_version: null`, `started_at` = import time, `ended_at: null`.
+- `web/src/client.ts:228-230` rejects the whole page when any run lacks a string `agent_name`: the dashboard showed "The API returned an invalid project run page." and 0 rows.
+- `api/openapi.yaml:1697` requires those fields as strings.
+=====
+[Security] projects, principals and organizations have no row-level security
+review-backlog
+## Outcome
+The runtime database role can only see and change the project row for the transaction's project scope, so a missing predicate cannot read or rewrite another tenant's project. This adds a migration (use the next free migration number if the one named under Touches is taken).
+
+## Acceptance
+- Given two projects, when the `anvil_runtime` role runs `SELECT count(*) FROM projects` with no `anvil.project_id` set, then the result is `0`
+- Given `anvil.project_id` set to project A, when it runs `UPDATE projects SET retention_days = 2`, then exactly 1 row is updated
+- Given the API with an admin key for project A, then `PATCH /v1/projects/{A}` returns `200` and `GET /v1/projects?project_id={A}` returns one item
+- Given an OIDC user with a grant on project A, then `GET /v1/runs?project_id={A}` still returns `200`
+
+## Out of scope
+- Organization-level administration
+- Changing how projects are created
+
+## Size
+About 150 lines
+
+## Touches
+- `migrations/0016_project_rls.sql`
+- `scripts/apply_migrations.py`
+- `docs/compatibility.md`
+- `tests/tenant-isolation.sql`
+- `tests/test_migration_contract.py`
+
+## Evidence
+- As `anvil_runtime` with no project scope: `select count(*) from projects` returned 6 while `select count(*) from runs` returned 0.
+- `select relname from pg_class where relkind='r' and not relrowsecurity` lists `projects`, `organizations`, `principals` (and `schema_migrations`).
+- `UPDATE projects SET retention_days = 1, name='pwned'` updated every tenant's row (rolled back); a 1-day window makes the retention sweep queue deletion of all sealed runs.
+- Contradicts `docs/project-scoping.md:14-16`. `tests/tenant-isolation.sql` asserts only on `runs`.
+=====
+[Security] A capture key can also be given suites or admin scopes
+review-backlog
+## Outcome
+A key with `capture:write` cannot also hold a scope that reads or replays, matching the documented rule that capture keys cannot read or replay.
+
+## Acceptance
+- Given an admin key, when it POSTs `/v1/projects/{p}/keys` with scopes `["capture:write","suites:write"]`, then the response is `400` with `code` `invalid_request`
+- Given scopes `["capture:write","suites:read"]` or `["capture:write","admin"]`, then the response is `400`
+- Given scopes `["capture:write"]` or `["capture:write","metrics:read"]`, then the response is `201`
+
+## Out of scope
+- Changing the database CHECK constraint
+- Existing keys
+
+## Size
+About 50 lines
+
+## Touches
+- `server/anvil_server/auth.py`
+- `server/tests/test_auth_pagination.py`
+
+## Evidence
+- `server/anvil_server/auth.py:32` blocks only `{"runs:read","replay:write"}`.
+- `validate_scopes(["capture:write","suites:write","admin"])` returns the set without error; live, `POST .../keys` with `["capture:write","suites:write","suites:read"]` returned 201.
+- A suite run queues re-executions and `suites:read` reads their reports. `docs/api-contract.md:100`: "`capture:write` ... Cannot read or replay."
+=====
+Dashboard: a failed load cannot be retried and resubmitting the same ID never refetches
+review-backlog
+## Outcome
+After any failed request the dashboard offers a retry that sends a new request, and resubmitting a lookup form always refetches.
+
+## Acceptance
+- Given 500 events loaded and the next events request answered `429` once, when "Load more events" is clicked again, then a new request is sent and the page shows "1000 events loaded"
+- Given the first `GET /v1/runs` request fails with `500`, then a button named "Retry" is visible, and clicking it loads the runs
+- Given a comparison is displayed, when "Inspect comparison" is submitted again with the same ID, then a new `GET /v1/comparisons/{id}` request is sent
+
+## Out of scope
+- Automatic retries
+- Error message wording
+
+## Size
+About 160 lines
+
+## Touches
+- `web/src/main.tsx`
+- `web/test/browser/shell.spec.ts`
+
+## Evidence
+- `web/src/main.tsx:131`: `onClick={() => setCursor(nextCursor)}`; after a failure `cursor` already equals `nextCursor`, so the effect at line 95 never re-runs. Same pattern at lines 181 and 327.
+- Repro in Chromium: 500 events loaded, next page 429; three more clicks sent 0 requests. First `/v1/runs` -> 500: an alert and no retry control. Resubmitting the same comparison ID sent 0 requests.
+- `docs/dashboard.md:60`: "Other failures allow manual retry".
+=====
+Dashboard: watching a run floods the run list with refetches and never shows the stream ended
+review-backlog
+## Outcome
+Live updates refresh the run list at a bounded rate, keep the pages already loaded, and the Watch control returns to idle when the stream ends.
+
+## Acceptance
+- Given a mocked watch stream that delivers 1,000 frames in one response, when "Watch" is clicked, then at most 5 `GET /v1/runs` requests are made
+- Given the stream closes, then within 1 second no "Stop live updates" button remains and a status message says live updates ended
+- Given two run pages loaded (more than 100 rows), when a watch frame arrives, then the number of listed runs does not drop
+
+## Out of scope
+- Server-side changes to the watch stream
+
+## Size
+About 150 lines
+
+## Touches
+- `web/src/main.tsx`
+- `web/src/client.ts`
+- `web/test/browser/shell.spec.ts`
+
+## Evidence
+- `web/src/main.tsx:267-270`: each SSE frame calls `setCursor(undefined); setRevision(v => v + 1)`; `server/anvil_server/routes.py:916-941` replays every stored event from the start.
+- Repro: clicking Watch on a sealed 10,000-event run started 2,640 `GET /v1/runs` requests (2,636 aborted). After the server closed the stream the button still read "Stop live updates" (`watchRunEvents` resolves silently at `web/src/client.ts:114`).
+- With 116 runs on two pages, a watch frame cut the list to 100 rows and removed the watched run's own button.
+=====
+Dashboard: keyboard users must Tab through every loaded event to get past the timeline
+review-backlog
+## Outcome
+The event timeline is one tab stop with arrow-key navigation, the selected event is announced and visible, and focus moves to the inspector when it opens.
+
+## Acceptance
+- Given 500 events loaded and focus in "Seek to event", when Tab is pressed twice, then focus is on "Load more events"
+- Given focus in the timeline, when ArrowDown is pressed, then the next event is selected and "Event ID" shows its id
+- Given a seek to event N, then exactly one row has `aria-current="true"` and it is that event
+- Given a click on "Inspect ... events", then `document.activeElement` is inside the inspector
+
+## Out of scope
+- Timeline visual redesign
+
+## Size
+About 200 lines
+
+## Touches
+- `web/src/main.tsx`
+- `web/src/style.css`
+- `web/test/browser/shell.spec.ts`
+
+## Evidence
+- `web/src/main.tsx:124-127` renders each row as its own tab stop inside a windowed list, with no roving tabindex or arrow keys.
+- Repro in Chromium: with 500 events loaded it took 501 Tab presses to get from "Seek to event" to "Load more events". After seeking to event 100 the first Tab stop was an off-screen overscan row.
+- The selected row has no `aria-current`, `aria-selected` or `aria-pressed` and no visual difference. The inspector opens about 990 px below the button and focus does not move.
+- `docs/dashboard.md:3-5,49-52` promises accessible keyboard navigation.
+=====
+Dashboard: errors for runs, comparisons and deletions talk about the project list, and a 401 leaves the session open
+review-backlog
+## Outcome
+Error messages name the resource that failed and the scope it needs, and any 401 returns the user to the sign-in form.
+
+## Acceptance
+- Given a valid UUID that is not a run, when "Inspect run" is submitted, then the alert contains "not found" and does not contain "project-list"
+- Given a `runs:read` key, when deletion status is requested and the API returns `403`, then the alert mentions the `admin` scope
+- Given any `/v1` request returns `401` after sign-in, then the sign-in form is shown and "Sign out" is gone
+
+## Out of scope
+- Retry controls
+
+## Size
+About 120 lines
+
+## Touches
+- `web/src/client.ts`
+- `web/src/main.tsx`
+- `web/test/browser/shell.spec.ts`
+
+## Evidence
+- `web/src/client.ts:152-158` hard-codes 403 -> "Your key does not have permission to list projects (runs:read required)." and 404 -> "The project-list API is unavailable on this server."
+- Repro: a non-existent run ID and a non-existent comparison both showed the project-list message. Deletion status with a `runs:read` key showed the `runs:read` message although the route needs `admin` (`server/anvil_server/routes.py:1059`).
+- A 401 on a later request shows "Sign in again." with the session still signed in; only `listProjects` handles 401 (`web/src/main.tsx:410`). `docs/dashboard.md:56-59`: "A 401 discards the session".
+=====
+Dashboard: every route change refetches the project list and remounts the page
+review-backlog
+## Outcome
+Navigating between projects and the home page no longer refetches the project list or flashes "Loading projects...".
+
+## Acceptance
+- Given a signed-in session, when the user clicks a project link, then 0 additional `GET /v1/projects` requests and exactly 1 `GET /v1/runs` request are sent
+- Given the first successful load, when the user navigates back and forward, then the text "Loading projects..." never appears
+
+## Out of scope
+- Caching run pages
+
+## Size
+About 60 lines
+
+## Touches
+- `web/src/main.tsx`
+- `web/test/browser/shell.spec.ts`
+
+## Evidence
+- `web/src/main.tsx:459-464`: `signOut` is `useCallback(..., [navigate])`; with `HashRouter`, `navigate` changes identity on each pathname change. `signOut` is a dependency of the effect at `main.tsx:419`, which sets `loading` and unmounts `<Routes>` (line 442).
+- Repro: clicking a project link issued `GET /v1/runs`, `GET /v1/projects`, `GET /v1/runs` and the main region flashed "Loading projects...". A 429 on the needless refetch replaces the page with an error.
+=====
+Dashboard: UUID inputs use an invalid pattern, so nothing is validated in the browser
+review-backlog
+## Outcome
+Malformed IDs are caught by the form before any request is sent, and the error screens have a heading and title.
+
+## Acceptance
+- Given Project ID `not-a-uuid` on the sign-in form, when "Sign in" is clicked, then no `/v1` request is sent and the `#project_id` input reports `validity.patternMismatch === true`
+- Given the sign-in page is loaded, then the browser console has no "not a valid regular expression" message
+- Given the "Projects could not be loaded" screen, then it contains an `h1` and the document title is not "Sign in to Anvil | Anvil"
+
+## Out of scope
+- Server-side validation
+
+## Size
+About 50 lines
+
+## Touches
+- `web/src/main.tsx`
+- `web/test/browser/shell.spec.ts`
+
+## Evidence
+- `web/src/main.tsx:331,348,355,486`: `pattern="[0-9a-fA-F-]{36}"`.
+- Chromium console: `Pattern attribute value [0-9a-fA-F-]{36} is not a valid regular expression: ... /[0-9a-fA-F-]{36}/v: Invalid character class`.
+- Repro: `not-a-uuid` had `validity.valid === true`; submitting sent `GET /v1/projects` and showed "The API request failed (HTTP 400)." on a screen with no `h1`.
+=====
+Dashboard: run filters search only the loaded page but say no runs match
+review-backlog
+## Outcome
+The capture-status filter is applied by the server, and an empty filtered list says when more runs can still be loaded.
+
+## Acceptance
+- Given more than 100 runs with one `sealed_complete` run beyond the first page, when "Sealed complete" is selected, then a request with `capture_state=sealed_complete` is sent and that run is listed
+- Given a text filter with no match while a next page exists, then the message mentions loading more runs
+- Given the capture status dropdown, then it has a "Sealing" option
+
+## Out of scope
+- Server-side text search
+
+## Size
+About 100 lines
+
+## Touches
+- `web/src/client.ts`
+- `web/src/main.tsx`
+- `web/test/browser/shell.spec.ts`
+
+## Evidence
+- `web/src/main.tsx:275-277,310` filter in the browser only; the server already supports `capture_state` and `execution_state` (`server/anvil_server/routes.py:199-207`).
+- Repro with 116 runs and page 1 loaded: typing "Big agent" (on page 2) showed "No runs match these filters."; "Sealed complete" showed 0 rows although sealed runs exist.
+- `docs/dashboard.md:91-92`: "absent evidence never appears complete".
+=====
+Dashboard: the comparison inspector hides job status and shows placeholders as results
+review-backlog
+## Outcome
+The comparison inspector shows whether the comparison has finished and lets the user refresh it.
+
+## Acceptance
+- Given a comparison whose API response has `status` `queued`, when it is inspected, then the inspector shows text containing "queued", says the results are not final, and shows a "Refresh" button
+- Given that view, when "Refresh" is clicked, then a new `GET /v1/comparisons/{id}` request is sent
+- Given a comparison with `status` `succeeded`, then no "not final" message is shown
+
+## Out of scope
+- Automatic polling
+
+## Size
+About 70 lines
+
+## Touches
+- `web/src/main.tsx`
+- `web/src/client.ts`
+- `web/test/browser/shell.spec.ts`
+
+## Evidence
+- `web/src/main.tsx:169-173` never renders `status`.
+- Repro with the worker paused: the API returned `{"status":"queued","deterministic":"inconclusive","judge":"not_run","infrastructure":"ok","alignment_confidence":"partial"}` and the dashboard showed those four values as the result; after the job succeeded with `deterministic: pass` the view stayed stale.
+- `api/openapi.yaml:2208` makes `status` a required field of `Comparison`.
+=====
+Dashboard nginx config sends no security or cache headers and serves index.html for missing assets
+review-backlog
+## Outcome
+The shipped dashboard server sends the documented CSP and hardening headers, caches hashed assets, and returns 404 for missing assets.
+
+## Acceptance
+- Given the compose `web` service, when `curl -sI http://127.0.0.1:3000/` runs, then the response has `Content-Security-Policy` containing `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-cache`
+- Given `curl -sI http://127.0.0.1:3000/assets/<hashed>.js`, then `Cache-Control` contains `immutable`
+- Given `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/assets/missing.js`, then it prints `404`
+- Given the dashboard served with these headers, when a user signs in and opens the event inspector, then the browser console has no CSP violation
+
+## Out of scope
+- Running nginx as a non-root user
+- TLS
+
+## Size
+About 70 lines
+
+## Touches
+- `deploy/containers/web.nginx.conf`
+- `tests/test_web_nginx_conf.py`
+
+## Evidence
+- `deploy/containers/web.nginx.conf` (16 lines) has no `add_header`; `web/index.html` has no CSP meta tag.
+- Repro with a real nginx and this config: `curl -sI /` returned only `Content-Type`, `ETag`, `Last-Modified` and `Server: nginx/1.24.0`; `GET /assets/index-OLDHASH.js` returned 200 with `index.html`; the 297 KB bundle was served uncompressed; a 2 MiB POST to `/v1/...` got nginx's own `413 text/html` where the API allows 4 MiB.
+- The app ran with 0 violations under the CSP recommended in `docs/dashboard.md:26-29`. `docs/threat-model.md:151`: "Browser surfaces apply CSP".
+=====
+Compose web service cannot start: stock nginx needs capabilities the compose file drops
+review-backlog
+## Outcome
+`docker compose up -d --build web` starts a dashboard that answers on port 3000 under the hardened compose settings.
+
+## Acceptance
+- Given `docker compose up -d --build web` from `deploy/compose`, when `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/` runs, then it prints `200`
+- Given 10 seconds after start, when `docker compose ps web` runs, then the service is running and has not restarted
+
+## Out of scope
+- Security headers
+- Building the web image in CI (`.github/` is owner-only)
+
+## Size
+About 50 lines
+
+## Touches
+- `deploy/containers/web.Dockerfile`
+- `deploy/containers/web.nginx.conf`
+- `deploy/compose/compose.yaml`
+
+## Evidence
+- `deploy/compose/compose.yaml:42-58` sets `cap_drop: [ALL]` with a tmpfs at `/var/cache/nginx`; `deploy/containers/web.Dockerfile:9` uses stock `nginx:1.27-alpine`, whose master runs as root and chowns its temp directories.
+- Simulated without Docker: nginx 1.24 as root under `capsh --drop=all` with a `user` directive and empty temp directories exits 1 with `[emerg] chown(".../client_temp", 65534) failed (1: Operation not permitted)`. Not confirmed against the real image.
+- No CI job builds `web.Dockerfile` (`.github/workflows/ci.yml:148-153`). `deploy/compose/README.md:30` tells users to start this service.
+=====
+Quota check scans the whole runs table on every capture request
+review-backlog
+## Outcome
+The per-project open-bytes check uses an index, so capture latency no longer grows with the total number of runs. This adds a migration (use the next free migration number if the one named under Touches is taken).
+
+## Acceptance
+- Given 200,000 sealed runs and a few open runs, when `EXPLAIN` is run as `anvil_runtime` on the quota query (`SELECT COALESCE(sum(capture_bytes), 0) FROM runs WHERE project_id = ... AND capture_status IN ('open', 'sealing')`), then the plan has no `Seq Scan on runs`
+- Given a project at its open-bytes limit, when a new event batch is sent, then the response is still `429` with `Retry-After: 30`
+- Given a database migrated with `python scripts/apply_migrations.py`, then the new migration is listed in `docs/compatibility.md`
+
+## Out of scope
+- Reducing per-event statements in ingest
+
+## Size
+About 80 lines
+
+## Touches
+- `migrations/0017_open_capture_index.sql`
+- `scripts/apply_migrations.py`
+- `docs/compatibility.md`
+- `tests/test_migration_contract.py`
+
+## Evidence
+- `server/anvil_server/quota.py:65-68` filters `capture_status IN ('open', 'sealing')`; `migrations/0011_capture_quota.sql:13-14` indexes only `WHERE capture_status = 'open'`.
+- With 400,000 runs: `Parallel Seq Scan on runs ... Rows Removed by Filter: 133338`, 40.1 ms; the same query with `= 'open'` uses `runs_open_capture_bytes` in 0.068 ms.
+- A 1-event batch into an empty run went from 13 ms to a median of 47.6 ms once the bulk rows existed. The query runs under the project's advisory lock on every batch and upload.
+=====
+Ingest issues two SQL statements per event and re-measures the whole run on every batch
+review-backlog
+## Outcome
+A 500-event batch is stored with a constant number of SQL statements, and batch latency does not grow with the size of the run.
+
+## Acceptance
+- Given a 500-event batch to an open run, when it is ingested against PostgreSQL, then the server issues at most 20 SQL statements (asserted with a statement counter in the test)
+- Given a batch that mixes 250 already-stored events and 250 new ones, then the response is `{"accepted":250,"duplicates":250}`
+- Given a stored event resent with different content, then the response is `409` and no event from that batch is stored
+- Given a run at the 64 MiB cap, then a new event returns `413` and a resent stored event returns `200`
+
+## Out of scope
+- The artifact upload path
+- New indexes
+
+## Size
+About 220 lines
+
+## Touches
+- `server/anvil_server/events.py`
+- `server/tests/test_postgres_capture.py`
+
+## Evidence
+- `server/anvil_server/events.py:150-178` runs a `SELECT content_hash` and an `INSERT` per event; `events.py:141-146` sums `octet_length(payload::text)` over every event of the run on each batch although `runs.capture_bytes` already tracks it.
+- Measured on localhost Postgres: 500 events of 1 KiB took about 900 ms per batch (1,011 statements), flat across 40 batches.
+- A 1-event batch took 0.11 s on an 8,500-event, 60 MB run against 0.013 s on an empty run. Each request holds one of the project's 8 in-flight slots for its whole duration.
+=====
+Retention sweep scans and sorts every sealed run on every worker tick
+review-backlog
+## Outcome
+An idle worker runs the retention sweep at most once a minute, and the sweep uses an index. This adds a migration (use the next free migration number if the one named under Touches is taken).
+
+## Acceptance
+- Given an expired, unheld sealed run, when a worker runs, then a deletion with reason `retention` is queued within 90 seconds
+- Given an idle worker over 10 consecutive ticks, then the retention sweep query runs at most once
+- Given 200,000 unexpired sealed runs, when `EXPLAIN` is run on the sweep query as `anvil_runtime`, then the plan has no `Seq Scan on runs`
+
+## Out of scope
+- Expiring open runs
+
+## Size
+About 140 lines
+
+## Touches
+- `server/anvil_server/retention.py`
+- `server/anvil_server/worker.py`
+- `migrations/0018_retention_index.sql`
+- `scripts/apply_migrations.py`
+- `docs/compatibility.md`
+- `server/tests/test_postgres_bundle_retention_jobs.py`
+
+## Evidence
+- `server/anvil_server/worker.py:66` calls `sweep_retention` at the start of every `work_once`: once a second when idle and before every job.
+- With 200,000 sealed runs, none expired: `Sort Method: external merge Disk: 6392kB ... Parallel Seq Scan on runs`, 161.5 ms per tick.
+- `server/anvil_server/retention.py:16-22` compares `coalesce(finished_at, created_at)` against a per-row join on `projects`; no index covers it.
+=====
+Projection of fan-out runs is quadratic and blocks the event loop: one GET stalls the API for 13 seconds
+review-backlog
+## Outcome
+Seeking a sealed run meets the documented latency target for fan-out shapes, and a slow projection no longer delays other requests.
+
+## Acceptance
+- Given a sealed 10,000-event run of 4,999 `tool.requested` events followed by their 4,999 `tool.completed` events, when `GET /v1/projects/{p}/runs/{run}/projection` is called 20 times, then the 95th percentile is under 250 ms
+- Given a 40,000-event run of the same shape, while a projection request is in flight, then `GET /health/live` answers in under 500 ms
+- Given every fixture in `fixtures/conformance/v1`, then its projection hash is unchanged
+
+## Out of scope
+- Open (unsealed) runs
+
+## Size
+About 120 lines
+
+## Touches
+- `server/anvil_server/playback.py`
+- `server/anvil_server/app.py`
+- `server/tests/test_playback.py`
+
+## Evidence
+- `server/anvil_server/playback.py:287-293`: `_find_pending` scans all invocations in reverse for every resolution or chunk; `server/anvil_server/app.py:307-318` runs the fold and hash synchronously in an `async def` handler.
+- Measured on sealed runs with a warm index: sequential 10k events 109 ms; fan-out 10k 766 ms; fan-out 40k 13,571 ms, during which `/health/live` took 12,943 ms.
+- `docs/architecture.md:162` and `docs/guarantees.md:309-312` state seek p95 under 250 ms for 10k-event sealed recordings.
+=====
+Comparing two 10k-event runs takes about 60 seconds: alignment is quadratic
+review-backlog
+## Outcome
+Comparison of 10,000-event runs finishes within the documented 5-second target without changing any alignment result.
+
+## Acceptance
+- Given two sealed 10,000-event runs of sequential tool calls chained by `parent_event_ids`, when a comparison is queued and one worker processes it, then the job reaches `succeeded` within 5 seconds of being picked up
+- Given the published fixture `fixtures/divergence/canonical-v1.json`, then every published hash and alignment result is unchanged
+
+## Out of scope
+- Changing how enclosing invocations are identified
+
+## Size
+About 200 lines
+
+## Touches
+- `server/anvil_server/divergence/alignment.py`
+- `server/tests/test_divergence_alignment.py`
+
+## Evidence
+- Pure `compare()` on chained tool-call runs: 2,000 events per side 0.43 s; 4,000 3.02 s; 10,000 59.10 s (`build_graph` alone 30.88 s).
+- `server/anvil_server/divergence/alignment.py:373`: `invocations.index(target)` is a linear scan with dataclass equality; `:329-332` scans every group member per request.
+- `docs/architecture.md:163`: "Comparison | below 5 seconds for 10k-event pairs". The comparison lease is 60 s, so such jobs sit at the lease boundary.
+=====
+Stream reconstruction ignores chunk_index: missing or duplicate chunks give a wrong transcript marked complete
+review-backlog
+## Outcome
+A stream with a missing, duplicate or out-of-order chunk is reported as truncated with the gap named, never as a complete transcript.
+
+## Acceptance
+- Given a recording whose chunks for one invocation carry `chunk_index` 0 and 2, when `anvil playback streams -r file` runs, then the JSON for that stream has `truncated: true` and names missing index `1`
+- Given chunk indexes 0, 0, 1, then the duplicate is reported and its text is not concatenated twice
+- Given contiguous indexes from 0, then the output is the same as before the change
+
+## Out of scope
+- Response size of `/streams`
+
+## Size
+About 130 lines
+
+## Touches
+- `server/anvil_server/streaming.py`
+- `server/tests/test_streaming.py`
+- `docs/playback.md`
+
+## Evidence
+- `server/anvil_server/streaming.py:183-203` never reads `chunk_index`; `:218` renumbers frames with `enumerate`.
+- Repro: indexes `[0, 2]` ("Hel", "world") -> `anvil playback streams -r rec --transcript` printed `Helworld`, exit 0, `truncated= False`. Duplicate index 0 gave `HelHello`; indexes `[2, 0, 1]` gave `worldHello `.
+- `docs/playback.md` ("Chunk payloads") names `chunk_index` as a field reconstruction reads, and says facts playback cannot establish are reported rather than guessed.
+=====
+CLI prints Python tracebacks for malformed recordings and bad options
+review-backlog
+## Outcome
+`anvil playback` reports bad input with one `error:` line and the documented exit code, and accepts hashes with a `sha256:` prefix.
+
+## Acceptance
+- Given a recording file with one event lacking `type`, when `anvil playback projection -r file` runs, then stderr is a single `error:` line with no "Traceback" and the exit code is `2`
+- Given a file of non-UTF-8 bytes, then one `error:` line and exit code `1`
+- Given `anvil playback play -r file --speed 5000`, then one `error:` line and exit code `1`
+- Given `anvil playback verify -r file --expect sha256:<the file's hash>`, then the exit code is `0`
+
+## Out of scope
+- New CLI commands
+
+## Size
+About 120 lines
+
+## Touches
+- `server/anvil_server/cli.py`
+- `server/tests/test_cli.py`
+
+## Evidence
+- `server/anvil_server/cli.py:122-124` catches only `OSError`: a non-UTF-8 file gives a `UnicodeDecodeError` traceback, exit 1.
+- An event missing `type` gives `KeyError: 'type'` (`server/anvil_server/playback.py:179`); a list payload gives `AttributeError: 'list' object has no attribute 'get'`.
+- `--speed 5000` gives `ValueError: Speed must be between 0.01 and 1000.0` (`cli.py:363-365` declares only `min=0.0`); `--api "http://[::1"` gives `ValueError: Invalid IPv6 URL`.
+- `--expect sha256:<correct hash>` is reported as a mismatch, exit 2. `cli.py:72-73` promises "not a traceback".
+=====
+SDK: a full batch inside the 4 MiB cap is rejected with 413 because the server counts re-serialized bytes
+review-backlog
+## Outcome
+Every batch the SDK exporter sends fits the server's batch limit, so a backlog of large events is delivered instead of dropped.
+
+## Acceptance
+- Given the real server and 900 `message.created` events of 10,006 characters emitted while the first batch POST is delayed 0.8 seconds, when the client closes, then `status.dropped_events` is `0` and no response is `413`
+- Given the same run, then `GET .../events` returns 902 events with contiguous sequences
+
+## Out of scope
+- Changing how the server measures a batch
+
+## Size
+About 80 lines
+
+## Touches
+- `sdk/python/anvil/_exporter.py`
+- `sdk/python/tests/test_capture.py`
+
+## Evidence
+- `sdk/python/anvil/_exporter.py:206-217` budgets by SDK wire bytes; `server/anvil_server/events.py:93-96` sums `len(event.model_dump_json())`, which adds `replay_safe` and microsecond timestamps per event.
+- Repro against the real server: batches of 400 events with bodies of 4,193,904 and 4,194,012 bytes (both under 4,194,304) got `413`; the rest got `409`; `ExportStatus(dropped_events=901, failed_batches=4)`; 1 event stored.
+- `docs/sdk.md`: "at most 500 events / 4 MiB per ... batch".
+=====
+SDK: client.run(run_id=...) cannot attach to an existing run on the real server
+review-backlog
+## Outcome
+A caller can attach the SDK to a run it created through the API by passing the run's `stream_id`.
+
+## Acceptance
+- Given a run created with `POST /v1/projects/{p}/runs` that returned `id` and `stream_id` and has no events, when `client.run("a", run_id=id, stream_id=stream_id)` emits one message and exits, then `GET .../events` returns `run.started`, the message and `run.completed` with sequences 0, 1, 2
+- Given `run_id` without `stream_id`, when `client.run` is called, then it raises `ValueError` before any network request
+- Given `docs/sdk.md`, then the attach section shows `stream_id`
+
+## Out of scope
+- Resuming a run that already has events
+
+## Size
+About 100 lines
+
+## Touches
+- `sdk/python/anvil/_client.py`
+- `sdk/python/tests/test_capture.py`
+- `docs/sdk.md`
+
+## Evidence
+- `sdk/python/anvil/_client.py:146` always sets `self.stream_id = uuid7()` and replaces it only on creation (`:184-189`); there is no `stream_id` parameter and no route registers a stream.
+- `server/anvil_server/events.py:139-140` rejects the unknown stream (400).
+- Repro against the real server: `close` raised `CaptureIncomplete`, `ExportStatus(dropped_events=3, failed_batches=2)`, stored events `[]`.
+=====
+SDK: spool drain treats a permanent rejection as transient, so one bad run blocks every other run
+review-backlog
+## Outcome
+Draining the spool skips a run the server permanently rejects, reports it, and still delivers the other runs.
+
+## Acceptance
+- Given a spool with one record each for runs A, B and C and a server that answers `409` for A and `200` otherwise, when `Spool.drain` runs once, then it returns `2`, B and C are POSTed, and the spool status reports `1` rejected record
+- Given a server that answers `503` for A, then the drain stops and all 3 records remain
+- Given the rejected record, when drain runs again, then A is not POSTed again
+
+## Out of scope
+- Re-numbering sequences on drain
+
+## Size
+About 130 lines
+
+## Touches
+- `sdk/python/anvil/_spool.py`
+- `sdk/python/anvil/_transport.py`
+- `sdk/python/tests/test_spool.py`
+- `docs/sdk.md`
+
+## Evidence
+- `sdk/python/anvil/_spool.py:332-337`: `except CaptureError: return False`; `:349-350` stops the whole drain. `acknowledged` raises the same `CaptureError` for 409/404/400 as for a network error.
+- Repro: three runs spooled, the first answers 409: three drains each POSTed only that run, `accepted=0`, `records left=3`.
+- `docs/sdk.md`: "A drain stops at the first transport failure"; a 4xx rejection is not a transport failure.
+=====
+SDK: events still queued at close() are discarded even when a spool is configured
+review-backlog
+## Outcome
+When a process exits during an outage, every event still queued is written to the configured spool.
+
+## Acceptance
+- Given a server that accepts connections but never answers, and a spool, when 4 runs emit 28 events and `close(5)` returns, then within 2 seconds the spool holds 28 event records (gap records excluded)
+- Given no spool configured, then `close(5)` raises `CaptureIncomplete` and `status.buffered_events` is greater than `0`, as today
+
+## Out of scope
+- Draining the spool
+
+## Size
+About 100 lines
+
+## Touches
+- `sdk/python/anvil/_exporter.py`
+- `sdk/python/tests/test_spool.py`
+
+## Evidence
+- `sdk/python/anvil/_exporter.py:139-151,194-199`: `close` sets `_stop` and the worker returns; `_persist` is reached only for a batch whose send raised (`:235`).
+- Repro: 28 events emitted, `close(5)` -> `ExportStatus(buffered_events=27, dropped_events=1, failed_batches=1)`, `SpoolStatus(records=1)`.
+- `docs/sdk.md`: "a process that dies takes its unexported evidence with it. The spool is the optional answer".
+=====
+SDK: a forked child inherits a client with no exporter thread and its events are never sent
+review-backlog
+## Outcome
+A client created before `os.fork()` delivers events from the child process.
+
+## Acceptance
+- Given a client created before `os.fork()`, when the child runs a capture and calls `flush(5)`, then the server receives the child's batches and `flush` returns without raising
+- Given the same fork, then the parent's own events are delivered exactly once
+
+## Out of scope
+- `multiprocessing` spawn mode
+
+## Size
+About 80 lines
+
+## Touches
+- `sdk/python/anvil/_exporter.py`
+- `sdk/python/tests/test_capture.py`
+
+## Evidence
+- `sdk/python/anvil/_exporter.py:77-78` starts the thread in `__init__`; there is no `os.register_at_fork` and no pid check in `submit`.
+- Repro: in the child, `flush` -> `CaptureIncomplete: capture flush did not drain before deadline after 2.0s; status=ExportStatus(buffered_events=3, ...)`, `worker alive=False`, 0 batches reached the server.
+=====
+docs/sdk.md: the spool example raises as written and the end of the page is corrupted
+review-backlog
+## Outcome
+The SDK guide's examples run as written and the page no longer contradicts itself about the spool.
+
+## Acceptance
+- Given the code block under "Optional crash-recovery spool" with only `project` defined, when it is executed, then a client is constructed without raising
+- Given `grep -c '^## OpenTelemetry correlation' docs/sdk.md`, then it prints `1`
+- Given `grep -c 'There is no disk queue\|an identities raise' docs/sdk.md`, then it prints `0`
+- Given `python scripts/check_docs.py`, then it exits `0`
+
+## Out of scope
+- Anchor checking in `scripts/check_docs.py`
+
+## Size
+About 50 lines
+
+## Touches
+- `docs/sdk.md`
+
+## Evidence
+- `docs/sdk.md:152`: `AnvilClient(project_id=project, spool=SpoolConfig(...))` raises `ValueError: a valid capture API key is required`.
+- `docs/sdk.md:239-241`: "...are not implemented here. There is no disk queue`anvil.otel.map_span(span)` maps one..."; the spool is implemented and described on the same page.
+- The "OpenTelemetry correlation" heading that the link at line 55 targets is missing; line 281 ends with the fragment "an identities raise `ValueError`".
+=====
+OpenAPI omits the required project_id query parameter on five operations
+review-backlog
+## Outcome
+A client generated from `api/openapi.yaml` can call every resource-style operation, because the contract lists the `project_id` query parameter the server already requires.
+
+## Acceptance
+- Given `api/openapi.yaml`, then `getRun`, `getRecordingProjection`, `createReexecution`, `getReexecution` and the metrics operation each list `project_id` as `in: query`, `required: true`, and `listRuns` marks it required
+- Given a request built from the spec for each of those operations with a valid key, then the response status is not `400`
+- Given `npm --prefix web run generate`, then it leaves no diff in tracked files
+- Given `docs/compatibility.md`, then the change is recorded as a contract correction
+
+## Out of scope
+- Changing server behaviour
+
+## Size
+About 80 lines
+
+## Touches
+- `api/openapi.yaml`
+- `docs/compatibility.md`
+- `server/tests/test_openapi_coverage.py`
+
+## Evidence
+- Calling exactly as published returns `400 invalid_request` for `getRun` (`api/openapi.yaml:244-263`), `getRecordingProjection` (`:497-532`), `createReexecution` (`:696-725`), `getReexecution` (`:727-746`) and metrics (`:1187-1203`).
+- `server/anvil_server/routes.py:67-68,74-76`: `if project_id is None: return failure(request, 400, "invalid_request")`.
+- `docs/api-contract.md:72-74` already says the parameter is required; the OpenAPI document is the outlier.
+=====
+Run and Event responses carry nulls and extra fields that the closed schemas forbid
+review-backlog
+## Outcome
+Run and Event responses validate against the published OpenAPI schemas, so strict generated clients accept them.
+
+## Acceptance
+- Given a run created without `trace_id` or `started_at`, then the `POST /v1/projects/{p}/runs` response and `GET /v1/runs/{id}?project_id=...` validate against the OpenAPI `Run` schema
+- Given events captured with the Python SDK, then each item from `GET /v1/runs/{id}/events?project_id=...` validates against the OpenAPI `Event` schema
+- Given such an item, then `occurred_at` ends in `Z` and has millisecond precision
+
+## Out of scope
+- `Deletion.audit_event_id`
+- Changing any schema
+
+## Size
+About 150 lines
+
+## Touches
+- `server/anvil_server/events.py`
+- `server/anvil_server/routes.py`
+- `server/tests/test_openapi_coverage.py`
+
+## Evidence
+- `server/anvil_server/routes.py:388` returns `**payload.model_dump()`, so `createRun` returns `trace_id: null, started_at: null`.
+- `server/anvil_server/events.py:76-85` (`stored_event`) returns a top-level `replay_safe`, null `trace_id`/`span_id`/`invocation_id`, and `occurred_at` as `2026-01-01T00:00:00+00:00`.
+- `api/openapi.yaml:1694-1732` (`Run`) and `:1784-1825` (`Event`) are `additionalProperties: false` with non-nullable fields; `schemas/v1` requires the `...sssZ` timestamp form.
+=====
+POST /v1/projects always returns 503, even without credentials
+review-backlog
+## Outcome
+The published create-project operation no longer answers 503 to everyone: it requires credentials first and reports clearly that it is not available.
+
+## Acceptance
+- Given no `Authorization` header, when `POST /v1/projects` is sent with `{"name":"p"}`, then the response is `401` with `WWW-Authenticate: Bearer`
+- Given a healthy server, when `GET /health/ready` returns `200`, then `POST /v1/projects` never returns `code` `not_ready`
+- Given `api/openapi.yaml`, then the status the server returns for this operation is documented on it
+
+## Out of scope
+- Implementing project creation over HTTP (needs an owner decision on who may create projects)
+
+## Size
+About 70 lines
+
+## Touches
+- `server/anvil_server/app.py`
+- `api/openapi.yaml`
+- `server/tests/test_app.py`
+
+## Evidence
+- `server/anvil_server/app.py:186-188` returns `problem(request, 503, "not_ready", ...)` unconditionally, with no auth check.
+- Repro: 503 with a valid admin key and a healthy database; 503 with no credentials.
+- `api/openapi.yaml:52-78` promises `201` with a `Project`.
+=====
+Unknown routes and wrong methods return FastAPI's default JSON instead of a problem document
+review-backlog
+## Outcome
+404 and 405 responses for unknown paths and methods use the same RFC 9457 problem shape as every other error.
+
+## Acceptance
+- Given `GET /v1/nope`, then the response is `404` `application/problem+json` with `code` `not_found` and a `request_id`
+- Given `GET /v1/projects/{uuid}/deletions` (a POST-only route), then the response is `405` `application/problem+json` with an `Allow` header
+- Given `api/openapi.yaml`, then every `code` the server emits for these responses is in the `Problem.code` enum
+
+## Out of scope
+- 500 responses
+- Authorizing before body validation
+
+## Size
+About 70 lines
+
+## Touches
+- `server/anvil_server/app.py`
+- `api/openapi.yaml`
+- `server/tests/test_app.py`
+
+## Evidence
+- Repro: an unknown path returns `404 application/json {"detail":"Not Found"}`; a wrong method returns `405 {"detail":"Method Not Allowed"}`.
+- `server/anvil_server/app.py:144` registers a handler only for `RequestValidationError`.
+- `docs/api-contract.md:29`: "All errors use RFC 9457".
+=====
+anvil_schema accepts NaN and trailing newlines that the TypeScript validator rejects
+review-backlog
+## Outcome
+The Python and TypeScript validators agree on the same inputs for the v1 schemas.
+
+## Acceptance
+- Given event JSON bytes whose `trace_id` ends with a newline character, when `anvil_schema.validate("event", data)` runs, then it raises `ValidationError`
+- Given event JSON bytes containing a literal `NaN` or `Infinity`, then it raises `ValidationError`
+- Given every published fixture in `fixtures/schema`, then validation results are unchanged
+
+## Out of scope
+- Editing published fixtures
+- The TypeScript validator
+
+## Size
+About 70 lines
+
+## Touches
+- `sdk/python/anvil_schema/_validator.py`
+- `sdk/python/tests/test_schema_validator.py`
+
+## Evidence
+- `sdk/python/anvil_schema/_validator.py` parses with `json.loads` (accepts `NaN`/`Infinity`) and checks patterns with `re.search`, where `$` matches before a trailing `\n`.
+- Repro side by side with `web/schemas` (Ajv): Python accepts and TypeScript rejects `trace_id`, `event_id` and `occurred_at` with a trailing `\n`, and `NaN`/`Infinity` in content; the two agree on 12 other cases.
+=====
+make build always fails and make lint fails on a fresh clone
+review-backlog
+## Outcome
+The Makefile targets the README points to work from a fresh clone and write only inside the repository.
+
+## Acceptance
+- Given a fresh clone with the Python packages installed, when `make build` runs, then it exits `0`, a wheel named `anvil_server-*.whl` exists under `dist/`, and nothing is written under `/tmp`
+- Given a fresh clone, when `make lint` is the first target run, then it exits `0`
+- Given `make build` has run, then `git status --short` prints nothing
+
+## Out of scope
+- Aligning `make test` with `scripts/verify.sh`
+
+## Size
+About 30 lines
+
+## Touches
+- `Makefile`
+- `.gitignore`
+
+## Evidence
+- `Makefile:15`: `python -m pip wheel --no-deps server -w /tmp/anvil-dist` -> `ERROR: Could not find a version that satisfies the requirement server`, exit 1 (pip reads `server` as a package name), and it writes outside the tree.
+- `Makefile:12`: `cd web && npm run build` with no install -> `sh: 1: openapi-typescript: not found`, exit 127 on a fresh clone.
+- `pip install ./server` leaves an untracked `server/build/`. `README.md:17` says the implementation "is validated with `make test` and `make build`".
+=====
+Readiness hangs for 60 seconds when the database accepts connections but does not answer
+review-backlog
+## Outcome
+Health probes and requests fail fast when the database hangs, because connections and commands have timeouts.
+
+## Acceptance
+- Given `ANVIL_DATABASE_URL` pointing at a TCP listener that accepts and never replies, when `GET /health/ready` is called, then the response is `503` with `code` `not_ready` within 5 seconds
+- Given a healthy database, then `GET /health/ready` returns `200` within 1 second
+
+## Out of scope
+- Making timeouts configurable
+
+## Size
+About 60 lines
+
+## Touches
+- `server/anvil_server/database.py`
+- `server/anvil_server/app.py`
+- `server/tests/test_app.py`
+
+## Evidence
+- `server/anvil_server/database.py:16`: `create_async_engine(database_url, pool_pre_ping=True)` with no connect or command timeout.
+- Repro against a socket that accepts and never replies: `curl /health/ready` -> `http=503 time=60.057515s`; with the port closed it is 503 in 0.11 s.
+=====
+Postgres test suite needs an undocumented seed and fails when run twice on one database
+review-backlog
+## Outcome
+Setting `ANVIL_TEST_DATABASE_URL` on a migrated database is enough to run the Postgres tests, repeatedly.
+
+## Acceptance
+- Given a freshly migrated database with the runtime role and `ANVIL_TEST_DATABASE_URL` set, when `python -m pytest -q server/tests/test_postgres_*.py` runs twice in a row, then both runs report 0 failures
+- Given `CONTRIBUTING.md`, then it contains the exact commands to prepare the database
+
+## Out of scope
+- Changing CI workflows
+
+## Size
+About 90 lines
+
+## Touches
+- `server/tests/conftest.py`
+- `server/tests/test_postgres_integration.py`
+- `CONTRIBUTING.md`
+
+## Evidence
+- Fresh database after `apply_migrations.py` and `init-runtime-role.sh`: `103 failed, 1 passed, 1 skipped` (`ForeignKeyViolationError ... projects_organization_id_fkey`). The seed (`tests/tenant-isolation.sql` plus an inline `INSERT INTO run_streams`) exists only in `.github/workflows/ci.yml:62-63`.
+- After seeding: `104 passed, 1 skipped`; second and third runs: `1 failed` at `test_postgres_integration.py::test_kind_specific_worker_recovers_expired_lease` (`:235-250`), which picks up a seal job left by the previous run.
+=====
+test_capture_without_credentials_is_rejected only passes after other tests have run
+review-backlog
+## Outcome
+The test passes on its own and in any order.
+
+## Acceptance
+- Given `python -m pytest -q server/tests/test_app.py::test_capture_without_credentials_is_rejected`, then it passes
+- Given the fast suite run with its collection order reversed, then it reports 0 failures
+
+## Out of scope
+- Adding a random-order plugin
+
+## Size
+About 30 lines
+
+## Touches
+- `server/tests/test_app.py`
+
+## Evidence
+- `server/tests/test_app.py:116-119` uses a module-level client and expects `401`; without state left behind by an earlier test the app returns `503 not_ready`.
+- Reversed order and two shuffled orders each gave `1 failed` for this test with `assert 503 == 401`; the default order passes.
+=====
+Compiled Python files are tracked in git
+review-backlog
+## Outcome
+No `__pycache__` file is tracked, and a test keeps it that way.
+
+## Acceptance
+- Given `git ls-files | grep -c __pycache__`, then it prints `0`
+- Given a `.pyc` file added to the index, when `python -m pytest -q tests/test_repo_hygiene.py` runs, then it fails
+
+## Out of scope
+- A server lockfile
+
+## Size
+About 20 lines
+
+## Touches
+- `fixtures/conformance/v1/__pycache__/verify.cpython-312.pyc`
+- `tests/__pycache__/test_migration_contract.cpython-312.pyc`
+- `tests/test_repo_hygiene.py`
+
+## Evidence
+- `git ls-files | grep __pycache__` prints `fixtures/conformance/v1/__pycache__/verify.cpython-312.pyc` and `tests/__pycache__/test_migration_contract.cpython-312.pyc`.
+=====
+Retrying an artifact upload at the 64 MiB run cap returns 413 instead of the original 201
+review-backlog
+## Outcome
+Re-uploading an artifact that is already stored succeeds even when the run is at its size cap.
+
+## Acceptance
+- Given a run holding exactly 64 MiB of artifacts, when one of the stored artifacts is uploaded again unchanged, then the response is `201` with the same `id`
+- Given that run, when a new 1-byte artifact is uploaded, then the response is `413`
+
+## Out of scope
+- Cross-run artifact uniqueness
+
+## Size
+About 50 lines
+
+## Touches
+- `server/anvil_server/routes.py`
+- `server/tests/test_postgres_capture.py`
+
+## Evidence
+- `server/anvil_server/routes.py:477` checks the cap before the `existing` lookup at `:479`.
+- Repro with eight 8 MiB uploads (all 201): retrying `a7.bin` and `a0.bin` unchanged returned `413 payload_too_large`.
+- Same rule as closed #217, which fixed only the event path.
+=====
+[Owner] The required verify check does not cover runner isolation, e2e or contract workflows, and actions are pinned by tag
+review-backlog,needs-owner
+## Outcome
+A pull request that breaks replay isolation, the dashboard e2e run or a contract check cannot merge, and workflow actions are pinned by commit.
+
+## Acceptance
+- Given a pull request that breaks `server/tests/test_runner_docker_isolation.py`, then the required check fails
+- Given `grep -rE "uses: [^@]+@v[0-9]" .github/workflows`, then it prints nothing
+- Given two pushes to the same pull request, then the older workflow run is cancelled
+
+## Out of scope
+- Python lint or type-check gates
+
+## Size
+About 60 lines
+
+## Touches
+- `.github/workflows/ci.yml`
+- `.github/workflows/runner-isolation.yml`
+- `.github/workflows/contracts.yml`
+- `.github/workflows/schema-contract.yml`
+
+## Evidence
+- `.github/workflows/ci.yml:156-161`: `verify` needs only `python, python-server, postgres, backup-restore-evidence, playback-conformance, typescript, containers`, with the comment "the ruleset needs to name nothing else".
+- `runner-isolation.yml`, `adk-e2e.yml`, `dashboard-e2e.yml`, `docs.yml`, `contracts.yml` and `schema-contract.yml` are separate workflows; locally those tests skip, so `scripts/verify.sh` does not cover them either.
+- Actions are tag-pinned (`actions/checkout@v4.2.2`; floating `@v4`/`@v5` in `contracts.yml` and `schema-contract.yml`); no workflow has a `concurrency` group. The repository ruleset is not visible from the repo, so other required checks may exist.
+=====
+[Owner] Dashboard unit tests and lint are run by nothing
+review-backlog,needs-owner
+## Outcome
+The dashboard's unit tests and lint run in the verify gate, so a regression in the timeline or display helpers is caught.
+
+## Acceptance
+- Given a change that breaks `web/src/timeline-window.ts`, when `scripts/verify.sh` runs, then it exits non-zero
+- Given `npm --prefix web run lint`, then it runs ESLint and exits `0` on the current tree
+- Given a fresh clone, when `scripts/verify.sh` runs, then the 13 tests under `web/test/*.test.js` are executed
+
+## Out of scope
+- New lint rules
+
+## Size
+About 60 lines
+
+## Touches
+- `scripts/verify.sh`
+- `web/package.json`
+- `web/package-lock.json`
+
+## Evidence
+- The six `web/test/*.test.js` files (13 `node:test` tests, all passing by hand) are run by nothing: `npm test` is `playwright test` over `test/browser`, and `scripts/verify.sh` runs only `npm run build` for the web.
+- `web/eslint.config.mjs` imports `@eslint/js` and `typescript-eslint`, which are not in `web/package.json` or `node_modules`, so lint cannot run. Fixing that adds dev dependencies on `eslint`, `@eslint/js` and `typescript-eslint`.
