@@ -13,7 +13,7 @@ Licensed under Apache-2.0.
 ## Development
 
 The Python service requires Python 3.12, PostgreSQL 18 and Node.js 20+ for the dashboard.
-Install `server/pyproject.toml` and run `python -m pytest server/tests` to test the new API foundation.
+Install `server/pyproject.toml` and run `python -m pytest server/tests` to run the server tests.
 The Python implementation is validated with `make test` and `make build`. Go is not required.
 The dependency lockfiles are `sdk/python/requirements.lock` and
 `web/package-lock.json`; dependency changes must update the corresponding lockfile.
@@ -27,10 +27,9 @@ For sealing, exports, deletions and retention, start a Python worker per project
 Apply all migrations through `0005_agent_versions` before using the
 agent-version registration endpoint. Registering an image does not run it.
 
-The API container runs Python and does not require Go. Capture, PostgreSQL event
-storage, sealing, immutable recording retrieval, and read-only projection have
-Python implementations. Project administration and scoped key lifecycle have
-initial endpoints. These are not yet a complete implementation of the frozen
+Capture, PostgreSQL event storage, sealing, immutable recording retrieval and
+read-only projection are implemented. Project administration and scoped key
+lifecycle have initial endpoints. These are not yet a complete implementation of the frozen
 `api/openapi.yaml` contract: resource-only endpoints, asynchronous export/import,
 deletion workers, durable retention enforcement, complete idempotency,
 re-execution, comparisons, suites and the isolated runner still require work.
