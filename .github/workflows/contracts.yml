@@ -13,7 +13,8 @@ on:
       - 'buf.*.yaml'
       - '.github/workflows/contracts.yml'
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   contracts:
