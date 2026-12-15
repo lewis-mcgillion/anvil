@@ -143,8 +143,8 @@ server creation: no context activates, but an open server run may remain.
 ## Optional crash-recovery spool
 
 The exporter holds events in memory, so a process that dies takes its
-unexported evidence with it. The spool is the optional answer: a small
-on-disk queue that survives the crash and can be drained by the next process.
+unexported evidence with it. The optional spool is a small on-disk queue
+that survives the crash and can be drained by the next process.
 
 ```python
 client = AnvilClient(
@@ -154,7 +154,7 @@ client = AnvilClient(
 ```
 
 Writing capture evidence to disk is a privacy decision, not a reliability
-one, so it is **off unless asked for** — there is no default directory — and
+one, so it is **off unless asked for** (there is no default directory), and
 it is constrained in four ways.
 
 **Only redacted events are written.** Every payload that has been through the
@@ -169,8 +169,8 @@ silently taking it over is how one process writes its evidence into
 another's.
 
 **It is bounded.** Records, bytes and individual record size are capped, and a
-full spool refuses new records rather than evicting old ones. A spool that
-evicts is a spool that decides which evidence to lose. A refusal is counted
+full spool refuses new records rather than evicting old ones, because
+eviction would let the spool decide which evidence to lose. A refusal is counted
 and reported through `SpoolStatus.incomplete`.
 
 **It expires.** A record older than `max_age_seconds` (a day by default) is
@@ -196,7 +196,7 @@ deletes. `Spool.drain(transport, project_id=...)` re-sends recovered records
 in per-run batches of at most `max_batch` events (default 100). Each serialized
 request body is at most 4 MiB, including the JSON envelope and separators.
 The drain deletes each record only after the server acknowledges it, so a crash mid-drain
-re-sends rather than loses — the idempotency key makes that safe. A drain
+re-sends rather than loses; the idempotency key makes the re-send safe. A drain
 stops at the first transport failure and leaves everything it has not
 confirmed.
 

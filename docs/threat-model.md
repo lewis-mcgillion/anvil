@@ -3,7 +3,7 @@
 This document is the security counterpart to [architecture.md](architecture.md)
 and the [architecture decision records](adr/README.md). It identifies what
 Anvil protects, who it protects against, the trust boundaries involved, and
-the threat scenarios the design must handle — with the controls that
+the threat scenarios the design must handle, with the controls that
 mitigate each, the residual risk that remains, and the operational
 expectations for errors, cancellation and cleanup.
 
@@ -34,7 +34,7 @@ objectives are:
    capture and cancelled work are explicit failures — never silent
    successes.
 
-Out of scope for the first release (stated openly, not implied): a hosted
+Out of scope for the first release: a hosted
 multi-tenant SaaS, live-production agent deployment, and arbitrary
 untrusted-code execution. Agent code in the local runner is trusted
 project code; the runner is hardened against escapes and egress but is not

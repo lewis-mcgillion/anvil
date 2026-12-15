@@ -226,7 +226,7 @@ Other job kinds remain admin-only. Cancel with
 - Cancelling a `succeeded` or `failed` job is a `409` conflict and leaves
   the job unchanged.
 - The supervisor terminates the runner (target: 10 seconds) and always
-  reclaims resources — container, Unix socket, fixture mounts, job lease —
+  reclaims resources (container, Unix socket, fixture mounts, job lease)
   on cancellation, failure or timeout. Cleanup is the supervisor's duty,
   never the caller's.
 - A worker owns a lease with a unique token and must heartbeat before the
