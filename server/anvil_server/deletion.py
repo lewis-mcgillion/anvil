@@ -1,5 +1,5 @@
-"""Durable, audited deletion of a run or recording and everything derived
-from it.
+"""Durable, audited deletion of a run, recording or suite and everything
+derived from it.
 
 Deletion is the one operation that cannot be undone and cannot be verified
 afterwards from the data it destroyed, so it is done in a single transaction
@@ -53,6 +53,15 @@ async def plan(connection, project_id: UUID, target_kind: str, target_id: UUID) 
     the number of bytes recorded in the audit row is measured from the rows
     that were actually removed rather than estimated.
     """
+    if target_kind == "suite":
+        # A suite owns its versions, runs and case results. The re-executions
+        # its runs queued derive from recordings and go with those instead.
+        size = int((await connection.execute(text("""
+            SELECT coalesce(sum(octet_length(definition::text)), 0)
+            FROM suite_versions WHERE project_id = :project AND suite_id = :suite
+        """), {"project": project_id, "suite": target_id})).scalar_one() or 0)
+        return {"runs": [], "recordings": [], "comparisons": [], "exports": [],
+                "suites": [target_id], "bytes": size}
     if target_kind == "run":
         runs = [target_id]
         recordings = await _recordings_of_run(connection, project_id, target_id)
@@ -60,8 +69,6 @@ async def plan(connection, project_id: UUID, target_kind: str, target_id: UUID) 
         runs = []
         recordings = [target_id]
     else:
-        # Suites have no storage yet; the route rejects them before a job
-        # exists, and a worker must not invent a meaning for one.
         raise DeletionError("Unsupported deletion target")
 
     comparisons: list[UUID] = []
@@ -103,16 +110,26 @@ async def plan(connection, project_id: UUID, target_kind: str, target_id: UUID) 
             FROM archive_exports WHERE project_id = :project AND job_id IN :exports
         """, "exports"), {"project": project_id, "exports": exports})).scalar_one() or 0)
     return {"runs": runs, "recordings": recordings, "comparisons": comparisons,
-            "exports": exports, "bytes": int(size or 0)}
+            "exports": exports, "suites": [], "bytes": int(size or 0)}
 
 
 async def _destroy(connection, project_id: UUID, graph: dict) -> None:
     parameters = {"project": project_id, "runs": graph["runs"],
-                  "recordings": graph["recordings"],
-                  "comparisons": graph["comparisons"], "exports": graph["exports"]}
+                  "recordings": graph["recordings"], "comparisons": graph["comparisons"],
+                  "exports": graph["exports"], "suites": graph["suites"]}
     # Ordered from derived data back to its source: every statement removes
     # rows that the next statement's targets are referenced by.
     for statement, name in (
+        ("DELETE FROM case_results WHERE project_id = :project AND suite_run_id IN"
+         " (SELECT suite_runs.id FROM suite_runs JOIN suite_versions"
+         " ON suite_versions.id = suite_runs.suite_version_id"
+         " WHERE suite_versions.project_id = :project AND suite_versions.suite_id IN :suites)",
+         "suites"),
+        ("DELETE FROM suite_runs WHERE project_id = :project AND suite_version_id IN"
+         " (SELECT id FROM suite_versions WHERE project_id = :project AND suite_id IN :suites)",
+         "suites"),
+        ("DELETE FROM suite_versions WHERE project_id = :project AND suite_id IN :suites", "suites"),
+        ("DELETE FROM suites WHERE project_id = :project AND id IN :suites", "suites"),
         ("DELETE FROM archive_exports WHERE project_id = :project AND job_id IN :exports", "exports"),
         ("DELETE FROM comparison_divergences WHERE project_id = :project"
          " AND comparison_id IN :comparisons", "comparisons"),
@@ -158,7 +175,8 @@ async def run_deletion(engine, project_id: UUID, job_id: UUID, lease_token: UUID
                 audit_id = await audit.record(
                     connection, project_id, kind="delete", reason=request["reason"],
                     root_ids=[request["target_id"]],
-                    resource_ids=graph["runs"] + graph["recordings"] + graph["comparisons"],
+                    resource_ids=(graph["runs"] + graph["recordings"] + graph["comparisons"]
+                                  + graph["suites"]),
                     size_bytes=graph["bytes"])
                 await connection.execute(text("""
                     UPDATE deletion_requests SET audit_event_id = :audit

@@ -707,7 +707,7 @@ async def test_admin_settings_key_lifecycle_and_recording_read(engine):
         assert cancelled.status_code == 200
         assert cancelled.json()["status"] == "cancelled"
         assert (await client.post(deletion_url, json={"target_kind": "suite", "target_id": str(new_uuid7())},
-                                  headers=headers)).status_code == 400
+                                  headers={**headers, "Idempotency-Key": str(new_uuid7())})).status_code == 404
 
 
 @pytest.mark.asyncio

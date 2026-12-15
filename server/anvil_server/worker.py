@@ -15,6 +15,7 @@ from .exports import process_export
 from .jobs import JobQueue, LeaseLost, run_with_heartbeat
 from .reexecutions import process_reexecution
 from .retention import sweep_retention
+from .suite_runs import process_suite_run
 
 
 async def process_seal(engine: AsyncEngine, project_id: UUID, job_id: UUID) -> bool:
@@ -56,16 +57,28 @@ async def process_seal(engine: AsyncEngine, project_id: UUID, job_id: UUID) -> b
 
 
 PROCESSORS = {"seal": process_seal, "export": process_export, "deletion": process_deletion,
-              "comparison": process_comparison, "reexecution": process_reexecution}
+              "comparison": process_comparison, "reexecution": process_reexecution,
+              "suite_run": process_suite_run}
 
 
 async def work_once(engine: AsyncEngine, project_id: UUID) -> bool:
     await JobQueue(engine, timedelta(seconds=30)).recover_expired(project_id)
     await sweep_retention(engine, project_id)
     async with project_connection(engine, project_id) as connection:
+        # A suite run's job evaluates its cases, so it waits until every case
+        # job has finished.
         job = (await connection.execute(text("""
             SELECT id, kind FROM jobs WHERE project_id = :project AND kind = ANY(:kinds)
               AND status = 'queued' AND attempts < max_attempts
+              AND NOT EXISTS (
+                SELECT 1 FROM suite_runs
+                JOIN case_results ON case_results.project_id = suite_runs.project_id
+                  AND case_results.suite_run_id = suite_runs.id
+                JOIN reexecution_requests ON reexecution_requests.id = case_results.reexecution_id
+                JOIN jobs AS case_jobs ON case_jobs.project_id = reexecution_requests.project_id
+                  AND case_jobs.id = reexecution_requests.job_id
+                WHERE suite_runs.project_id = jobs.project_id AND suite_runs.job_id = jobs.id
+                  AND case_jobs.status IN ('queued', 'running', 'cancelling'))
             ORDER BY created_at, id LIMIT 1
         """), {"project": project_id, "kinds": list(PROCESSORS)})).mappings().first()
     if job is None:

@@ -206,8 +206,8 @@ Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
 `0002_administration`, `0003_run_metadata`, `0004_seal_jobs`,
 `0005_agent_versions`, `0006_archive_jobs`, `0007_comparisons`,
 `0008_privacy_deletion`, `0008_attempt_evidence`, `0009_fault_reports`,
-`0010_background_jobs`, `0011_capture_quota`, `0012_scrub_key_secrets`, then
-`0013_reexecutions`.
+`0010_background_jobs`, `0011_capture_quota`, `0012_scrub_key_secrets`,
+`0013_reexecutions`, then `0014_suites`.
 
 ## Re-execution routes
 
@@ -220,6 +220,21 @@ sealing marked replay-ineligible is `409 conflict`. `candidate_run_id` is
 always `null`, because the runner's events are not yet stored as a candidate
 run. Attempt evidence call budgets may now be `0`, as the `Budgets` schema
 already allowed. See [Recorded re-execution](recorded-reexecution.md).
+
+## Suite routes
+
+`createSuite`, `createSuiteVersion`, `createSuiteRun`, `getSuiteRun` and
+`getSuiteRunReport` are now served and need `0014_suites`. The contract now
+lists the `project_id` query parameter that the unscoped suite paths require,
+as every other unscoped path already does. Each path is also served under
+`/v1/projects/{project_id}/`. `getSuiteRunReport` answers `409` until the run
+has succeeded. A suite version stores the normalized definition, and its
+`hash` covers that definition, not local file sizes. `requestDeletion` now
+accepts `target_kind: suite` instead of answering `400`. Attempt evidence has
+a new `failure_code`, `fixture_mismatch`, for an agent whose calls left the
+recording. It was `runner_error` before. The example runner agent now reports
+adapter version `1.0.0`, which the suite grammar requires. See
+[Regression suite foundations](suites.md#server-suite-runs).
 
 ## OpenTelemetry span mapping
 

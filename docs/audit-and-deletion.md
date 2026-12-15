@@ -59,14 +59,15 @@ authorization story, and the absence of one is not an oversight.
 ## Deletion
 
 `POST /v1/projects/{id}/deletions` queues a job; the worker
-(`python -m anvil_server.worker`) carries it out in `process_deletion`. Suites are rejected at the route, because they have no
-storage yet and a worker must not invent a meaning for a target it cannot
-delete.
+(`python -m anvil_server.worker`) carries it out in `process_deletion`.
 
 Deleting a **run** also destroys its streams, events, artifacts, seal request,
 any recording sealed from it, any archive export of that recording, and any
 comparison in which it took part. Deleting a **recording** destroys the
-recording, its exports and its comparisons, and leaves the run.
+recording, its exports and its comparisons, and leaves the run. Deleting a
+**suite** destroys its versions, its runs and their case results. The
+re-executions those runs queued derive from recordings, so they are deleted
+with the recording, which also removes the case results that point at them.
 
 This is cascade-by-construction rather than cascade-by-constraint:
 `recordings` references `runs` with `ON DELETE RESTRICT` precisely so that a
