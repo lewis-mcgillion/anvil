@@ -120,6 +120,30 @@ def _pointer_token(key: str) -> str:
     return key.replace("~", "~0").replace("/", "~1")
 
 
+# A JSON pointer (RFC 6901) to a field below the root: one or more `/token`
+# segments, where `~` only appears as the escapes `~0` and `~1`.
+_POINTER = re.compile(r"(?:/(?:[^~/]|~[01])*)+")
+
+
+def _declared_pointers(declared: Any) -> list[str]:
+    """Validate the client's declared `redactions` as JSON pointers.
+
+    The list is stored and exported verbatim, so it must not be a side channel
+    around the scrub: anything that is not a pointer, or a pointer that carries
+    a credential-shaped value, is refused rather than stored.
+    """
+    if declared is None:
+        return []
+    if not isinstance(declared, list):
+        raise PolicyError("redactions must be a list of JSON pointers")
+    for pointer in declared:
+        if not isinstance(pointer, str) or _POINTER.fullmatch(pointer) is None:
+            raise PolicyError("redactions must be a list of JSON pointers")
+        if _redact_values(pointer) != pointer:
+            raise PolicyError("redactions must not contain credential-shaped values")
+    return declared
+
+
 def enforce(event_type: str, payload: dict) -> tuple[dict, list[str]]:
     """Return a scrubbed payload and the JSON pointers that were redacted.
 
@@ -169,13 +193,11 @@ def enforce(event_type: str, payload: dict) -> tuple[dict, list[str]]:
         else:
             result[key] = scrub(value, child_path, 0)
 
-    declared = payload.get("redactions")
-    if declared is not None and not isinstance(declared, list):
-        raise PolicyError("redactions must be a list of JSON pointers")
+    declared = _declared_pointers(payload.get("redactions"))
     # The client's own declared redactions are preserved. They describe data
     # that was already removed before export, which the server cannot observe
     # and must not silently drop from the record.
-    pointers = sorted({*(declared or []), *redacted})
+    pointers = sorted({*declared, *redacted})
     if pointers:
         result["redactions"] = pointers
 

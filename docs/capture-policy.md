@@ -63,6 +63,15 @@ Each removal is recorded as a JSON pointer in the event's `redactions` array,
 so a reader can see exactly what was taken and from where. Pointers the client
 declared are preserved; the server's are merged with them.
 
+The declared list is stored and exported as is, so it is checked rather than
+scrubbed. Every entry must be an RFC 6901 JSON pointer below the root (a
+string that starts with `/` and uses `~` only in `~0` and `~1`). An entry
+that holds a credential-shaped value is also refused, even if it is a valid
+pointer. The event is rejected with `400 invalid_request` rather than stored,
+because rewriting the list would falsify what the client said it had removed.
+The server does not check that a declared pointer resolves to a field in the
+payload, since the field it names may already have been removed before export.
+
 Any event the server redacted loses replay eligibility: `replay_safe` combines
 with `and` and is never granted by the server. Replaying a `[REDACTED]`
 placeholder would fabricate evidence of an exchange that never happened.
