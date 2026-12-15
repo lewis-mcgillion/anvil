@@ -54,13 +54,17 @@ def recording():
 
 
 class StubRunRepository:
+    capture_status = "open"
+    deleted = False
+
     def __init__(self, engine):
         self.engine = engine
 
     async def get(self, project_id, run_id):
-        if run_id != RUN:
+        if run_id != RUN or type(self).deleted:
             return None
-        return {"id": run_id, "project_id": project_id, "execution_outcome": "completed"}
+        return {"id": run_id, "project_id": project_id, "execution_outcome": "completed",
+                "capture_status": type(self).capture_status}
 
 
 class StubEventRepository:
@@ -86,6 +90,8 @@ class ExplodingBroker:
 def client(monkeypatch):
     StubEventRepository.events = recording()
     StubEventRepository.calls = []
+    StubRunRepository.capture_status = "open"
+    StubRunRepository.deleted = False
 
     async def allow(engine, request, project_id, required):
         assert required == "runs:read"
@@ -94,6 +100,7 @@ def client(monkeypatch):
     monkeypatch.setattr(app_module, "authorize", allow)
     monkeypatch.setattr(app_module, "RunRepository", StubRunRepository)
     monkeypatch.setattr(app_module, "EventRepository", StubEventRepository)
+    monkeypatch.setattr(app_module, "sealed_indexes", app_module.SealedIndexCache(max_events=100))
 
     def refuse(*args, **kwargs):
         raise AssertionError("playback scheduled background work")
@@ -140,7 +147,6 @@ def test_projection_reports_position_and_cursors(client):
     assert body["event_count"] == 5
     assert body["cursor"] == "e4"
     assert body["next_cursor"] is None
-    assert body["checkpoint_positions"] == [0]
 
 
 def test_projection_seek_matches_prefix_projection(client):
@@ -182,6 +188,45 @@ def test_repeated_requests_are_byte_identical(client):
     first = client.get(projection_url(), headers=AUTH)
     second = client.get(projection_url(), headers=AUTH)
     assert first.content == second.content
+
+
+@pytest.mark.parametrize("state", ["sealed_complete", "sealed_incomplete"])
+def test_a_sealed_run_is_read_once_and_every_seek_stays_exact(client, state):
+    StubRunRepository.capture_status = state
+    index = ProjectionIndex(recording(), run_id=str(RUN))
+    for cursor in ["e3", "e0", "e4", "e1", "e2"]:
+        body = client.get(projection_url(), params={"cursor": cursor}, headers=AUTH).json()
+        assert body["projection"] == index.at(index.position_of(cursor))
+    assert len(StubEventRepository.calls) == 1
+
+
+@pytest.mark.parametrize("state", ["open", "sealing"])
+def test_a_run_that_can_still_change_is_read_on_every_request(client, state):
+    StubRunRepository.capture_status = state
+    StubEventRepository.events = recording()[:2]
+    assert client.get(projection_url(), headers=AUTH).json()["event_count"] == 2
+    StubEventRepository.events = recording()
+    assert client.get(projection_url(), headers=AUTH).json()["event_count"] == 5
+
+
+def test_a_deleted_sealed_run_is_not_served_from_the_cache(client):
+    StubRunRepository.capture_status = "sealed_complete"
+    assert client.get(projection_url(), headers=AUTH).status_code == 200
+    StubRunRepository.deleted = True
+    assert client.get(projection_url(), headers=AUTH).status_code == 404
+
+
+def test_denied_access_is_checked_before_the_cache(client, monkeypatch):
+    StubRunRepository.capture_status = "sealed_complete"
+    assert client.get(projection_url(), headers=AUTH).status_code == 200
+
+    async def deny(engine, request, project_id, required):
+        raise AccessDenied("Permission denied")
+
+    monkeypatch.setattr(app_module, "authorize", deny)
+    response = client.get(projection_url(), headers=AUTH)
+    assert response.status_code == 403
+    assert "projection" not in response.json()
 
 
 def test_timestamp_order_never_changes_the_projection(client):

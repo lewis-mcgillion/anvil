@@ -159,7 +159,7 @@ Initial targets, to be benchmarked and refined through ADR rather than represent
 | Ingest p95 | below 250 ms for 100-event batches |
 | SDK hot path p95 | below 1 ms/event excluding network |
 | Playback | same canonical projection hash across repeated runs |
-| Seek p95 | below 250 ms for 10k-event recordings with checkpoints |
+| Seek p95 | below 250 ms for 10k-event sealed recordings |
 | Comparison | below 5 seconds for 10k-event pairs |
 | Runner startup p95 | below 5 seconds for cached OCI image |
 | Runner cancellation | termination within 10 seconds |

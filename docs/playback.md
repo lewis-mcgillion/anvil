@@ -69,8 +69,12 @@ GET /v1/projects/{project_id}/runs/{run_id}/streams
 ```
 
 `projection` returns the fold, its canonical `projection_hash`, the current
-`position`, `checkpoint_positions`, and a `next_cursor` for forward paging.
-Omitting `cursor` projects the whole recording. `streams` returns the
+`position`, and a `next_cursor` for forward paging. Omitting `cursor` projects
+the whole recording. A seek folds the ordered prefix up to the cursor. For a
+sealed run, whose events can no longer change, the server keeps the ordered
+events in memory between requests, least recently used first out, up to
+200,000 events across runs. Every request still checks authorization and that
+the run exists before using them. `streams` returns the
 reconstructed presentation per invocation: the text a user saw, its frames and
 whether the stream was `truncated`.
 
@@ -156,7 +160,7 @@ pinned in `projections.json`, which records for each fixture:
 * `projection_hash` — the canonical hash of the complete projection,
 * `position_hashes` — the hash after every prefix, so cursor seeking is pinned
   too,
-* `checkpoint_positions` and `event_count`,
+* `event_count`,
 * or, for a recording that must fail, `projectable: false` and the error type.
 
 Hashes are SHA-256 over the [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785)

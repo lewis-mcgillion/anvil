@@ -172,13 +172,13 @@ test("scrolls and seeks a 10,000-event run in the dashboard within the seek targ
     rendered_rows_while_scrolling: renderedRows,
     // Timed from the test process: each sample includes Playwright's command round trip.
     browser_seek_ms: summarize(browserSeek),
-    // Timed from the test process over loopback HTTP to uvicorn.
+    // Timed from the test process over loopback HTTP to uvicorn. The first
+    // sample reads and orders the sealed run; later samples reuse that index.
     server_projection_seek_ms: summarize(serverSeek),
   };
   const output = process.env.ANVIL_E2E_MEASUREMENT ?? testInfo.outputPath("dashboard-measurement.json");
   fs.writeFileSync(output, JSON.stringify(measurement, null, 2));
   await testInfo.attach("dashboard-measurement", { path: output, contentType: "application/json" });
-  // The target gates the dashboard's seek. The projection API is recorded but
-  // not gated: it reloads every event and rebuilds its checkpoints per request.
   expect(measurement.browser_seek_ms.p95).toBeLessThan(SEEK_P95_TARGET_MS);
+  expect(measurement.server_projection_seek_ms.p95).toBeLessThan(SEEK_P95_TARGET_MS);
 });
