@@ -1,0 +1,540 @@
+{
+ "[Security] One capture request can stall the whole API: quadratic private-key regex runs before size limits": {
+  "rank": 1,
+  "number": 270,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/270",
+  "labels": [
+   "factory"
+  ]
+ },
+ "[Security] Secrets placed in payload.redactions are stored and exported verbatim": {
+  "rank": 2,
+  "number": 271,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/271",
+  "labels": [
+   "factory"
+  ]
+ },
+ "A deletion that was cancelled, failed or skipped for a hold can never be requested again": {
+  "rank": 3,
+  "number": 272,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/272",
+  "labels": [
+   "factory"
+  ]
+ },
+ "SDK: one failed batch burns sequence numbers and the server rejects the rest of the run": {
+  "rank": 4,
+  "number": 273,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/273",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "NUL characters and non-finite numbers in a request crash the API with 500 instead of 400": {
+  "rank": 5,
+  "number": 274,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/274",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Unhandled server errors return a bare text/plain 500 with no security headers or request ID": {
+  "rank": 6,
+  "number": 275,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/275",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Captures that follow the published schema, including everything the Python SDK sends, can never be replay-eligible": {
+  "rank": 7,
+  "number": 276,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/276",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "A comparison reports pass when the baseline is incomplete or the candidate run is still open": {
+  "rank": 8,
+  "number": 277,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/277",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "[Security] Server capture policy misses common credential shapes it documents": {
+  "rank": 9,
+  "number": 278,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/278",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Playback projection reads field names the event schema never emits, so different runs hash the same": {
+  "rank": 10,
+  "number": 279,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/279",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "SDK redaction matches credential words as substrings and redacts token counts and max_tokens": {
+  "rank": 11,
+  "number": 280,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/280",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "A run whose started_at is ahead of the server clock can never be sealed": {
+  "rank": 12,
+  "number": 281,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/281",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "One job that raises an unexpected error kills the worker process": {
+  "rank": 13,
+  "number": 282,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/282",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "SDK exporter thread dies on an unexpected error and later events vanish without incomplete being set": {
+  "rank": 14,
+  "number": 283,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/283",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Crash-recovery spool cannot be drained into a real server after an outage of two or more batches": {
+  "rank": 15,
+  "number": 284,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/284",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Sealing pairs invocations by count only, so an unanswered tool call seals as complete and eligible": {
+  "rank": 16,
+  "number": 285,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/285",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "The same artifact bytes cannot be attached to two runs, and concurrent uploads return 500": {
+  "rank": 17,
+  "number": 286,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/286",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Artifact names with a slash, or duplicate names, make a sealed recording unexportable": {
+  "rank": 18,
+  "number": 287,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/287",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "[Security] Reusing another project's event, run or stream ID returns 500 and reveals that the ID exists": {
+  "rank": 19,
+  "number": 288,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/288",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "[Security] Unauthenticated clients can make the API buffer 85 MiB per request on any path ending in /imports:verified": {
+  "rank": 20,
+  "number": 289,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/289",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Concurrent comparison requests with the same Idempotency-Key each create a comparison": {
+  "rank": 21,
+  "number": 290,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/290",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "The /streams endpoint repeats cumulative text in every frame: a 60 KB stream produces a 302 MB response": {
+  "rank": 22,
+  "number": 291,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/291",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "A payload integer above 2^53 makes the projection endpoint return a bare 500": {
+  "rank": 23,
+  "number": 292,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/292",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "The API container image cannot start: anvil_server imports anvil_schema, which the image does not install": {
+  "rank": 24,
+  "number": 293,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/293",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Compose README migration list omits 0014_suites, leaving a ready API with a crashing worker": {
+  "rank": 25,
+  "number": 294,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/294",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Readiness reports ok on an unmigrated database and without a cursor secret": {
+  "rank": 26,
+  "number": 295,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/295",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "scripts/apply_migrations.py cannot be re-run and cannot upgrade an existing database": {
+  "rank": 27,
+  "number": 296,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/296",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "GET /jobs/{id} returns the worker lease token and other undeclared fields, with non-RFC 3339 timestamps": {
+  "rank": 28,
+  "number": 297,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/297",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Verified import drops run metadata, and the imported run breaks the dashboard run list": {
+  "rank": 29,
+  "number": 298,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/298",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "[Security] projects, principals and organizations have no row-level security": {
+  "rank": 30,
+  "number": 299,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/299",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "[Security] A capture key can also be given suites or admin scopes": {
+  "rank": 31,
+  "number": 300,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/300",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Dashboard: a failed load cannot be retried and resubmitting the same ID never refetches": {
+  "rank": 32,
+  "number": 301,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/301",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Dashboard: watching a run floods the run list with refetches and never shows the stream ended": {
+  "rank": 33,
+  "number": 302,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/302",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Dashboard: keyboard users must Tab through every loaded event to get past the timeline": {
+  "rank": 34,
+  "number": 303,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/303",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Dashboard: errors for runs, comparisons and deletions talk about the project list, and a 401 leaves the session open": {
+  "rank": 35,
+  "number": 304,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/304",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Dashboard: every route change refetches the project list and remounts the page": {
+  "rank": 36,
+  "number": 305,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/305",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Dashboard: UUID inputs use an invalid pattern, so nothing is validated in the browser": {
+  "rank": 37,
+  "number": 306,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/306",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Dashboard: run filters search only the loaded page but say no runs match": {
+  "rank": 38,
+  "number": 307,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/307",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Dashboard: the comparison inspector hides job status and shows placeholders as results": {
+  "rank": 39,
+  "number": 308,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/308",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Dashboard nginx config sends no security or cache headers and serves index.html for missing assets": {
+  "rank": 40,
+  "number": 309,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/309",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Compose web service cannot start: stock nginx needs capabilities the compose file drops": {
+  "rank": 41,
+  "number": 310,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/310",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Quota check scans the whole runs table on every capture request": {
+  "rank": 42,
+  "number": 311,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/311",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Ingest issues two SQL statements per event and re-measures the whole run on every batch": {
+  "rank": 43,
+  "number": 312,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/312",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Retention sweep scans and sorts every sealed run on every worker tick": {
+  "rank": 44,
+  "number": 313,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/313",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Projection of fan-out runs is quadratic and blocks the event loop: one GET stalls the API for 13 seconds": {
+  "rank": 45,
+  "number": 314,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/314",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Comparing two 10k-event runs takes about 60 seconds: alignment is quadratic": {
+  "rank": 46,
+  "number": 315,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/315",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Stream reconstruction ignores chunk_index: missing or duplicate chunks give a wrong transcript marked complete": {
+  "rank": 47,
+  "number": 316,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/316",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "CLI prints Python tracebacks for malformed recordings and bad options": {
+  "rank": 48,
+  "number": 317,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/317",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "SDK: a full batch inside the 4 MiB cap is rejected with 413 because the server counts re-serialized bytes": {
+  "rank": 49,
+  "number": 318,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/318",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "SDK: client.run(run_id=...) cannot attach to an existing run on the real server": {
+  "rank": 50,
+  "number": 319,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/319",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "SDK: spool drain treats a permanent rejection as transient, so one bad run blocks every other run": {
+  "rank": 51,
+  "number": 320,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/320",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "SDK: events still queued at close() are discarded even when a spool is configured": {
+  "rank": 52,
+  "number": 321,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/321",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "SDK: a forked child inherits a client with no exporter thread and its events are never sent": {
+  "rank": 53,
+  "number": 322,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/322",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "docs/sdk.md: the spool example raises as written and the end of the page is corrupted": {
+  "rank": 54,
+  "number": 323,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/323",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "OpenAPI omits the required project_id query parameter on five operations": {
+  "rank": 55,
+  "number": 325,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/325",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Run and Event responses carry nulls and extra fields that the closed schemas forbid": {
+  "rank": 56,
+  "number": 326,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/326",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "POST /v1/projects always returns 503, even without credentials": {
+  "rank": 57,
+  "number": 327,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/327",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Unknown routes and wrong methods return FastAPI's default JSON instead of a problem document": {
+  "rank": 58,
+  "number": 328,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/328",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "anvil_schema accepts NaN and trailing newlines that the TypeScript validator rejects": {
+  "rank": 59,
+  "number": 329,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/329",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "make build always fails and make lint fails on a fresh clone": {
+  "rank": 60,
+  "number": 330,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/330",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Readiness hangs for 60 seconds when the database accepts connections but does not answer": {
+  "rank": 61,
+  "number": 331,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/331",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Postgres test suite needs an undocumented seed and fails when run twice on one database": {
+  "rank": 62,
+  "number": 332,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/332",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "test_capture_without_credentials_is_rejected only passes after other tests have run": {
+  "rank": 63,
+  "number": 333,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/333",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Compiled Python files are tracked in git": {
+  "rank": 64,
+  "number": 334,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/334",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "Retrying an artifact upload at the 64 MiB run cap returns 413 instead of the original 201": {
+  "rank": 65,
+  "number": 335,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/335",
+  "labels": [
+   "review-backlog"
+  ]
+ },
+ "[Owner] The required verify check does not cover runner isolation, e2e or contract workflows, and actions are pinned by tag": {
+  "rank": 66,
+  "number": 336,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/336",
+  "labels": [
+   "review-backlog",
+   "needs-owner"
+  ]
+ },
+ "[Owner] Dashboard unit tests and lint are run by nothing": {
+  "rank": 67,
+  "number": 337,
+  "url": "https://github.com/lewis-mcgillion/anvil/issues/337",
+  "labels": [
+   "review-backlog",
+   "needs-owner"
+  ]
+ }
+}
