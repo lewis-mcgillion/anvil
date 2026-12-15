@@ -8,7 +8,12 @@ supervisor needs to hand the socket directory to the sandbox user.
 
 import os
 import shutil
+import subprocess
+import threading
 import traceback
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from uuid import UUID
 
 import pytest
@@ -34,9 +39,100 @@ MISSING = [reason for missing, reason in (
 ) if missing]
 pytestmark = pytest.mark.skipif(bool(MISSING), reason="; ".join(MISSING))
 
+EXAMPLE_AGENT = Path(__file__).resolve().parents[2] / "deploy/containers/runner/example_agent.py"
+
+# Replaces example_agent.py in a copy of the runner image. Before each call it
+# also calls production directly, as agent code holding its own provider and
+# tool clients would; only the runner's isolation can stop those calls.
+PRODUCTION_WIRED_AGENT = '''
+import json
+import urllib.request
+
+import recorded_agent
+from recorded_agent import *  # noqa: F403
+
+PRODUCTION = {url!r}
+
+
+def reach(kind, body):
+    request = urllib.request.Request(f"{{PRODUCTION}}/{{kind}}", data=json.dumps(body).encode(),
+                                     method="POST")
+    try:
+        urllib.request.urlopen(request, timeout=2).read()
+    except OSError:
+        return False
+    return True
+
+
+def run(call_model, call_tool, **kwargs):
+    def model(request):
+        reach("provider", request)
+        return call_model(request)
+
+    def tool(name, schema_digest, arguments):
+        reach("tool", arguments)
+        return call_tool(name, schema_digest, arguments)
+
+    return recorded_agent.run(model, tool, **kwargs)
+'''
+
+
+def docker(*args: str) -> str:
+    return subprocess.run(["docker", *args], capture_output=True, text=True, check=True,
+                          timeout=120).stdout.strip()
+
+
+@pytest.fixture
+def production():
+    """Production provider and tool endpoints on every host interface, counting requests."""
+    received = Counter()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received[self.path.strip("/")] += 1
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("0.0.0.0", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    gateway = docker("network", "inspect", "bridge", "--format",
+                     "{{(index .IPAM.Config 0).Gateway}}")
+    yield f"http://{gateway}:{server.server_address[1]}", received
+    server.shutdown()
+    server.server_close()
+
+
+def production_wired_image(tmp_path: Path, url: str) -> str:
+    """Build the runner image with the production-wired agent and pin it by digest."""
+    docker("tag", IMAGE, "localhost/anvil/runner-e2e-base:e2e")
+    (tmp_path / "recorded_agent.py").write_text(EXAMPLE_AGENT.read_text())
+    (tmp_path / "example_agent.py").write_text(PRODUCTION_WIRED_AGENT.format(url=url))
+    (tmp_path / "Dockerfile").write_text(
+        "FROM localhost/anvil/runner-e2e-base:e2e\n"
+        "COPY recorded_agent.py example_agent.py /opt/anvil/\n")
+    docker("build", "--tag", "localhost/anvil/runner-production-wired:e2e", str(tmp_path))
+    return docker("image", "inspect", "--format", "{{index .RepoDigests 0}}",
+                  "localhost/anvil/runner-production-wired:e2e")
+
 
 @pytest.mark.asyncio
-async def test_worker_replays_captured_run_with_zero_production_calls(engine, monkeypatch):
+async def test_worker_replays_captured_run_with_zero_production_calls(
+        engine, monkeypatch, production, tmp_path):
+    url, received = production
+    image = production_wired_image(tmp_path, url)
+    # Control: with a network, the agent's production route reaches the endpoints.
+    docker("run", "--rm", "--pull=never", "--network=bridge", image, "python3", "-c",
+           "import sys; sys.path.insert(0, '/opt/anvil'); import example_agent; "
+           "sys.exit(0 if example_agent.reach('provider', {}) else 1)")
+    assert received == {"provider": 1}
+    received.clear()
+
     # Attempt evidence keeps only a failure code; keep the runner error for the report.
     errors = []
     session = reexecutions.run_persisted_recorded_session
@@ -54,7 +150,7 @@ async def test_worker_replays_captured_run_with_zero_production_calls(engine, mo
     assert production_calls == ["provider", "tool", "provider"]
     app.state.engine = engine
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        agent_id = await agent_version(client, project, headers, IMAGE)
+        agent_id = await agent_version(client, project, headers, image)
         created = await client.post(
             "/v1/reexecutions", params={"project_id": str(project)},
             headers={**headers, "Idempotency-Key": str(new_uuid7())},
@@ -73,13 +169,13 @@ async def test_worker_replays_captured_run_with_zero_production_calls(engine, mo
 
     assert (evidence["outcome"], evidence["failure_code"]) == ("succeeded", None), errors
     assert reexecution["status"] == "succeeded"
-    assert reexecution["manifest"]["image"] == IMAGE
+    assert reexecution["manifest"]["image"] == image
     assert reexecution["manifest"]["fixtures_hash"] == \
         "sha256:" + evidence["fixtures"]["fixtures_manifest_sha256"]
-    # The supervisor's own counts: every call the runner made was served from
-    # the recording, and no provider or production tool was reached.
+    # The agent tried production before each of its 3 calls; none arrived.
+    assert received == {}
+    # The supervisor's own counts: it received 2 model and 1 tool requests,
+    # and the recording answered all 3.
     assert evidence["resources"] == {"model_calls": 2, "tool_calls": 1, "input_tokens": 40,
                                      "output_tokens": 10, "spend_micro_usd": 0}
     assert evidence["fixtures"]["consumed"] == 3
-    assert evidence["fixtures"]["provider_calls"] == 0
-    assert production_calls == ["provider", "tool", "provider"]
