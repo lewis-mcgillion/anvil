@@ -318,24 +318,35 @@ See [dashboard.md](dashboard.md).
 These are known gaps. They are listed because a reader who assumes the
 opposite will be wrong.
 
-- **Isolation.** Re-execution has no sandboxed runner. The replay package is
-  capability-free, which is a strong property for the replay path itself,
-  but there is no OS-level isolation boundary around an agent under test.
+- **Isolation.** Recorded re-execution runs the agent in a Docker container
+  with no network, a read-only root, no capabilities and a seccomp profile;
+  see [recorded-reexecution.md](recorded-reexecution.md). That is container
+  isolation for trusted project code on a shared kernel, not a sandbox for
+  hostile code: a container-runtime escape is outside Anvil's control, and
+  gVisor or microVM isolation is deferred. The container probes skip
+  without Docker and a runner image, and the end-to-end re-execution test
+  also needs root; the `Runner isolation` CI workflow runs them on Linux and
+  fails if they skip. Runner image layer contents are not verified.
 - **Live models.** There is no model broker, so no budget, no provider
   credential handling, and no live-model re-execution.
 - **Judges.** A schema-constrained judge exists and is proven against
   malformed, refused and adversarial responses, but nothing calls it: no
   broker is implemented, and the comparison job does not run one, so a
   stored comparison is still `not_run` in practice.
-- **End-to-end runs.** Only the capture-API-to-dashboard path runs end to
-  end against the real server. No SDK or agent adapter takes part in that
-  test, and a full agent-to-dashboard run is not covered.
+- **End-to-end runs.** Separate tests cover separate segments against the
+  real server and PostgreSQL: capture API to dashboard, a Google ADK run
+  captured through the SDK and sealed, and a run captured through the
+  server's ingest path re-executed in the isolated runner. No single test
+  runs an agent from capture through re-execution to the dashboard.
+  SDK-captured model calls are not yet replay-safe, so no SDK or ADK
+  capture is re-executed, and no real ADK agent runs in the runner.
 - **Projection seek latency on open runs.** Only a sealed run's index is
   kept between requests. A run that is still open is read and ordered on
   every request, so its seek time grows with run length and has no target.
-- **Deployment.** There is no packaged installation, no backup/restore
-  procedure and no published benchmark; nothing here is a statement about
-  behaviour under production load.
+- **Deployment.** There is no packaged production installation; the Compose
+  setup is local-only. A backup/restore procedure is documented in the
+  [operator manual](operator-manual.md), but nothing here is a statement
+  about behaviour under production load.
 - **Redaction completeness.** The capture policy removes what it recognises.
   It is a reduction in exposure, not a proof that no secret can ever reach
   storage; see [capture-policy.md](capture-policy.md).

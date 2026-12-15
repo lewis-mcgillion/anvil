@@ -137,6 +137,33 @@ rotated by creating a replacement with `rotated_from`, and revocation is a
 timestamped state transition. The migration rejects unknown scopes and
 prevents capture keys from being combined with read or replay access.
 
+## Schema migrations
+
+The PostgreSQL job lease store is introduced by the additive
+`migrations/0002_jobs.sql` migration. It records attempts and interrupted
+worker outcomes without rewriting existing event or recording data.
+
+Migration `0003_run_metadata.sql` adds nullable columns for capture agent,
+adapter, adapter version and trace identifiers. Old runs remain readable;
+new capture requests persist these fields. `0004_seal_jobs` enables durable
+asynchronous sealing. `0005_agent_versions` registers digest-pinned OCI agent
+images. Agent versions are project-scoped and enforce the immutable SHA-256
+image reference format in PostgreSQL. The registration endpoint does not
+execute images or grant execution permissions. The re-execution runner must
+enforce isolation and fixture requirements independently before launching a
+workload.
+
+`scripts/apply_migrations.py` applies the files in this order. It refuses to
+run if `migrations/` and its own list differ, or if the list below differs
+from its own.
+
+Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
+`0002_administration`, `0003_run_metadata`, `0004_seal_jobs`,
+`0005_agent_versions`, `0006_archive_jobs`, `0007_comparisons`,
+`0008_privacy_deletion`, `0008_attempt_evidence`, `0009_fault_reports`,
+`0010_background_jobs`, `0011_capture_quota`, `0012_scrub_key_secrets`,
+`0013_reexecutions`, then `0014_suites`.
+
 ## Process for contract changes
 
 1. Update `api/openapi.yaml` and/or `proto/anvil/runner/v1/runner.proto`.
@@ -146,22 +173,6 @@ prevents capture keys from being combined with read or replay access.
 4. Update `docs/api-contract.md` and this document in the same change.
 5. Contract changes ship with fixtures or conformance coverage (ANVIL-006)
    before dependent features land.
-
-The PostgreSQL job lease store is introduced by the additive
-`migrations/0002_jobs.sql` migration. It records attempts and interrupted
-worker outcomes without rewriting existing event or recording data.
-
-Migration `0003_run_metadata.sql` adds nullable columns for capture agent,
-adapter, adapter version and trace identifiers. Old runs remain readable;
-new capture requests persist these fields. Apply migrations in order:
-`0001_core`, `0002_authorization`, `0002_jobs`,
-`0002_administration`, then `0003_run_metadata`.
-Apply `0004_seal_jobs` afterwards to enable durable asynchronous sealing.
-Apply `0005_agent_versions` next to register digest-pinned OCI agent images.
-Agent versions are project-scoped and enforce the immutable SHA-256 image
-reference format in PostgreSQL. The registration endpoint does not execute
-images or grant execution permissions. Any future replay runner must enforce
-isolation and fixture requirements independently before launching a workload.
 
 ## Capture contract corrections and quotas
 
@@ -202,12 +213,8 @@ already documented in `docs/api-contract.md`:
   every stored idempotency response. Earlier keyed creations then replay
   without a secret, as above. The keys themselves stay valid.
 
-Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
-`0002_administration`, `0003_run_metadata`, `0004_seal_jobs`,
-`0005_agent_versions`, `0006_archive_jobs`, `0007_comparisons`,
-`0008_privacy_deletion`, `0008_attempt_evidence`, `0009_fault_reports`,
-`0010_background_jobs`, `0011_capture_quota`, `0012_scrub_key_secrets`,
-`0013_reexecutions`, then `0014_suites`.
+Apply `0011_capture_quota` and `0012_scrub_key_secrets` in the order given
+under [Schema migrations](#schema-migrations).
 
 ## Re-execution routes
 
