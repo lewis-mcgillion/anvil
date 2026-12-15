@@ -3,5 +3,6 @@ trigger: "The build station wrote correct code twice but stopped as blocked, bec
 lesson: "Before a build station starts, check that its sandbox can do what every ticket needs (install web dependencies, run scripts/verify.sh, commit to .git), because a missing capability costs a full build and a human round trip however correct the code is."
 evidence:
   - https://github.com/lewis-mcgillion/anvil/issues/257
-occurrences: 1
+  - https://github.com/lewis-mcgillion/anvil/issues/263
+occurrences: 2
 ---
