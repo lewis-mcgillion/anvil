@@ -1,7 +1,7 @@
 """Cross-language contract tests for the frozen v1 schemas.
 
-Every fixture in ``fixtures/schema/v1`` is validated here; the Go and
-TypeScript suites iterate exactly the same files and must agree.
+Every fixture in ``fixtures/schema/v1`` is validated here; the
+TypeScript suite iterates exactly the same files and must agree.
 """
 
 from __future__ import annotations

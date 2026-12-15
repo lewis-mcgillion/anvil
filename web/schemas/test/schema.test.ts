@@ -1,8 +1,8 @@
 /**
  * Cross-language contract tests for the frozen v1 schemas.
  *
- * Every fixture in `fixtures/schema/v1` is validated here; the Go and
- * Python suites iterate exactly the same files and must agree.
+ * Every fixture in `fixtures/schema/v1` is validated here; the
+ * Python suite iterates exactly the same files and must agree.
  */
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
