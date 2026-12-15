@@ -134,7 +134,7 @@ def test_unreachable_database_is_an_explicit_503():
     with socket.socket() as closed:
         closed.bind(("127.0.0.1", 0))
         port = closed.getsockname()[1]
-    app.state.engine = engine_for(f"postgresql+asyncpg://anvil:x@127.0.0.1:{port}/anvil")
+    app.state.engine = engine_for(f"postgresql+asyncpg://anvil:x@localhost:{port}/anvil")
     try:
         response = client.post(
             "/v1/projects/0199b167-0000-7000-8000-000000000011/runs",

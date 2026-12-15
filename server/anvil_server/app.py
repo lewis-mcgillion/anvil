@@ -144,10 +144,10 @@ async def invalid_request(request: Request, exc: RequestValidationError):
     return problem(request, 400, "invalid_request", "Request failed schema validation")
 
 
-# asyncpg raises refused, reset and timed-out connects as Python errors that
-# SQLAlchemy does not wrap; a connection lost mid-statement arrives wrapped.
-@app.exception_handler(ConnectionError)
-@app.exception_handler(TimeoutError)
+# asyncpg raises a failed connect as the OSError the socket gave it, unwrapped
+# by SQLAlchemy (or "Multiple exceptions" when every address was refused); a
+# connection lost mid-statement arrives as a DBAPIError.
+@app.exception_handler(OSError)
 @app.exception_handler(DBAPIError)
 async def database_unavailable(request: Request, exc: Exception):
     if isinstance(exc, DBAPIError) and not (

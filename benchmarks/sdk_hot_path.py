@@ -55,12 +55,15 @@ def measure(shape: str, calls: int, warmup: int) -> dict:
     call = SHAPES[shape]
     samples = []
     with client, client.run("sdk-hot-path", run_id=uuid7()) as run:
-        for index in range(warmup):
-            call(run, index)
-        for index in range(warmup, warmup + calls):
+        for index in range(warmup + calls):
+            # Calls back to back outpace the exporter and would overflow its
+            # 2,000-event buffer, so drain it, untimed, every 500 calls.
+            if index % 500 == 0:
+                client.flush(30)
             started = time.perf_counter_ns()
             call(run, index)
-            samples.append((time.perf_counter_ns() - started) / 1e6)
+            if index >= warmup:
+                samples.append((time.perf_counter_ns() - started) / 1e6)
         client.flush(30)
     status = client.status
     # run.started, every call and run.completed must reach the transport; a
