@@ -199,3 +199,39 @@ class TestErrorsDoNotLeak:
         with pytest.raises(PolicyError) as raised:
             enforce("tool.requested", {"arguments": {"api_key": CANARY}, "redactions": CANARY})
         assert CANARY not in str(raised.value)
+
+
+class TestPrivateKeyBlocks:
+    """The private-key pattern must stay linear on adversarial input."""
+
+    HEADER = "-----BEGIN PRIVATE KEY-----"
+
+    def test_repeated_unterminated_headers_are_scanned_in_linear_time(self):
+        import time
+
+        content = self.HEADER * (200 * 1024 // len(self.HEADER))
+        started = time.perf_counter()
+        result, redacted = enforce("message.created", {"role": "user", "content": content})
+        assert time.perf_counter() - started < 1.0
+        assert result["content"] == content and redacted == []
+
+    def test_a_complete_block_inside_prose_is_redacted(self):
+        text = ("before -----BEGIN RSA PRIVATE KEY----- MIIEow== "
+                "-----END RSA PRIVATE KEY----- after")
+        result, redacted = enforce("message.created",
+                                   {"role": "user", "content": text, "replay_safe": True})
+        assert result["content"] == f"before {MARKER} after"
+        assert "/content" in result["redactions"] and redacted == ["/content"]
+        assert result["replay_safe"] is False
+
+    def test_a_lone_unterminated_header_is_left_alone(self):
+        text = f"{self.HEADER} hello"
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+        assert "redactions" not in result
+
+    def test_each_block_ends_at_its_own_footer(self):
+        block = "-----BEGIN EC PRIVATE KEY-----\nabc\n-----END EC PRIVATE KEY-----"
+        text = f"{self.HEADER} x {block} middle {block} tail {self.HEADER}"
+        result, _ = enforce("message.created", {"content": text})
+        assert result["content"] == f"{MARKER} middle {MARKER} tail {self.HEADER}"
