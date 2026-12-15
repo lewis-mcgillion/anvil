@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from datetime import datetime
 from uuid import UUID
 
@@ -51,6 +52,35 @@ class Event(BaseModel):
         if identifier is not None and identifier.version != 7:
             raise ValueError("Expected UUIDv7")
         return identifier
+
+    @field_validator("payload")
+    @classmethod
+    def require_storable_payload(cls, payload):
+        require_storable(payload)
+        return payload
+
+
+def require_storable(value: object) -> None:
+    """Reject what PostgreSQL text and jsonb can never store.
+
+    A NUL character in any string or key, or a non-finite number, would fail
+    the insert; refusing it here makes it a 400 the client will not retry.
+    Iterative, so deeply nested input cannot exhaust the recursion limit.
+    """
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            if "\x00" in item:
+                raise ValueError("NUL characters cannot be stored")
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                raise ValueError("Non-finite numbers cannot be stored")
+        elif isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
 
 
 class Conflict(ValueError):

@@ -13,7 +13,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import text
 
 from .capture import CaptureConflict, create_run, ingest, seal_run, queue_seal
@@ -26,7 +26,7 @@ from .bundles import MAX_ARTIFACT, MAX_BUNDLE, export_bundle, validate_recording
 from .identifiers import new_uuid7
 from .database import project_connection
 from .events import (Conflict, EVENT_TYPES, Event, MAX_RUN_BYTES, PayloadTooLarge, RunNotFound,
-                     stored_event)
+                     require_storable, stored_event)
 from .jobs import JobQueue, LeaseLost
 from .metric_labels import resource_gauge
 from .policy import enforce
@@ -98,6 +98,12 @@ class RunCreate(BaseModel):
     trace_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     started_at: datetime | None = None
 
+    @field_validator("agent_name", "adapter", "adapter_version")
+    @classmethod
+    def require_storable_text(cls, value):
+        require_storable(value)
+        return value
+
 
 class EventBatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -109,6 +115,12 @@ class ArtifactCreate(BaseModel):
     name: str = Field(min_length=1, max_length=256)
     content_type: str = Field(min_length=1, max_length=128)
     content_base64: str
+
+    @field_validator("name", "content_type")
+    @classmethod
+    def require_storable_text(cls, value):
+        require_storable(value)
+        return value
 
 
 class ProjectUpdate(BaseModel):
