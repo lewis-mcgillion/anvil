@@ -284,7 +284,7 @@ class TestProjection:
 
 
 class TestProjectionIndex:
-    def build(self, count: int = 37, interval: int = 5) -> tuple[ProjectionIndex, list[dict]]:
+    def build(self, count: int = 37) -> tuple[ProjectionIndex, list[dict]]:
         events = [event("e0", 0, "run.started")]
         for index in range(1, count - 1):
             if index % 2:
@@ -298,7 +298,7 @@ class TestProjectionIndex:
                           parents=(f"e{index - 1}",), payload={"result": index})
                 )
         events.append(event(f"e{count - 1}", count - 1, "run.completed"))
-        return ProjectionIndex(events, interval=interval), events
+        return ProjectionIndex(events), events
 
     def test_every_seek_equals_the_full_projection_of_that_prefix(self):
         index, events = self.build()
@@ -307,7 +307,7 @@ class TestProjectionIndex:
             assert index.at(position) == project(ordered[:position])
 
     def test_random_seeks_match_sequential_results(self):
-        index, events = self.build(count=61, interval=7)
+        index, events = self.build(count=61)
         ordered = order_events(events)
         rng = random.Random(99)
         for _ in range(40):
@@ -317,18 +317,6 @@ class TestProjectionIndex:
     def test_full_matches_project(self):
         index, events = self.build()
         assert index.full() == project(events)
-
-    def test_checkpoints_are_created_at_the_configured_interval(self):
-        index, _ = self.build(count=37, interval=5)
-        assert index.checkpoint_positions == [0, 5, 10, 15, 20, 25, 30, 35]
-
-    def test_interval_does_not_change_results(self):
-        _, events = self.build(count=41, interval=5)
-        coarse = ProjectionIndex(events, interval=40)
-        fine = ProjectionIndex(events, interval=1)
-        assert coarse.full() == fine.full() == project(events)
-        for position in range(len(events) + 1):
-            assert coarse.at(position) == fine.at(position)
 
     def test_cursor_round_trips_to_its_position(self):
         index, _ = self.build()
@@ -356,18 +344,14 @@ class TestProjectionIndex:
             with pytest.raises(IndexError):
                 index.at(position)
 
-    def test_checkpoint_snapshots_are_isolated_from_callers(self):
-        """Mutating a returned projection must not corrupt cached checkpoints."""
+    def test_returned_projections_are_isolated_from_callers(self):
+        """Mutating a returned projection must not change later seeks."""
         index, _ = self.build()
         first = index.at(20)
         first["invocations"].append({"injected": True})
         first["streams"].clear()
         assert index.at(20) != first
         assert index.at(20) == index.at(20)
-
-    def test_invalid_interval_is_rejected(self):
-        with pytest.raises(ValueError, match="at least 1"):
-            ProjectionIndex(simple_run(), interval=0)
 
     def test_unsupported_version_is_rejected(self):
         with pytest.raises(PlaybackError, match="Unsupported projection version"):

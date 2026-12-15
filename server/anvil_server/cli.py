@@ -300,7 +300,6 @@ def projection_command(
             "event_count": len(index),
             "cursor": index.cursor(position),
             "next_cursor": index.cursor(position + 1) if position < len(index) else None,
-            "checkpoint_positions": index.checkpoint_positions,
             "projection_hash": projection_hash(projection),
             "projection": projection,
         }

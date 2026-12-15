@@ -134,10 +134,10 @@ the stored events. The second captures and seals 10,000 events, loads all 20
 pages, and checks that scrolling renders at most 24 rows. It then times 50
 browser seeks and 50 calls to
 `GET /v1/projects/{project_id}/runs/{run_id}/projection?cursor=<event_id>`. It
-fails if the browser seek p95 reaches 250 ms. Browser samples include
-Playwright's command round trip. The projection API is timed but not gated:
-each request reloads every event and rebuilds its checkpoints, so its cost
-grows with run length. The job uploads raw samples, p50, p95 and the OS, CPU,
+fails if either p95 reaches 250 ms. Browser samples include Playwright's
+command round trip; API samples include loopback HTTP. The first API call reads
+and orders the sealed run, and later calls reuse that index (see
+[playback.md](playback.md#rest-interface)). The job uploads raw samples, p50, p95 and the OS, CPU,
 Node, Python, PostgreSQL and Chromium versions as the `dashboard-measurement`
 artifact. This document quotes no number; read the artifact of the run you
 care about.

@@ -5,9 +5,6 @@
   "projection_version": "1",
   "projections": [
     {
-      "checkpoint_positions": [
-        0
-      ],
       "event_count": 5,
       "id": "streaming",
       "position_hashes": [
@@ -22,9 +19,6 @@
       "projection_hash": "473142b3d9e6b9e29dd0cd3b809ecdd6a0c63fee239b7e192c8d9510d2ce3f4c"
     },
     {
-      "checkpoint_positions": [
-        0
-      ],
       "event_count": 6,
       "id": "parallel-calls",
       "position_hashes": [
@@ -40,9 +34,6 @@
       "projection_hash": "307c2b608334da1827bbebf5b48d413df5241e9027e6dab5a250a0d9d67636e6"
     },
     {
-      "checkpoint_positions": [
-        0
-      ],
       "event_count": 4,
       "id": "errors",
       "position_hashes": [
@@ -56,9 +47,6 @@
       "projection_hash": "0c0078be4f0b05d01501499f9e21d672f9ba9bce2c1468c0176cccbcc33da4f0"
     },
     {
-      "checkpoint_positions": [
-        0
-      ],
       "event_count": 3,
       "id": "redaction",
       "position_hashes": [
@@ -76,9 +64,6 @@
       "projectable": false
     },
     {
-      "checkpoint_positions": [
-        0
-      ],
       "event_count": 6,
       "id": "retries",
       "position_hashes": [
@@ -94,9 +79,6 @@
       "projection_hash": "81afd201cecc324c62f1c02941e946cabe48744741419bba6eb2008a1425d183"
     },
     {
-      "checkpoint_positions": [
-        0
-      ],
       "event_count": 2,
       "id": "cancellation",
       "position_hashes": [

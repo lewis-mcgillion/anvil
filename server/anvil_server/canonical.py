@@ -21,6 +21,7 @@ up and no cancellation semantics; callers own any surrounding timeouts.
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
@@ -46,6 +47,8 @@ _ESCAPES = {
     "\r": "\\r",
     "\t": "\\t",
 }
+# Strings with no character that is escaped or rejected below are emitted as is.
+_VERBATIM = re.compile('[^\\x00-\\x1f"\\\\\ud800-\udfff]*')
 
 
 class CanonicalizationError(ValueError):
@@ -96,6 +99,8 @@ def _ecmascript_double(value: float) -> str:
 
 
 def _format_string(value: str) -> str:
+    if _VERBATIM.fullmatch(value):
+        return '"' + value + '"'
     out = ['"']
     for character in value:
         escape = _ESCAPES.get(character)
