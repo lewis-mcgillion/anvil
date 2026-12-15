@@ -35,9 +35,9 @@ because a route that varies on something else is still right about that.
 ## Cross-origin access is deny by default
 
 `ANVIL_ALLOWED_ORIGINS` names the origins allowed to call the API. An
-unconfigured deployment allows **none**, and sends no CORS headers at all —
-the correct answer rather than an omission, because a deployment that never
-configured a dashboard never accidentally exposed one.
+unconfigured deployment allows **none** and sends no CORS headers at all.
+That is deliberate: a deployment that never configured a dashboard never
+accidentally exposed one.
 
 The allowlist is exact. `*` is not expanded, `null` is not honoured, and an
 entry that is not a bare `scheme://host[:port]` is dropped rather than guessed
@@ -47,7 +47,7 @@ cannot serve one origin the decision made for another.
 
 `Access-Control-Allow-Credentials` is never sent. This API authenticates with
 a bearer token and nothing else, so allowing credentials could only enable
-cookies — the ambient authority it refuses to have.
+cookies, the ambient authority it refuses to have.
 
 A preflight is answered only for an allowed origin, an accepted method
 (`GET`, `HEAD`, `POST`, `DELETE`, `OPTIONS`) and the published request

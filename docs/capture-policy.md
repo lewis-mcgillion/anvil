@@ -2,8 +2,8 @@
 
 Anvil's SDK redacts before it buffers anything, but the server cannot assume
 the SDK was used: the capture API accepts direct HTTP uploads, and a recording
-imported from elsewhere was redacted by someone else's rules. This document
-describes the second pass the server applies to every event it stores.
+imported from elsewhere was redacted by someone else's rules. The server
+therefore applies a second pass to every event it stores.
 
 Implementation: `server/anvil_server/policy.py`, applied by
 `apply_policy()` in `server/anvil_server/events.py`.
@@ -17,8 +17,8 @@ reject the archive with `400` if anything would be redacted. Imports never
 rewrite an event, because doing so would invalidate the archive's hashes.
 Thus no route, worker or helper can store a payload the policy has not seen.
 
-Hashing after redaction matters: a recording's identity must attest to what was
-actually stored, not to bytes the server deliberately discarded. Hashing first
+The hash is computed after redaction because a recording's identity must attest
+to what was actually stored, not to bytes the server deliberately discarded. Hashing first
 would produce a digest that nothing in the system can reproduce.
 
 ## It is not configurable
@@ -38,7 +38,7 @@ not: applied blindly to another project's payloads it would destroy the
 evidence the recording exists to preserve. So the server removes only what is
 credential-shaped on any reading.
 
-**Credential-named keys**, matched word-aware rather than by substring —
+**Credential-named keys**, matched word-aware rather than by substring:
 `token` must not condemn `tokenizer`, and `key` must not condemn `sort_key`.
 Keys are split on underscores, hyphens, dots and camelCase boundaries, and a
 pair list covers `api key`, `private key`, `secret key` and similar. A false
@@ -50,7 +50,7 @@ tokens, Slack `xox*-` tokens, JWTs, PEM private key blocks and `key=value`
 assignments of credential-named variables.
 
 Nesting is walked to a bounded depth. A payload too deep to inspect is
-rejected rather than stored unexamined — the policy never stores what it could
+rejected rather than stored unexamined; the policy never stores what it could
 not read.
 
 ## What it does to what it removes
@@ -71,7 +71,7 @@ placeholder would fabricate evidence of an exchange that never happened.
 
 `PolicyError` messages describe the rule that failed and never include the
 value that triggered it. An error that names what it rejected copies the exact
-secret into application logs and into the client's HTTP response — the two
+secret into application logs and into the client's HTTP response, the two
 places the policy exists to keep it out of.
 
 ## Limits

@@ -28,7 +28,7 @@ payloads from being persisted.
 
 Each row is written in the same transaction as the action it describes. An
 audit row written afterwards is a row that survives a rolled-back deletion or
-is lost to a crash between two commits — in both cases the trail disagrees
+is lost to a crash between two commits; in both cases the trail disagrees
 with reality, which is worse than having no trail at all.
 
 ## What an audit row may contain

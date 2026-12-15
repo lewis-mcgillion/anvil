@@ -5,7 +5,7 @@ makes that comparison meaningful: it decides which differences are real and
 which are noise, and it must reach the same answer in every language that
 implements it.
 
-This document describes the versioned policy (ANVIL-043) implemented in
+The versioned policy (ANVIL-043) is implemented in
 `server/anvil_server/canonical.py` and, independently, in
 `web/schemas/src/normalization.ts`.
 
