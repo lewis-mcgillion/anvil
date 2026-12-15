@@ -13,7 +13,7 @@ ways:
 * **Only redacted events are ever written.** Every payload that has been
   through :class:`~anvil._redaction.RedactionPolicy` carries a ``redactions``
   list and a ``replay_safe`` flag. A record without them is refused, so a raw
-  payload cannot reach the disk even by mistake — the check is structural
+  payload cannot reach the disk even by mistake; the check is structural
   rather than a reminder in a docstring.
 * **The spool is private.** The directory is created `0o700` and files
   `0o600`, and a directory that is a symlink, is not a directory, or is

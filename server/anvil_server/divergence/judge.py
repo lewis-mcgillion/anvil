@@ -346,7 +346,7 @@ def assess(
     """Ask ``broker`` the rubric's question and validate what comes back.
 
     ``broker`` receives the described request and returns the model's response
-    — a JSON string or an already-decoded object. It is the caller's single
+    as a JSON string or an already-decoded object. It is the caller's single
     point of contact with a model; this module never opens one. Any failure of
     the broker, the budget or the schema is an inconclusive assessment.
     """

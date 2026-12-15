@@ -169,7 +169,7 @@ def divergence_rows(comparison) -> list[dict]:
     """Map internal findings onto the published ``Divergence`` shape.
 
     This is a deliberate boundary. Detection works in terms of a logical
-    *identity* — the causal path that locates a step in both runs — because
+    *identity* (the causal path that locates a step in both runs), because
     that is what makes a finding comparable across runs. The published API
     instead promises ``summary`` and ``evidence_event_ids``, which are what a
     reader needs to go and look at the recording. The two are different

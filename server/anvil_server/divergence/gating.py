@@ -1,8 +1,8 @@
 """Result aggregation and gating (ANVIL-048).
 
-A comparison produces three independent statuses — deterministic, judge and
-infrastructure — and something has to turn them into one answer and one exit
-code without losing what each of them said. That is this module.
+A comparison produces three independent statuses (deterministic, judge and
+infrastructure). This module turns them into one answer and one exit code
+without losing what each of them said.
 
 The whole design is one rule: **a pass must be earned, never defaulted to.**
 Every combination is enumerated explicitly, so a status nobody thought about

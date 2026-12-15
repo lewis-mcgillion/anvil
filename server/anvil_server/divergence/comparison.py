@@ -400,7 +400,6 @@ def compare_recording(
             "candidate_sha256": digest(after) if after_present else None,
         })
 
-    # Build invocation → event-ids maps
     left_by_inv = _invocation_events(left.events)
     right_by_inv = _invocation_events(right.events)
 
@@ -463,7 +462,6 @@ def compare_recording(
         for eid in right_by_inv.get(c_inv, [pair.candidate.event_id]):
             finding("extra_event", "", None, eid, False, None, True, right.events[eid])
 
-    # Propagate alignment gaps into issues
     for gap in left.gaps:
         issues["baseline"].append(gap)
     for gap in right.gaps:
