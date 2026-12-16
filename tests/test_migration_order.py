@@ -213,6 +213,12 @@ def test_applied_versions_are_read_unaligned_and_tuples_only(tmp_path):
     ]
 
 
+def test_the_server_requires_every_migration_in_order():
+    from anvil_server.app import REQUIRED_MIGRATIONS
+
+    assert REQUIRED_MIGRATIONS == MIGRATIONS
+
+
 def test_compose_readme_missing_a_migration_is_rejected(tmp_path):
     compose = tuple(m for m in MIGRATIONS if m != "0014_suites")
     _tree(tmp_path, compose=compose)
