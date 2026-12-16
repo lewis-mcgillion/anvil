@@ -209,6 +209,16 @@ Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
 `0010_background_jobs`, `0011_capture_quota`, `0012_scrub_key_secrets`,
 `0013_reexecutions`, then `0014_suites`.
 
+## Capture key scopes
+
+A key with `capture:write` may now hold only `metrics:read` besides it.
+Creating one that also holds `suites:write`, `suites:read` or `admin` is
+`400 invalid_request`, as `runs:read` and `replay:write` already were. This is
+a deliberate tightening of a security rule (capture keys cannot read or
+replay). An existing key with such a combination authorizes nothing, as an
+existing `capture:write` plus `runs:read` key already did; replace it with
+separate keys.
+
 ## Re-execution routes
 
 `createReexecution` and `getReexecution` are now served. This is additive:
