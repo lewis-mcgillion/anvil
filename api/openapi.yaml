@@ -215,10 +215,7 @@ paths:
       security:
         - bearerAuth: [runs:read]
       parameters:
-        - name: project_id
-          in: query
-          schema:
-            $ref: '#/components/schemas/Uuid'
+        - $ref: '#/components/parameters/ProjectIdQuery'
         - name: execution_state
           in: query
           schema:
@@ -250,6 +247,7 @@ paths:
         - bearerAuth: [runs:read]
       parameters:
         - $ref: '#/components/parameters/RunId'
+        - $ref: '#/components/parameters/ProjectIdQuery'
       responses:
         '200':
           description: The run.
@@ -507,6 +505,7 @@ paths:
         - bearerAuth: [runs:read]
       parameters:
         - $ref: '#/components/parameters/RecordingId'
+        - $ref: '#/components/parameters/ProjectIdQuery'
         - name: projection_version
           in: query
           schema:
@@ -707,6 +706,7 @@ paths:
       security:
         - bearerAuth: [replay:write]
       parameters:
+        - $ref: '#/components/parameters/ProjectIdQuery'
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
@@ -733,6 +733,7 @@ paths:
         - bearerAuth: [runs:read]
       parameters:
         - $ref: '#/components/parameters/ReexecutionId'
+        - $ref: '#/components/parameters/ProjectIdQuery'
       responses:
         '200':
           description: Re-execution with status and manifest.
@@ -1191,6 +1192,8 @@ paths:
       summary: Prometheus metrics. Operator scope required.
       security:
         - bearerAuth: [metrics:read]
+      parameters:
+        - $ref: '#/components/parameters/ProjectIdQuery'
       responses:
         '200':
           description: Prometheus text exposition format.

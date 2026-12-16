@@ -175,7 +175,13 @@ already documented in `docs/api-contract.md`:
   for size should branch on `413`.
 - **`project_id` query parameter.** `POST /runs/{run_id}/events:batch`,
   `/runs/{run_id}/artifacts` and `/runs/{run_id}:seal` already required it
-  at runtime; `api/openapi.yaml` now declares it.
+  at runtime; `api/openapi.yaml` now declares it. The same correction covers
+  `listRuns`, `getRun`, `getRecordingProjection`, `createReexecution`,
+  `getReexecution` and `metrics`: each already returned `400 invalid_request`
+  without `project_id`, and the contract now marks it `in: query`,
+  `required: true`. No server behavior changed. A client generated from the
+  older contract could not call these operations; regenerated clients must
+  pass `project_id`.
 - **`Run.stream_id`.** `createRun` already returned the stream registered for
   the run; the schema now declares it. The Python SDK records on that stream
   and sends `project_id` on every batch, which it previously omitted.
