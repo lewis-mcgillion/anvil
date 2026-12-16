@@ -1380,3 +1380,18 @@ async def test_immutable_rows_can_only_be_deleted_by_a_declared_deletion(engine)
         assert (await connection.execute(text("""
             SELECT count(*) FROM events WHERE project_id = :project AND event_id = :event
         """), {"project": PROJECT, "event": event_id})).scalar_one() == 1
+
+
+@pytest.mark.asyncio
+async def test_ready_reads_migrations_as_the_runtime_role_which_cannot_write_them(engine, monkeypatch):
+    monkeypatch.setattr(app.state, "engine", engine, raising=False)
+    monkeypatch.setattr(app.state, "cursor_secret", b"0123456789abcdef0123456789abcdef", raising=False)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/health/ready")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "ok"}
+
+    from sqlalchemy.exc import ProgrammingError
+    with pytest.raises(ProgrammingError, match="permission denied"):
+        async with engine.begin() as connection:
+            await connection.execute(text("INSERT INTO schema_migrations (version) VALUES ('9999_forged')"))
