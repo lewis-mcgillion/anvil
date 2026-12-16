@@ -17,7 +17,8 @@ import uvicorn
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
-from anvil import AnvilClient, CaptureIncomplete, RedactionPolicy, Response
+from anvil import (AnvilClient, CaptureIncomplete, ExporterConfig, RedactionPolicy, Response,
+                   Spool, SpoolConfig)
 from anvil._transport import HTTPTransport, batch_path
 from anvil_server.app import app
 from anvil_server.auth import issue_key, key_hash
@@ -182,6 +183,67 @@ async def test_sdk_reuses_sequences_after_three_503s_so_the_run_is_stored(engine
 async def test_sdk_reuses_sequences_after_long_retry_after_429(engine, monkeypatch):
     await _capture_through_outage(
         engine, monkeypatch, [Response(429, {"Retry-After": "30"}, b"")], later_messages=1)
+
+
+@pytest.mark.asyncio
+async def test_spool_drains_an_outage_of_several_batches_into_a_real_server(
+        engine, monkeypatch, tmp_path):
+    capture = await _key(engine, ["capture:write"])
+    reader = await _key(engine, ["runs:read"])
+    monkeypatch.setenv("ANVIL_DATABASE_URL", os.environ["ANVIL_TEST_DATABASE_URL"])
+    monkeypatch.setenv("ANVIL_CURSOR_SECRET", CURSOR_SECRET.decode())
+    directory = tmp_path / "spool"
+
+    def wait_for(condition):
+        deadline = time.monotonic() + 10
+        while not condition():
+            assert time.monotonic() < deadline, "condition not reached"
+            time.sleep(0.005)
+
+    def capture_through_outage(endpoint):
+        transport = OutageTransport(HTTPTransport(endpoint, capture))
+        sdk = AnvilClient(project_id=str(PROJECT), transport=transport,
+                          redaction=RedactionPolicy(allow=("/content",)),
+                          exporter=ExporterConfig(max_attempts=1, max_retry_delay=0.05),
+                          spool=SpoolConfig(directory=directory))
+        with sdk.run("spool-agent") as run:
+            sdk.flush(timeout=10)
+            transport.refusals = [Response(503, {}, b"")] * 1000
+            for index in range(3):
+                run.message("user", f"during outage {index}")
+                wait_for(lambda: sdk.spool.status.records == index + 1)
+        wait_for(lambda: sdk.spool.status.records == 4)
+        with pytest.raises(CaptureIncomplete):
+            sdk.close(timeout=0.2)
+        return run.run_id
+
+    def drain(endpoint):
+        # A new process: nothing but the spool directory survives.
+        spool = Spool(SpoolConfig(directory=directory))
+        first = spool.drain(HTTPTransport(endpoint, capture), project_id=str(PROJECT))
+        records = spool.status.records
+        second = Spool(SpoolConfig(directory=directory)).drain(
+            HTTPTransport(endpoint, capture), project_id=str(PROJECT))
+        return first, records, second
+
+    with LiveServer(app) as endpoint:
+        run_id = await asyncio.to_thread(capture_through_outage, endpoint)
+        first, records, second = await asyncio.to_thread(drain, endpoint)
+    assert (first, records, second) == (4, 0, 0)
+    app.state.engine = engine
+    app.state.cursor_secret = CURSOR_SECRET
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/v1/runs/{run_id}/events",
+                                    params={"project_id": str(PROJECT), "limit": 500},
+                                    headers={"Authorization": f"Bearer {reader}"})
+    assert response.status_code == 200, response.text
+    stored = response.json()["items"]
+    assert [item["sequence"] for item in stored] == [0, 1, 2, 3, 4]
+    assert [item["type"] for item in stored] == [
+        "run.started", "message.created", "message.created", "message.created", "run.completed"]
+    assert [item["payload"]["content"] for item in stored[1:4]] == [
+        "during outage 0", "during outage 1", "during outage 2"]
+    assert len({item["event_id"] for item in stored}) == 5
 
 
 async def _project(engine, scopes=("capture:write",)):
@@ -512,8 +574,8 @@ def _invalid(response):
     assert response.json()["code"] == "invalid_request"
 
 
-async def _listed_sequences(engine, api, project, run_id):
-    # Capture keys may not also read runs, so list through a separate reader key.
+async def _reader_headers(engine, project):
+    # Capture keys may not also read runs, so reads go through a separate reader key.
     principal, key_id, token = new_uuid7(), new_uuid7(), issue_key()
     async with engine.begin() as connection:
         await connection.execute(text("""
@@ -529,8 +591,12 @@ async def _listed_sequences(engine, api, project, run_id):
         """), {"id": key_id, "organization": ORGANIZATION, "project": project,
                "principal": principal, "name": str(key_id), "prefix": token[:16],
                "hash": key_hash(token), "scopes": ["runs:read"]})
+    return {"Authorization": f"Bearer {token}"}
+
+
+async def _listed_sequences(engine, api, project, run_id):
     response = await api.get(f"/v1/projects/{project}/runs/{run_id}/events",
-                             headers={"Authorization": f"Bearer {token}"})
+                             headers=await _reader_headers(engine, project))
     assert response.status_code == 200, response.text
     return [item["sequence"] for item in response.json()["items"]]
 
@@ -589,6 +655,121 @@ async def test_nul_in_agent_name_is_400_and_creates_no_run(engine, api):
     async with project_connection(engine, project) as connection:
         assert (await connection.execute(text("SELECT count(*) FROM runs WHERE project_id = :project"),
                                          {"project": project})).scalar_one() == 0
+
+
+def _lifecycle(run_id, stream_id, started_payload, completed_payload, top=None):
+    events = []
+    for sequence, (kind, payload) in enumerate(
+            [("run.started", started_payload), ("run.completed", completed_payload)]):
+        event = {**_event(run_id, stream_id, sequence, payload), "type": kind}
+        if top is not None:
+            event["replay_safe"] = top
+        events.append(event)
+    return events
+
+
+async def _recording_for(engine, project, run_id):
+    async with project_connection(engine, project) as connection:
+        return (await connection.execute(text(
+            "SELECT id FROM recordings WHERE project_id = :project AND run_id = :run"),
+            {"project": project, "run": UUID(str(run_id))})).scalar_one()
+
+
+async def _seal_and_fetch(engine, api, project, headers, reader, run_id):
+    sealed = await api.post(f"/v1/projects/{project}/runs/{run_id}:seal", headers=headers)
+    assert sealed.status_code == 202, sealed.text
+    assert await process_seal(engine, project, UUID(sealed.json()["job_id"]))
+    recording_id = await _recording_for(engine, project, run_id)
+    recording = await api.get(f"/v1/projects/{project}/recordings/{recording_id}", headers=reader)
+    assert recording.status_code == 200, recording.text
+    return recording.json()
+
+
+async def _capture_and_seal(engine, api, started, completed, top=None):
+    project, headers = await _project(engine)
+    reader = await _reader_headers(engine, project)
+    run_id, stream_id = await _open_run(api, project, headers)
+    response = await api.post(f"/v1/projects/{project}/runs/{run_id}/events:batch", headers=headers,
+                              json={"events": _lifecycle(run_id, stream_id, started, completed, top)})
+    assert response.status_code == 200, response.text
+    recording = await _seal_and_fetch(engine, api, project, headers, reader, run_id)
+    return project, reader, run_id, recording
+
+
+SAFE = {"replay_safe": True, "redactions": []}
+
+
+@pytest.mark.asyncio
+async def test_schema_events_with_payload_replay_safe_seal_eligible(engine, api):
+    *_, recording = await _capture_and_seal(engine, api, dict(SAFE), dict(SAFE))
+    assert recording["capture_state"] == "sealed_complete"
+    assert recording["replay_eligibility"] == "eligible"
+
+
+@pytest.mark.asyncio
+async def test_payload_replay_safe_false_seals_ineligible(engine, api):
+    *_, recording = await _capture_and_seal(
+        engine, api, {"replay_safe": False, "redactions": []}, dict(SAFE))
+    assert recording["capture_state"] == "sealed_complete"
+    assert recording["replay_eligibility"] == "ineligible"
+
+
+@pytest.mark.asyncio
+async def test_payload_flag_takes_precedence_over_top_level(engine, api):
+    *_, recording = await _capture_and_seal(
+        engine, api, {"replay_safe": False, "redactions": []}, dict(SAFE), top=True)
+    assert recording["replay_eligibility"] == "ineligible"
+
+
+@pytest.mark.asyncio
+async def test_server_redaction_makes_recording_ineligible(engine, api):
+    project, reader, run_id, recording = await _capture_and_seal(
+        engine, api, {**SAFE, "api_key": "sk-test"}, dict(SAFE), top=True)
+    assert recording["replay_eligibility"] == "ineligible"
+    listed = await api.get(f"/v1/projects/{project}/runs/{run_id}/events", headers=reader)
+    assert listed.status_code == 200, listed.text
+    started = next(item for item in listed.json()["items"] if item["type"] == "run.started")
+    assert started["replay_safe"] is False
+    assert "/api_key" in started["payload"]["redactions"]
+    assert started["payload"]["api_key"] == "[REDACTED]"
+
+
+@pytest.mark.asyncio
+async def test_legacy_top_level_replay_safe_is_still_honoured(engine, api):
+    *_, recording = await _capture_and_seal(engine, api, {}, {}, top=True)
+    assert recording["replay_eligibility"] == "eligible"
+    *_, unflagged = await _capture_and_seal(engine, api, {}, {})
+    assert unflagged["replay_eligibility"] == "ineligible"
+
+
+@pytest.mark.asyncio
+async def test_sdk_capture_without_redactions_seals_eligible(engine, api, monkeypatch):
+    project, headers = await _project(engine)
+    reader = await _reader_headers(engine, project)
+    token = headers["Authorization"].removeprefix("Bearer ")
+    monkeypatch.setenv("ANVIL_DATABASE_URL", os.environ["ANVIL_TEST_DATABASE_URL"])
+    monkeypatch.setenv("ANVIL_CURSOR_SECRET", CURSOR_SECRET.decode())
+
+    def upload(endpoint):
+        with AnvilClient(endpoint, token, project_id=str(project)) as sdk:
+            with sdk.run("eligible-agent") as run:
+                pass
+            sdk.flush(timeout=10)
+            assert not sdk.status.incomplete, sdk.status
+        return run.run_id
+
+    with LiveServer(app) as endpoint:
+        run_id = await asyncio.to_thread(upload, endpoint)
+    app.state.engine = engine
+    app.state.cursor_secret = CURSOR_SECRET
+    listed = await api.get(f"/v1/projects/{project}/runs/{run_id}/events", headers=reader)
+    assert listed.status_code == 200, listed.text
+    items = listed.json()["items"]
+    assert [item["type"] for item in items] == ["run.started", "run.completed"]
+    assert all(item["payload"].get("redactions") in (None, []) for item in items)
+    recording = await _seal_and_fetch(engine, api, project, headers, reader, run_id)
+    assert recording["capture_state"] == "sealed_complete"
+    assert recording["replay_eligibility"] == "eligible"
 
 
 @pytest.mark.asyncio

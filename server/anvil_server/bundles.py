@@ -18,7 +18,8 @@ MAX_FILES = 1024
 REPRODUCIBLE_ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 
 
-def _validate_name(name: str):
+def validate_artifact_name(name: str):
+    """Refuse a name that cannot be a bundle member; uploads apply it too."""
     if not name or name in {".", ".."} or "/" in name or "\\" in name or "\x00" in name:
         raise ValueError("Unsafe artifact name")
 
@@ -37,7 +38,7 @@ def export_bundle(recording_id: str, artifacts: dict[str, bytes],
     entries = []
     hashes = set()
     for name, contents in artifacts.items():
-        _validate_name(name)
+        validate_artifact_name(name)
         if len(contents) > MAX_ARTIFACT:
             raise ValueError("Artifact too large")
         digest = hashlib.sha256(contents).hexdigest()
@@ -129,7 +130,7 @@ def _read_bundle(data: bytes) -> tuple[dict, dict[str, bytes]]:
                     or type(size) is not int or size < 0
                     or not isinstance(entry["media_type"], str)):
                 raise ValueError("Invalid artifact metadata")
-            _validate_name(name)
+            validate_artifact_name(name)
             path = "artifacts/" + digest
             if path in expected or name in artifacts or path not in names or size > MAX_ARTIFACT:
                 raise ValueError("Invalid artifact mapping")

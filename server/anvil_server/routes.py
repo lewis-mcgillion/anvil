@@ -22,7 +22,8 @@ from .comparisons import (ComparisonError, create_comparison, get_comparison,
 from .divergence import CATEGORIES as DIVERGENCE_CATEGORIES
 from .auth import bearer_token, issue_key, key_hash, validate_scopes
 from . import audit
-from .bundles import MAX_ARTIFACT, MAX_BUNDLE, export_bundle, validate_recording_archive
+from .bundles import (MAX_ARTIFACT, MAX_BUNDLE, export_bundle, validate_artifact_name,
+                      validate_recording_archive)
 from .identifiers import new_uuid7
 from .database import project_connection
 from .events import (Conflict, EVENT_TYPES, Event, MAX_RUN_BYTES, PayloadTooLarge, RunNotFound,
@@ -120,6 +121,14 @@ class ArtifactCreate(BaseModel):
     @classmethod
     def require_storable_text(cls, value):
         require_storable(value)
+        return value
+
+    @field_validator("name")
+    @classmethod
+    def require_exportable_name(cls, value):
+        # A name the archive format cannot hold would make the sealed
+        # recording unexportable, so it is refused here rather than at export.
+        validate_artifact_name(value)
         return value
 
 
@@ -491,6 +500,14 @@ async def upload_artifact(request: Request, project_id: UUID, run_id: UUID, payl
                     return failure(request, 409, "conflict")
                 row = existing
             else:
+                # Names identify artifacts within a recording's archive, so a
+                # second artifact cannot take a name the run already uses.
+                taken = (await connection.execute(text("""
+                    SELECT 1 FROM artifacts
+                    WHERE project_id = :project AND run_id = :run AND name = :name
+                """), {"project": project_id, "run": run_id, "name": payload.name})).first()
+                if taken is not None:
+                    return failure(request, 409, "conflict")
                 current_bytes = (await connection.execute(text("""
                     SELECT COALESCE((SELECT sum(octet_length(payload::text)) FROM events
                              WHERE project_id = :project AND run_id = :run), 0)
