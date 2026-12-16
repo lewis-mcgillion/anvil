@@ -233,6 +233,27 @@ class TestStreams:
         assert code == 0
         assert out == "hello\n"
 
+    def test_a_missing_chunk_index_is_reported_not_presented_as_complete(self, capsys, tmp_path):
+        stream, invocation = "00000000-0000-7000-8000-000000000002", "00000000-0000-7000-8000-000000000020"
+
+        def chunk(number, index, text, parents=()):
+            return {"event_id": f"00000000-0000-7000-8000-00000000001{number}", "stream_id": stream,
+                    "sequence": number, "type": "model.chunk", "parent_event_ids": list(parents),
+                    "invocation_id": invocation, "payload": {"chunk_index": index, "chunk": text}}
+
+        first, second = chunk(0, 0, "Hel"), chunk(1, 2, "world", ("00000000-0000-7000-8000-000000000010",))
+        done = {"event_id": "00000000-0000-7000-8000-000000000012", "stream_id": stream, "sequence": 2,
+                "type": "model.completed", "parent_event_ids": [second["event_id"]],
+                "invocation_id": invocation, "payload": {}}
+        recording = tmp_path / "gap.json"
+        recording.write_text(json.dumps({"run": {"run_id": "00000000-0000-7000-8000-000000000001"},
+                                         "events": [first, second, done]}))
+        code, out, _ = run(capsys, "playback", "streams", "--recording", str(recording))
+        assert code == 0
+        [record] = json.loads(out)["streams"]
+        assert record["truncated"] is True
+        assert record["chunk_gaps"] == [{"chunk_index": 1, "problem": "missing"}]
+
     def test_a_non_string_chunk_fails_closed(self, capsys, tmp_path):
         bad = tmp_path / "chunk.json"
         bad.write_text(
@@ -683,6 +704,62 @@ class TestApiPagination:
         )
         assert "cursor=" not in calls[0]
         assert f"limit={cli.PAGE_SIZE}" in calls[0]
+
+
+class TestProjectionVersion2:
+    """#279: version 2 sees payload changes that version 1 hashes the same."""
+
+    @staticmethod
+    def _recording(tmp_path, name, content):
+        events = [
+            {"event_id": "01900000-0000-7000-8000-0000000000e0", "run_id": "01900000-0000-7000-8000-0000000000r1",
+             "stream_id": "01900000-0000-7000-8000-0000000000s1", "sequence": 0, "type": "run.started",
+             "occurred_at": "2026-01-01T00:00:00Z", "parent_event_ids": [], "invocation_id": None,
+             "payload": {}},
+            {"event_id": "01900000-0000-7000-8000-0000000000e1", "run_id": "01900000-0000-7000-8000-0000000000r1",
+             "stream_id": "01900000-0000-7000-8000-0000000000s1", "sequence": 1, "type": "message.created",
+             "occurred_at": "2026-01-01T00:00:00Z", "parent_event_ids": [], "invocation_id": None,
+             "payload": {"role": "user", "content": content, "redactions": [], "replay_safe": True}},
+        ]
+        path = tmp_path / name
+        path.write_text(json.dumps({"events": events}))
+        return str(path)
+
+    def _hash(self, capsys, recording, version):
+        code, out, _ = run(capsys, "playback", "projection", "--recording", recording,
+                           "--projection-version", version)
+        assert code == 0
+        return json.loads(out)
+
+    def test_version_2_detects_a_changed_message(self, capsys, tmp_path):
+        a = self._recording(tmp_path, "a.json", "transfer $99")
+        b = self._recording(tmp_path, "b.json", "transfer $10")
+        expected = self._hash(capsys, a, "2")["projection_hash"]
+        code, out, _ = run(capsys, "playback", "verify", "-r", b, "--projection-version", "2",
+                           "--expect", expected)
+        assert code == 2
+        assert json.loads(out)["matched"] is False
+
+    def test_version_1_is_unchanged(self, capsys, tmp_path):
+        a = self._recording(tmp_path, "a.json", "transfer $99")
+        b = self._recording(tmp_path, "b.json", "transfer $10")
+        expected = self._hash(capsys, a, "1")["projection_hash"]
+        code, out, _ = run(capsys, "playback", "verify", "-r", b, "--projection-version", "1",
+                           "--expect", expected)
+        assert code == 0
+        assert json.loads(out)["matched"] is True
+
+    def test_version_2_projects_message_content(self, capsys, tmp_path):
+        payload = self._hash(capsys, self._recording(tmp_path, "a.json", "hi"), "2")
+        assert payload["projection"]["messages"][0]["role"] == "user"
+        assert payload["projection"]["messages"][0]["content"] == "hi"
+
+    def test_version_3_is_refused(self, capsys, tmp_path):
+        code, _, err = run(capsys, "playback", "verify", "-r",
+                           self._recording(tmp_path, "a.json", "hi"),
+                           "--projection-version", "3")
+        assert code != 0
+        assert "not supported" in err
 
 
 def _long_stream_recording(tmp_path, chunks=10_000):

@@ -1,5 +1,6 @@
 import asyncio
 import os
+import time
 from datetime import timedelta
 from uuid import UUID
 
@@ -56,14 +57,17 @@ async def process_seal(engine: AsyncEngine, project_id: UUID, job_id: UUID) -> b
         return False
 
 
+RETENTION_SWEEP_SECONDS = 60
+
 PROCESSORS = {"seal": process_seal, "export": process_export, "deletion": process_deletion,
               "comparison": process_comparison, "reexecution": process_reexecution,
               "suite_run": process_suite_run}
 
 
-async def work_once(engine: AsyncEngine, project_id: UUID) -> bool:
+async def work_once(engine: AsyncEngine, project_id: UUID, sweep: bool = True) -> bool:
     await JobQueue(engine, timedelta(seconds=30)).recover_expired(project_id)
-    await sweep_retention(engine, project_id)
+    if sweep:
+        await sweep_retention(engine, project_id)
     async with project_connection(engine, project_id) as connection:
         # A suite run's job evaluates its cases, so it waits until every case
         # job has finished.
@@ -83,13 +87,28 @@ async def work_once(engine: AsyncEngine, project_id: UUID) -> bool:
         """), {"project": project_id, "kinds": list(PROCESSORS)})).mappings().first()
     if job is None:
         return False
-    await PROCESSORS[job["kind"]](engine, project_id, job["id"])
+    try:
+        await PROCESSORS[job["kind"]](engine, project_id, job["id"])
+    except Exception as error:
+        # One job's unexpected failure must not stop the worker: fail that job
+        # now, naming the failure class, rather than leaving it running until
+        # its lease expires, and go on serving the queue.
+        await JobQueue(engine, timedelta(seconds=30)).abandon(
+            project_id, job["id"], f"unexpected {type(error).__name__}")
     return True
 
 
-async def serve(engine: AsyncEngine, project_id: UUID, interval: float = 1.0):
+async def serve(engine: AsyncEngine, project_id: UUID, interval: float = 1.0,
+                clock=time.monotonic):
+    # Retention is swept on start and then at most once a minute, not on
+    # every tick or before every job.
+    last_sweep = None
     while True:
-        if not await work_once(engine, project_id):
+        now = clock()
+        sweep = last_sweep is None or now - last_sweep >= RETENTION_SWEEP_SECONDS
+        if sweep:
+            last_sweep = now
+        if not await work_once(engine, project_id, sweep=sweep):
             await asyncio.sleep(interval)
 
 
