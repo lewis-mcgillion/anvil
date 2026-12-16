@@ -579,3 +579,50 @@ async def test_nul_in_artifact_name_is_400_and_stores_nothing(engine, api):
         assert (await connection.execute(text(
             "SELECT count(*) FROM artifacts WHERE project_id = :project AND run_id = :run"),
             {"project": project, "run": run_id})).scalar_one() == 0
+
+
+def _same_bytes(name="shot.png", contents=b"identical artifact bytes"):
+    return {"name": name, "content_type": "image/png",
+            "content_base64": base64.b64encode(contents).decode()}
+
+
+@pytest.mark.asyncio
+async def test_the_same_artifact_bytes_attach_to_two_runs(engine, api):
+    project, headers = await _project(engine)
+    first_run, _ = await _open_run(api, project, headers)
+    second_run, _ = await _open_run(api, project, headers)
+    first = await api.post(f"/v1/projects/{project}/runs/{first_run}/artifacts",
+                           headers=headers, json=_same_bytes())
+    second = await api.post(f"/v1/projects/{project}/runs/{second_run}/artifacts",
+                            headers=headers, json=_same_bytes())
+    assert (first.status_code, second.status_code) == (201, 201), (first.text, second.text)
+    assert first.json()["id"] != second.json()["id"]
+    assert (first.json()["run_id"], second.json()["run_id"]) == (first_run, second_run)
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_identical_upload_to_one_run_is_idempotent(engine, api):
+    project, headers = await _project(engine)
+    run_id, _ = await _open_run(api, project, headers)
+    url = f"/v1/projects/{project}/runs/{run_id}/artifacts"
+    first = await api.post(url, headers=headers, json=_same_bytes())
+    again = await api.post(url, headers=headers, json=_same_bytes())
+    assert (first.status_code, again.status_code) == (201, 201), (first.text, again.text)
+    assert again.json()["id"] == first.json()["id"]
+    async with project_connection(engine, project) as connection:
+        assert (await connection.execute(text(
+            "SELECT count(*) FROM artifacts WHERE project_id = :project AND run_id = :run"),
+            {"project": project, "run": run_id})).scalar_one() == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_uploads_of_the_same_bytes_to_two_runs_both_succeed(engine, api):
+    project, headers = await _project(engine)
+    for trial in range(5):
+        runs = [(await _open_run(api, project, headers))[0] for _ in range(2)]
+        contents = f"concurrent bytes {trial}".encode()
+        responses = await asyncio.gather(*(
+            api.post(f"/v1/projects/{project}/runs/{run_id}/artifacts", headers=headers,
+                     json=_same_bytes(contents=contents)) for run_id in runs))
+        assert [response.status_code for response in responses] == [201, 201], \
+            [response.text for response in responses]
