@@ -186,6 +186,71 @@ async def test_sdk_reuses_sequences_after_long_retry_after_429(engine, monkeypat
         engine, monkeypatch, [Response(429, {"Retry-After": "30"}, b"")], later_messages=1)
 
 
+class HeldFirstBatchTransport:
+    """Real HTTP transport that holds the first event batch until released, so a backlog builds up."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.release = threading.Event()
+        self.statuses: list[int] = []
+        self.sizes: list[int] = []
+
+    def post(self, path, body, idempotency_key, timeout):
+        batch = path.split("?")[0].endswith("events:batch")
+        if batch and not self.statuses:
+            assert self.release.wait(60)
+        response = self.inner.post(path, body, idempotency_key, timeout)
+        if batch:
+            self.statuses.append(response.status)
+            self.sizes.append(len(json.loads(body)["events"]))
+        return response
+
+
+@pytest.mark.asyncio
+async def test_sdk_batches_of_large_events_fit_the_servers_batch_limit(engine, monkeypatch):
+    capture = await _key(engine, ["capture:write"])
+    reader = await _key(engine, ["runs:read"])
+    monkeypatch.setenv("ANVIL_DATABASE_URL", os.environ["ANVIL_TEST_DATABASE_URL"])
+    monkeypatch.setenv("ANVIL_CURSOR_SECRET", CURSOR_SECRET.decode())
+
+    def upload(endpoint):
+        transport = HeldFirstBatchTransport(HTTPTransport(endpoint, capture))
+        sdk = AnvilClient(project_id=str(PROJECT), transport=transport,
+                          redaction=RedactionPolicy(allow=("/content",)))
+        with sdk.run("backlog-agent") as run:
+            for index in range(900):
+                run.message("user", f"{index:06d}" + "x" * 10_000)
+            transport.release.set()
+        try:
+            sdk.close(timeout=60)
+        except CaptureIncomplete:
+            pass  # Reported through the status assertions below, which name the cause.
+        return run.run_id, transport.statuses, transport.sizes, sdk.status
+
+    with LiveServer(app) as endpoint:
+        run_id, statuses, sizes, status = await asyncio.to_thread(upload, endpoint)
+    assert 413 not in statuses, statuses
+    assert max(sizes) > 300, sizes  # A batch near the 4 MiB boundary was formed.
+    assert status.dropped_events == 0, status
+    assert status.failed_batches == 0, status
+
+    app.state.engine = engine
+    app.state.cursor_secret = CURSOR_SECRET
+    stored, cursor = [], None
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        while True:
+            params = {"project_id": str(PROJECT), "limit": 500} | ({"cursor": cursor} if cursor else {})
+            response = await client.get(f"/v1/runs/{run_id}/events", params=params,
+                                        headers={"Authorization": f"Bearer {reader}"})
+            assert response.status_code == 200, response.text
+            stored.extend(response.json()["items"])
+            cursor = response.json().get("next_cursor")
+            if cursor is None:
+                break
+    assert len(stored) == 902
+    assert [item["sequence"] for item in stored] == list(range(902))
+
+
 @pytest.mark.asyncio
 async def test_spool_drains_an_outage_of_several_batches_into_a_real_server(
         engine, monkeypatch, tmp_path):
@@ -269,6 +334,26 @@ async def _project(engine, scopes=("capture:write",)):
                "principal": principal, "name": str(key_id), "prefix": token[:16],
                "hash": key_hash(token), "scopes": list(scopes)})
     return project, {"Authorization": f"Bearer {token}"}
+
+
+async def _project_headers(engine, project, scopes=("capture:write",)):
+    """Another key for an existing project."""
+    principal, key_id, token = new_uuid7(), new_uuid7(), issue_key()
+    async with engine.begin() as connection:
+        await connection.execute(text("""
+            INSERT INTO principals(id, organization_id, subject, kind)
+            VALUES (:id, :organization, :subject, 'service')
+        """), {"id": principal, "organization": ORGANIZATION, "subject": str(principal)})
+    async with project_connection(engine, project) as connection:
+        await connection.execute(text("""
+            INSERT INTO api_keys(id, organization_id, project_id, principal_id,
+              name, key_prefix, key_hash, scopes)
+            VALUES (:id, :organization, :project, :principal, :name, :prefix, :hash,
+              CAST(:scopes AS text[]))
+        """), {"id": key_id, "organization": ORGANIZATION, "project": project,
+               "principal": principal, "name": str(key_id), "prefix": token[:16],
+               "hash": key_hash(token), "scopes": list(scopes)})
+    return {"Authorization": f"Bearer {token}"}
 
 
 async def _open_run(client, project, headers):
@@ -384,6 +469,28 @@ async def test_run_over_64_mib_is_413_for_events_and_artifacts(engine, api):
     _too_large(await api.post(f"/v1/runs/{run_id}/events:batch", params=scope, headers=headers,
                               json={"events": [_event(run_id, stream_id, 0, {"content": "x"})]}))
     assert await _event_count(engine, project, run_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_artifact_retries_ignore_existing_bytes_at_run_cap(engine, api):
+    project, headers = await _project(engine)
+    run_id, _ = await _open_run(api, project, headers)
+    scope = {"project_id": str(project)}
+    sent, stored = {}, {}
+    for index in range(MAX_RUN_BYTES // MAX_ARTIFACT):
+        name = f"a{index}.bin"
+        sent[name] = _artifact(MAX_ARTIFACT, name)
+        response = await api.post(f"/v1/runs/{run_id}/artifacts", params=scope, headers=headers,
+                                  json=sent[name])
+        assert response.status_code == 201, response.text
+        stored[name] = response.json()
+    for name in ("a7.bin", "a0.bin"):
+        retried = await api.post(f"/v1/runs/{run_id}/artifacts", params=scope, headers=headers,
+                                 json=sent[name])
+        assert retried.status_code == 201, retried.text
+        assert retried.json() == stored[name]
+    _too_large(await api.post(f"/v1/runs/{run_id}/artifacts", params=scope, headers=headers,
+                              json=_artifact(1, "one-more.bin")))
 
 
 @pytest.mark.asyncio
@@ -558,23 +665,8 @@ def _invalid(response):
 
 
 async def _reader_headers(engine, project):
-    # Capture keys may not also read runs, so reads go through a separate reader key.
-    principal, key_id, token = new_uuid7(), new_uuid7(), issue_key()
-    async with engine.begin() as connection:
-        await connection.execute(text("""
-            INSERT INTO principals(id, organization_id, subject, kind)
-            VALUES (:id, :organization, :subject, 'service')
-        """), {"id": principal, "organization": ORGANIZATION, "subject": str(principal)})
-    async with project_connection(engine, project) as connection:
-        await connection.execute(text("""
-            INSERT INTO api_keys(id, organization_id, project_id, principal_id,
-              name, key_prefix, key_hash, scopes)
-            VALUES (:id, :organization, :project, :principal, :name, :prefix, :hash,
-              CAST(:scopes AS text[]))
-        """), {"id": key_id, "organization": ORGANIZATION, "project": project,
-               "principal": principal, "name": str(key_id), "prefix": token[:16],
-               "hash": key_hash(token), "scopes": ["runs:read"]})
-    return {"Authorization": f"Bearer {token}"}
+    """Capture keys may not also read runs, so reads use a separate reader key."""
+    return await _project_headers(engine, project, ("runs:read",))
 
 
 async def _listed_sequences(engine, api, project, run_id):
@@ -765,6 +857,115 @@ async def test_nul_in_artifact_name_is_400_and_stores_nothing(engine, api):
         assert (await connection.execute(text(
             "SELECT count(*) FROM artifacts WHERE project_id = :project AND run_id = :run"),
             {"project": project, "run": run_id})).scalar_one() == 0
+
+
+def _importable_archive(project, run_id=None, stream_id=None, event_id=None):
+    """A valid, eligible archive for `project`, optionally reusing given identifiers."""
+    import hashlib
+    from anvil_server.bundles import export_bundle
+    from anvil_server.events import Event
+    from anvil_server.sealing import seal
+    run_id, stream_id, event_id = (run_id or new_uuid7(), stream_id or new_uuid7(),
+                                   event_id or new_uuid7())
+    event = Event(schema_version="1", event_id=event_id, run_id=run_id, stream_id=stream_id,
+                  sequence=0, type="run.completed", occurred_at=datetime.now(timezone.utc),
+                  payload={"outcome": "succeeded"}, replay_safe=True)
+    summary = [{"event_id": str(event_id), "stream_id": str(stream_id), "sequence": 0,
+                "type": "run.completed", "parent_event_ids": [], "invocation_id": None,
+                "replay_safe": True}]
+    manifest = seal(str(run_id), str(project), summary,
+                    [{"stream_id": str(stream_id), "terminal": True}], [])
+    manifest["artifacts"] = []
+    recording = {"schema_version": "1", "run_id": str(run_id), "manifest": manifest,
+                 "events": [event.model_dump(mode="json")]}
+    recording["manifest_sha256"] = hashlib.sha256(json.dumps(
+        manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    recording["events_sha256"] = hashlib.sha256(json.dumps(
+        recording["events"], sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False).encode()).hexdigest()
+    return {"archive_base64": base64.b64encode(
+        export_bundle(str(new_uuid7()), {}, recording)).decode()}
+
+
+async def _stored_in_a(engine, api):
+    """Project A with one stored event; returns its ids and a reader for A."""
+    project, headers = await _project(engine)
+    run_id, stream_id = await _open_run(api, project, headers)
+    event = _event(run_id, stream_id, 0, {"role": "user", "content": "from A"})
+    stored = await api.post(f"/v1/projects/{project}/runs/{run_id}/events:batch",
+                            headers=headers, json={"events": [event]})
+    assert stored.status_code == 200, stored.text
+    return project, run_id, stream_id, event
+
+
+async def _a_is_unchanged(engine, api, project, run_id, event):
+    response = await api.get(f"/v1/projects/{project}/runs/{run_id}/events",
+                             headers=await _reader_headers(engine, project))
+    assert response.status_code == 200, response.text
+    [item] = response.json()["items"]
+    assert (item["event_id"], item["payload"]["content"]) == (event["event_id"], "from A")
+
+
+@pytest.mark.asyncio
+async def test_reusing_another_projects_event_id_is_a_conflict(engine, api):
+    project_a, run_a, _, event = await _stored_in_a(engine, api)
+    project_b, headers_b = await _project(engine)
+    run_b, stream_b = await _open_run(api, project_b, headers_b)
+    reused = {**_event(run_b, stream_b, 0, {"role": "user", "content": "from B"}),
+              "event_id": event["event_id"]}
+    response = await api.post(f"/v1/projects/{project_b}/runs/{run_b}/events:batch",
+                              headers=headers_b, json={"events": [reused]})
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "conflict"
+    fresh = await api.post(f"/v1/projects/{project_b}/runs/{run_b}/events:batch",
+                           headers=headers_b,
+                           json={"events": [{**reused, "event_id": str(new_uuid7())}]})
+    assert fresh.status_code == 200, fresh.text
+    await _a_is_unchanged(engine, api, project_a, run_a, event)
+
+
+@pytest.mark.asyncio
+async def test_reusing_an_event_id_in_another_run_of_the_project_is_a_conflict(engine, api):
+    project, run_a, _, event = await _stored_in_a(engine, api)
+    headers = (await _project_headers(engine, project))
+    run_b, stream_b = await _open_run(api, project, headers)
+    reused = {**_event(run_b, stream_b, 0, {"role": "user", "content": "again"}),
+              "event_id": event["event_id"]}
+    response = await api.post(f"/v1/projects/{project}/runs/{run_b}/events:batch",
+                              headers=headers, json={"events": [reused]})
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "conflict"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reused", ["run_id", "stream_id", "event_id"])
+async def test_importing_another_projects_identifier_is_a_conflict(engine, api, reused):
+    project_a, run_a, stream_a, event = await _stored_in_a(engine, api)
+    project_b, _ = await _project(engine)
+    importer = await _project_headers(engine, project_b, ("replay:write",))
+    identifiers = {"run_id": UUID(run_a), "stream_id": UUID(stream_a),
+                   "event_id": UUID(event["event_id"])}
+    response = await api.post(f"/v1/projects/{project_b}/imports:verified", headers=importer,
+                              json=_importable_archive(project_b, **{reused: identifiers[reused]}))
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "conflict"
+    fresh = await api.post(f"/v1/projects/{project_b}/imports:verified", headers=importer,
+                           json=_importable_archive(project_b))
+    assert fresh.status_code == 201, fresh.text
+    await _a_is_unchanged(engine, api, project_a, run_a, event)
+
+
+@pytest.mark.asyncio
+async def test_the_open_bytes_check_is_served_by_an_index(engine):
+    from anvil_server.quota import OPEN_BYTES_SQL
+
+    async with project_connection(engine, PROJECT) as connection:
+        # With sequential scans priced out, the plan avoids one only if an index serves the query.
+        await connection.execute(text("SET LOCAL enable_seqscan = off"))
+        plan = "\n".join((await connection.execute(
+            text("EXPLAIN " + OPEN_BYTES_SQL), {"project": PROJECT})).scalars())
+    assert "Seq Scan on runs" not in plan, plan
+    assert "runs_unsealed_capture_bytes" in plan, plan
 
 
 def _same_bytes(name="shot.png", contents=b"identical artifact bytes"):

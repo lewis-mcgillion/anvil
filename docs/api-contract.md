@@ -57,7 +57,8 @@ engine; a cancelled or failed request does not skip that lifecycle cleanup.
 | 400 | `invalid_cursor` | Malformed, tampered or filter-mismatched run-event cursor; any cursor on the single-page projects list. |
 | 401 | `unauthenticated` | Missing or invalid API key, or a key not bound to the requested project. `WWW-Authenticate` header set. |
 | 403 | `forbidden` | Key bound to the project but missing the required scope, or an import archive whose manifest names another project. |
-| 404 | `not_found` | Resource absent or outside the caller's project scope. |
+| 404 | `not_found` | Resource absent or outside the caller's project scope, or no route matches the path. |
+| 405 | `method_not_allowed` | The path exists but does not accept the method. `Allow` header set. |
 | 409 | `conflict` | Duplicate idempotency key with a different payload; conflicting event identity/sequence (no partial insertion); invalid state transition (sealed run, finished job); an import whose run or artifact content already exists. |
 | 409 | `resume_unavailable` | `Last-Event-ID` is a UUIDv7 that is not a stored event of the watched run. |
 | 413 | `payload_too_large` | A documented size bound was exceeded. |
@@ -218,8 +219,8 @@ status when its scope creates that job: `capture:write` can read `seal`,
 `runs:read` can read `export`, `replay:write` can read `import`,
 `reexecution` and `comparison`, and `suites:write` can read `suite_run`.
 Other job kinds remain admin-only. Cancel with
-`POST /v1/jobs/{id}:cancel?project_id=...`, which returns `id`, `status` and
-`outcome`:
+`POST /v1/jobs/{id}:cancel?project_id=...`, which returns `id`, `kind`,
+`status`, `outcome`, `attempts` and `created_at`:
 
 - A queued job becomes `cancelled` at once.
 - A running job becomes `cancelling`. Its worker finishes the cancel, or

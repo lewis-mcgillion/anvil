@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -36,7 +37,8 @@ def test_archive_import_has_its_own_bounded_request_limit():
     from anvil_server.bundles import MAX_BUNDLE
 
     url = "/v1/projects/0199b167-0000-7000-8000-000000000011/imports:verified"
-    allowed = client.post(url, content=b"x" * (8 * 1024 * 1024))
+    allowed = client.post(url, content=b"x" * (8 * 1024 * 1024),
+                          headers={"Authorization": "Bearer not-checked-by-the-limit"})
     assert allowed.status_code != 413
     from anvil_server.app import BodyLimitMiddleware
     import asyncio
@@ -62,6 +64,12 @@ def test_archive_import_has_its_own_bounded_request_limit():
 
 client = TestClient(app)
 PUBLISHED = Path(__file__).parents[2] / "api/openapi.yaml"
+
+
+@pytest.fixture(autouse=True)
+def restore_app_engine(monkeypatch):
+    """Undo any engine a test's lifespan leaves on the shared app, so no test inherits one."""
+    monkeypatch.setattr(app.state, "engine", getattr(app.state, "engine", None), raising=False)
 
 
 def test_live_health():
@@ -154,7 +162,10 @@ def test_python_capture_routes_are_published():
     assert "/v1/projects/{project_id}/recordings/{recording_id}/archive" in paths
 
 
-def test_capture_without_credentials_is_rejected():
+def test_capture_without_credentials_is_rejected(monkeypatch):
+    # Configured persistence, so the missing credentials are what is refused,
+    # not the missing database. The engine is never reached.
+    monkeypatch.setattr(app.state, "engine", object(), raising=False)
     response = client.post("/v1/projects/0199b167-0000-7000-8000-000000000011/runs",
                            json={"agent_name": "test", "adapter": "adk", "adapter_version": "1"})
     assert response.status_code == 401
@@ -267,6 +278,129 @@ def test_successful_responses_are_unchanged_without_a_database(monkeypatch):
     assert response.headers["Content-Security-Policy"] == CSP
 
 
+def _limited(path, headers, declared=None, body=b""):
+    """Run BodyLimitMiddleware alone; returns (status or None, bytes read, reached handler)."""
+    import asyncio
+    from anvil_server.app import BodyLimitMiddleware
+
+    async def run():
+        sent, read, reached = [], [0], [False]
+
+        async def downstream(scope, receive, send):
+            reached[0] = True
+            while (message := await receive())["more_body"]:
+                pass
+
+        chunk = 1024 * 1024
+        pieces = [body[index:index + chunk] for index in range(0, len(body), chunk)] or [b""]
+
+        async def receive():
+            piece = pieces.pop(0)
+            read[0] += len(piece)
+            return {"type": "http.request", "body": piece, "more_body": bool(pieces)}
+
+        async def send(message):
+            sent.append(message)
+
+        raw = [(name.lower().encode(), value.encode()) for name, value in headers.items()]
+        if declared is not None:
+            raw.append((b"content-length", str(declared).encode()))
+        await BodyLimitMiddleware(downstream)({"type": "http", "path": path, "headers": raw},
+                                              receive, send)
+        status = sent[0]["status"] if sent else None
+        return status, read[0], reached[0]
+
+    return asyncio.run(run())
+
+
+IMPORT = "/v1/projects/0199b167-0000-7000-8000-000000000011/imports:verified"
+BEARER = {"Authorization": "Bearer some-key"}
+
+
+def test_an_unauthenticated_import_gets_only_the_default_body_allowance():
+    status, read, reached = _limited(IMPORT, {}, declared=80 * 1024 * 1024)
+    assert (status, read, reached) == (413, 0, False)
+    status, read, reached = _limited(IMPORT, {}, body=b"x" * (6 * 1024 * 1024))
+    assert (status, reached) == (413, False)
+    assert read <= 5 * 1024 * 1024
+
+
+@pytest.mark.parametrize("authorization", ["", "Bearer", "Bearer ", "Basic abc", "bearer"])
+def test_an_import_without_a_bearer_credential_is_held_to_the_default(authorization):
+    status, _, reached = _limited(IMPORT, {"Authorization": authorization},
+                                  declared=5 * 1024 * 1024)
+    assert (status, reached) == (413, False)
+
+
+@pytest.mark.parametrize("path", [
+    "/v1/nonexistent/imports:verified",
+    "/v1/projects/not-a-uuid/imports:verified",
+    "/v1/projects/0199b167-0000-7000-8000-000000000011/runs/imports:verified",
+    "/imports:verified",
+    IMPORT + "/extra",
+])
+def test_only_the_real_import_route_gets_the_import_allowance(path):
+    status, _, reached = _limited(path, BEARER, declared=5 * 1024 * 1024)
+    assert (status, reached) == (413, False)
+
+
+@pytest.mark.parametrize("authorization", ["Bearer some-key", "bearer some-key", "BEARER k"])
+def test_an_authenticated_import_keeps_its_large_allowance(authorization):
+    status, read, reached = _limited(IMPORT, {"Authorization": authorization},
+                                     body=b"x" * (14 * 1024 * 1024))
+    assert (status, read, reached) == (None, 14 * 1024 * 1024, True)
+
+
+class TestUnroutedRequests:
+    """Unknown paths and methods answer with the same problem document as every other error."""
+
+    DELETIONS = "/v1/projects/0199b167-0000-7000-8000-000000000011/deletions"
+
+    def test_an_unknown_path_is_a_not_found_problem(self):
+        response = client.get("/v1/nope")
+        assert response.status_code == 404
+        assert response.headers["content-type"] == "application/problem+json"
+        body = response.json()
+        assert body == {"type": "https://anvil.dev/problems/not-found", "title": "Not found",
+                        "status": 404, "detail": "No route matches this path",
+                        "code": "not_found", "request_id": response.headers["X-Request-ID"]}
+
+    def test_a_wrong_method_is_a_method_not_allowed_problem(self):
+        response = client.get(self.DELETIONS)
+        assert response.status_code == 405
+        assert response.headers["content-type"] == "application/problem+json"
+        assert response.headers["Allow"] == "POST"
+        body = response.json()
+        assert body == {"type": "https://anvil.dev/problems/method-not-allowed",
+                        "title": "Method not allowed", "status": 405,
+                        "detail": "This path does not accept GET",
+                        "code": "method_not_allowed", "request_id": response.headers["X-Request-ID"]}
+
+    def test_every_emitted_code_is_published(self):
+        codes = yaml.safe_load((Path(__file__).parents[2] / "api/openapi.yaml").read_text())[
+            "components"]["schemas"]["Problem"]["properties"]["code"]["enum"]
+        emitted = {client.get("/v1/nope").json()["code"], client.get(self.DELETIONS).json()["code"]}
+        assert emitted <= set(codes)
+
+    @pytest.mark.parametrize(("status", "code"), [(400, "invalid_request"), (499, "invalid_request"),
+                                                  (500, "internal"), (503, "internal")])
+    def test_any_other_http_exception_is_a_problem(self, status, code):
+        import asyncio
+        from types import SimpleNamespace
+        from starlette.exceptions import HTTPException
+        from anvil_server.app import unrouted
+
+        request = SimpleNamespace(method="GET", state=SimpleNamespace(request_id="req"))
+        exc = HTTPException(status, detail="Something specific", headers={"Retry-After": "1"})
+        response = asyncio.run(unrouted(request, exc))
+        assert response.status_code == status
+        assert response.headers["Retry-After"] == "1"
+        assert json.loads(response.body) == {
+            "type": f"https://anvil.dev/problems/{code.replace('_', '-')}",
+            "title": code.replace("_", " ").capitalize(), "status": status,
+            "detail": "Something specific", "code": code, "request_id": "req"}
+
+
 class _Result:
     def __init__(self, versions):
         self.versions = versions
@@ -321,14 +455,14 @@ def test_ready_when_every_migration_is_applied_and_the_secret_is_set(monkeypatch
 def test_not_ready_when_a_migration_is_missing(monkeypatch, caplog):
     from anvil_server.app import REQUIRED_MIGRATIONS
 
-    assert REQUIRED_MIGRATIONS[-1] == "0016_project_rls"
+    assert REQUIRED_MIGRATIONS[-1] == "0018_retention_index"
     response, _ = _ready_with(monkeypatch, REQUIRED_MIGRATIONS[:-1])
 
     assert response.status_code == 503
     assert response.headers["content-type"] == "application/problem+json"
     assert response.json()["code"] == "not_ready"
     assert response.json()["detail"] == "Database schema is not fully migrated"
-    assert "Readiness: migrations not applied: 0016_project_rls" in caplog.text
+    assert "Readiness: migrations not applied: 0018_retention_index" in caplog.text
 
 
 def test_not_ready_names_every_missing_migration_in_order(monkeypatch, caplog):
@@ -376,3 +510,102 @@ def test_lifespan_rejects_a_cursor_secret_shorter_than_sixteen_characters(monkey
     asyncio.run(check("x" * 15))
     asyncio.run(check("y" * 16))
     assert seen == {15: None, 16: b"y" * 16}
+
+
+class TestUnresponsiveDatabase:
+    """A database that accepts connections and never answers must not stall probes."""
+
+    @staticmethod
+    def silent_listener():
+        import socket
+        import threading
+
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        held = []
+
+        def accept():
+            while True:
+                try:
+                    held.append(listener.accept()[0])
+                except OSError:
+                    return
+
+        threading.Thread(target=accept, daemon=True).start()
+        return listener, held
+
+    def test_readiness_is_not_ready_within_five_seconds(self, monkeypatch):
+        import time
+
+        listener, held = self.silent_listener()
+        port = listener.getsockname()[1]
+        monkeypatch.setenv("ANVIL_DATABASE_URL", f"postgresql+asyncpg://anvil:anvil@127.0.0.1:{port}/anvil")
+        monkeypatch.setenv("ANVIL_CURSOR_SECRET", "0123456789abcdef0123456789abcdef")
+        try:
+            with TestClient(app) as test_client:
+                started = time.monotonic()
+                response = test_client.get("/health/ready")
+                elapsed = time.monotonic() - started
+        finally:
+            listener.close()
+            for connection in held:
+                connection.close()
+        assert held, "the probe never reached the listener"
+        assert_hardened_problem(response, 503, "not_ready")
+        assert elapsed < 5
+
+    def test_connections_are_opened_with_a_bounded_timeout(self):
+        from anvil_server.database import CONNECT_TIMEOUT_SECONDS, engine_for
+
+        engine = engine_for("postgresql+asyncpg://anvil:anvil@127.0.0.1:1/anvil")
+        captured = {}
+        engine.sync_engine.dialect.connect = lambda *args, **kwargs: captured.update(kwargs)
+        engine.sync_engine.pool._creator()
+        assert captured["timeout"] == CONNECT_TIMEOUT_SECONDS
+        assert 0 < CONNECT_TIMEOUT_SECONDS < 5
+        assert engine.sync_engine.pool._pre_ping is True
+
+    @pytest.mark.parametrize("url", ["postgresql://anvil@127.0.0.1/anvil", "sqlite+aiosqlite:///x.db", ""])
+    def test_only_asyncpg_urls_are_accepted(self, url):
+        from anvil_server.database import engine_for
+
+        with pytest.raises(ValueError, match="^Anvil requires an asyncpg PostgreSQL URL$"):
+            engine_for(url)
+
+    def test_a_probe_on_an_open_connection_that_stops_answering_is_bounded(self, monkeypatch):
+        import asyncio
+        import time
+        from contextlib import asynccontextmanager
+
+        import anvil_server.app as app_module
+
+        class Silent:
+            async def execute(self, _statement):
+                await asyncio.sleep(3600)
+
+        class Engine:
+            @asynccontextmanager
+            async def connect(self):
+                yield Silent()
+
+            async def dispose(self):
+                pass
+
+        monkeypatch.setattr(app_module, "READY_TIMEOUT_SECONDS", 0.2)
+        monkeypatch.delenv("ANVIL_DATABASE_URL", raising=False)
+        monkeypatch.setenv("ANVIL_CURSOR_SECRET", "0123456789abcdef0123456789abcdef")
+        with TestClient(app) as test_client:
+            monkeypatch.setattr(app.state, "engine", Engine())
+            started = time.monotonic()
+            response = test_client.get("/health/ready")
+            elapsed = time.monotonic() - started
+        assert_hardened_problem(response, 503, "not_ready")
+        assert response.json()["detail"] == "Database unavailable"
+        assert elapsed < 2
+
+    def test_the_probe_bound_is_under_five_seconds(self):
+        from anvil_server.app import READY_TIMEOUT_SECONDS
+        from anvil_server.database import CONNECT_TIMEOUT_SECONDS
+
+        assert CONNECT_TIMEOUT_SECONDS <= READY_TIMEOUT_SECONDS < 5

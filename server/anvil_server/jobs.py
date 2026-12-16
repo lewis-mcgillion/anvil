@@ -85,6 +85,32 @@ async def claim_failure(connection, project_id: UUID, job_id: UUID, lease_token:
         raise LeaseLost("Lease expired, was cancelled or does not belong to this worker")
 
 
+# The published Job resource (api/openapi.yaml). Lease and scheduling columns
+# stay inside the worker: a lease token lets its holder complete the job.
+JOB_FIELDS = ("id", "kind", "status", "outcome", "attempts", "error", "result_url", "created_at", "finished_at")
+
+
+def job_resource(row) -> dict:
+    """A job row as the published Job: only its fields, with RFC 3339 timestamps."""
+    resource = {field: row[field] for field in JOB_FIELDS}
+    resource["id"] = str(row["id"])
+    for field in ("created_at", "finished_at"):
+        if resource[field] is not None:
+            resource[field] = resource[field].isoformat()
+    return resource
+
+
+CANCELLATION_FIELDS = ("id", "kind", "status", "outcome", "attempts", "created_at")
+
+
+def cancellation_resource(row) -> dict:
+    """A cancelled job row as the published JobCancellation, with an RFC 3339 created_at."""
+    resource = {field: row[field] for field in CANCELLATION_FIELDS}
+    resource["id"] = str(row["id"])
+    resource["created_at"] = row["created_at"].isoformat()
+    return resource
+
+
 class JobQueue:
     def __init__(self, engine: AsyncEngine, lease_duration: timedelta):
         if lease_duration.total_seconds() <= 0:
@@ -275,7 +301,7 @@ class JobQueue:
                   finished_at = CASE WHEN status = 'queued' THEN clock_timestamp() ELSE finished_at END
                 WHERE project_id = :project AND id = :job
                   AND status IN ('queued', 'running', 'cancelling', 'cancelled')
-                RETURNING id, status, outcome
+                RETURNING id, kind, status, outcome, attempts, created_at
             """), {"project": project_id, "job": job_id})).mappings().first()
             if row is not None and row["status"] == "cancelled":
                 await _reopen_seal_run(connection, project_id, job_id)

@@ -62,37 +62,49 @@ class ComparisonError(ValueError):
 async def create_comparison(engine: AsyncEngine, project_id: UUID, *,
                             baseline_recording_id: UUID, candidate_run_id: UUID,
                             judge_profile: str | None = None) -> dict:
-    """Queue a comparison and return its job envelope.
+    """Queue a comparison in its own transaction and return its job envelope."""
+    async with project_connection(engine, project_id) as connection:
+        return await queue_comparison(
+            connection, project_id, baseline_recording_id=baseline_recording_id,
+            candidate_run_id=candidate_run_id, judge_profile=judge_profile)
+
+
+async def queue_comparison(connection, project_id: UUID, *,
+                           baseline_recording_id: UUID, candidate_run_id: UUID,
+                           judge_profile: str | None = None) -> dict:
+    """Queue a comparison on the caller's transaction and return its job envelope.
 
     Both sides are validated before the job exists. Queueing work that is
     already known to be unresolvable would turn a client error into an
     asynchronous infrastructure failure, which is much harder to act on.
+    The job and the comparison are written in the caller's transaction, so a
+    caller that holds an idempotency lock can store its key in the same one.
     """
     comparison_id, job_id = new_uuid7(), new_uuid7()
-    queue = JobQueue(engine, timedelta(seconds=60))
-    async with project_connection(engine, project_id) as connection:
-        baseline = (await connection.execute(text("""
-            SELECT recordings.run_id, runs.capture_status FROM recordings
-            JOIN runs ON runs.id = recordings.run_id
-            WHERE recordings.project_id = :project AND recordings.id = :recording
-        """), {"project": project_id, "recording": baseline_recording_id})).mappings().first()
-        if baseline is None:
-            raise ComparisonError("baseline recording not found")
-        candidate = (await connection.execute(text("""
-            SELECT id, capture_status FROM runs
-            WHERE project_id = :project AND id = :run
-        """), {"project": project_id, "run": candidate_run_id})).mappings().first()
-        if candidate is None:
-            raise ComparisonError("candidate run not found")
-    await queue.create(project_id, job_id, "comparison")
-    async with project_connection(engine, project_id) as connection:
-        await connection.execute(text("""
-            INSERT INTO comparisons (id, project_id, baseline_recording_id,
-              candidate_run_id, job_id, judge_profile)
-            VALUES (:id, :project, :baseline, :candidate, :job, :judge)
-        """), {"id": comparison_id, "project": project_id,
-               "baseline": baseline_recording_id, "candidate": candidate_run_id,
-               "job": job_id, "judge": judge_profile})
+    baseline = (await connection.execute(text("""
+        SELECT recordings.run_id, runs.capture_status FROM recordings
+        JOIN runs ON runs.id = recordings.run_id
+        WHERE recordings.project_id = :project AND recordings.id = :recording
+    """), {"project": project_id, "recording": baseline_recording_id})).mappings().first()
+    if baseline is None:
+        raise ComparisonError("baseline recording not found")
+    candidate = (await connection.execute(text("""
+        SELECT id, capture_status FROM runs
+        WHERE project_id = :project AND id = :run
+    """), {"project": project_id, "run": candidate_run_id})).mappings().first()
+    if candidate is None:
+        raise ComparisonError("candidate run not found")
+    await connection.execute(text("""
+        INSERT INTO jobs (id, project_id, kind, max_attempts)
+        VALUES (:id, :project, 'comparison', 3)
+    """), {"id": job_id, "project": project_id})
+    await connection.execute(text("""
+        INSERT INTO comparisons (id, project_id, baseline_recording_id,
+          candidate_run_id, job_id, judge_profile)
+        VALUES (:id, :project, :baseline, :candidate, :job, :judge)
+    """), {"id": comparison_id, "project": project_id,
+           "baseline": baseline_recording_id, "candidate": candidate_run_id,
+           "job": job_id, "judge": judge_profile})
     return {"comparison_id": comparison_id, "job_id": job_id, "status": "queued"}
 
 
@@ -224,6 +236,19 @@ async def _events(connection, project_id: UUID, run_id: UUID) -> list[dict]:
     return [{key: json_safe(value) for key, value in row.items()} for row in rows]
 
 
+async def _sealed_complete(connection, project_id: UUID, run_ids) -> set:
+    """The runs among ``run_ids`` sealed complete when the job runs.
+
+    Read at comparison time, not creation time: a candidate still open when
+    the comparison was queued is judged on the evidence it has now.
+    """
+    rows = (await connection.execute(text("""
+        SELECT id FROM runs
+        WHERE project_id = :project AND id = ANY(:runs) AND capture_status = 'sealed_complete'
+    """), {"project": project_id, "runs": list(run_ids)})).scalars().all()
+    return set(rows)
+
+
 async def _fail(engine: AsyncEngine, project_id: UUID, job_id: UUID, lease_token: UUID,
                 detail: str) -> None:
     """Record a non-deterministic failure and fail the job, in one fenced commit.
@@ -274,7 +299,11 @@ async def process_comparison(engine: AsyncEngine, project_id: UUID, job_id: UUID
             async with project_connection(engine, project_id) as connection:
                 baseline = await _events(connection, project_id, entry["baseline_run_id"])
                 candidate = await _events(connection, project_id, entry["candidate_run_id"])
-            comparison = compare(baseline, candidate)
+                complete = await _sealed_complete(
+                    connection, project_id, (entry["baseline_run_id"], entry["candidate_run_id"]))
+            comparison = compare(baseline, candidate,
+                                 baseline_complete=entry["baseline_run_id"] in complete,
+                                 candidate_complete=entry["candidate_run_id"] in complete)
         except Exception as error:  # noqa: BLE001 - recorded, not swallowed
             await _fail(engine, project_id, job_id, token,
                         f"comparison failed: {type(error).__name__}")
