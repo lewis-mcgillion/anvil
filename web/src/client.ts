@@ -23,7 +23,7 @@ export async function readComparison(client: ReturnType<typeof dashboardClient>,
   const { data } = await client.GET("/comparisons/{comparison_id}", {
     params: { path: { comparison_id: comparisonId }, query: { project_id: projectId } }, signal,
   });
-  if (!data || data.id !== comparisonId || typeof data.deterministic !== "string" ||
+  if (!data || data.id !== comparisonId || typeof data.status !== "string" || typeof data.deterministic !== "string" ||
       typeof data.judge !== "string" || typeof data.infrastructure !== "string") {
     throw new Error("Invalid comparison summary; no result was accepted.");
   }

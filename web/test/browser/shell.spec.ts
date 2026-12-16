@@ -1030,3 +1030,50 @@ test("the capture status filter offers every capture state", async ({ page }) =>
     items.map((item) => (item as HTMLOptionElement).value));
   expect(options).toEqual(["all", "open", "sealing", "sealed_complete", "sealed_incomplete"]);
 });
+
+async function comparisonFixture(page: Page, statuses: string[]) {
+  const comparisonId = "0199b167-0000-7000-8000-000000000031";
+  const state = { reads: 0 };
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
+  await page.route("**/v1/comparisons/**", (route) => {
+    if (new URL(route.request().url()).pathname.endsWith("/divergences")) {
+      return route.fulfill({ json: { items: [], next_cursor: null } });
+    }
+    const status = statuses[Math.min(state.reads, statuses.length - 1)];
+    state.reads++;
+    return route.fulfill({ json: { id: comparisonId, status,
+      deterministic: status === "succeeded" ? "pass" : "inconclusive", judge: "not_run",
+      infrastructure: "ok", alignment_confidence: "partial" } });
+  });
+  await openProject(page);
+  await page.getByLabel("Comparison ID").fill(comparisonId);
+  await page.getByRole("button", { name: "Inspect comparison" }).click();
+  return state;
+}
+
+test("a queued comparison says its results are not final and can be refreshed", async ({ page }) => {
+  const state = await comparisonFixture(page, ["queued", "queued", "succeeded"]);
+  const inspector = page.getByRole("region", { name: "Read-only comparison inspector" });
+  await expect(inspector).toContainText("Status: queued");
+  await expect(inspector).toContainText("not final");
+  const before = state.reads;
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect.poll(() => state.reads).toBeGreaterThan(before);
+  await expect(inspector).toContainText("Status: succeeded");
+  await expect(inspector).toContainText("Deterministic: pass");
+  await expect(inspector).not.toContainText("not final");
+});
+
+test("a succeeded comparison is not marked provisional", async ({ page }) => {
+  await comparisonFixture(page, ["succeeded"]);
+  const inspector = page.getByRole("region", { name: "Read-only comparison inspector" });
+  await expect(inspector).toContainText("Status: succeeded");
+  await expect(inspector).not.toContainText("not final");
+});
+
+test("a failed comparison is not presented as a result", async ({ page }) => {
+  await comparisonFixture(page, ["failed"]);
+  const inspector = page.getByRole("region", { name: "Read-only comparison inspector" });
+  await expect(inspector).toContainText("Status: failed");
+  await expect(inspector).toContainText("did not finish");
+});

@@ -187,6 +187,9 @@ function EventInspector({ client, projectId, runId }: { client: ReturnType<typeo
   </section>;
 }
 
+// Comparison results are final only once the job has succeeded.
+const PENDING_COMPARISON = new Set(["queued", "running", "cancelling"]);
+
 function ComparisonInspector({ client, projectId, comparisonId }: {
   client: ReturnType<typeof dashboardClient>; projectId: string; comparisonId: string;
 }) {
@@ -218,6 +221,12 @@ function ComparisonInspector({ client, projectId, comparisonId }: {
     {loading && <p role="status">Loading comparison...</p>}
     {error && <p role="alert">{error}</p>}
     {error && !cursor && <button onClick={() => setAttempt((value) => value + 1)}>Retry loading comparison</button>}
+    {comparison && <p>Status: {comparison.status}</p>}
+    {comparison && PENDING_COMPARISON.has(comparison.status) &&
+      <p role="note">This comparison has not finished; the results below are not final.</p>}
+    {comparison && ["failed", "cancelled"].includes(comparison.status) &&
+      <p role="note">This comparison did not finish; the values below are not a result.</p>}
+    <button disabled={loading} onClick={() => { setCursor(undefined); setAttempt((value) => value + 1); }}>Refresh</button>
     {comparison && <><h3>Independent results</h3>
       <p>Deterministic: {comparison.deterministic}</p>
       <p>Judge: {comparison.judge}</p>
