@@ -48,10 +48,11 @@ services:
     ports:
       - "127.0.0.1:3000:8080"
     read_only: true
+    # nginx runs as the image's nginx user (uid 101), which owns its writable paths.
     tmpfs:
-      - /var/cache/nginx
+      - /var/cache/nginx:uid=101,gid=101
       - /var/run
-      - /tmp
+      - /tmp:uid=101,gid=101
     security_opt:
       - no-new-privileges:true
     cap_drop:
