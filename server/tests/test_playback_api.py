@@ -359,3 +359,16 @@ def test_version_3_is_rejected(client):
     response = client.get(projection_url(), params={"projection_version": "3"}, headers=AUTH)
     assert response.status_code == 400
     assert response.json()["code"] == "unsupported_projection_version"
+
+
+def test_a_long_stream_response_grows_linearly(client):
+    events = [event("r0", 0, "model.requested", invocation="inv-1", payload={"model": "gpt"})]
+    for index in range(10_000):
+        events.append(event(f"k{index}", index + 1, "model.chunk", invocation="inv-1",
+                            payload={"chunk": "abcdef"}))
+    events.append(event("done", 10_001, "model.completed", invocation="inv-1", payload={}))
+    StubEventRepository.events = events
+    response = client.get(streams_url(), headers=AUTH)
+    assert response.status_code == 200, response.text[:500]
+    assert len(response.content) < 5_000_000
+    assert len(response.json()["streams"][0]["text"]) == 60_000
