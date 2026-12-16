@@ -11,4 +11,6 @@ ALTER TABLE artifacts DROP CONSTRAINT artifacts_project_id_sha256_hash_key;
 ALTER TABLE artifacts ADD CONSTRAINT artifacts_project_id_run_id_sha256_hash_key
     UNIQUE (project_id, run_id, sha256_hash);
 
+INSERT INTO schema_migrations (version) VALUES ('0015_artifact_run_scope');
+
 COMMIT;
