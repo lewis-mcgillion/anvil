@@ -78,6 +78,21 @@ allowlists omit unselected siblings. Unknown top-level fields are discarded.
 
 Credential-shaped keys (authorization, cookies, passwords, secrets, tokens,
 API keys and credentials) are recursively scrubbed even in allowed data.
+A key is credential-shaped when any of its words names a credential, the rule
+the server uses (`access_token`, `X-API-Key`, `client_secret_jwt`,
+`password_confirmation`, `private_key_pem`). Words split on case changes and
+digits, so `apiKey2` and `new_password1` count too, and plurals count
+(`api_keys`, `refresh_tokens`, `secrets`, `cookies`). The exception is `tokens`
+as a usage count: it is kept when it is the first word or every word before it
+is a usage word such as `max`, `input`, `output`, `total`, `prompt`,
+`completion`, `reasoning` or `cached`, so `max_tokens`, `input_tokens` and
+`cache_read_input_tokens` are kept while `access_tokens` is scrubbed. Words that
+merely contain a credential word are not credentials, so `tokenizer`,
+`secretary` and `passwordless` are kept. A key whose
+last word says it describes a credential rather than holds one (`count(s)`,
+`limit(s)`, `budget`, `usage`, `length`, `size`, `total`, `enabled`, `disabled`,
+`required`, `shown`, `banner`, `policy` or `type`) is also kept, so
+`prompt_token_count` and `cookie_banner_shown` survive.
 Built-in patterns scrub bearer credentials, common inline credential
 assignments and `sk-` keys. Custom regular expressions also scrub metadata,
 values and matching object keys. This is not a universal secret detector:
@@ -96,8 +111,11 @@ Error and chunk evidence is intentionally replay-ineligible.
 ## Bounds, retries, errors and cleanup
 
 `ExporterConfig` defaults to 2,000 events / 16 MiB including in-flight data,
-with at most 500 events / 4 MiB per same-run, same-stream batch. Events over
-256 KiB are dropped with a `size_limit` signal. The event path never waits
+with at most 500 events / 4 MiB per same-run, same-stream batch. The server
+measures each event as its own re-serialization, which is slightly larger than
+the SDK's encoding, so the exporter budgets `SERVER_EVENT_OVERHEAD` (64) extra
+bytes per event against both limits. Events within that allowance of 256 KiB
+are dropped with a `size_limit` signal. The event path never waits
 for queue space. Overflow emits a static `CaptureWarning`, increments sticky
 loss counters and reserves out-of-band `capture.gap` evidence. At most
 128 pending stream summaries (or `max_events`, whichever is smaller) are

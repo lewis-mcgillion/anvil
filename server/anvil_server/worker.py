@@ -87,7 +87,14 @@ async def work_once(engine: AsyncEngine, project_id: UUID, sweep: bool = True) -
         """), {"project": project_id, "kinds": list(PROCESSORS)})).mappings().first()
     if job is None:
         return False
-    await PROCESSORS[job["kind"]](engine, project_id, job["id"])
+    try:
+        await PROCESSORS[job["kind"]](engine, project_id, job["id"])
+    except Exception as error:
+        # One job's unexpected failure must not stop the worker: fail that job
+        # now, naming the failure class, rather than leaving it running until
+        # its lease expires, and go on serving the queue.
+        await JobQueue(engine, timedelta(seconds=30)).abandon(
+            project_id, job["id"], f"unexpected {type(error).__name__}")
     return True
 
 
