@@ -804,7 +804,14 @@ async def test_server_redaction_makes_recording_ineligible(engine, api):
     listed = await api.get(f"/v1/projects/{project}/runs/{run_id}/events", headers=reader)
     assert listed.status_code == 200, listed.text
     started = next(item for item in listed.json()["items"] if item["type"] == "run.started")
-    assert started["replay_safe"] is False
+    # The published Event schema carries the flag in the payload, not at the top level.
+    assert "replay_safe" not in started
+    assert started["payload"]["replay_safe"] is False
+    async with project_connection(engine, project) as connection:
+        stored = (await connection.execute(text(
+            "SELECT replay_safe FROM events WHERE project_id = :project AND event_id = :event"),
+            {"project": project, "event": UUID(started["event_id"])})).scalar_one()
+    assert stored is False
     assert "/api_key" in started["payload"]["redactions"]
     assert started["payload"]["api_key"] == "[REDACTED]"
 
