@@ -246,11 +246,43 @@ function ComparisonInspector({ client, projectId, comparisonId }: {
   </section>;
 }
 
+// Export jobs are polled every EXPORT_POLL_MS. A 429 or 5xx while reading the
+// job or its archive is retried with exponential backoff (or the server's
+// Retry-After), up to EXPORT_RETRIES times in a row, before the export fails.
+const EXPORT_POLL_MS = 500;
+const EXPORT_RETRIES = 5;
+const EXPORT_RETRY_MAX_MS = 30_000;
+
 function pause(milliseconds: number, signal: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(resolve, milliseconds);
-    signal.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    // The listener is removed when the timer fires, so polling does not
+    // accumulate one abort listener per pause.
+    const onAbort = () => { clearTimeout(timer); reject(signal.reason); };
+    const timer = setTimeout(() => { signal.removeEventListener("abort", onAbort); resolve(); }, milliseconds);
+    signal.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+function retryable(failure: unknown): failure is ApiError {
+  return failure instanceof ApiError && (failure.status === 429 || failure.status >= 500);
+}
+
+async function withRetry<T>(signal: AbortSignal, read: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await read();
+    } catch (failure: unknown) {
+      if (!retryable(failure) || attempt >= EXPORT_RETRIES) throw failure;
+      const seconds = Number(failure.retryAfter);
+      const delay = failure.retryAfter && Number.isFinite(seconds) && seconds >= 0
+        ? seconds * 1000 : EXPORT_POLL_MS * 2 ** (attempt + 1);
+      await pause(Math.min(delay, EXPORT_RETRY_MAX_MS), signal);
+    }
+  }
 }
 
 function exportFailure(error: unknown) {
@@ -260,32 +292,46 @@ function exportFailure(error: unknown) {
   return `Export failed: ${error instanceof Error ? error.message : "unknown error"}`;
 }
 
-function RecordingExport({ client, projectId, recordingId }: {
-  client: ReturnType<typeof dashboardClient>; projectId: string; recordingId: string;
-}) {
-  const [status, setStatus] = useState<string>();
-  const [error, setError] = useState<string>();
-  const running = useRef<AbortController | null>(null);
-  useEffect(() => () => running.current?.abort(), []);
-  const start = async () => {
+type ExportState = { recordingId: string; status?: string; error?: string };
+
+// In-flight exports belong to the project overview, keyed by run ID, not to
+// the run row: filtering or reloading the run list unmounts rows, and must not
+// abandon a job the server is still running. Leaving the overview aborts them.
+function useRecordingExports(client: ReturnType<typeof dashboardClient>, projectId: string | undefined) {
+  const [exports, setExports] = useState<Record<string, ExportState>>({});
+  const running = useRef(new Map<string, AbortController>());
+  useEffect(() => {
+    const controllers = running.current;
+    return () => {
+      controllers.forEach((controller) => controller.abort());
+      controllers.clear();
+    };
+  }, []);
+  const update = (runId: string, state: ExportState | undefined) => setExports((previous) => {
+    const next = { ...previous };
+    if (state) next[runId] = state;
+    else delete next[runId];
+    return next;
+  });
+  const start = async (runId: string, recordingId: string) => {
+    if (!projectId || running.current.has(runId)) return;
     const controller = new AbortController();
-    running.current = controller;
+    running.current.set(runId, controller);
     const { signal } = controller;
-    setError(undefined);
-    setStatus("starting");
+    update(runId, { recordingId, status: "starting" });
     try {
       const accepted = await startRecordingExport(client, signal, projectId, recordingId);
       let job: { status: string; error?: string | null } = accepted;
-      setStatus(job.status);
+      update(runId, { recordingId, status: job.status });
       while (!["succeeded", "failed", "cancelled"].includes(job.status)) {
-        await pause(500, signal);
-        job = await readExportJob(client, signal, projectId, accepted.job_id);
-        setStatus(job.status);
+        await pause(EXPORT_POLL_MS, signal);
+        job = await withRetry(signal, () => readExportJob(client, signal, projectId, accepted.job_id));
+        update(runId, { recordingId, status: job.status });
       }
       if (job.status !== "succeeded") {
         throw new Error(job.error || `the export job was ${job.status}.`);
       }
-      const archive = await downloadExportArchive(client, signal, projectId, accepted.job_id);
+      const archive = await withRetry(signal, () => downloadExportArchive(client, signal, projectId, accepted.job_id));
       const url = URL.createObjectURL(archive);
       const link = document.createElement("a");
       link.href = url;
@@ -294,16 +340,22 @@ function RecordingExport({ client, projectId, recordingId }: {
       link.click();
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
+      update(runId, undefined);
     } catch (failure: unknown) {
-      if (!signal.aborted) setError(exportFailure(failure));
+      // A 401 has already ended the session through the client.
+      if (!signal.aborted) update(runId, { recordingId, error: exportFailure(failure) });
     } finally {
-      if (!signal.aborted) setStatus(undefined);
+      if (running.current.get(runId) === controller) running.current.delete(runId);
     }
   };
+  return { exports, start };
+}
+
+function RecordingExport({ state, onStart }: { state?: ExportState; onStart: () => void }) {
   return <span>
-    <button disabled={status !== undefined} onClick={() => { void start(); }}>Export recording</button>
-    {status && <span role="status"> Export {status}</span>}
-    {error && <span role="alert"> {error}</span>}
+    <button disabled={state?.status !== undefined} onClick={onStart}>Export recording</button>
+    {state?.status && <span role="status"> Export {state.status}</span>}
+    {state?.error && <span role="alert"> {state.error}</span>}
   </span>;
 }
 
@@ -317,6 +369,7 @@ function ProjectOverview(props: SessionProps) {
 
 function ProjectOverviewContent({ projectId, projects, client, token, onSignOut }: SessionProps & { projectId?: string }) {
   const project = projects.find((item) => item.id === projectId);
+  const recordingExports = useRecordingExports(client, project?.id);
   const [deletionId, setDeletionId] = useState("");
   const [selectedDeletion, setSelectedDeletion] = useState("");
   const [deletion, setDeletion] = useState<Deletion>();
@@ -463,6 +516,10 @@ function ProjectOverviewContent({ projectId, projects, client, token, onSignOut 
     // captureState is left out of the dependencies: changing the filter
     // reloads the list through the effect above, not through a refresh.
   }, [client, project?.id, revision]);
+  // Exports keep running when the filters hide their run; they are reported
+  // here until the run is listed again.
+  const hiddenExports = Object.entries(recordingExports.exports)
+    .filter(([runId]) => !visibleRuns.some((run) => run.id === runId));
   if (!project) {
     return <Page title="Project unavailable"><p>This project is not in the loaded authorized project list. Load additional projects or choose a visible project.</p><Link to="/">Choose a project</Link></Page>;
   }
@@ -501,7 +558,9 @@ function ProjectOverviewContent({ projectId, projects, client, token, onSignOut 
         {eligibilityScope === `${project.id}:${run.recording_id}` && recordingEligibility &&
           <span> Manifest replay eligibility: {recordingEligibility}</span>}
         {verifiedRecording === run.recording_id && recordingError && <span role="alert">{recordingError}</span>}
-        <RecordingExport client={client} projectId={project.id} recordingId={run.recording_id} />
+        <RecordingExport state={recordingExports.exports[run.id]} onStart={() => {
+          if (run.recording_id) void recordingExports.start(run.id, run.recording_id);
+        }} />
       </span>}
       <button onClick={() => setSelectedRun(selectedRun === run.id ? "" : run.id)}>
         {selectedRun === run.id ? "Close event inspector" : `Inspect ${run.agent_name} events`}
@@ -512,6 +571,13 @@ function ProjectOverviewContent({ projectId, projects, client, token, onSignOut 
     {nextCursor && <button disabled={loadingRuns} onClick={() => {
       setCursor(nextCursor); setRunAttempt((value) => value + 1);
     }}>Load more runs</button>}
+    {hiddenExports.length > 0 && <section aria-label="Exports of runs not shown">
+      <h3>Exports of runs not shown</h3>
+      <ul>{hiddenExports.map(([runId, state]) => <li key={runId}>
+        {state.status && <span role="status">Export of recording <code>{state.recordingId}</code>: {state.status}</span>}
+        {state.error && <span role="alert">Export of recording <code>{state.recordingId}</code>: {state.error}</span>}
+      </li>)}</ul>
+    </section>}
     <h2>Investigation capabilities</h2>
     <h3>Deletion status (read only)</h3>
     <form onSubmit={(event) => { event.preventDefault(); setSelectedDeletion(deletionId); setDeletionRequest((value) => value + 1); }}>
