@@ -44,3 +44,9 @@ def test_undocumented_migration_is_rejected(tmp_path):
 
     with pytest.raises(ValueError, match="documented migration order mismatch"):
         validate_migrations(tmp_path)
+
+
+def test_the_server_requires_every_migration_in_order():
+    from anvil_server.app import REQUIRED_MIGRATIONS
+
+    assert REQUIRED_MIGRATIONS == MIGRATIONS

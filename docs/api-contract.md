@@ -45,7 +45,9 @@ correlates with server logs and audit events.
 
 `/v1/health/live` reports process liveness. `/v1/health/ready` returns an
 `application/problem+json` response with code `not_ready` when persistence is
-unavailable. Requests receive an `X-Request-ID` header, including validation
+unavailable, when any migration the API requires is missing from
+`schema_migrations`, or when `ANVIL_CURSOR_SECRET` is unset or shorter than 16
+characters. The server log names the cause. Requests receive an `X-Request-ID` header, including validation
 and size-limit failures. On graceful shutdown, the API disposes its database
 engine; a cancelled or failed request does not skip that lifecycle cleanup.
 

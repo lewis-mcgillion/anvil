@@ -33,7 +33,8 @@ the dashboard does not embed API credentials. Both exposed ports bind only to
 loopback. This is a local development deployment, not a public TLS endpoint.
 
 The provisioning script is safe to rerun after every migration. It grants the
-runtime role schema usage and table CRUD, excluding `schema_migrations`; the
+runtime role schema usage and table CRUD, except `schema_migrations`, which it
+may only read so readiness can check the applied migrations; the
 role receives no ownership, role memberships or DDL privileges. Provisioning
 fails if the runtime role has been granted membership in another role. Do not
 rerun migrations against an existing database without inspecting
