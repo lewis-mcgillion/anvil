@@ -68,6 +68,8 @@ class _Entry:
     event: Event
     wire: bytes
     sequence: Sequence
+    # True once event carries its wire sequence rather than its local one.
+    numbered: bool = False
 
 
 class Exporter:
@@ -192,8 +194,17 @@ class Exporter:
             entries = self._in_flight + list(self._queue)
             self._in_flight = []
             self._queue.clear()
-        for entry in entries:
-            self._persist(entry.event)
+            # Each event is spooled with the wire sequence the worker gave it,
+            # or would have given it next, never its local one: gap markers
+            # consume local numbers, so those have holes the server refuses.
+            # The worker numbers a batch only under this lock, so a batch is
+            # either wholly numbered here or not at all. One it numbers after
+            # this is never sent: _stop is already set.
+            events = [entry.event if entry.numbered
+                      else {**entry.event, "sequence": entry.sequence.export_next()}
+                      for entry in entries]
+        for event in events:
+            self._persist(event)
 
     def _persist(self, event: Event) -> None:
         """Best-effort hand-off to the optional crash-recovery spool.
@@ -272,11 +283,17 @@ class Exporter:
             backoff = False
             sending: list[_Entry] = []
             try:
-                for entry in entries:
-                    event: Event = {**entry.event, "sequence": entry.sequence.export_next()}
-                    if control:
-                        event["payload"] = {**event["payload"], "after_sequence": event["sequence"] - 1}
-                    sending.append(_Entry(event, encode(event), entry.sequence))
+                # Numbered under the lock, so close() sees this batch either
+                # before any of it has a wire sequence or after all of it has.
+                with self._condition:
+                    for entry in entries:
+                        event: Event = {**entry.event, "sequence": entry.sequence.export_next()}
+                        if control:
+                            event["payload"] = {**event["payload"], "after_sequence": event["sequence"] - 1}
+                        sending.append(_Entry(event, encode(event), entry.sequence, True))
+                    if not control and self._in_flight:
+                        # Not yet taken by close(), which spools it as sent.
+                        self._in_flight = sending
                 self._send(sending)
             except Exception as error:
                 # Any failure, including one from a custom transport outside

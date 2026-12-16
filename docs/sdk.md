@@ -216,7 +216,9 @@ confirmed.
 
 The server stores a stream's events only at consecutive sequences. An event
 is spooled with the sequence the server refused it at, so after an outage
-several records can share one number. Before sending, the drain numbers each
+several records can share one number. An event spooled by `close()` that was
+never sent carries the sequence the exporter would have sent it at next, so a
+stream's lowest spooled number is where the server's copy of it ends. Before sending, the drain numbers each
 stream's records on from the lowest one, in the order they were spooled, and
 writes the new numbers back to the records (keeping their age). A drain that
 fails or crashes then re-sends identical events, which the server counts as
