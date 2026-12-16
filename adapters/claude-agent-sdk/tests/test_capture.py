@@ -557,9 +557,11 @@ def test_cancellation_fails_open_invocations_and_stops_the_relay(tmp_path, isola
         assert EXPECTED_TOOL_PATHS["toolu_main_a"] in paths
         assert all(by_invocation(events)[i["invocation_id"]][-1]["type"] == "tool.failed" for i in cancelled)
     # The relay is gone: its port refuses connections and its thread ended.
-    host, port = capture.relay_url.removeprefix("http://").split(":")
+    from urllib.parse import urlsplit
+
+    relay_url = urlsplit(capture.relay_url)
     with pytest.raises(OSError):
-        socket.create_connection((host, int(port)), timeout=5).close()
+        socket.create_connection((relay_url.hostname, relay_url.port), timeout=5).close()
     assert not [t for t in threading.enumerate() if t.name == "anvil-model-relay" and t.is_alive()]
     assert not capture.errors
 
@@ -636,3 +638,194 @@ def test_relay_forwards_bytes_unchanged_even_when_capture_cannot_parse(isolated_
                                                                   "stop_reason": "end_turn"})]
     # Credentials go upstream untouched; the relay only asks for no compression.
     assert len(seen_headers) == 2 and all(h["x-api-key"] == "dummy" and h["accept-encoding"] == "identity" for h in seen_headers)
+
+
+def _nest(depth: int) -> object:
+    value: object = "leaf"
+    for _ in range(depth):
+        value = {"a": value}
+    return value
+
+
+def test_capture_failure_never_changes_the_forwarded_model_call(isolated_process_env):
+    """A payload the capture cannot record (here: nested past its depth
+    limit) is forwarded byte for byte, recorded in ``capture.errors`` and
+    raised when ``instrument`` exits; the invocation never breaks the
+    request-first event order."""
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    sdk = _sdk()
+    from anvil import AsyncAnvilClient, RedactionPolicy
+    from anvil._types import uuid7
+
+    from anvil_claude_agent_sdk import ADAPTER_VERSION, Ineligible
+    from anvil_claude_agent_sdk.capture import ClaudeCapture
+
+    message = {"id": "msg_deep", "type": "message", "role": "assistant", "model": "m",
+               "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn",
+               "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
+    plain = _stream_events(message)
+    deep = plain[:1] + [{"type": "ping", "extra": _nest(80)}] + plain[1:]
+    streams = {"/v1/messages": plain, "/deep/v1/messages": deep}
+    sent = {path: b"".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode() for e in events)
+            for path, events in streams.items()}
+    received: list[bytes] = []
+
+    class Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            received.append(self.rfile.read(int(self.headers["content-length"])))
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(sent[self.path])
+            self.close_connection = True
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    isolated_process_env({"NO_PROXY": "127.0.0.1"})
+    deep_request = json.dumps({"model": "m", "stream": True, "messages": [{"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok", "extra": _nest(70)}]}]}).encode()
+    plain_request = json.dumps({"model": "m", "stream": True,
+                                "messages": [{"role": "user", "content": "hi"}]}).encode()
+    calls = [("/v1/messages", deep_request), ("/deep/v1/messages", plain_request)]
+    replies: list[bytes] = []
+    transport = RecordingTransport()
+    outcome: dict = {}
+
+    def post(base: str) -> None:
+        for path, body in calls:
+            request = urllib.request.Request(base + path, data=body,
+                                             headers={"x-api-key": "dummy", "content-type": "application/json"})
+            with urllib.request.urlopen(request, timeout=30) as response:
+                replies.append(response.read())
+
+    async def main() -> None:
+        async with AsyncAnvilClient(transport=transport, redaction=RedactionPolicy(allow=ALLOW_ALL)) as client:
+            async with client.run("deep", run_id=uuid7(), stream_id=uuid7(), adapter="claude-agent-sdk",
+                                  adapter_version=ADAPTER_VERSION) as run:
+                capture = outcome["capture"] = ClaudeCapture(run)
+                options = sdk.ClaudeAgentOptions(
+                    env={"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{upstream.server_address[1]}"})
+                with pytest.raises(Ineligible, match="capture failed"):
+                    async with capture.instrument(options):
+                        await asyncio.to_thread(post, capture.relay_url)
+            await client.flush(10)
+
+    try:
+        asyncio.run(main())
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+
+    # Both calls went through untouched, in both directions.
+    assert received == [deep_request, plain_request]
+    assert replies == [sent["/v1/messages"], sent["/deep/v1/messages"]]
+    capture = outcome["capture"]
+    assert capture.errors == ["model.requested: Ineligible", "model.chunk: Ineligible"]
+    events = transport.events
+    assert_contract(events)
+    models = {i["invocation_id"]: i for i in capture.invocations() if i["kind"] == "model"}
+    assert len(models) == 2 and {i["status"] for i in models.values()} == {"failed"}
+    grouped = by_invocation([e for e in events if e["type"].startswith("model.")])
+    # The unrecordable request leaves its invocation without events, so no
+    # chunk or ending precedes a model.requested.
+    assert len(grouped) == 1
+    [group] = grouped.values()
+    kinds = [e["type"] for e in group]
+    assert kinds == ["model.requested", "model.chunk", "model.failed"], kinds
+    assert group[-1]["payload"]["error"]["type"] in ("capture_error", "agent_error")
+
+
+def test_relay_guards_its_url_forwards_chunked_bodies_and_aborts_pending_upstream_calls(isolated_process_env):
+    import http.client
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    _sdk()
+    from anvil_claude_agent_sdk.relay import ModelRelay
+
+    reply = b'{"id": "msg_1", "type": "message", "content": []}'
+    received: list[tuple[str, bytes]] = []
+    stalled, released = threading.Event(), threading.Event()
+
+    class Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            received.append((self.path, self.rfile.read(int(self.headers["content-length"]))))
+            if self.path.startswith("/stall"):
+                # Never answer: wait until the relay drops the connection.
+                stalled.set()
+                self.connection.settimeout(60)
+                if self.rfile.read(1) == b"":
+                    released.set()
+                return
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+            self.close_connection = True
+
+    class Raising:
+        def chunk(self, event):
+            raise RuntimeError("observer bug")
+
+        completed = failed = chunk
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    isolated_process_env({"NO_PROXY": "127.0.0.1"})
+    bodies: list[dict] = []
+
+    def begin(body, agent_id):
+        bodies.append(body)
+        return Raising()
+
+    relay = ModelRelay(f"http://127.0.0.1:{upstream.server_address[1]}", begin).start()
+    url = urllib.parse.urlsplit(relay.url)
+    try:
+        # The relay URL carries a random path token; anything else is refused
+        # without reaching upstream or the capture.
+        token = url.path.strip("/")
+        assert len(token) >= 20
+        for path in ("/v1/messages", f"/{token[:-1]}/v1/messages", f"/x{token}/v1/messages"):
+            request = urllib.request.Request(f"http://{url.netloc}{path}", data=b'{"model": "m"}')
+            with pytest.raises(urllib.error.HTTPError) as refused:
+                urllib.request.urlopen(request, timeout=30)
+            assert refused.value.code == 404
+        assert received == [] and bodies == []
+
+        # A chunked request body is forwarded whole, and an observer that
+        # raises never changes what the client gets back.
+        connection = http.client.HTTPConnection(url.hostname, url.port, timeout=30)
+        connection.request("POST", url.path + "/v1/messages", body=iter([b'{"model": ', b'"m", "x": [1, 2]}']),
+                           headers={"content-type": "application/json"}, encode_chunked=True)
+        response = connection.getresponse()
+        assert response.status == 200 and response.read() == reply
+        connection.close()
+        assert received == [("/v1/messages", b'{"model": "m", "x": [1, 2]}')]
+        assert bodies == [{"model": "m", "x": [1, 2]}]
+
+        # A call still waiting for upstream headers is aborted on close.
+        def stall():
+            request = urllib.request.Request(relay.url + "/stall/v1/messages", data=b'{"model": "m"}')
+            try:
+                urllib.request.urlopen(request, timeout=30).read()
+            except Exception:  # noqa: BLE001 - the relay went away
+                pass
+        client = threading.Thread(target=stall, daemon=True)
+        client.start()
+        assert stalled.wait(30)
+    finally:
+        relay.close()
+    assert released.wait(10), "the upstream request kept running after the relay closed"
+    upstream.shutdown()
+    upstream.server_close()

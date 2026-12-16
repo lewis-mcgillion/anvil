@@ -6,12 +6,17 @@ Three sources, each passive:
   events and the assembled response;
 - SDK hook callbacks that return ``{}`` (no decision) for user prompts and for
   built-in and MCP tool calls;
-- the SDK message stream for messages, subagent starts and session metadata.
+- the SDK message stream for messages, session metadata and the subagent ids
+  that place a subagent's calls under its ``Agent`` call.
 
 Every event goes through ``RunCapture.emit``, which applies the client's
 ``RedactionPolicy`` before the exporter, spool or transport sees it. The
-adapter keeps no payload after emitting it: what it retains per invocation is
-identifiers, tool names and logical paths.
+adapter keeps no tool or model payload after emitting it: what it retains per
+invocation is identifiers, tool names and logical paths. ``session`` and
+``result`` keep the init metadata and result summary.
+
+A capture failure never changes the agent's run: it is recorded in
+``errors`` and raised when ``instrument`` exits.
 """
 
 from __future__ import annotations
@@ -212,13 +217,16 @@ class ClaudeCapture:
         with self._lock:
             self._run.emit(kind, {**payload, "replay_safe": False}, invocation=invocation)  # type: ignore[arg-type]
 
-    def _guard(self, action: str, function, *args) -> None:
-        """Run capture work from a thread or hook; record, never raise, failures."""
+    def _guard(self, action: str, function, *args) -> bool:
+        """Run capture work from a thread or hook; record, never raise, failures.
+        Build payloads inside ``function``, so their failures are caught too."""
         try:
             function(*args)
         except Exception as exc:  # noqa: BLE001 - surfaced when instrument() exits
             with self._lock:
                 self.errors.append(f"{action}: {type(exc).__name__}")
+            return False
+        return True
 
     def _open(self, call: _Call) -> None:
         self._calls[call.invocation.invocation_id] = call
@@ -244,15 +252,9 @@ class ClaudeCapture:
     # -- model calls (relay threads) ----------------------------------------
 
     def _begin_model(self, body: dict[str, Any], agent_id: str | None) -> "_ModelCall":
-        with self._lock:
-            ordinal = self._model_ordinals.get(agent_id, 0)
-            self._model_ordinals[agent_id] = ordinal + 1
-            model = body.get("model") if isinstance(body.get("model"), str) and body["model"] else "unknown"
-            call = _Call("model", self._run.invocation(), agent_id, f"model.{ordinal}", name=model)
-            self._open(call)
-        handle = _ModelCall(self, call)
-        self._guard("model.requested", self._emit, "model.requested",
-                    {"model": model, "provider": "anthropic", "request": json_value(body)}, call.invocation)
+        """Open a model invocation for the relay. Never raises into it."""
+        handle = _ModelCall(self)
+        self._guard("model.requested", handle.begin, body, agent_id)
         return handle
 
     # -- hooks ---------------------------------------------------------------
@@ -268,8 +270,8 @@ class ClaudeCapture:
         return merged
 
     async def _prompt_hook(self, data: dict, tool_use_id: str | None, context: Any) -> dict:
-        self._guard("UserPromptSubmit", self._emit, "message.created",
-                    {"role": "user", "content": json_value(data.get("prompt"))})
+        self._guard("UserPromptSubmit", lambda: self._emit(
+            "message.created", {"role": "user", "content": json_value(data.get("prompt"))}))
         return {}
 
     async def _pre_tool_hook(self, data: dict, tool_use_id: str | None, context: Any) -> dict:
@@ -286,6 +288,9 @@ class ClaudeCapture:
 
     def _tool_requested(self, data: dict) -> None:
         use_id, name = data["tool_use_id"], data["tool_name"]
+        # Built before the invocation opens: an unrecordable payload must not
+        # leave an open call whose ending would precede any tool.requested.
+        payload = {"tool_name": name, "arguments": json_value(data.get("tool_input"))}
         with self._lock:
             if use_id in self._tools:
                 raise Ineligible("a tool_use_id was requested twice; causal identity is ambiguous")
@@ -293,8 +298,7 @@ class ClaudeCapture:
                          name=name, tool_use_id=use_id)
             self._open(call)
             self._tools[use_id] = call.invocation.invocation_id
-            self._emit("tool.requested", {"tool_name": name, "arguments": json_value(data.get("tool_input"))},
-                       call.invocation)
+            self._emit("tool.requested", payload, call.invocation)
 
     def _pending_tool(self, use_id: str) -> _Call:
         with self._lock:
@@ -379,39 +383,93 @@ class ClaudeCapture:
 
 
 class _ModelCall:
-    """The relay's handle on one model invocation. Never raises into the relay."""
+    """The relay's handle on one model invocation. Never raises into the relay.
 
-    def __init__(self, capture: ClaudeCapture, call: _Call) -> None:
-        self._capture, self._call, self._index = capture, call, 0
+    A capture failure (an unrecordable payload, say) is recorded in
+    ``capture.errors`` and ends the invocation: with ``model.failed`` if its
+    ``model.requested`` was emitted, otherwise with no event at all, so the
+    request-first event order holds. The relay forwards the call regardless.
+    """
+
+    def __init__(self, capture: ClaudeCapture) -> None:
+        self._capture, self._call, self._index, self._requested = capture, None, 0, False
+
+    def begin(self, body: dict[str, Any], agent_id: str | None) -> None:
+        capture = self._capture
+        with capture._lock:
+            ordinal = capture._model_ordinals.get(agent_id, 0)
+            capture._model_ordinals[agent_id] = ordinal + 1
+            model = body.get("model") if isinstance(body.get("model"), str) and body["model"] else "unknown"
+            self._call = _Call("model", capture._run.invocation(), agent_id, f"model.{ordinal}", name=model)
+            capture._open(self._call)
+        try:
+            payload = {"model": model, "provider": "anthropic", "request": json_value(body)}
+            with capture._lock:
+                if self._call.status == "requested":
+                    capture._emit("model.requested", payload, self._call.invocation)
+                    self._requested = True
+        except Exception:
+            self._abandon()
+            raise
+
+    def _record(self, action: str, function, *args) -> None:
+        if self._call is not None and not self._capture._guard(action, function, *args):
+            self._abandon()
+
+    def _abandon(self) -> None:
+        """End the invocation after a capture failure, keeping request first."""
+        call, capture = self._call, self._capture
+        with capture._lock:
+            if call is None or call.status != "requested":
+                return
+            if not self._requested:
+                call.status = "failed"
+                return
+        capture._guard("model.failed", capture._finish, call, "model.failed", {
+            "model": call.name or "unknown", "error": {"type": "capture_error", "message": ""},
+        }, "failed")
 
     def chunk(self, event: dict[str, Any]) -> None:
+        self._record("model.chunk", self._chunk, event)
+
+    def _chunk(self, event: dict[str, Any]) -> None:
+        call, capture = self._call, self._capture
         if event.get("type") == "message_start":
             message_id = (event.get("message") or {}).get("id")
             if isinstance(message_id, str):
-                with self._capture._lock:
-                    self._call.message_id = message_id
-                    self._capture._relayed.add(message_id)
+                with capture._lock:
+                    call.message_id = message_id
+                    capture._relayed.add(message_id)
         index, self._index = self._index, self._index + 1
-        if self._call.status == "requested":
-            self._capture._guard("model.chunk", self._capture._emit, "model.chunk",
-                                 {"chunk_index": index, "chunk": json_value(event)}, self._call.invocation)
+        if call.status == "requested":
+            payload = {"chunk_index": index, "chunk": json_value(event)}
+            with capture._lock:
+                if call.status == "requested":
+                    capture._emit("model.chunk", payload, call.invocation)
 
     def completed(self, message: dict[str, Any]) -> None:
+        self._record("model.completed", self._completed, message)
+
+    def _completed(self, message: dict[str, Any]) -> None:
+        call, capture = self._call, self._capture
         if isinstance(message.get("id"), str):
-            with self._capture._lock:
-                self._call.message_id = message["id"]
-                self._capture._relayed.add(message["id"])
-        payload: dict[str, Any] = {"model": self._call.name or "unknown", "response": json_value(message)}
+            with capture._lock:
+                call.message_id = message["id"]
+                capture._relayed.add(message["id"])
+        payload: dict[str, Any] = {"model": call.name or "unknown", "response": json_value(message)}
         usage = message.get("usage")
         if isinstance(usage, dict) and all(type(usage.get(k)) is int and usage[k] >= 0
                                            for k in ("input_tokens", "output_tokens")):
             payload["usage"] = {"input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"]}
-        self._capture._guard("model.completed", self._capture._finish, self._call, "model.completed",
-                             payload, "completed")
+        capture._finish(call, "model.completed", payload, "completed")
 
     def failed(self, code: str) -> None:
-        self._capture._guard("model.failed", self._capture._finish, self._call, "model.failed", {
-            "model": self._call.name or "unknown", "error": {"type": code, "message": ""},
+        self._record("model.failed", self._failed, code)
+
+    def _failed(self, code: str) -> None:
+        call = self._call
+        self._capture._finish(call, "model.failed", {
+            "model": call.name or "unknown", "error": {"type": code, "message": ""},
         }, "cancelled" if code == "cancelled" else "failed")
 
 

@@ -3,16 +3,25 @@
 Claude Code reads ``ANTHROPIC_BASE_URL``. Pointing it here lets the adapter
 observe each complete Messages request and its streamed response, which no
 hook or transcript exposes (docs/claude-agent-sdk.md). The relay forwards the
-request bytes and the response bytes unchanged; it only reads them.
+request and response bodies unchanged; it only reads them.
 
 Request headers (credentials included) are forwarded upstream and never
 handed to the observer. The observer receives parsed bodies, stream events and
-the assembled message, and must redact them before retaining anything.
+the assembled message, and must redact them before retaining anything. An
+observer that raises is dropped for that call; the call itself is forwarded
+unchanged.
+
+The relay listens on 127.0.0.1 only, and its URL carries a random path token:
+a request without it is refused, so another local user cannot inject calls
+into the capture.
 """
 
 from __future__ import annotations
 
+import hmac
+import http.client
 import json
+import secrets
 import socket
 import threading
 import urllib.error
@@ -99,12 +108,15 @@ class ModelRelay:
     def __init__(self, upstream: str, begin: Begin) -> None:
         self.upstream = upstream.rstrip("/")
         self._begin = begin
+        self.token = secrets.token_urlsafe(24)
         self._lock = threading.Lock()
-        self._active: dict[int, tuple[Any, Call | None]] = {}
+        # The upstream socket of each relay thread, so close() can abort it
+        # whether the thread waits for response headers or reads the body.
+        self._sockets: dict[int, socket.socket] = {}
         self._closed = False
         # urllib honors HTTPS_PROXY/NO_PROXY from the environment, as Claude
         # Code itself would for the upstream host.
-        self._opener = urllib.request.build_opener()
+        self._opener = urllib.request.build_opener(_TrackedHTTP(self), _TrackedHTTPS(self))
         handler = type("RelayHandler", (_Handler,), {"relay": self})
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self._server.daemon_threads = True
@@ -114,42 +126,85 @@ class ModelRelay:
     @property
     def url(self) -> str:
         host, port = self._server.server_address[:2]
-        return f"http://{host}:{port}"
+        return f"http://{host}:{port}/{self.token}"
 
     def start(self) -> "ModelRelay":
         self._thread.start()
         return self
 
     def close(self) -> None:
-        """Stop accepting calls and abort every upstream response in flight."""
+        """Stop accepting calls and abort every upstream call in flight, also
+        one still waiting for response headers. A connection that completes
+        after this is closed before any request is sent on it."""
         with self._lock:
             self._closed = True
-            active = list(self._active.values())
-            self._active.clear()
-        for response, _ in active:
-            _abort(response)
+            active = list(self._sockets.values())
+            self._sockets.clear()
+        for sock in active:
+            _abort(sock)
         self._server.shutdown()
         self._server.server_close()
 
-    def _track(self, key: int, response: Any, call: Call | None) -> bool:
+    def _connected(self, sock: socket.socket) -> None:
+        """Called on the relay thread once its upstream connection is open."""
         with self._lock:
-            if self._closed:
-                return False
-            self._active[key] = (response, call)
-            return True
+            if not self._closed:
+                self._sockets[threading.get_ident()] = sock
+                return
+        sock.close()
+        raise ConnectionAbortedError("the model relay is closed")
 
-    def _untrack(self, key: int) -> None:
+    def _release(self) -> None:
         with self._lock:
-            self._active.pop(key, None)
+            self._sockets.pop(threading.get_ident(), None)
 
 
-def _abort(response: Any) -> None:
-    """Wake a relay thread blocked reading ``response``. Closing the response
-    from another thread would wait for that read, so shut its socket down."""
+def _abort(sock: socket.socket) -> None:
+    """Wake a relay thread blocked on ``sock``. Closing its response from
+    another thread would wait for that read, so shut the socket down (below
+    any TLS layer, which must not be torn down from another thread)."""
     try:
-        response.fp.raw._sock.shutdown(socket.SHUT_RDWR)
-    except Exception:  # noqa: BLE001 - already closed, or not a socket stream
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+    except Exception:  # noqa: BLE001 - already closed
         pass
+
+
+def _tracked(base: type[http.client.HTTPConnection], relay: ModelRelay) -> type:
+    class Tracked(base):  # type: ignore[valid-type, misc]
+        def connect(self) -> None:
+            super().connect()
+            relay._connected(self.sock)
+    return Tracked
+
+
+class _TrackedHTTP(urllib.request.HTTPHandler):
+    def __init__(self, relay: ModelRelay) -> None:
+        super().__init__()
+        self._connection = _tracked(http.client.HTTPConnection, relay)
+
+    def http_open(self, req):
+        return self.do_open(self._connection, req)
+
+
+class _TrackedHTTPS(urllib.request.HTTPSHandler):
+    def __init__(self, relay: ModelRelay) -> None:
+        super().__init__()
+        self._connection = _tracked(http.client.HTTPSConnection, relay)
+
+    def https_open(self, req):
+        return self.do_open(self._connection, req, context=self._context)
+
+
+def _notify(call: Call | None, method: str, *args: Any) -> Call | None:
+    """Report to the observer. One that raises is dropped for the rest of the
+    call; the forwarded bytes never depend on it."""
+    if call is None:
+        return None
+    try:
+        getattr(call, method)(*args)
+    except Exception:  # noqa: BLE001 - observer failures never reach the client
+        return None
+    return call
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -159,44 +214,78 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *args) -> None:
         pass
 
+    def _target(self) -> str | None:
+        """The upstream path, or None when the request lacks the relay token."""
+        path, mark, query = self.path.partition("?")
+        token, _, rest = path.removeprefix("/").partition("/")
+        if not path.startswith("/") or not hmac.compare_digest(token.encode(), self.relay.token.encode()):
+            return None
+        return "/" + rest + mark + query
+
+    def _body(self) -> bytes | None:
+        """The request body, from Content-Length or chunked transfer coding."""
+        if "chunked" in (self.headers.get("transfer-encoding") or "").lower():
+            parts = []
+            while True:
+                size = int(self.rfile.readline(65537).split(b";", 1)[0].strip(), 16)
+                if size < 0:
+                    raise ValueError("negative chunk size")
+                if size == 0:
+                    break
+                parts.append(self.rfile.read(size))
+                self.rfile.readline(65537)
+            while self.rfile.readline(65537) not in (b"\r\n", b"\n", b""):
+                pass  # trailer fields
+            return b"".join(parts)
+        length = int(self.headers.get("content-length") or 0)
+        return self.rfile.read(length) if length else None
+
     def _forward(self, method: str) -> None:
         relay = self.relay
         self.close_connection = True
-        length = int(self.headers.get("content-length") or 0)
-        raw = self.rfile.read(length) if length else None
+        path = self._target()
+        if path is None:
+            self._reply(404, b'{"type":"error","error":{"type":"not_found_error","message":"not found"}}')
+            return
+        try:
+            raw = self._body()
+        except ValueError:
+            self._reply(400, b'{"type":"error","error":{"type":"invalid_request_error","message":"bad body"}}')
+            return
         call: Call | None = None
-        if method == "POST" and self.path.split("?", 1)[0].endswith("/v1/messages"):
+        if method == "POST" and path.split("?", 1)[0].endswith("/v1/messages"):
             try:
                 body = json.loads(raw or b"")
-            except ValueError:
+            except Exception:  # noqa: BLE001 - not JSON, or too deep to parse
                 body = None
             if isinstance(body, dict):
-                call = relay._begin(body, self.headers.get(AGENT_HEADER))
+                try:
+                    call = relay._begin(body, self.headers.get(AGENT_HEADER))
+                except Exception:  # noqa: BLE001 - observer failures never reach the client
+                    call = None
         headers = {k: v for k, v in self.headers.items() if k.lower() not in _HOP}
         # The relay must parse the stream, so ask upstream not to compress it.
         headers["Accept-Encoding"] = "identity"
-        request = urllib.request.Request(relay.upstream + self.path, data=raw, headers=headers,
+        request = urllib.request.Request(relay.upstream + path, data=raw, headers=headers,
                                          method=method)
         try:
-            response = relay._opener.open(request, timeout=UPSTREAM_TIMEOUT)
-        except urllib.error.HTTPError as error:
-            response = error
-        except Exception:  # noqa: BLE001 - any upstream failure reaches the client as a 502
-            if call is not None:
-                call.failed("upstream_unreachable")
-            self._reply(502, b'{"type":"error","error":{"type":"api_error","message":"upstream unreachable"}}')
-            return
-        key = id(response)
-        if not relay._track(key, response, call):
-            response.close()
-            if call is not None:
-                call.failed("cancelled")
-            return
-        try:
-            self._relay(response, call)
+            try:
+                response = relay._opener.open(request, timeout=UPSTREAM_TIMEOUT)
+            except urllib.error.HTTPError as error:
+                response = error
+            except Exception:  # noqa: BLE001 - any upstream failure reaches the client as a 502
+                _notify(call, "failed", "cancelled" if relay._closed else "upstream_unreachable")
+                self._reply(502, b'{"type":"error","error":{"type":"api_error","message":"upstream unreachable"}}')
+                return
+            try:
+                if relay._closed:
+                    _notify(call, "failed", "cancelled")
+                    return
+                self._relay(response, call)
+            finally:
+                response.close()
         finally:
-            relay._untrack(key)
-            response.close()
+            relay._release()
 
     def _reply(self, status: int, data: bytes) -> None:
         self.send_response(status)
@@ -221,24 +310,25 @@ class _Handler(BaseHTTPRequestHandler):
                 if call is not None:
                     # Report before the client can act on the response.
                     if status >= 400:
-                        call.failed(f"http_{status}")
+                        _notify(call, "failed", f"http_{status}")
                     else:
                         try:
                             message = json.loads(data)
-                        except ValueError:
-                            call.failed("unparsed_response")
+                        except Exception:  # noqa: BLE001 - not JSON, or too deep to parse
+                            _notify(call, "failed", "unparsed_response")
                         else:
-                            call.completed(message)
+                            if isinstance(message, dict):
+                                _notify(call, "completed", message)
+                            else:
+                                _notify(call, "failed", "unparsed_response")
                 self.wfile.write(data)
                 self.wfile.flush()
                 return
             self._stream(response, call)
         except (BrokenPipeError, ConnectionResetError):
-            if call is not None:
-                call.failed("cancelled")
+            _notify(call, "failed", "cancelled")
         except Exception:  # noqa: BLE001 - an upstream read aborted by close, or bad upstream data
-            if call is not None:
-                call.failed("cancelled" if self.relay._closed else "relay_error")
+            _notify(call, "failed", "cancelled" if self.relay._closed else "relay_error")
             if not self.relay._closed:
                 raise
 
@@ -260,19 +350,18 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 event = json.loads(data)
                 assembler.feed(event)
-            except (ValueError, KeyError, IndexError, TypeError, AttributeError):
-                # Keep forwarding what the capture cannot parse; the call fails.
-                call.failed("unparsed_stream")
+            except Exception:  # noqa: BLE001 - keep forwarding what the capture cannot parse
+                _notify(call, "failed", "unparsed_stream")
                 call = None
                 continue
-            call.chunk(event)
+            call = _notify(call, "chunk", event)
         self.wfile.flush()
         if call is None:
             return
         if assembler.done and not assembler.error and assembler.message is not None:
-            call.completed(assembler.message)
+            _notify(call, "completed", assembler.message)
         else:
-            call.failed("stream_error" if assembler.error else "stream_truncated")
+            _notify(call, "failed", "stream_error" if assembler.error else "stream_truncated")
 
     def do_POST(self) -> None:
         self._forward("POST")
