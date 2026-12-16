@@ -620,13 +620,18 @@ function App() {
   const [token, setToken] = useState("");
   const [projectId, setProjectId] = useState("");
   const [notice, setNotice] = useState("");
+  // HashRouter gives navigate a new identity on every route change. signOut
+  // must stay stable: the workspace's client and project fetch depend on it,
+  // and a new identity refetched the project list on every navigation.
   const navigate = useNavigate();
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
   const signOut = React.useCallback((message = "") => {
     setToken("");
     setProjectId("");
     setNotice(message);
-    navigate("/login", { replace: true });
-  }, [navigate]);
+    navigateRef.current("/login", { replace: true });
+  }, []);
   if (token) return <ErrorBoundary><Workspace token={token} projectId={projectId} onSignOut={signOut} /></ErrorBoundary>;
   return <main id="main" tabIndex={-1}><Page title="Sign in to Anvil">
     {notice && <p role="alert">{notice}</p>}
