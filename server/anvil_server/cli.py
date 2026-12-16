@@ -128,7 +128,10 @@ def _read_file(path: pathlib.Path) -> dict[str, Any]:
         raise CliError(f"Cannot read {path}: {error.strerror or error}", EXIT_USAGE)
     try:
         document = json.loads(raw)
-    except json.JSONDecodeError as error:
+    except RecursionError:
+        raise CliError(f"{path} nests JSON too deeply", EXIT_USAGE)
+    except ValueError as error:
+        # JSONDecodeError, or the plain ValueError for an integer past the digit limit.
         raise CliError(f"{path} is not valid JSON: {error}", EXIT_USAGE)
     if not isinstance(document, dict):
         raise CliError(f"{path} must contain a JSON object", EXIT_USAGE)

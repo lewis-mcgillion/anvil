@@ -146,6 +146,17 @@ class TestFailures:
         result = replay(policies, "allow", GOLDEN / "recordings/capture-gap.json", extra=("--fail-on", "never"))
         assert result.returncode == 2, result.stderr
 
+    @pytest.mark.parametrize(("content", "message"), [
+        ('{"events": [' + "9" * 5000 + "]}", "is not valid JSON"),
+        ('{"events": ' + "[" * 200_000 + "]" * 200_000 + "}", "nests JSON too deeply"),
+    ], ids=["digit-limit", "deep-nesting"])
+    def test_a_hostile_recording_file_exits_1_without_a_traceback(self, policies, tmp_path, content, message):
+        path = tmp_path / "hostile.json"
+        path.write_text(content)
+        result = replay(policies, "allow", path)
+        assert result.returncode == 1
+        assert message in result.stderr and "Traceback" not in result.stderr
+
     @pytest.mark.parametrize(("arguments", "message"), [
         (("--format", "xml"), "--format must be json or markdown"),
         (("--fail-on", "sometimes"), "--fail-on must be blocked-success, any-block or never"),
