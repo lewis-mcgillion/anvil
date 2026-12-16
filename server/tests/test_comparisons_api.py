@@ -52,7 +52,7 @@ def state(monkeypatch):
 
     monkeypatch.setattr(routes_module, "authorize", allow)
 
-    async def fake_create(engine, project_id, *, baseline_recording_id,
+    async def fake_create(connection, project_id, *, baseline_recording_id,
                           candidate_run_id, judge_profile=None):
         if baseline_recording_id == MISSING or candidate_run_id == MISSING:
             raise ComparisonError("not found")
@@ -82,7 +82,7 @@ def state(monkeypatch):
                  for index in range(start, start + limit)]
         return items, start + limit
 
-    monkeypatch.setattr(routes_module, "create_comparison", fake_create)
+    monkeypatch.setattr(routes_module, "queue_comparison", fake_create)
     monkeypatch.setattr(routes_module, "get_comparison", fake_get)
     monkeypatch.setattr(routes_module, "get_report", fake_report)
     monkeypatch.setattr(routes_module, "list_divergences", fake_list)

@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from datetime import datetime
+from datetime import datetime, timezone
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from .database import project_connection
@@ -87,6 +88,17 @@ class Conflict(ValueError):
     pass
 
 
+def is_unique_violation(error: IntegrityError) -> bool:
+    """Whether an insert collided with an existing key.
+
+    Identifiers are global, but row-level security hides other projects'
+    rows from the lookups that precede an insert. A collision with an
+    invisible row therefore surfaces only as this violation, and is answered
+    as the same conflict a visible one gets.
+    """
+    return getattr(error.orig, "sqlstate", None) == "23505"
+
+
 class RunNotFound(ValueError):
     pass
 
@@ -109,6 +121,27 @@ def stored_event(row) -> dict:
             "span_id": row["span_id"], "parent_event_ids": row["parent_event_ids"],
             "invocation_id": str(row["invocation_id"]) if row["invocation_id"] else None,
             "payload": row["payload"], "replay_safe": row["replay_safe"]}
+
+
+def event_resource(row) -> dict:
+    """Render a stored event row as the published `Event` resource.
+
+    Unlike `stored_event`, which archives and seal hashes depend on, absent
+    optional fields are omitted rather than null, the storage-only
+    `replay_safe` column is left out (the payload carries its own flag), and
+    `occurred_at` is UTC with millisecond precision.
+    """
+    occurred = row["occurred_at"].astimezone(timezone.utc)
+    resource = {"schema_version": row["schema_version"], "event_id": str(row["event_id"]),
+                "run_id": str(row["run_id"]), "stream_id": str(row["stream_id"]),
+                "sequence": row["sequence"], "type": row["event_type"],
+                "occurred_at": occurred.strftime("%Y-%m-%dT%H:%M:%S.") + f"{occurred.microsecond // 1000:03d}Z",
+                "parent_event_ids": row["parent_event_ids"],
+                "payload": row["payload"]}
+    for field in ("trace_id", "span_id", "invocation_id"):
+        if row[field] is not None:
+            resource[field] = str(row[field])
+    return resource
 
 
 def validate_batch(run_id: UUID, stream_id: UUID, events: list[Event]) -> None:
@@ -204,32 +237,37 @@ async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
             charged += size
             current_bytes += size
         if new:
-            await connection.execute(text("""
-                INSERT INTO events (event_id, project_id, run_id, stream_id, sequence,
-                  schema_version, event_type, occurred_at, trace_id, span_id,
-                  parent_event_ids, invocation_id, payload, content_hash, replay_safe)
-                SELECT event_id, :project, :run, :stream, sequence, '1', event_type,
-                  occurred_at, trace_id, span_id, parent_event_ids, invocation_id,
-                  payload, content_hash, replay_safe
-                FROM unnest(CAST(:ids AS uuid[]), CAST(:sequences AS bigint[]),
-                  CAST(:types AS text[]), CAST(:occurred AS timestamptz[]),
-                  CAST(:traces AS text[]), CAST(:spans AS text[]), CAST(:parents AS jsonb[]),
-                  CAST(:invocations AS uuid[]), CAST(:payloads AS jsonb[]),
-                  CAST(:hashes AS bytea[]), CAST(:replay_safe AS boolean[]))
-                  AS batch(event_id, sequence, event_type, occurred_at, trace_id, span_id,
-                    parent_event_ids, invocation_id, payload, content_hash, replay_safe)
-            """), {"project": project_id, "run": run_id, "stream": stream_id,
-                   "ids": [event.event_id for event, _ in new],
-                   "sequences": [event.sequence for event, _ in new],
-                   "types": [event.type for event, _ in new],
-                   "occurred": [event.occurred_at for event, _ in new],
-                   "traces": [event.trace_id for event, _ in new],
-                   "spans": [event.span_id for event, _ in new],
-                   "parents": [json.dumps([str(item) for item in event.parent_event_ids]) for event, _ in new],
-                   "invocations": [event.invocation_id for event, _ in new],
-                   "payloads": [json.dumps(event.payload) for event, _ in new],
-                   "hashes": [digest for _, digest in new],
-                   "replay_safe": [event.replay_safe for event, _ in new]})
+            try:
+                await connection.execute(text("""
+                    INSERT INTO events (event_id, project_id, run_id, stream_id, sequence,
+                      schema_version, event_type, occurred_at, trace_id, span_id,
+                      parent_event_ids, invocation_id, payload, content_hash, replay_safe)
+                    SELECT event_id, :project, :run, :stream, sequence, '1', event_type,
+                      occurred_at, trace_id, span_id, parent_event_ids, invocation_id,
+                      payload, content_hash, replay_safe
+                    FROM unnest(CAST(:ids AS uuid[]), CAST(:sequences AS bigint[]),
+                      CAST(:types AS text[]), CAST(:occurred AS timestamptz[]),
+                      CAST(:traces AS text[]), CAST(:spans AS text[]), CAST(:parents AS jsonb[]),
+                      CAST(:invocations AS uuid[]), CAST(:payloads AS jsonb[]),
+                      CAST(:hashes AS bytea[]), CAST(:replay_safe AS boolean[]))
+                      AS batch(event_id, sequence, event_type, occurred_at, trace_id, span_id,
+                        parent_event_ids, invocation_id, payload, content_hash, replay_safe)
+                """), {"project": project_id, "run": run_id, "stream": stream_id,
+                       "ids": [event.event_id for event, _ in new],
+                       "sequences": [event.sequence for event, _ in new],
+                       "types": [event.type for event, _ in new],
+                       "occurred": [event.occurred_at for event, _ in new],
+                       "traces": [event.trace_id for event, _ in new],
+                       "spans": [event.span_id for event, _ in new],
+                       "parents": [json.dumps([str(item) for item in event.parent_event_ids]) for event, _ in new],
+                       "invocations": [event.invocation_id for event, _ in new],
+                       "payloads": [json.dumps(event.payload) for event, _ in new],
+                       "hashes": [digest for _, digest in new],
+                       "replay_safe": [event.replay_safe for event, _ in new]})
+            except IntegrityError as error:
+                if is_unique_violation(error):
+                    raise Conflict("Event identity already exists") from None
+                raise
         await charge_open_bytes(connection, project_id, run_id, charged, limits)
         if accepted:
             await connection.execute(text("""

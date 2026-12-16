@@ -7,6 +7,7 @@ import uuid
 import os
 import json
 import logging
+import re
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 
@@ -25,6 +26,7 @@ from .oidc_config import oidc_settings
 from .quota import capture_limits
 from .http_security import SecurityMiddleware
 from .bundles import MAX_BUNDLE
+from .canonical import NO_CANONICAL_FORM, CanonicalizationError
 from .playback import (
     PROJECTION_VERSION,
     SUPPORTED_PROJECTION_VERSIONS,
@@ -32,7 +34,7 @@ from .playback import (
     ProjectionIndex,
     projection_hash,
 )
-from .repositories import EventRepository, RunRepository
+from .repositories import EventRepository, RunRepository, run_resource
 from .security import AccessDenied, Unauthenticated, authorize, bearer_token
 from .routes import router
 from .fault_routes import router as fault_router
@@ -83,6 +85,7 @@ REQUIRED_MIGRATIONS = (
     "0015_artifact_run_scope",
     "0016_project_rls",
     "0017_open_capture_index",
+    "0018_retention_index",
 )
 
 
@@ -114,6 +117,16 @@ app.include_router(fault_router)
 app.include_router(suite_router)
 
 
+_IMPORT_ROUTE = re.compile(
+    r"/v1/projects/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+    r"/imports:verified")
+_BEARER = re.compile(rb"[Bb][Ee][Aa][Rr][Ee][Rr] +\S")
+
+
+def _carries_bearer(headers: dict[bytes, bytes]) -> bool:
+    return _BEARER.match(headers.get(b"authorization", b"")) is not None
+
+
 class BodyLimitMiddleware:
     def __init__(self, application: ASGIApp):
         self.application = application
@@ -122,13 +135,16 @@ class BodyLimitMiddleware:
         if scope["type"] != "http":
             return await self.application(scope, receive, send)
         path = scope.get("path", "")
-        if path.endswith("/imports:verified"):
+        headers = dict(scope.get("headers", []))
+        # The import allowance is ~85 MiB of buffered body, so it is granted
+        # only on the import route itself and only to a request that carries
+        # a credential; anything else is held to the default before it is read.
+        if _IMPORT_ROUTE.fullmatch(path) and _carries_bearer(headers):
             max_body = ((MAX_BUNDLE + 2) // 3) * 4 + 4096
         elif path.endswith("/artifacts"):
             max_body = 12 * 1024 * 1024
         else:
             max_body = 4 * 1024 * 1024
-        headers = dict(scope.get("headers", []))
         content_length = headers.get(b"content-length", b"")
         if content_length.isdigit() and int(content_length) > max_body:
             await self._reject(send, scope)
@@ -256,6 +272,11 @@ async def live():
     return {"status": "ok"}
 
 
+# Probes answer within 5 seconds even when an open connection stops
+# answering; new connections are bounded separately by engine_for.
+READY_TIMEOUT_SECONDS = 4.0
+
+
 @app.get("/health/ready")
 @app.get("/v1/health/ready")
 async def ready(request: Request):
@@ -266,8 +287,9 @@ async def ready(request: Request):
         logger.error("Readiness: ANVIL_CURSOR_SECRET is unset or shorter than 16 characters")
         return problem(request, 503, "not_ready", "Cursor secret is not configured")
     try:
-        async with engine.connect() as connection:
-            applied = set((await connection.execute(text("SELECT version FROM schema_migrations"))).scalars())
+        async with asyncio.timeout(READY_TIMEOUT_SECONDS):
+            async with engine.connect() as connection:
+                applied = set((await connection.execute(text("SELECT version FROM schema_migrations"))).scalars())
     except Exception as error:
         logger.error("Readiness: cannot read schema_migrations", exc_info=error)
         return problem(request, 503, "not_ready", "Database unavailable")
@@ -308,12 +330,7 @@ async def get_project_run(request: Request, project_id: uuid.UUID, run_id: uuid.
     run = await RunRepository(engine).get(project_id, run_id)
     if run is None:
         return problem(request, 404, "not_found", "Run not found")
-    return {"id": str(run["id"]), "project_id": str(run["project_id"]),
-            "execution_state": run["execution_outcome"], "capture_state": run["capture_status"],
-            "agent_name": run["agent_name"], "adapter": run["adapter"],
-            "adapter_version": run["adapter_version"], "trace_id": run["trace_id"],
-            "started_at": (run["started_at"] or run["created_at"]).isoformat(),
-            "ended_at": run["finished_at"].isoformat() if run["finished_at"] else None}
+    return run_resource(run)
 
 
 @app.get("/v1/runs/{run_id}")
@@ -414,7 +431,11 @@ async def get_projection(request: Request, project_id: uuid.UUID, run_id: uuid.U
     except PlaybackError:
         return problem(request, 400, "invalid_cursor",
                        "Cursor does not identify an event in this recording")
-    projection, digest = await asyncio.to_thread(_fold, index, position)
+    try:
+        projection, digest = await asyncio.to_thread(_fold, index, position)
+    except CanonicalizationError:
+        return problem(request, 422, "unprojectable_recording",
+                       "Recording cannot be projected: " + NO_CANONICAL_FORM)
     # The projection holds JSON values only, so it skips FastAPI's per-value
     # encoder walk, which costs more than the serialization itself.
     return JSONResponse({

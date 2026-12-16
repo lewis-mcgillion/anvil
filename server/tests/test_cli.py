@@ -706,6 +706,86 @@ class TestApiPagination:
         assert f"limit={cli.PAGE_SIZE}" in calls[0]
 
 
+def test_a_recording_with_an_uncanonical_integer_fails_closed(capsys, tmp_path):
+    recording = json.loads((CORPUS / "parallel-calls.json").read_text())
+    requested = next(e for e in recording["events"] if e["type"] == "tool.requested")
+    requested["payload"]["arguments"] = {"user_id": 1152921504606846976}
+    path = tmp_path / "big-integer.json"
+    path.write_text(json.dumps(recording))
+    for command in ("projection", "verify"):
+        code, out, err = run(capsys, "playback", command, "--recording", str(path))
+        assert code == EXIT_UNPROJECTABLE
+        assert out == ""
+        assert err.count("\n") == 1 and err.startswith("error:")
+        assert "integer" in err and "Traceback" not in err
+
+
+def test_hash_refuses_an_uncanonical_projection_with_the_generic_reason():
+    from anvil_server.canonical import NO_CANONICAL_FORM
+
+    with pytest.raises(cli.CliError) as raised:
+        cli._hash({"user_id": 1152921504606846976})
+    assert raised.value.code == EXIT_UNPROJECTABLE
+    assert str(raised.value) == "Recording cannot be projected: " + NO_CANONICAL_FORM
+    assert cli._hash({"user_id": 1}) == cli.projection_hash({"user_id": 1})
+
+
+class TestProjectionVersion2:
+    """#279: version 2 sees payload changes that version 1 hashes the same."""
+
+    @staticmethod
+    def _recording(tmp_path, name, content):
+        events = [
+            {"event_id": "01900000-0000-7000-8000-0000000000e0", "run_id": "01900000-0000-7000-8000-0000000000r1",
+             "stream_id": "01900000-0000-7000-8000-0000000000s1", "sequence": 0, "type": "run.started",
+             "occurred_at": "2026-01-01T00:00:00Z", "parent_event_ids": [], "invocation_id": None,
+             "payload": {}},
+            {"event_id": "01900000-0000-7000-8000-0000000000e1", "run_id": "01900000-0000-7000-8000-0000000000r1",
+             "stream_id": "01900000-0000-7000-8000-0000000000s1", "sequence": 1, "type": "message.created",
+             "occurred_at": "2026-01-01T00:00:00Z", "parent_event_ids": [], "invocation_id": None,
+             "payload": {"role": "user", "content": content, "redactions": [], "replay_safe": True}},
+        ]
+        path = tmp_path / name
+        path.write_text(json.dumps({"events": events}))
+        return str(path)
+
+    def _hash(self, capsys, recording, version):
+        code, out, _ = run(capsys, "playback", "projection", "--recording", recording,
+                           "--projection-version", version)
+        assert code == 0
+        return json.loads(out)
+
+    def test_version_2_detects_a_changed_message(self, capsys, tmp_path):
+        a = self._recording(tmp_path, "a.json", "transfer $99")
+        b = self._recording(tmp_path, "b.json", "transfer $10")
+        expected = self._hash(capsys, a, "2")["projection_hash"]
+        code, out, _ = run(capsys, "playback", "verify", "-r", b, "--projection-version", "2",
+                           "--expect", expected)
+        assert code == 2
+        assert json.loads(out)["matched"] is False
+
+    def test_version_1_is_unchanged(self, capsys, tmp_path):
+        a = self._recording(tmp_path, "a.json", "transfer $99")
+        b = self._recording(tmp_path, "b.json", "transfer $10")
+        expected = self._hash(capsys, a, "1")["projection_hash"]
+        code, out, _ = run(capsys, "playback", "verify", "-r", b, "--projection-version", "1",
+                           "--expect", expected)
+        assert code == 0
+        assert json.loads(out)["matched"] is True
+
+    def test_version_2_projects_message_content(self, capsys, tmp_path):
+        payload = self._hash(capsys, self._recording(tmp_path, "a.json", "hi"), "2")
+        assert payload["projection"]["messages"][0]["role"] == "user"
+        assert payload["projection"]["messages"][0]["content"] == "hi"
+
+    def test_version_3_is_refused(self, capsys, tmp_path):
+        code, _, err = run(capsys, "playback", "verify", "-r",
+                           self._recording(tmp_path, "a.json", "hi"),
+                           "--projection-version", "3")
+        assert code != 0
+        assert "not supported" in err
+
+
 def _long_stream_recording(tmp_path, chunks=10_000):
     recording = json.loads((CORPUS / "streaming.json").read_text())
     template = next(e for e in recording["events"] if e["type"] == "model.chunk")

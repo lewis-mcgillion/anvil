@@ -342,6 +342,41 @@ def test_json_safe_renders_naive_timestamps_as_utc():
     assert json_safe(datetime(2026, 1, 2, 3, 4, 5)) == "2026-01-02T03:04:05.000Z"
 
 
+def test_a_recording_with_an_uncanonical_integer_is_unprojectable(client):
+    StubEventRepository.events = [
+        event("u0", 0, "run.started"),
+        event("u1", 1, "tool.requested", invocation="inv-1",
+              payload={"tool_name": "lookup", "arguments": {"user_id": 1152921504606846976}}),
+    ]
+    response = client.get(projection_url(), headers=AUTH)
+    assert response.status_code == 422, response.text
+    assert response.headers["content-type"].startswith("application/problem+json")
+    body = response.json()
+    assert body["code"] == "unprojectable_recording"
+    assert body["request_id"] == response.headers["X-Request-ID"]
+    assert "integer" in body["detail"]
+    assert "1152921504606846976" not in body["detail"]
+
+
+def test_version_2_projects_message_content(client):
+    StubRunRepository.capture_status = "sealed_complete"
+    StubEventRepository.events = [
+        event("e0", 0, "run.started"),
+        event("e1", 1, "message.created", payload={"role": "user", "content": "hi"}),
+    ]
+    response = client.get(projection_url(), params={"projection_version": "2"}, headers=AUTH)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["projection_version"] == "2"
+    assert body["projection"]["messages"][0]["content"] == "hi"
+
+
+def test_version_3_is_rejected(client):
+    response = client.get(projection_url(), params={"projection_version": "3"}, headers=AUTH)
+    assert response.status_code == 400
+    assert response.json()["code"] == "unsupported_projection_version"
+
+
 def fan_out(requests):
     """A run that issues ``requests`` tool calls before any of them completes."""
     events = [event("start", 0, "run.started")]
