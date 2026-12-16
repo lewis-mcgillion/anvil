@@ -6,6 +6,7 @@ import uuid
 import os
 import json
 import logging
+import re
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 
@@ -85,6 +86,16 @@ app.include_router(fault_router)
 app.include_router(suite_router)
 
 
+_IMPORT_ROUTE = re.compile(
+    r"/v1/projects/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+    r"/imports:verified")
+_BEARER = re.compile(rb"[Bb][Ee][Aa][Rr][Ee][Rr] +\S")
+
+
+def _carries_bearer(headers: dict[bytes, bytes]) -> bool:
+    return _BEARER.match(headers.get(b"authorization", b"")) is not None
+
+
 class BodyLimitMiddleware:
     def __init__(self, application: ASGIApp):
         self.application = application
@@ -93,13 +104,16 @@ class BodyLimitMiddleware:
         if scope["type"] != "http":
             return await self.application(scope, receive, send)
         path = scope.get("path", "")
-        if path.endswith("/imports:verified"):
+        headers = dict(scope.get("headers", []))
+        # The import allowance is ~85 MiB of buffered body, so it is granted
+        # only on the import route itself and only to a request that carries
+        # a credential; anything else is held to the default before it is read.
+        if _IMPORT_ROUTE.fullmatch(path) and _carries_bearer(headers):
             max_body = ((MAX_BUNDLE + 2) // 3) * 4 + 4096
         elif path.endswith("/artifacts"):
             max_body = 12 * 1024 * 1024
         else:
             max_body = 4 * 1024 * 1024
-        headers = dict(scope.get("headers", []))
         content_length = headers.get(b"content-length", b"")
         if content_length.isdigit() and int(content_length) > max_body:
             await self._reject(send, scope)

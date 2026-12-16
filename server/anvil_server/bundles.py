@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import re
+import struct
 import zipfile
 from uuid import UUID
 
@@ -75,7 +76,35 @@ def import_bundle(data: bytes) -> tuple[dict, dict[str, bytes]]:
         raise ValueError("Invalid archive") from error
 
 
+# A central-directory record is 46 bytes plus its name, extra field and
+# comment; a member name is at most `artifacts/` and a 64-digit hash, so 256
+# bytes a member leaves room for an extra field without admitting thousands
+# of undeclared records.
+_MAX_DIRECTORY = MAX_FILES * 256
+_END_OF_DIRECTORY = b"PK\x05\x06"
+_ZIP64_LOCATOR = b"PK\x06\x07"
+
+
+def _check_directory_bounds(data: bytes):
+    """Refuse an oversized central directory before zipfile parses it.
+
+    zipfile reads every central-directory record into memory when an
+    archive is opened, so a directory declaring a million members costs
+    seconds and hundreds of MiB before any member limit can be applied.
+    Bundles never need ZIP64, so its records are refused outright.
+    """
+    end = data.rfind(_END_OF_DIRECTORY)
+    if end < 0 or len(data) - end < 22:
+        raise ValueError("Invalid archive")
+    if end >= 20 and data[end - 20:end - 16] == _ZIP64_LOCATOR:
+        raise ValueError("ZIP64 archives are not supported")
+    _, _, _, entries, size, _, _ = struct.unpack("<4H2LH", data[end + 4:end + 22])
+    if entries > MAX_FILES or size > _MAX_DIRECTORY:
+        raise ValueError("Archive directory too large")
+
+
 def _read_bundle(data: bytes) -> tuple[dict, dict[str, bytes]]:
+    _check_directory_bounds(data)
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         files = archive.infolist()
         names = [info.filename for info in files]
