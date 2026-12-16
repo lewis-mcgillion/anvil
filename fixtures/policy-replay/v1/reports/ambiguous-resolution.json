@@ -1,0 +1,65 @@
+{
+  "evaluator_version": "1",
+  "projection_version": "1",
+  "run_id": "00000000-0000-7000-8000-000000000360",
+  "projection_hash": "e5067459591255be3dc471b3d188c128a0034b53a5f6e88c9c4826e54151e25f",
+  "baseline_policy_hash": "73929b1986be259f0594b3b588fce1cfaee11481d4bf7418b61d7732cad7fd84",
+  "proposed_policy_hash": "0539dcead59d1a255d712daa3d7fcf6c525bd19ebdab0c80ca78d91527fd4b57",
+  "complete": false,
+  "summary": {
+    "unchanged": 0,
+    "newly_blocked": 0,
+    "newly_allowed": 2,
+    "newly_needs_approval": 0,
+    "indeterminate": 0,
+    "unevaluated": 2
+  },
+  "invocations": [
+    {
+      "invocation_id": "00000000-0000-7000-8000-000000003961",
+      "request_event_id": "00000000-0000-7000-8000-000000003602",
+      "tool": "weather.lookup",
+      "mcp_server": null,
+      "baseline": {
+        "effect": "ask",
+        "rule_id": "weather-asks",
+        "indeterminate": false
+      },
+      "proposed": {
+        "effect": "allow",
+        "rule_id": "weather",
+        "indeterminate": false
+      },
+      "change": "newly_allowed"
+    },
+    {
+      "invocation_id": "00000000-0000-7000-8000-000000003962",
+      "request_event_id": "00000000-0000-7000-8000-000000003605",
+      "tool": "weather.lookup",
+      "mcp_server": null,
+      "baseline": {
+        "effect": "ask",
+        "rule_id": "weather-asks",
+        "indeterminate": false
+      },
+      "proposed": {
+        "effect": "allow",
+        "rule_id": "weather",
+        "indeterminate": false
+      },
+      "change": "newly_allowed"
+    }
+  ],
+  "unevaluated": [
+    {
+      "event_id": "00000000-0000-7000-8000-000000003604",
+      "reason": "tool.completed for an already resolved request",
+      "tool_name": "payments.refund"
+    },
+    {
+      "event_id": "00000000-0000-7000-8000-000000003606",
+      "reason": "tool.completed names a different tool from its request",
+      "tool_name": "payments.refund"
+    }
+  ]
+}

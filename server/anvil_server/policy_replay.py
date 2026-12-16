@@ -12,7 +12,9 @@ as indeterminate. A condition on an argument the capture policy redacted cannot 
 known, so when the decision would turn on it, the call is denied and the decision is
 marked indeterminate. Tool activity the projection could not tie to a request (a
 resolution with no request, a capture gap, an unknown event type) cannot be decided at
-all, so the report lists it under ``unevaluated`` and is marked incomplete.
+all, so the report lists it under ``unevaluated`` and is marked incomplete. So is a
+resolution the projection folds into a request it cannot be tied to unambiguously: a
+second resolution of a request already resolved, or one naming a different tool.
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
 from .canonical import canonical_hash
-from .playback import project, projection_hash
+from .playback import order_events, project, projection_hash
 from .policy_rules import ArgumentMatch, Match, Policy, compile_glob
 
 EVALUATOR_VERSION = "1"
@@ -186,6 +188,45 @@ def unevaluated(projection: Mapping[str, Any]) -> list[dict[str, str]]:
             for blocker in projection["replay_blockers"] if blocker["reason"] not in _HARMLESS_BLOCKERS]
 
 
+def ambiguous_resolutions(ordered: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Tool resolutions the projection matched by invocation id alone, but should not have.
+
+    The projection ties ``tool.completed`` and ``tool.failed`` to the latest
+    ``tool.requested`` with the same ``invocation_id``. A retry legitimately reuses the
+    id: each attempt is a new request, resolved once. A second resolution of a request
+    already resolved, or a resolution naming a tool other than its request's, could
+    record a call no request describes, so it is listed with the tool name it records.
+    ``ordered`` must be in causal order.
+    """
+    latest: dict[str, dict[str, Any]] = {}
+    found = []
+    for event in ordered:
+        event_type = event.get("type")
+        invocation_id = event.get("invocation_id")
+        if invocation_id is None:
+            continue
+        payload = event.get("payload") or {}
+        if event_type == "tool.requested":
+            latest[str(invocation_id)] = {"tool_name": payload.get("tool_name"), "resolved": False}
+            continue
+        if event_type not in ("tool.completed", "tool.failed"):
+            continue
+        request = latest.get(str(invocation_id))
+        if request is None:
+            continue  # the projection reports it as a resolution without a matching request
+        named = payload.get("tool_name")
+        if request["resolved"]:
+            reason = f"{event_type} for an already resolved request"
+        elif "tool_name" in payload and named != request["tool_name"]:
+            reason = f"{event_type} names a different tool from its request"
+        else:
+            reason = None
+        request["resolved"] = True
+        if reason is not None:
+            found.append({"event_id": str(event["event_id"]), "reason": reason, "tool_name": named})
+    return found
+
+
 def evaluate(events: Iterable[Mapping[str, Any]], baseline: Policy, proposed: Policy) -> dict[str, Any]:
     """Decide every recorded tool invocation under both policies. Raises PlaybackError."""
     events = list(events)
@@ -212,7 +253,10 @@ def evaluate(events: Iterable[Mapping[str, Any]], baseline: Policy, proposed: Po
                             "tool": tool, "mcp_server": mcp_server,
                             "baseline": before.as_report(), "proposed": after.as_report(),
                             "change": outcome})
-    missed = unevaluated(projection)
+    ordered = order_events(events)
+    position = {str(event["event_id"]): index for index, event in enumerate(ordered)}
+    missed = sorted(unevaluated(projection) + ambiguous_resolutions(ordered),
+                    key=lambda entry: position[entry["event_id"]])
     summary["indeterminate"] = indeterminate
     summary["unevaluated"] = len(missed)
     return {"evaluator_version": EVALUATOR_VERSION,
