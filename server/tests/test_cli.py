@@ -781,3 +781,36 @@ class TestMalformedInput:
                            str(CORPUS / "retries.json"), "--expect", "sha256:" + "0" * 64)
         assert code == EXIT_UNPROJECTABLE
         assert json.loads(out)["matched"] is False
+
+
+def _long_stream_recording(tmp_path, chunks=10_000):
+    recording = json.loads((CORPUS / "streaming.json").read_text())
+    template = next(e for e in recording["events"] if e["type"] == "model.chunk")
+    others = [e for e in recording["events"] if e["type"] != "model.chunk"]
+    started = next(e for e in others if e["type"] == "run.started")
+    rest = [e for e in others if e is not started]
+    events, previous = [started], started["event_id"]
+    for index in range(chunks):
+        identifier = f"00000000-0000-7000-8001-{index:012d}"
+        events.append({**template, "event_id": identifier, "parent_event_ids": [previous],
+                       "payload": {"chunk": "abcdef", "chunk_index": index}})
+        previous = identifier
+    for extra in rest:
+        events.append({**extra, "parent_event_ids": [previous]})
+        previous = extra["event_id"]
+    for sequence, item in enumerate(events, start=1):
+        item["sequence"] = sequence
+    recording["events"] = events
+    path = tmp_path / "long.json"
+    path.write_text(json.dumps(recording))
+    return path
+
+
+def test_streams_output_for_a_long_stream_stays_linear(capsys, tmp_path):
+    path = _long_stream_recording(tmp_path)
+    code, out, err = run(capsys, "playback", "streams", "--recording", str(path))
+    assert code == 0, err
+    assert len(out) < 5_000_000
+    code, out, _ = run(capsys, "playback", "streams", "--recording", str(path), "--transcript")
+    assert code == 0
+    assert out.startswith("abcdef" * 10_000)
