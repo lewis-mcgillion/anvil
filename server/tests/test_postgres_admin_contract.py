@@ -351,3 +351,24 @@ async def test_every_project_scoped_mutation_rejects_a_foreign_key_identically(e
     assert before == {table: await count(engine, OTHER_PROJECT,
                                          f"SELECT count(*) FROM {table} WHERE project_id = :project")
                       for table in tables}
+
+
+@pytest.mark.asyncio
+async def test_a_capture_key_cannot_be_created_with_a_reading_replaying_or_admin_scope(engine):
+    app.state.engine = engine
+    admin = await project_key(engine, PROJECT, ["admin"])
+    url = f"/v1/projects/{PROJECT}/keys"
+
+    async def create(scopes):
+        return await http.post(url, json={"name": f"capture-{new_uuid7()}", "scopes": scopes},
+                               headers={**admin, "Idempotency-Key": str(new_uuid7())})
+
+    async with client() as http:
+        for other in ("suites:write", "suites:read", "admin"):
+            refused = await create(["capture:write", other])
+            assert refused.status_code == 400, refused.text
+            assert refused.json()["code"] == "invalid_request"
+        for scopes in (["capture:write"], ["capture:write", "metrics:read"]):
+            created = await create(scopes)
+            assert created.status_code == 201, created.text
+            assert sorted(created.json()["scopes"]) == sorted(scopes)

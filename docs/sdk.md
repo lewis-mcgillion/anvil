@@ -147,7 +147,13 @@ unexported evidence with it. The spool is the optional answer: a small
 on-disk queue that survives the crash and can be drained by the next process.
 
 ```python
+from pathlib import Path
+
+from anvil import AnvilClient, SpoolConfig
+
 client = AnvilClient(
+    "http://127.0.0.1:8080/v1",
+    api_key="project-capture-write-key",
     project_id=project,
     spool=SpoolConfig(directory=Path("~/.anvil/spool").expanduser()),
 )
@@ -200,6 +206,16 @@ re-sends rather than loses — the idempotency key makes that safe. A drain
 stops at the first transport failure and leaves everything it has not
 confirmed.
 
+The server stores a stream's events only at consecutive sequences. An event
+is spooled with the sequence the server refused it at, so after an outage
+several records can share one number. Before sending, the drain numbers each
+stream's records on from the lowest one, in the order they were spooled, and
+writes the new numbers back to the records (keeping their age). A drain that
+fails or crashes then re-sends identical events, which the server counts as
+duplicates. This fits the stream as the failed process left it; if that
+process later stored more events on the stream, the drain is refused and the
+records stay until they expire.
+
 A spool failure never becomes a capture failure: the exporter's hand-off is
 best effort, because the event is already lost from the server's point of
 view and raising there would replace a recorded gap with an exception.
@@ -236,9 +252,13 @@ gaps, cleanup deadlines and loopback HTTP without production credentials.
 the real exporter to the real API over PostgreSQL and reads the same event
 identities back through the events API.
 
-An opt-in durable crash spool, OTLP ingestion or export, release
-publication and a CI Python-version matrix are **not implemented** here.
-There is no disk queue`anvil.otel.map_span(span)` maps one finished OpenTelemetry span to its
+OTLP ingestion or export, release publication and a CI Python-version matrix
+are **not implemented** here. The opt-in crash-recovery spool is described in
+[Optional crash-recovery spool](#optional-crash-recovery-spool).
+
+## OpenTelemetry correlation
+
+`anvil.otel.map_span(span)` maps one finished OpenTelemetry span to its
 trace, span and parent-span identifiers, its name and the
 `gen_ai.operation.name` and `gen_ai.system` attributes. It accepts:
 
@@ -278,4 +298,3 @@ responsibility, as before.
 The supported surface is span-level mapping of `ReadableSpan` objects and
 their exported dictionaries. Anvil does not receive OTLP, run an OTLP
 exporter or install a tracer. OTLP ingestion is out of scope.
-an identities raise `ValueError`; no resources are allocated.
