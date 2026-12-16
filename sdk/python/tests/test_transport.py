@@ -80,7 +80,7 @@ def test_real_http_retry_after_preserves_idempotency(capture_server) -> None:
     endpoint, calls, responses, _ = capture_server
     responses.append((429, b"{}", {"Retry-After": "0"}))
     with AnvilClient(endpoint, "test-key") as sdk:
-        with sdk.run("agent", run_id=uuid7()):
+        with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()):
             pass
     assert calls[0][1]["Idempotency-Key"] == calls[1][1]["Idempotency-Key"]
     assert calls[0][2] == calls[1][2]
@@ -90,7 +90,7 @@ def test_redirect_is_never_followed(capture_server) -> None:
     endpoint, calls, responses, _ = capture_server
     responses.append((307, b"", {"Location": "http://127.0.0.1:1/steal"}))
     sdk = AnvilClient(endpoint, "test-key")
-    with sdk.run("agent", run_id=uuid7()):
+    with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()):
         pass
     with pytest.raises(CaptureIncomplete):
         sdk.close()
@@ -169,12 +169,12 @@ def test_duplicate_acknowledgement_and_retry_exhaustion() -> None:
     transport = RecordingTransport()
     transport.responses = [Response(200, {}, b'{"accepted":0,"duplicates":1}')]
     with AnvilClient(transport=transport) as sdk:
-        with sdk.run("agent", run_id=uuid7()):
+        with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()):
             sdk.flush()
     transport = RecordingTransport()
     transport.responses = [CaptureError("timeout")] * 2
     sdk = AnvilClient(transport=transport, exporter=ExporterConfig(max_attempts=2))
-    with sdk.run("agent", run_id=uuid7()):
+    with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()):
         pass
     with pytest.raises(CaptureIncomplete):
         sdk.close()
