@@ -32,28 +32,31 @@ SET_PROJECT = flat("SELECT set_config('anvil.project_id', :project_id, true)")
 TRY_SLOT = flat("SELECT pg_try_advisory_xact_lock(hashtextextended(:lock, 0))")
 LOCK = flat("SELECT pg_advisory_xact_lock(hashtextextended(:lock, 0))")
 RUN_STATUS = flat("""
-    SELECT capture_status FROM runs WHERE id = :run AND project_id = :project FOR UPDATE
+    SELECT capture_status, capture_bytes FROM runs
+    WHERE id = :run AND project_id = :project FOR UPDATE
 """)
 NEXT_SEQUENCE = flat("""
     SELECT next_sequence FROM run_streams
     WHERE project_id = :project AND run_id = :run AND id = :stream FOR UPDATE
 """)
-RUN_BYTES = flat("""
-    SELECT COALESCE((SELECT sum(octet_length(payload::text)) FROM events
-             WHERE project_id = :project AND run_id = :run), 0)
-         + COALESCE((SELECT sum(size_bytes) FROM artifacts
-             WHERE project_id = :project AND run_id = :run), 0)
-""")
 EXISTING = flat("""
-    SELECT content_hash FROM events WHERE project_id = :project AND event_id = :event
+    SELECT event_id, content_hash FROM events
+    WHERE project_id = :project AND event_id = ANY(:events)
 """)
 INSERT_EVENT = flat("""
     INSERT INTO events (event_id, project_id, run_id, stream_id, sequence,
       schema_version, event_type, occurred_at, trace_id, span_id,
       parent_event_ids, invocation_id, payload, content_hash, replay_safe)
-    VALUES (:event, :project, :run, :stream, :sequence, '1', :type,
-      :occurred_at, :trace_id, :span_id, CAST(:parents AS jsonb),
-      :invocation, CAST(:payload AS jsonb), :hash, :replay_safe)
+    SELECT event_id, :project, :run, :stream, sequence, '1', event_type,
+      occurred_at, trace_id, span_id, parent_event_ids, invocation_id,
+      payload, content_hash, replay_safe
+    FROM unnest(CAST(:ids AS uuid[]), CAST(:sequences AS bigint[]),
+      CAST(:types AS text[]), CAST(:occurred AS timestamptz[]),
+      CAST(:traces AS text[]), CAST(:spans AS text[]), CAST(:parents AS jsonb[]),
+      CAST(:invocations AS uuid[]), CAST(:payloads AS jsonb[]),
+      CAST(:hashes AS bytea[]), CAST(:replay_safe AS boolean[]))
+      AS batch(event_id, sequence, event_type, occurred_at, trace_id, span_id,
+        parent_event_ids, invocation_id, payload, content_hash, replay_safe)
 """)
 OPEN_BYTES = flat("""
     SELECT COALESCE(sum(capture_bytes), 0) FROM runs
@@ -70,8 +73,11 @@ ADVANCE = flat("""
 
 
 class Result:
-    def __init__(self, value=None, row=None):
-        self.value, self.row = value, row
+    def __init__(self, value=None, row=None, rows=()):
+        self.value, self.row, self.rows = value, row, list(rows)
+
+    def all(self):
+        return self.rows
 
     def scalar_one_or_none(self):
         return self.value
@@ -95,14 +101,15 @@ class Connection:
         sql = flat(str(statement))
         self.calls.append((sql, params))
         if sql == RUN_STATUS:
-            return Result(self.status)
+            return Result(row=None if self.status is None
+                          else SimpleNamespace(capture_status=self.status,
+                                               capture_bytes=self.run_bytes))
         if sql == NEXT_SEQUENCE:
             return Result(row=None if self.next_sequence is None
                           else SimpleNamespace(next_sequence=self.next_sequence))
-        if sql == RUN_BYTES:
-            return Result(self.run_bytes)
         if sql == EXISTING:
-            return Result(self.stored.get(params["event"]))
+            return Result(rows=[(key, value) for key, value in self.stored.items()
+                                if key in params["events"]])
         if sql == INSERT_EVENT and self.insert_error is not None:
             raise self.insert_error
         if sql == TRY_SLOT:
@@ -136,23 +143,29 @@ def accept(connection, events, limits=None):
 def preamble():
     return [(SET_PROJECT, {"project_id": str(PROJECT)}),
             (RUN_STATUS, {"run": RUN, "project": PROJECT}),
-            (NEXT_SEQUENCE, {"project": PROJECT, "run": RUN, "stream": STREAM}),
-            (RUN_BYTES, {"project": PROJECT, "run": RUN})]
+            (NEXT_SEQUENCE, {"project": PROJECT, "run": RUN, "stream": STREAM})]
 
 
-def lookup(item):
-    return (EXISTING, {"project": PROJECT, "event": item.event_id})
+def lookup(*items):
+    return (EXISTING, {"project": PROJECT, "events": [item.event_id for item in items]})
 
 
-def insert(item):
-    stored = apply_policy([item])[0]
+def insert(*items):
+    stored = apply_policy(list(items))
     return (INSERT_EVENT, {
-        "event": item.event_id, "project": PROJECT, "run": RUN, "stream": STREAM,
-        "sequence": item.sequence, "type": "message.created", "occurred_at": OCCURRED,
-        "trace_id": item.trace_id, "span_id": item.span_id,
-        "parents": '["' + str(PARENT) + '"]' if item.parent_event_ids else "[]",
-        "invocation": item.invocation_id, "payload": '{"text": "hi"}',
-        "hash": event_hash(stored), "replay_safe": stored.replay_safe})
+        "project": PROJECT, "run": RUN, "stream": STREAM,
+        "ids": [item.event_id for item in items],
+        "sequences": [item.sequence for item in items],
+        "types": ["message.created" for _ in items],
+        "occurred": [OCCURRED for _ in items],
+        "traces": [item.trace_id for item in items],
+        "spans": [item.span_id for item in items],
+        "parents": ['["' + str(PARENT) + '"]' if item.parent_event_ids else "[]"
+                    for item in items],
+        "invocations": [item.invocation_id for item in items],
+        "payloads": ['{"text": "hi"}' for _ in items],
+        "hashes": [event_hash(item) for item in stored],
+        "replay_safe": [item.replay_safe for item in stored]})
 
 
 def test_a_fresh_batch_is_stored_in_order_and_advances_the_stream():
@@ -162,9 +175,9 @@ def test_a_fresh_batch_is_stored_in_order_and_advances_the_stream():
     connection = Connection(next_sequence=5, run_bytes=100)
 
     assert accept(connection, [first, second]) == {"accepted": 2, "duplicates": 0}
-    assert insert(first)[1]["replay_safe"] is True
+    assert insert(first, second)[1]["replay_safe"] == [True, False]
     assert connection.calls == preamble() + [
-        lookup(first), insert(first), lookup(second), insert(second),
+        lookup(first, second), insert(first, second),
         (CHARGE, {"size": 2 * SIZE, "project": PROJECT, "run": RUN}),
         (ADVANCE, {"sequence": 7, "project": PROJECT, "stream": STREAM}),
     ]
@@ -224,7 +237,7 @@ def test_a_duplicate_does_not_stop_the_rest_of_the_batch():
 
     assert accept(connection, [old, new]) == {"accepted": 1, "duplicates": 1}
     assert connection.calls == preamble() + [
-        lookup(old), lookup(new), insert(new),
+        lookup(old, new), insert(new),
         (CHARGE, {"size": SIZE, "project": PROJECT, "run": RUN}),
         (ADVANCE, {"sequence": 5, "project": PROJECT, "stream": STREAM}),
     ]
@@ -255,7 +268,7 @@ def test_the_run_limit_counts_events_earlier_in_the_batch():
     connection = Connection(run_bytes=MAX_RUN_BYTES - 2 * SIZE + 1)
     with pytest.raises(PayloadTooLarge, match="^Run storage limit exceeded$"):
         accept(connection, [first, second])
-    assert connection.calls == preamble() + [lookup(first), insert(first), lookup(second)]
+    assert connection.calls == preamble() + [lookup(first, second)]
 
 
 def test_a_single_event_over_the_run_limit_is_refused():
