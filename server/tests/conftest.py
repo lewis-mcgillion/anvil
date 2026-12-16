@@ -8,6 +8,7 @@ import json
 import os
 
 import httpx
+import pytest
 
 import anvil_server.auth
 
@@ -40,3 +41,19 @@ async def _send_planting_idempotency_key(self, request, **kwargs):
 if CANARY_FILE:
     anvil_server.auth.issue_key = _issue_planted_key
     httpx.AsyncClient.send = _send_planting_idempotency_key
+
+
+@pytest.fixture(autouse=True)
+def _restore_app_state():
+    """Put app.state back after each test, so no test inherits another's engine or secrets.
+
+    Tests set app.state.engine, cursor_secret and others directly, and a
+    TestClient lifespan sets them too. Restored in place, so anything holding
+    the state object sees the same values a test that ran alone would see.
+    """
+    from anvil_server.app import app
+
+    saved = dict(app.state._state)
+    yield
+    app.state._state.clear()
+    app.state._state.update(saved)

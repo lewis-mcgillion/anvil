@@ -113,7 +113,10 @@ def test_python_capture_routes_are_published():
     assert "/v1/projects/{project_id}/recordings/{recording_id}/archive" in paths
 
 
-def test_capture_without_credentials_is_rejected():
+def test_capture_without_credentials_is_rejected(monkeypatch):
+    # Configured persistence, so the missing credentials are what is refused,
+    # not the missing database. The engine is never reached.
+    monkeypatch.setattr(app.state, "engine", object(), raising=False)
     response = client.post("/v1/projects/0199b167-0000-7000-8000-000000000011/runs",
                            json={"agent_name": "test", "adapter": "adk", "adapter_version": "1"})
     assert response.status_code == 401
