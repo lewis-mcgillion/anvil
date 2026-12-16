@@ -139,7 +139,8 @@ export async function watchRunEvents(token: string, projectId: string, runId: st
   });
   if (!response.ok) {
     await response.body?.cancel();
-    throw new ApiError(response.status, response.headers.get("X-Request-ID"), response.headers.get("Retry-After"));
+    throw new ApiError(response.status, response.headers.get("X-Request-ID"), response.headers.get("Retry-After"),
+      apiResource(response.url));
   }
   if (!response.body) throw new Error("The event stream has no body.");
   const reader = response.body.getReader();
@@ -181,16 +182,42 @@ export async function watchRunEvents(token: string, projectId: string, runId: st
   }
 }
 
+// What a failed request was reading and the key scope its route needs, so an
+// error names the resource instead of assuming the project list.
+export type ApiResource = { noun: string; scope: string };
+
+const PROJECT_LIST: ApiResource = { noun: "project list", scope: "runs:read" };
+
+export function apiResource(url: string): ApiResource {
+  const path = new URL(url, "http://dashboard.invalid").pathname.replace(/^\/v1/, "");
+  if (/^\/projects\/[^/]+\/runs\/[^/]+\/watch$/.test(path) || /^\/runs\/[^/]+\/watch$/.test(path)) {
+    return { noun: "live updates", scope: "runs:read" };
+  }
+  if (/^\/runs\/[^/]+\/events$/.test(path)) return { noun: "run events", scope: "runs:read" };
+  if (path === "/runs") return { noun: "run list", scope: "runs:read" };
+  if (/^\/comparisons\/[^/]+\/divergences$/.test(path)) return { noun: "comparison findings", scope: "runs:read" };
+  if (path.startsWith("/comparisons/")) return { noun: "comparison", scope: "runs:read" };
+  if (path.startsWith("/deletions/")) return { noun: "deletion status", scope: "admin" };
+  if (path.startsWith("/recordings/")) return { noun: "recording", scope: "runs:read" };
+  return PROJECT_LIST;
+}
+
 export class ApiError extends Error {
   constructor(
     public readonly status: number,
     public readonly requestId: string | null,
     public readonly retryAfter: string | null,
+    public readonly resource: ApiResource = PROJECT_LIST,
   ) {
+    const projectList = resource === PROJECT_LIST;
     const messages: Record<number, string> = {
       401: "Your session is invalid or expired. Sign in again.",
-      403: "Your key does not have permission to list projects (runs:read required).",
-      404: "The project-list API is unavailable on this server.",
+      403: projectList
+        ? "Your key does not have permission to list projects (runs:read required)."
+        : `Your key does not have permission to read the ${resource.noun} (${resource.scope} required).`,
+      404: projectList
+        ? "The project-list API is unavailable on this server."
+        : `The ${resource.noun} was not found in this project.`,
       429: "Too many requests. Wait before retrying.",
       503: "The API is not ready. Check persistence and authentication configuration.",
     };
@@ -198,7 +225,7 @@ export class ApiError extends Error {
   }
 }
 
-export function dashboardClient(token: string) {
+export function dashboardClient(token: string, onUnauthorized?: (error: ApiError) => void) {
   // A relative base URL keeps credentials on the dashboard origin.
   const client = createClient<paths>({
     baseUrl: "/v1",
@@ -210,11 +237,15 @@ export function dashboardClient(token: string) {
     async onResponse({ response }) {
       if (!response.ok) {
         await response.body?.cancel();
-        throw new ApiError(
+        const error = new ApiError(
           response.status,
           response.headers.get("X-Request-ID"),
           response.headers.get("Retry-After"),
+          apiResource(response.url),
         );
+        // Any 401 means the key is no longer accepted: end the session.
+        if (error.status === 401) onUnauthorized?.(error);
+        throw error;
       }
     },
   });

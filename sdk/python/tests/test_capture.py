@@ -312,6 +312,72 @@ def test_size_limit_gap_and_byte_limit() -> None:
         assert any(e["type"] == "capture.gap" and e["payload"]["reason"] == reason for e in transport.events)
 
 
+def server_measured_bytes(event: dict) -> int:
+    """Bytes the server counts for one event: its own re-serialization of every field.
+
+    The server adds ``replay_safe`` and writes microsecond timestamps; it does
+    not escape non-ASCII text, so the payload never grows.
+    """
+    stored = {**event, "occurred_at": event["occurred_at"][:-1] + "000Z",
+              "replay_safe": event.get("replay_safe", False)}
+    return len(json.dumps(stored, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+@pytest.mark.parametrize(("spare", "reason"), [(0, None), (1, "size_limit")])
+def test_the_event_size_limit_leaves_room_for_the_servers_measure(spare, reason) -> None:
+    from anvil._exporter import SERVER_EVENT_OVERHEAD
+
+    probe = RecordingTransport()
+    with client(probe, redaction=RedactionPolicy(allow=("/content",))) as sdk:
+        with sdk.run("agent", run_id=uuid7()) as run:
+            run.message("user", "")
+    [empty] = [e for e in probe.events if e["type"] == "message.created"]
+    base = len(json.dumps(empty, separators=(",", ":")).encode())
+    content = "x" * (256 * 1024 - SERVER_EVENT_OVERHEAD - base + spare)
+
+    transport = RecordingTransport()
+    sdk = client(transport, redaction=RedactionPolicy(allow=("/content",)))
+    with sdk.run("agent", run_id=uuid7()) as run:
+        if reason:
+            with pytest.warns(CaptureWarning):
+                run.message("user", content)
+        else:
+            run.message("user", content)
+    if reason:
+        with pytest.raises(CaptureIncomplete):
+            sdk.close()
+    else:
+        sdk.close()
+    gaps = [e["payload"]["reason"] for e in transport.events if e["type"] == "capture.gap"]
+    messages = [e for e in transport.events if e["type"] == "message.created"]
+    assert gaps == ([reason] if reason else [])
+    assert [len(json.dumps(e, separators=(",", ":")).encode()) + SERVER_EVENT_OVERHEAD
+            for e in messages] == ([] if reason else [256 * 1024])
+
+
+def test_a_backlog_of_large_events_is_sent_in_batches_the_server_accepts() -> None:
+    transport = RecordingTransport()
+    sdk = client(transport, exporter=ExporterConfig(request_timeout=120.0),
+                 redaction=RedactionPolicy(allow=("/content",)))
+    transport.release.clear()
+    # Hold the first request until the whole backlog is queued, as a slow
+    # server would. Releasing on emission finishing, not on a timer, keeps
+    # the test independent of how fast this machine emits.
+    with sdk.run("agent", run_id=uuid7()) as run:
+        for index in range(900):
+            run.message("user", f"{index:06d}" + "x" * 10_000)
+        assert transport.entered.wait(30)
+        transport.release.set()
+    sdk.close(timeout=60)
+    batches = [json.loads(body)["events"] for path, body, _, _ in transport.calls
+               if path.split("?")[0].endswith("events:batch")]
+    assert sdk.status.dropped_events == 0
+    assert sum(len(batch) for batch in batches) == 902
+    assert max(len(batch) for batch in batches) > 300
+    for batch in batches:
+        assert sum(server_measured_bytes(event) for event in batch) <= 4 * 1024 * 1024
+
+
 @pytest.mark.parametrize("first", [
     Response(429, {"Retry-After": "0"}, b""),
     Response(503, {}, b""),
@@ -406,3 +472,299 @@ def test_policy_rejects_invalid_pointers_patterns_and_json() -> None:
 def test_invalid_exporter_config(kwargs) -> None:
     with pytest.raises(ValueError):
         ExporterConfig(**kwargs)
+
+
+class ContiguousServer(RecordingTransport):
+    """Fake server that enforces strict per-stream sequence contiguity like the real one."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.expected: dict[str, int] = {}
+        self.stored: list[dict] = []
+        self.statuses: list[int] = []
+
+    def post(self, path: str, body: bytes, idempotency_key: str, timeout: float) -> Response:
+        if self.responses or not path.split("?")[0].endswith("events:batch"):
+            response = super().post(path, body, idempotency_key, timeout)
+            self.statuses.append(response.status)
+            return response
+        self.calls.append((path, body, idempotency_key, timeout))
+        events = json.loads(body)["events"]
+        start = self.expected.get(events[0]["stream_id"], 0)
+        if [e["sequence"] for e in events] != list(range(start, start + len(events))):
+            self.statuses.append(409)
+            return Response(409, {}, b'{"code":"conflict"}')
+        self.expected[events[0]["stream_id"]] = start + len(events)
+        self.stored.extend(events)
+        self.statuses.append(200)
+        return Response(200, {}, json.dumps({"accepted": len(events), "duplicates": 0}).encode())
+
+
+@pytest.mark.parametrize("refusals", [
+    [Response(503, {}, b"")] * 3,
+    [Response(429, {"Retry-After": "0"}, b""), Response(503, {}, b""),
+     Response(429, {"Retry-After": "0"}, b"")],
+    [Response(429, {"Retry-After": "30"}, b"")],
+    [Response(503, {}, b""), Response(429, {"Retry-After": "30"}, b"")],
+])
+def test_refused_batch_reuses_sequences_so_later_events_are_stored(refusals) -> None:
+    transport = ContiguousServer()
+    sdk = client(transport)
+    with sdk.run("agent", run_id=uuid7()) as run:
+        sdk.flush()
+        transport.responses = list(refusals)
+        run.message("user", "lost")
+        with pytest.raises(CaptureIncomplete):
+            sdk.flush()
+        for _ in range(5):
+            run.message("user", "kept")
+    with pytest.raises(CaptureIncomplete):
+        sdk.close()
+    assert 409 not in transport.statuses
+    assert sdk.status.failed_batches == 1
+    assert sdk.status.dropped_events == 1
+    stored = transport.stored
+    assert [e["sequence"] for e in stored] == list(range(len(stored)))
+    gaps = [e for e in stored if e["type"] == "capture.gap"]
+    assert len(gaps) == 1
+    assert gaps[0]["payload"]["reason"] == "exporter_failure"
+    assert gaps[0]["payload"]["expected_count"] == 1
+    assert gaps[0]["payload"]["after_sequence"] == gaps[0]["sequence"] - 1
+    assert [e["type"] for e in stored].count("message.created") == 5
+    assert stored[0]["type"] == "run.started" and stored[-1]["type"] == "run.completed"
+    assert_contract(stored)
+
+
+@pytest.mark.parametrize("failures", [
+    [CaptureError("network timeout"), Response(503, {}, b""), Response(503, {}, b"")],
+    [Response(503, {}, b""), Response(502, {}, b""), Response(503, {}, b"")],
+    [Response(503, {}, b""), CaptureError("network timeout"), Response(429, {"Retry-After": "30"}, b"")],
+    [Response(500, {}, b""), Response(503, {}, b""), Response(503, {}, b"")],
+    [Response(409, {}, b"")],
+    [Response(401, {}, b"")],
+])
+def test_ambiguous_or_terminal_failure_never_reuses_sequences(failures) -> None:
+    transport = RecordingTransport()
+    sdk = client(transport)
+    with sdk.run("agent", run_id=uuid7()) as run:
+        sdk.flush()
+        transport.responses = list(failures)
+        run.message("user", "lost")
+        with pytest.raises(CaptureIncomplete):
+            sdk.flush()
+        run.message("user", "later")
+    with pytest.raises(CaptureIncomplete):
+        sdk.close()
+    assert sdk.status.failed_batches == 1
+    sent = transport.events
+    failed = next(e for e in sent if e["type"] == "message.created")
+    gap = next(e for e in sent if e["type"] == "capture.gap")
+    assert failed["sequence"] == 1
+    assert gap["sequence"] > failed["sequence"]
+    assert [e["sequence"] for e in sent if e["event_id"] not in (failed["event_id"], gap["event_id"])
+            and e["type"] != "run.started"] == [3, 4]
+    # Each event_id owns its own wire sequence: nothing was renumbered onto a used slot.
+    assert len({e["sequence"] for e in sent}) == len({e["event_id"] for e in sent})
+
+
+def test_refused_gap_marker_is_sent_later_so_the_loss_stays_visible() -> None:
+    # An outage long enough to refuse the lost batch and then its gap marker:
+    # the marker must still reach the server, or later events would be stored
+    # contiguously with nothing recording the loss (ADR 0003).
+    transport = ContiguousServer()
+    sdk = client(transport)
+    with sdk.run("agent", run_id=uuid7()) as run:
+        sdk.flush()
+        transport.responses = [Response(503, {}, b"")] * 6
+        run.message("user", "lost")
+        with pytest.raises(CaptureIncomplete):
+            sdk.flush()
+        for _ in range(2):
+            run.message("user", "kept")
+    with pytest.raises(CaptureIncomplete):
+        sdk.close()
+    assert 409 not in transport.statuses
+    stored = transport.stored
+    assert [e["sequence"] for e in stored] == list(range(len(stored)))
+    types = [e["type"] for e in stored]
+    assert types.count("capture.gap") == 1 and types.count("message.created") == 2
+    # Queued events go before gap markers, so a retried marker can follow
+    # run.completed; the server accepts it until the run is sealed.
+    assert types[0] == "run.started" and "run.completed" in types
+    assert sdk.status.failed_batches == 1 and sdk.status.dropped_events == 1
+    [gap] = [e for e in stored if e["type"] == "capture.gap"]
+    assert gap["payload"]["expected_count"] == 1
+    assert gap["payload"]["after_sequence"] == gap["sequence"] - 1
+    assert_contract(stored)
+
+
+def test_redaction_keeps_token_counts_in_model_usage() -> None:
+    transport = RecordingTransport()
+    with client(transport, redaction=RedactionPolicy(allow=("/response", "/usage"))) as sdk:
+        with sdk.run("agent", run_id=uuid7()) as run:
+            run.emit("model.completed", {
+                "model": "m", "response": {}, "usage": {"input_tokens": 12, "output_tokens": 34},
+            })
+    completed = next(e["payload"] for e in transport.events if e["type"] == "model.completed")
+    assert completed["usage"] == {"input_tokens": 12, "output_tokens": 34}
+    assert completed["redactions"] == []
+    assert completed["replay_safe"] is True
+    assert_contract(transport.events)
+
+
+def test_redaction_scrubs_credential_keys_but_not_token_limits() -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply("model.requested", {
+        "model": "m",
+        "request": {"max_tokens": 256, "tokenizer": "x", "access_token": "s", "api_key": "k"},
+    })
+    assert payload["request"] == {
+        "max_tokens": 256, "tokenizer": "x", "access_token": "[REDACTED]", "api_key": "[REDACTED]",
+    }
+    assert payload["redactions"] == ["/request/access_token", "/request/api_key"]
+    assert payload["replay_safe"] is False
+
+
+@pytest.mark.parametrize("key", [
+    "secretary", "cookie_banner_shown", "passwordless", "max_output_tokens", "prompt_token_count",
+    "candidates_token_count", "tokens", "token_count", "keyboard", "sort_key", "monkey",
+    "authorizations_count", "secret_santa_enabled", "password_policy", "", "value", "_-",
+])
+def test_redaction_keeps_keys_that_only_contain_credential_words(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: "visible"}},
+    )
+    assert payload["request"] == {key: "visible"}
+    assert payload["redactions"] == []
+
+
+@pytest.mark.parametrize("key", [
+    "authorization", "Authorization", "cookie", "set-cookie", "Set-Cookie", "session_cookie",
+    "password", "db_password", "passwd", "passphrase", "secret", "client_secret", "token",
+    "access_token", "refresh_token", "id_token", "accessToken", "bearer", "auth", "x-auth",
+    "api_key", "api-key", "apiKey", "apikey", "x_api_key", "X-API-Key", "credential",
+    "credentials", "aws_credentials", "private_key", "secret_key", "session_key", "access_key",
+    "signing_key", "encryption_key", "password_value", "token_value", "secret_header",
+])
+def test_redaction_scrubs_credential_keys(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: "visible"}},
+    )
+    assert payload["request"] == {key: "[REDACTED]"}
+    assert payload["redactions"] == ["/request/" + key]
+
+
+@pytest.mark.parametrize("key", [
+    # A credential word followed by another word: the server redacts these and so did the old SDK rule.
+    "password_confirmation", "client_secret_jwt", "GITHUB_TOKEN_ENTERPRISE", "private_key_pem",
+    "secret_b64", "token_secret_value", "auth_header_raw", "api_key_id", "cookie_jar",
+    "passwordConfirmation", "accessTokenEncrypted",
+    # Numbered suffixes: the credential word is glued to a digit.
+    "apiKey2", "new_password1", "token1", "secret2", "API_KEY_2", "client_secret_v2", "Token3Value",
+])
+def test_redaction_scrubs_keys_with_a_credential_word_anywhere(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: "hunter2"}},
+    )
+    assert payload["request"] == {key: "[REDACTED]"}
+    assert payload["redactions"] == ["/request/" + key]
+
+
+@pytest.mark.parametrize("key", [
+    "input_tokens", "output_tokens", "max_tokens", "total_tokens", "cached_tokens",
+    "max_output_tokens", "prompt_token_count", "candidates_token_count", "total_token_count",
+    "token_count", "token_limit", "tokenCount", "promptTokenCount", "token_budget",
+    "auth_enabled", "password_required", "cookie_banner_shown", "token_count2",
+])
+def test_redaction_keeps_token_counts_and_credential_metadata(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: 7}},
+    )
+    assert payload["request"] == {key: 7}
+    assert payload["redactions"] == []
+
+
+@pytest.mark.parametrize("key", [
+    "api_keys", "apiKeys", "access_tokens", "refresh_tokens", "client_secrets", "secrets",
+    "passwords", "cookies", "auth_tokens", "accessTokens", "private_keys", "set_cookies",
+    "github_tokens2", "passphrases", "tokens_secret",
+])
+def test_redaction_scrubs_plural_credential_keys(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: ["hunter2"]}},
+    )
+    assert payload["request"] == {key: "[REDACTED]"}
+    assert payload["redactions"] == ["/request/" + key]
+
+
+@pytest.mark.parametrize("key", [
+    "tokens", "max_tokens", "input_tokens", "output_tokens", "total_tokens", "prompt_tokens",
+    "completion_tokens", "reasoning_tokens", "cached_tokens", "cache_read_input_tokens",
+    "cache_creation_input_tokens", "maxTokens", "max_output_tokens", "max_completion_tokens",
+    "output_tokens_details",
+])
+def test_redaction_keeps_plural_token_usage_keys(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: 7}},
+    )
+    assert payload["request"] == {key: 7}
+    assert payload["redactions"] == []
+
+
+class FailingOnceTransport(RecordingTransport):
+    """Raises an error outside the CaptureError hierarchy on the first batch."""
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__()
+        self.error: BaseException | None = error
+
+    def post(self, path: str, body: bytes, idempotency_key: str, timeout: float) -> Response:
+        if self.error is not None and path.endswith("events:batch"):
+            error, self.error = self.error, None
+            self.calls.append((path, body, idempotency_key, timeout))
+            raise error
+        return super().post(path, body, idempotency_key, timeout)
+
+
+def _types_after_first_batch(transport: RecordingTransport) -> list[str]:
+    return [e["type"] for _, body, _, _ in transport.calls[1:] for e in json.loads(body)["events"]]
+
+
+def test_unexpected_transport_error_costs_one_batch_and_export_continues() -> None:
+    transport = FailingOnceTransport(ConnectionResetError("reset by peer"))
+    sdk = client(transport)
+    with sdk.run("agent", run_id=uuid7()) as run:
+        with pytest.raises(CaptureIncomplete):
+            sdk.flush(5)
+        assert sdk.status.failed_batches == 1
+        assert sdk.status.incomplete
+        run.message("user", "later")
+    with pytest.raises(CaptureIncomplete):
+        sdk.flush(5)
+    sdk_status = sdk.status
+    with pytest.raises(CaptureIncomplete):
+        sdk.close()
+    assert sdk_status.failed_batches == 1
+    assert sdk_status.buffered_events == 0
+    assert _types_after_first_batch(transport) == ["capture.gap", "message.created", "run.completed"]
+
+
+def test_unparseable_acknowledgement_is_a_failed_batch_and_export_continues() -> None:
+    transport = RecordingTransport()
+    transport.responses = [Response(200, {}, b"[" * 60000)]
+    sdk = client(transport)
+    with sdk.run("agent", run_id=uuid7()) as run:
+        with pytest.raises(CaptureIncomplete):
+            sdk.flush(5)
+        assert sdk.status.incomplete
+        assert sdk.status.failed_batches == 1
+        run.message("user", "later")
+    with pytest.raises(CaptureIncomplete):
+        sdk.close()
+    assert sdk.status.failed_batches == 1
+    assert _types_after_first_batch(transport) == ["capture.gap", "message.created", "run.completed"]
+
+
+def test_deeply_nested_acknowledgement_is_a_capture_error() -> None:
+    from anvil._transport import acknowledged
+    with pytest.raises(CaptureError, match="invalid event batch acknowledgement"):
+        acknowledged(Response(200, {}, b"[" * 60000), 1)

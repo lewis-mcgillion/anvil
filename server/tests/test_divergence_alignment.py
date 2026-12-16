@@ -434,3 +434,63 @@ class TestConfidence:
             result = al.align(graph_of(left), graph_of(right))
             assert result.is_complete == (result.confidence == "exact" and not result.missing and not result.extra)
             assert not result.is_complete
+
+
+def chained_run(calls: int) -> list[dict]:
+    """Sequential tool calls, each caused by the previous call's result."""
+    run = Run()
+    last = run.start()
+    for number in range(calls):
+        last = run.tool("step", parents=(last,), arguments={"n": number}, result={"n": number})
+    run.event("z", "run.completed", parents=(last,))
+    return run.events
+
+
+class TestResolutionWithoutAnInvocationId:
+    def test_it_closes_the_pending_request_its_parent_names(self) -> None:
+        run = Run()
+        start = run.start()
+        run.event("m", "model.requested", parents=(start,), payload={"model": "m"})
+        run.event("a", "tool.requested", parents=(start,), payload={"tool_name": "a"})
+        run.event("b", "tool.requested", parents=(start,), payload={"tool_name": "b"})
+        run.event("done", "tool.completed", parents=("a",), payload={"result": {"ok": 1}})
+        graph = graph_of(run.events)
+        statuses = {invocation.event_id: invocation.status for invocation in graph.invocations}
+        assert statuses == {"m": "pending", "a": "completed", "b": "pending"}
+
+    def test_a_resolved_request_is_never_closed_twice(self) -> None:
+        run = Run()
+        start = run.start()
+        run.event("a", "tool.requested", parents=(start,), payload={"tool_name": "a"})
+        run.event("first", "tool.completed", parents=("a",), payload={"result": {"n": 1}})
+        run.event("second", "tool.completed", parents=("a",), payload={"result": {"n": 2}})
+        graph = graph_of(run.events)
+        assert [invocation.result for invocation in graph.invocations] == [{"n": 1}]
+        assert graph.gaps == ("second: tool.completed without a matching request",)
+
+    def test_a_resolution_of_another_kind_leaves_the_request_pending(self) -> None:
+        run = Run()
+        start = run.start()
+        run.event("a", "tool.requested", parents=(start,), payload={"tool_name": "a"})
+        run.event("done", "model.completed", parents=("a",), payload={"response": {}})
+        graph = graph_of(run.events)
+        assert graph.invocations[0].status == "pending"
+        assert "done: model.completed without a matching request" in graph.gaps
+
+
+class TestScale:
+    def test_two_10k_event_runs_are_compared_within_the_target(self) -> None:
+        import time
+
+        from anvil_server.divergence import detect
+
+        baseline, candidate = chained_run(4999), chained_run(4999)
+        assert len(baseline) == 10_000
+        started = time.perf_counter()
+        comparison = detect.compare(baseline, candidate)
+        elapsed = time.perf_counter() - started
+        assert comparison.alignment.partial is False
+        assert {pair.status for pair in comparison.alignment.pairs} == {"matched"}
+        assert comparison.findings == ()
+        assert len(comparison.alignment.pairs) == 4999
+        assert elapsed < 5, elapsed

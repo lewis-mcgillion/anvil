@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from anvil_server.bundles import (MAX_ARTIFACT, MAX_BUNDLE, export_bundle, import_bundle,
+from anvil_server.bundles import (MAX_ARTIFACT, MAX_BUNDLE, MAX_FILES, export_bundle, import_bundle,
                                   sealed_summary, validate_recording_archive)
 from anvil_server.events import Event
 from anvil_server.identifiers import new_uuid7
@@ -140,3 +140,94 @@ def test_compressed_bomb_is_rejected_before_decompression():
         archive.writestr("recording.json", b"a" * (MAX_BUNDLE + 1))
     with pytest.raises(ValueError, match="Decompression limit exceeded"):
         import_bundle(output.getvalue())
+
+
+def _central_directory_archive(entries: int, declared: int | None = None, zip64: bool = True,
+                               name_length: int = 1, longer: int = 0) -> bytes:
+    """An archive that is nothing but a central directory of `entries` records.
+
+    Every record is 46 bytes plus a name of `name_length` bytes; `longer`
+    extra bytes go on the last name.
+    """
+    import struct
+
+    def record(length):
+        return struct.pack("<4s4B4HL2L5H2L", b"PK\x01\x02", 20, 0, 20, 0, 0, 0, 0, 0,
+                           0, 0, 0, length, 0, 0, 0, 0, 0, 0) + b"a" * length
+
+    directory = record(name_length) * (entries - 1) + record(name_length + longer)
+    total = entries if declared is None else declared
+    if not zip64:
+        return directory + struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, total, total,
+                                       len(directory), 0, 0)
+    end64 = struct.pack("<4sQ2H2L4Q", b"PK\x06\x06", 44, 45, 45, 0, 0, total, total,
+                        len(directory), 0)
+    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, len(directory), 1)
+    end = struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, 0xFFFF, 0xFFFF,
+                      0xFFFFFFFF, 0xFFFFFFFF, 0)
+    return directory + end64 + locator + end
+
+
+def test_a_central_directory_of_a_million_entries_is_refused_before_parsing():
+    import time
+    archive = _central_directory_archive(1_000_000)
+    started = time.monotonic()
+    with pytest.raises(ValueError):
+        validate_recording_archive(archive)
+    assert time.monotonic() - started < 1.0
+
+
+@pytest.mark.parametrize("entries,declared", [(MAX_FILES + 1, None), (20_000, 1)])
+def test_a_directory_larger_than_the_member_limit_is_refused(entries, declared):
+    from unittest import mock
+    archive = _central_directory_archive(entries, declared, zip64=False)
+    with mock.patch("zipfile.ZipFile", side_effect=AssertionError("parsed the directory")):
+        with pytest.raises(ValueError):
+            import_bundle(archive)
+
+
+def test_a_ten_mebibyte_archive_still_imports():
+    artifacts = {f"part-{index}.bin": bytes([index]) * (MAX_ARTIFACT // 4) for index in range(5)}
+    manifest, data = import_bundle(export_bundle("recording", artifacts))
+    assert len(data) == 5
+
+
+@pytest.mark.parametrize("longer,refused", [(0, False), (1, True)])
+def test_the_directory_size_bound_is_exact(longer, refused):
+    # 1024 records of 46 + 210 bytes fill the 256 KiB bound exactly.
+    archive = _central_directory_archive(MAX_FILES, declared=1, zip64=False,
+                                         name_length=210, longer=longer)
+    message = "Archive directory too large" if refused else "Invalid archive members"
+    with pytest.raises(ValueError, match=message):
+        import_bundle(archive)
+
+
+@pytest.mark.parametrize("entries,refused", [(MAX_FILES, False), (MAX_FILES + 1, True)])
+def test_the_declared_member_count_bound_is_exact(entries, refused):
+    archive = _central_directory_archive(entries, zip64=False)
+    message = "Archive directory too large" if refused else "Invalid archive members"
+    with pytest.raises(ValueError, match=message):
+        import_bundle(archive)
+
+
+@pytest.mark.parametrize("prefix", [b"", b"x" * 47])
+def test_a_zip64_archive_is_refused_even_when_small(prefix):
+    import struct
+    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, 0, 1)
+    end = struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, 0, 0, 0, 0, 0)
+    with pytest.raises(ValueError, match="ZIP64"):
+        import_bundle(prefix + locator + end)
+
+
+def test_an_empty_archive_reaches_the_member_checks():
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w"):
+        pass
+    with pytest.raises(ValueError, match="Invalid archive members"):
+        import_bundle(output.getvalue())
+
+
+@pytest.mark.parametrize("data", [b"", b"no directory here", b"PK\x05\x06" + b"\0" * 17])
+def test_an_archive_without_a_whole_end_record_is_invalid(data):
+    with pytest.raises(ValueError, match="^Invalid archive$"):
+        import_bundle(data)
