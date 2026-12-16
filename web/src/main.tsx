@@ -9,6 +9,10 @@ import { timelineBranches } from "./timeline-branches";
 import { validateReplayConfig, type ReplayConfig } from "./reexecution-config";
 import "./style.css";
 
+// Watch frames arrive in bursts when the server replays stored events; refresh
+// the run list at most once per interval instead of once per frame.
+const WATCH_REFRESH_MS = 1000;
+
 const UUID_PATTERN = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 
 class ErrorBoundary extends React.Component<React.PropsWithChildren, { failed: boolean }> {
@@ -256,6 +260,7 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
   const [captureFilter, setCaptureFilter] = useState("all");
   const [watchedRun, setWatchedRun] = useState<string>();
   const [watchError, setWatchError] = useState<string>();
+  const [watchStatus, setWatchStatus] = useState<string>();
   const [verifiedRecording, setVerifiedRecording] = useState<string>();
   const [recordingEligibility, setRecordingEligibility] = useState<string>();
   const [recordingError, setRecordingError] = useState<string>();
@@ -280,13 +285,31 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
     if (!project || !watchedRun) return;
     const controller = new AbortController();
     setWatchError(undefined);
-    watchRunEvents(token, project.id, watchedRun, controller.signal, () => {
-      setCursor(undefined);
+    setWatchStatus(undefined);
+    let timer: number | undefined;
+    let lastRefresh = 0;
+    const refresh = () => {
+      timer = undefined;
+      lastRefresh = Date.now();
       setRevision((value) => value + 1);
+    };
+    watchRunEvents(token, project.id, watchedRun, controller.signal, () => {
+      if (timer === undefined) timer = window.setTimeout(refresh, Math.max(0, lastRefresh + WATCH_REFRESH_MS - Date.now()));
+    }).then(() => {
+      if (controller.signal.aborted) return;
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        refresh();
+      }
+      setWatchedRun(undefined);
+      setWatchStatus("Live updates ended.");
     }).catch((error: unknown) => {
       if (!controller.signal.aborted) setWatchError(error instanceof Error ? error.message : "Live updates unavailable");
     });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
   }, [token, project?.id, watchedRun]);
   const visibleRuns = runs.filter((run) =>
     (captureFilter === "all" || run.capture_state === captureFilter) &&
@@ -305,7 +328,24 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
       if (!controller.signal.aborted) setRunError(failure instanceof Error ? failure.message : "Unable to load runs");
     }).finally(() => { if (!controller.signal.aborted) setLoadingRuns(false); });
     return () => controller.abort();
-  }, [client, project?.id, cursor, revision, runAttempt]);
+  }, [client, project?.id, cursor, runAttempt]);
+  useEffect(() => {
+    // A watch frame refreshes the first page in place: runs already loaded
+    // from later pages stay listed, and the pagination cursor is kept.
+    if (!project || revision === 0) return;
+    const controller = new AbortController();
+    listProjectRuns(client, controller.signal, project.id).then((page) => {
+      if (controller.signal.aborted) return;
+      setRuns((previous) => {
+        const fresh = new Map(page.items.map((run) => [run.id, run]));
+        const known = new Set(previous.map((run) => run.id));
+        return [...page.items.filter((run) => !known.has(run.id)), ...previous.map((run) => fresh.get(run.id) ?? run)];
+      });
+    }).catch((failure: unknown) => {
+      if (!controller.signal.aborted) setWatchError(failure instanceof Error ? failure.message : "Unable to refresh runs");
+    });
+    return () => controller.abort();
+  }, [client, project?.id, revision]);
   if (!project) {
     return <Page title="Project unavailable"><p>This project is not in the loaded authorized project list. Load additional projects or choose a visible project.</p><Link to="/">Choose a project</Link></Page>;
   }
@@ -326,6 +366,7 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
     {!loadingRuns && !runError && runs.length === 0 && <p>No recorded runs in this project.</p>}
     {!loadingRuns && !runError && runs.length > 0 && visibleRuns.length === 0 && <p>No runs match these filters.</p>}
     {watchError && <p role="alert">Live updates stopped: {watchError}</p>}
+    {watchStatus && <p role="status">{watchStatus}</p>}
     <ul>{visibleRuns.map((run) => <li key={run.id}><strong>{run.agent_name}</strong> <code>{run.id}</code>
       <span> — {run.capture_state}; {run.execution_state}; {captureQualityLabel({
         capture_status: run.capture_state, execution_outcome: run.execution_state,

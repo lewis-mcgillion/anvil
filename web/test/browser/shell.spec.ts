@@ -732,3 +732,89 @@ test("submitting one lookup form leaves the other inspector alone", async ({ pag
   await page.waitForTimeout(300);
   expect(counts.comparison).toBe(comparisonsBefore);
 });
+
+function runRow(index: number) {
+  return { id: `0199b167-0000-7000-8000-${String(1000 + index).padStart(12, "0")}`, project_id: first.id,
+    agent_name: `agent-${index}`, capture_state: "sealed_complete", execution_state: "succeeded",
+    recording_id: null, started_at: "2026-01-01T12:00:00Z" };
+}
+
+async function watchFixture(page: Page, frames: number, rows = 1) {
+  const runs = Array.from({ length: rows }, (_, index) => runRow(index));
+  const state = { runRequests: 0, release: () => {} };
+  const streamClosed = new Promise<void>((resolve) => { state.release = resolve; });
+  await projects(page, [first]);
+  await page.route("**/v1/runs?*", (route) => {
+    state.runRequests++;
+    const cursor = new URL(route.request().url()).searchParams.get("cursor");
+    const start = cursor ? Number(cursor) : 0;
+    return route.fulfill({ json: { items: runs.slice(start, start + 100),
+      next_cursor: start + 100 < runs.length ? String(start + 100) : null } });
+  });
+  await page.route("**/v1/projects/*/runs/*/watch", async (route) => {
+    await streamClosed;
+    return route.fulfill({ status: 200, headers: { "Content-Type": "text/event-stream" },
+      body: Array.from({ length: frames }, (_, index) => `data: {"sequence": ${index}}\n\n`).join("") });
+  });
+  await page.goto("/");
+  await signIn(page);
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await expect(page.getByText("agent-0", { exact: true })).toBeVisible();
+  return state;
+}
+
+test("a burst of watch frames refreshes the run list a bounded number of times", async ({ page }) => {
+  // Deliver 1,000 frames as 40 separate chunks, the way a server replaying
+  // stored events flushes them; route.fulfill would send a single chunk.
+  await page.addInitScript(() => {
+    const original = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      if (!String(input).endsWith("/watch")) return original(input, init);
+      const encoder = new TextEncoder();
+      let sent = 0;
+      const body = new ReadableStream<Uint8Array>({
+        pull: (controller) => new Promise((resolve) => setTimeout(() => {
+          if (sent === 1000) {
+            controller.close();
+            document.documentElement.dataset.watchDone = "true";
+          }
+          else for (let batch = 0; batch < 25; batch++) {
+            controller.enqueue(encoder.encode(`data: {"sequence": ${sent++}}\n\n`));
+          }
+          resolve();
+        }, 1)),
+      });
+      return Promise.resolve(new Response(body, { headers: { "Content-Type": "text/event-stream" } }));
+    };
+  });
+  const state = await watchFixture(page, 0);
+  const before = state.runRequests;
+  await page.getByRole("button", { name: "Watch agent-0" }).click();
+  await expect(page.locator("html[data-watch-done]")).toHaveCount(1, { timeout: 15000 });
+  await page.waitForTimeout(1500);
+  expect(state.runRequests - before).toBeGreaterThan(0);
+  expect(state.runRequests - before).toBeLessThanOrEqual(5);
+});
+
+test("the watch control returns to idle when the stream ends", async ({ page }) => {
+  const state = await watchFixture(page, 1);
+  await page.getByRole("button", { name: "Watch agent-0" }).click();
+  await expect(page.getByRole("button", { name: "Stop live updates" })).toBeVisible();
+  state.release();
+  await expect(page.getByRole("button", { name: "Stop live updates" })).toHaveCount(0, { timeout: 1000 });
+  await expect(page.getByRole("status").filter({ hasText: "Live updates ended" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Watch agent-0" })).toBeVisible();
+});
+
+test("a watch frame keeps every loaded page of runs", async ({ page }) => {
+  const state = await watchFixture(page, 1, 116);
+  await page.getByRole("button", { name: "Load more runs" }).click();
+  const inspectButtons = page.getByRole("button", { name: /^Inspect agent-\d+ events$/ });
+  await expect(inspectButtons).toHaveCount(116);
+  const before = state.runRequests;
+  await page.getByRole("button", { name: "Watch agent-0" }).click();
+  state.release();
+  await expect.poll(() => state.runRequests).toBeGreaterThan(before);
+  await page.waitForTimeout(500);
+  await expect(inspectButtons).toHaveCount(116);
+});
