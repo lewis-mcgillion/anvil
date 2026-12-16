@@ -580,7 +580,7 @@ def _types_after_first_batch(transport: RecordingTransport) -> list[str]:
 def test_unexpected_transport_error_costs_one_batch_and_export_continues() -> None:
     transport = FailingOnceTransport(ConnectionResetError("reset by peer"))
     sdk = client(transport)
-    with sdk.run("agent", run_id=uuid7()) as run:
+    with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
         with pytest.raises(CaptureIncomplete):
             sdk.flush(5)
         assert sdk.status.failed_batches == 1
@@ -600,7 +600,7 @@ def test_unparseable_acknowledgement_is_a_failed_batch_and_export_continues() ->
     transport = RecordingTransport()
     transport.responses = [Response(200, {}, b"[" * 60000)]
     sdk = client(transport)
-    with sdk.run("agent", run_id=uuid7()) as run:
+    with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
         with pytest.raises(CaptureIncomplete):
             sdk.flush(5)
         assert sdk.status.incomplete

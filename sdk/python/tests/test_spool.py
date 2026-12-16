@@ -453,7 +453,7 @@ class TestDrainAfterAnOutage:
             spool=SpoolConfig(directory=directory),
         )
         run_id = uuid7()
-        with client.run("agent", run_id=run_id) as run:
+        with client.run("agent", run_id=run_id, stream_id=uuid7()) as run:
             client.flush(5)
             for index in range(3):
                 run.message("user", f"message {index}")
