@@ -57,6 +57,31 @@ class Problem(BaseModel):
     request_id: str
 
 
+# Every migration the API needs, in order. tests/test_migration_order.py keeps
+# it equal to scripts/apply_migrations.py, and readiness fails until all of
+# them are recorded in schema_migrations.
+REQUIRED_MIGRATIONS = (
+    "0001_core",
+    "0002_authorization",
+    "0002_jobs",
+    "0002_administration",
+    "0003_run_metadata",
+    "0004_seal_jobs",
+    "0005_agent_versions",
+    "0006_archive_jobs",
+    "0007_comparisons",
+    "0008_privacy_deletion",
+    "0008_attempt_evidence",
+    "0009_fault_reports",
+    "0010_background_jobs",
+    "0011_capture_quota",
+    "0012_scrub_key_secrets",
+    "0013_reexecutions",
+    "0014_suites",
+    "0016_project_rls",
+)
+
+
 class ProjectCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -218,11 +243,19 @@ async def ready(request: Request):
     engine = getattr(request.app.state, "engine", None)
     if engine is None:
         return problem(request, 503, "not_ready", "Persistence and authorization are not configured")
+    if getattr(request.app.state, "cursor_secret", None) is None:
+        logger.error("Readiness: ANVIL_CURSOR_SECRET is unset or shorter than 16 characters")
+        return problem(request, 503, "not_ready", "Cursor secret is not configured")
     try:
         async with engine.connect() as connection:
-            await connection.execute(text("SELECT 1"))
-    except Exception:
+            applied = set((await connection.execute(text("SELECT version FROM schema_migrations"))).scalars())
+    except Exception as error:
+        logger.error("Readiness: cannot read schema_migrations", exc_info=error)
         return problem(request, 503, "not_ready", "Database unavailable")
+    missing = [migration for migration in REQUIRED_MIGRATIONS if migration not in applied]
+    if missing:
+        logger.error("Readiness: migrations not applied: %s", ", ".join(missing))
+        return problem(request, 503, "not_ready", "Database schema is not fully migrated")
     return {"status": "ok"}
 
 

@@ -233,21 +233,29 @@ async def test_kind_specific_job_claim(engine):
 
 @pytest.mark.asyncio
 async def test_kind_specific_worker_recovers_expired_lease(engine):
+    # acquire_kind claims the oldest seal job in the project, so the test gets
+    # a project of its own: other tests and earlier runs leave seal jobs behind.
+    project = new_uuid7()
+    async with project_connection(engine, project) as connection:
+        await connection.execute(text("""
+            INSERT INTO projects (id, organization_id, slug, name)
+            VALUES (:project, '0199b167-0000-7000-8000-000000000001', :slug, 'Lease recovery')
+        """), {"project": project, "slug": f"lease-{project}"})
     queue = JobQueue(engine, timedelta(seconds=30))
     job_id, first_token, second_token = new_uuid7(), new_uuid7(), new_uuid7()
-    await queue.create(PROJECT, job_id, "seal")
-    assert (await queue.acquire_kind(PROJECT, first_token, "seal"))["id"] == job_id
-    async with project_connection(engine, PROJECT) as connection:
+    await queue.create(project, job_id, "seal")
+    assert (await queue.acquire_kind(project, first_token, "seal"))["id"] == job_id
+    async with project_connection(engine, project) as connection:
         await connection.execute(text("""
             UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second'
             WHERE project_id = :project AND id = :job
-        """), {"project": PROJECT, "job": job_id})
-    claim = await queue.acquire_kind(PROJECT, second_token, "seal")
+        """), {"project": project, "job": job_id})
+    claim = await queue.acquire_kind(project, second_token, "seal")
     assert claim["id"] == job_id
     assert claim["attempts"] == 2
     with pytest.raises(LeaseLost):
-        await queue.complete(PROJECT, job_id, first_token, "succeeded")
-    await queue.complete(PROJECT, job_id, second_token, "succeeded")
+        await queue.complete(project, job_id, first_token, "succeeded")
+    await queue.complete(project, job_id, second_token, "succeeded")
 
 
 @pytest.mark.asyncio
@@ -732,7 +740,8 @@ async def test_verified_archive_import_is_scoped_and_immutable(engine):
         falsified = {**recording, "events": [{**recording["events"][0], "payload": {"changed": True}}]}
         validate_recording_archive(export_bundle(sealed["recording_id"], {}, falsified))
     import_project = UUID("0199b167-0000-7000-8000-000000000012")
-    async with engine.begin() as connection:
+    # ON CONFLICT checks the new row against the projects read policy, so scope it.
+    async with project_connection(engine, import_project) as connection:
         await connection.execute(text("""
             INSERT INTO projects(id, organization_id, slug, name)
             VALUES (:id, '0199b167-0000-7000-8000-000000000001', 'import-target', 'Import target')
@@ -1372,3 +1381,35 @@ async def test_immutable_rows_can_only_be_deleted_by_a_declared_deletion(engine)
         assert (await connection.execute(text("""
             SELECT count(*) FROM events WHERE project_id = :project AND event_id = :event
         """), {"project": PROJECT, "event": event_id})).scalar_one() == 1
+
+
+@pytest.mark.asyncio
+async def test_runtime_role_sees_and_changes_only_the_scoped_project(engine):
+    other = UUID("0199b167-0000-7000-8000-000000000012")
+    async with engine.begin() as connection:
+        assert (await connection.execute(text("SELECT count(*) FROM projects"))).scalar_one() == 0
+        unscoped = await connection.execute(text("UPDATE projects SET name = name"))
+        assert unscoped.rowcount == 0
+    async with project_connection(engine, PROJECT) as connection:
+        visible = (await connection.execute(text("SELECT id FROM projects"))).scalars().all()
+        assert visible == [PROJECT]
+        foreign = await connection.execute(text("UPDATE projects SET name = name WHERE id = :other"),
+                                           {"other": other})
+        assert foreign.rowcount == 0
+        scoped = await connection.execute(text("UPDATE projects SET name = name"))
+        assert scoped.rowcount == 1
+
+
+@pytest.mark.asyncio
+async def test_ready_reads_migrations_as_the_runtime_role_which_cannot_write_them(engine, monkeypatch):
+    monkeypatch.setattr(app.state, "engine", engine, raising=False)
+    monkeypatch.setattr(app.state, "cursor_secret", b"0123456789abcdef0123456789abcdef", raising=False)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/health/ready")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "ok"}
+
+    from sqlalchemy.exc import ProgrammingError
+    with pytest.raises(ProgrammingError, match="permission denied"):
+        async with engine.begin() as connection:
+            await connection.execute(text("INSERT INTO schema_migrations (version) VALUES ('9999_forged')"))
