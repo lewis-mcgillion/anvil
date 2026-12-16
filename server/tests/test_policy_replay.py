@@ -58,6 +58,23 @@ class TestGoldenReports:
             evaluate(recording(entry["fixture"]), BASELINE, PROPOSED)
         assert type(error.value).__name__ == entry["error"]
 
+    @pytest.mark.parametrize("entry", INDEX["cases"], ids=lambda entry: entry["case"])
+    def test_the_fail_closed_cases_are_repeatable(self, entry: dict):
+        events = json.loads((GOLDEN / entry["recording"]).read_text())["events"]
+        report = evaluate(events, BASELINE, PROPOSED)
+        assert report == json.loads((GOLDEN / entry["file"]).read_text())
+        assert report_hash(report) == entry["sha256"]
+
+    def test_the_fail_closed_cases_cover_every_fail_closed_path(self):
+        reports = {entry["case"]: json.loads((GOLDEN / entry["file"]).read_text()) for entry in INDEX["cases"]}
+        calls = [call for report in reports.values() for call in report["invocations"]]
+        assert any(call["tool"] == "[REDACTED]" and call["proposed"]["indeterminate"] for call in calls)
+        assert any(call["proposed"]["indeterminate"] and call["proposed"]["rule_id"] for call in calls)
+        assert any(call["mcp_server"] for call in calls)
+        reasons = {item["reason"] for report in reports.values() for item in report["unevaluated"]}
+        assert reasons == {"capture gap", "tool.completed without a matching request"}
+        assert all(report["complete"] is not bool(report["unevaluated"]) for report in reports.values())
+
     def test_the_goldens_cover_every_kind_of_change(self):
         seen = set()
         for entry in INDEX["reports"]:
@@ -252,9 +269,18 @@ class TestRunsAndRendering:
                           "baseline_policy_hash": policy_replay.policy_hash(BASELINE),
                           "proposed_policy_hash": policy_replay.policy_hash(PROPOSED),
                           "summary": {"unchanged": 1, "newly_blocked": 1, "newly_allowed": 2,
-                                      "newly_needs_approval": 1},
+                                      "newly_needs_approval": 1, "indeterminate": 0, "unevaluated": 0},
                           "blocked_successful_runs": ["errors"], "unprojectable_runs": ["missing-events"],
-                          "runs": items}
+                          "incomplete_runs": [], "runs": items}
+
+    def test_combine_lists_incomplete_runs_and_totals_what_was_not_decided(self):
+        items = [policy_replay.run_item(entry["case"], "succeeded", None,
+                                        json.loads((GOLDEN / entry["recording"]).read_text())["events"],
+                                        BASELINE, PROPOSED) for entry in INDEX["cases"]]
+        result = policy_replay.combine(items, BASELINE, PROPOSED)
+        assert result["incomplete_runs"] == ["unmatched-completion", "capture-gap"]
+        assert result["summary"]["unevaluated"] == 2
+        assert result["summary"]["indeterminate"] == 3
 
     def test_markdown(self):
         items = [policy_replay.run_item(name, state, None, recording(name), BASELINE, PROPOSED)
@@ -265,7 +291,8 @@ class TestRunsAndRendering:
             "# Policy replay", "",
             f"Evaluator version 1. Baseline `{baseline[:12]}`, proposed `{proposed[:12]}`.", "",
             "| Change | Calls |", "|---|---|",
-            "| unchanged | 0 |", "| newly_blocked | 1 |", "| newly_allowed | 0 |", "| newly_needs_approval | 0 |", "",
+            "| unchanged | 0 |", "| newly_blocked | 1 |", "| newly_allowed | 0 |", "| newly_needs_approval | 0 |",
+            "| indeterminate | 0 |", "| unevaluated | 0 |", "",
             "**Would block previously successful runs:** `errors`", "",
             "## Run `errors` (succeeded)", "",
             "| Tool | MCP server | Baseline | Proposed | Change |", "|---|---|---|---|---|",
@@ -274,6 +301,15 @@ class TestRunsAndRendering:
             "Not evaluated: recording cannot be projected: Stream 00000000-0000-7000-8000-000000000402 has a "
             "sequence gap", "",
             "## Run `streaming` (succeeded)", "", "No decision changes.", ""])
+
+    def test_markdown_says_what_could_not_be_evaluated(self):
+        events = json.loads((GOLDEN / "recordings/unmatched-completion.json").read_text())["events"]
+        item = policy_replay.run_item("gap", "succeeded", None, events, BASELINE, PROPOSED)
+        lines = policy_replay.render_markdown(policy_replay.combine([item], BASELINE, PROPOSED)).splitlines()
+        assert "**Incomplete recordings, decisions unknown:** `gap`" in lines
+        assert "Incomplete: 1 tool event could not be evaluated." in lines
+        assert f"- `{events[1]['event_id']}`: tool.completed without a matching request" in lines
+        assert "No decision changes." not in lines
 
     def test_markdown_marks_indeterminate_decisions_and_escapes_cells(self):
         report = {"invocations": [{"tool": "a|b\\c\nd", "mcp_server": "srv", "change": "newly_blocked",
@@ -309,3 +345,137 @@ class TestStrictBody:
         assert response.status_code == 400
         assert body["code"] == "invalid_request" and body["detail"] == "x" * 1000
         assert body["request_id"] == "req"
+
+
+def _event(sequence: int, event_type: str, payload: dict, *, invocation_id: str | None = None,
+           parents: tuple[str, ...] = ()) -> dict:
+    event = {"schema_version": "1", "event_id": f"00000000-0000-7000-8000-{sequence:012d}",
+             "run_id": "00000000-0000-7000-8000-000000009000",
+             "stream_id": "00000000-0000-7000-8000-000000009001", "sequence": sequence,
+             "type": event_type, "occurred_at": f"2026-01-01T00:00:00.{sequence:03d}Z",
+             "trace_id": "0" * 32, "span_id": f"{sequence:016d}", "parent_event_ids": list(parents),
+             "payload": payload}
+    if invocation_id is not None:
+        event["invocation_id"] = invocation_id
+    return event
+
+
+NO_REFUNDS = policy(rule("no-refunds", "deny", tool="payments.refund"), default="allow")
+ALLOW_ALL = policy(default="allow")
+
+
+class TestRedactedToolNames:
+    """A tool name the capture policy hid identifies nothing, so the call is denied as indeterminate."""
+
+    INDETERMINATE = {"effect": "deny", "rule_id": None, "indeterminate": True}
+
+    @pytest.mark.parametrize(("name", "redactions"), [
+        ("[REDACTED]", ["/tool_name"]),
+        ("[REDACTED]", []),
+        ("payments.[REDACTED]", []),
+        ("payments.refund", ["/tool_name"]),
+        ("payments.refund", [{"path": "/tool_name", "reason": "deny"}]),
+        ("mcp__[REDACTED]__refund", []),
+    ])
+    def test_a_hidden_tool_name_denies_as_indeterminate(self, name, redactions):
+        events = [_event(1, "run.started", {}),
+                  _event(2, "tool.requested", {"tool_name": name, "arguments": {}, "redactions": redactions},
+                         invocation_id="i1"),
+                  _event(3, "tool.completed", {"tool_name": name, "result": {}}, invocation_id="i1"),
+                  _event(4, "run.completed", {})]
+        [item] = evaluate(events, ALLOW_ALL, NO_REFUNDS)["invocations"]
+        assert item["baseline"] == self.INDETERMINATE
+        assert item["proposed"] == self.INDETERMINATE
+        assert item["change"] == "unchanged"
+
+    def test_a_redacted_identity_never_reaches_the_default(self):
+        call = Call("[REDACTED]", None, {}, identity_redacted=True)
+        assert decide(ALLOW_ALL, call) == Decision("deny", None, indeterminate=True)
+
+    def test_an_unrelated_payload_redaction_leaves_the_name_known(self):
+        events = [_event(1, "run.started", {}),
+                  _event(2, "tool.requested", {"tool_name": "payments.refund", "arguments": {},
+                                               "redactions": ["/tool_names", "/arguments/token"]},
+                         invocation_id="i1"),
+                  _event(3, "tool.completed", {"result": {}}, invocation_id="i1"),
+                  _event(4, "run.completed", {})]
+        [item] = evaluate(events, ALLOW_ALL, NO_REFUNDS)["invocations"]
+        assert item["proposed"] == {"effect": "deny", "rule_id": "no-refunds", "indeterminate": False}
+
+    def test_a_whole_payload_redaction_hides_the_name_and_the_arguments(self):
+        assert argument_redactions([""]) == ("",)
+        events = [_event(1, "run.started", {}),
+                  _event(2, "tool.requested", {"tool_name": "payments.refund", "arguments": {}, "redactions": [""]},
+                         invocation_id="i1"),
+                  _event(3, "tool.completed", {"result": {}}, invocation_id="i1"),
+                  _event(4, "run.completed", {})]
+        [item] = evaluate(events, ALLOW_ALL, NO_REFUNDS)["invocations"]
+        assert item["proposed"] == self.INDETERMINATE
+
+
+class TestUnevaluatedActivity:
+    """Tool activity the projection could not tie to a request is reported, never dropped."""
+
+    def test_a_completion_without_a_request_makes_the_report_incomplete(self):
+        events = [_event(1, "run.started", {}),
+                  _event(2, "tool.completed", {"tool_name": "payments.refund", "result": {}}, invocation_id="i1"),
+                  _event(3, "run.completed", {})]
+        report = evaluate(events, ALLOW_ALL, NO_REFUNDS)
+        assert report["complete"] is False
+        assert report["unevaluated"] == [{"event_id": events[1]["event_id"],
+                                          "reason": "tool.completed without a matching request"}]
+        assert report["summary"]["unevaluated"] == 1
+        assert report["invocations"] == []
+
+    def test_a_failure_without_a_request_makes_the_report_incomplete(self):
+        events = [_event(1, "run.started", {}),
+                  _event(2, "tool.failed", {"error": {"code": "x"}}, invocation_id="i1"),
+                  _event(3, "run.failed", {})]
+        report = evaluate(events, ALLOW_ALL, NO_REFUNDS)
+        assert report["complete"] is False
+        assert [entry["reason"] for entry in report["unevaluated"]] == ["tool.failed without a matching request"]
+
+    def test_a_capture_gap_makes_the_report_incomplete(self):
+        events = [_event(1, "run.started", {}),
+                  _event(2, "capture.gap", {"reason": "buffer_overflow", "dropped_events": 3}),
+                  _event(3, "run.completed", {})]
+        report = evaluate(events, ALLOW_ALL, NO_REFUNDS)
+        assert report["complete"] is False
+        assert report["unevaluated"] == [{"event_id": events[1]["event_id"], "reason": "capture gap"}]
+        assert report["summary"]["unevaluated"] == 1
+
+    def test_an_unknown_event_type_makes_the_report_incomplete(self):
+        events = [_event(1, "run.started", {}),
+                  _event(2, "tool.retried", {"tool_name": "payments.refund"}, invocation_id="i1"),
+                  _event(3, "run.completed", {})]
+        report = evaluate(events, ALLOW_ALL, NO_REFUNDS)
+        assert report["complete"] is False
+        assert [entry["reason"] for entry in report["unevaluated"]] == ["unknown event type tool.retried"]
+
+    def test_model_and_unsafe_blockers_do_not_hide_tool_activity(self):
+        events = [_event(1, "run.started", {}),
+                  _event(2, "model.chunk", {"chunk": "x", "chunk_index": 0}, invocation_id="m1"),
+                  _event(3, "tool.requested", {"tool_name": "Read", "arguments": {}, "replay_safe": False},
+                         invocation_id="i1"),
+                  _event(4, "model.requested", {"model": "m"}, invocation_id="m2"),
+                  _event(5, "run.completed", {})]
+        report = evaluate(events, ALLOW_ALL, NO_REFUNDS)
+        assert report["complete"] is True
+        assert report["unevaluated"] == []
+        assert len(report["invocations"]) == 1
+
+    def test_the_summary_counts_indeterminate_calls(self):
+        events = [_event(1, "run.started", {}),
+                  _event(2, "tool.requested", {"tool_name": "[REDACTED]", "arguments": {}}, invocation_id="i1"),
+                  _event(3, "tool.completed", {"result": {}}, invocation_id="i1"),
+                  _event(4, "tool.requested", {"tool_name": "Read", "arguments": {}}, invocation_id="i2"),
+                  _event(5, "tool.completed", {"result": {}}, invocation_id="i2"),
+                  _event(6, "run.completed", {})]
+        summary = evaluate(events, ALLOW_ALL, NO_REFUNDS)["summary"]
+        assert summary == {"unchanged": 2, "newly_blocked": 0, "newly_allowed": 0, "newly_needs_approval": 0,
+                           "indeterminate": 1, "unevaluated": 0}
+
+    def test_a_complete_recording_says_so(self):
+        report = evaluate(recording("errors"), BASELINE, PROPOSED)
+        assert report["complete"] is True
+        assert report["unevaluated"] == []

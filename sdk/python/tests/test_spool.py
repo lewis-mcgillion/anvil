@@ -441,6 +441,138 @@ class TestExporterIntegration:
         assert client.spool.status.records <= 1
 
 
+class TestDrainAfterAnOutage:
+    """Spooled events must fit the stream the server holds when they are drained."""
+
+    def _outage(self, tmp_path: Path) -> tuple[Path, str]:
+        directory = tmp_path / "spool"
+        transport = _UpThenDown()
+        client = AnvilClient(
+            project_id=uuid7(), transport=transport,
+            exporter=ExporterConfig(max_attempts=1, max_retry_delay=0.05),
+            spool=SpoolConfig(directory=directory),
+        )
+        run_id = uuid7()
+        with client.run("agent", run_id=run_id) as run:
+            client.flush(5)
+            for index in range(3):
+                run.message("user", f"message {index}")
+                _wait_for(lambda: client.spool.status.records == index + 1)
+        _wait_for(lambda: client.spool.status.records == 4)
+        with pytest.raises(CaptureError):
+            client.close(timeout=0.2)
+        return directory, run_id
+
+    def test_spooled_events_carry_the_sequence_the_server_refused(self, tmp_path) -> None:
+        directory, _ = self._outage(tmp_path)
+        recovered = [item for _, item in Spool(SpoolConfig(directory=directory)).recover()]
+        assert [(item["sequence"], item["type"]) for item in recovered] == [
+            (1, "message.created"), (1, "message.created"), (1, "message.created"),
+            (1, "run.completed"),
+        ]
+
+    def test_a_drain_renumbers_each_stream_contiguously(self, tmp_path) -> None:
+        directory, run_id = self._outage(tmp_path)
+        transport = _Accepting()
+        assert Spool(SpoolConfig(directory=directory)).drain(transport) == 4
+        sent = [e for _, body, _, _ in transport.calls for e in json.loads(body)["events"]]
+        assert [(e["sequence"], e["type"]) for e in sent] == [
+            (1, "message.created"), (2, "message.created"), (3, "message.created"),
+            (4, "run.completed"),
+        ]
+        assert [e["payload"]["content"] for e in sent[:3]] == [
+            "[REDACTED]", "[REDACTED]", "[REDACTED]"]
+        assert {e["run_id"] for e in sent} == {run_id}
+
+    def test_a_failed_drain_resends_the_same_bytes(self, tmp_path) -> None:
+        directory, _ = self._outage(tmp_path)
+        spool = Spool(SpoolConfig(directory=directory))
+        failing = _Recording503()
+        assert spool.drain(failing) == 0
+        accepting = _Accepting()
+        assert spool.drain(accepting) == 4
+        assert accepting.calls[0][1] == failing.calls[0][1]
+        assert spool.drain(_Accepting()) == 0
+
+    def test_renumbering_keeps_each_record_intact_and_its_age(self, spool) -> None:
+        run, stream = uuid7(), uuid7()
+        for sequence in (5, 5, 9):
+            spool.store({**event(run), "stream_id": stream, "sequence": sequence})
+        paths = [path for path, _ in spool.recover()]
+        old = time.time() - 3600
+        for path in paths:
+            os.utime(path, (old, old))
+        assert spool.drain(_Failing()) == 0
+        recovered = list(spool.recover())
+        assert [path for path, _ in recovered] == paths
+        assert [item["sequence"] for _, item in recovered] == [5, 6, 7]
+        assert all(abs(path.stat().st_mtime - old) < 1 for path in paths)
+        assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in paths)
+        assert spool.status.corrupt == 0
+
+    @pytest.mark.parametrize("failure", ["mkstemp", "utime"])
+    def test_a_record_that_cannot_be_renumbered_stops_the_drain_unchanged(
+            self, spool, monkeypatch, failure) -> None:
+        import anvil._spool as module
+        run, stream = uuid7(), uuid7()
+        for _ in range(2):
+            spool.store({**event(run), "stream_id": stream, "sequence": 1})
+        before = sorted(path.read_bytes() for path, _ in spool.recover())
+
+        def broken(*args, **kwargs):
+            raise OSError("disk unavailable")
+
+        owner = module.tempfile if failure == "mkstemp" else module.os
+        monkeypatch.setattr(owner, failure, broken)
+        transport = _Accepting()
+        assert spool.drain(transport) == 0
+        assert transport.calls == []
+        assert list(spool.config.directory.glob("*.partial")) == []
+        monkeypatch.undo()
+        assert sorted(path.read_bytes() for path, _ in spool.recover()) == before
+
+    def test_streams_are_renumbered_independently(self, spool) -> None:
+        run, first, second = uuid7(), uuid7(), uuid7()
+        for stream, sequence in ((first, 3), (second, 7), (first, 3), (second, 8)):
+            spool.store({**event(run), "stream_id": stream, "sequence": sequence})
+        transport = _Accepting()
+        assert spool.drain(transport) == 4
+        sent = [(e["stream_id"], e["sequence"]) for _, body, _, _ in transport.calls
+                for e in json.loads(body)["events"]]
+        assert sent == [(first, 3), (second, 7), (first, 4), (second, 8)]
+
+
+class _UpThenDown:
+    """Accepts the first event batch, then answers 503 to every later one."""
+
+    def __init__(self) -> None:
+        self.batches = 0
+
+    def post(self, path, body, key, timeout):
+        self.batches += 1
+        if self.batches > 1:
+            return Response(503, {}, b"")
+        count = len(json.loads(body)["events"])
+        return Response(200, {}, json.dumps({"accepted": count, "duplicates": 0}).encode())
+
+
+class _Recording503:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, bytes, str, float]] = []
+
+    def post(self, path, body, key, timeout):
+        self.calls.append((path, body, key, timeout))
+        return Response(503, {}, b"")
+
+
+def _wait_for(condition) -> None:
+    deadline = time.monotonic() + 5
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not reached")
+        time.sleep(0.005)
+
+
 class _Accepting:
     def __init__(self) -> None:
         self.calls: list[tuple[str, bytes, str, float]] = []
@@ -468,3 +600,243 @@ def _everything(directory: Path) -> str:
         path.read_bytes().decode("utf-8", "replace")
         for path in directory.rglob("*") if path.is_file()
     )
+
+
+class _Unanswering:
+    """A server that accepts connections and never answers them."""
+
+    def __init__(self) -> None:
+        import socket
+        import threading
+
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.connections: list = []
+        self.thread = threading.Thread(target=self._accept, daemon=True)
+        self.thread.start()
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                connection, _ = self.listener.accept()
+            except OSError:
+                return
+            self.connections.append(connection)
+
+    @property
+    def endpoint(self) -> str:
+        return f"http://127.0.0.1:{self.listener.getsockname()[1]}/v1"
+
+    def close(self) -> None:
+        self.listener.close()
+        for connection in self.connections:
+            connection.close()
+
+
+def _spooled_events(spool) -> list[dict]:
+    return [item for _, item in spool.recover() if item["type"] != "capture.gap"]
+
+
+class TestCloseDuringAnOutage:
+    def test_every_event_still_queued_at_close_is_spooled(self, tmp_path: Path) -> None:
+        from anvil import CaptureIncomplete, HTTPTransport
+
+        server = _Unanswering()
+        try:
+            client = AnvilClient(project_id=uuid7(), transport=HTTPTransport(server.endpoint, "key"),
+                                 spool=SpoolConfig(directory=tmp_path / "spool"),
+                                 redaction=RedactionPolicy(allow=("/content",)))
+            emitted = []
+            for number in range(4):
+                with client.run(f"agent-{number}", run_id=uuid7()) as run:
+                    for index in range(5):
+                        emitted.append(run.message("user", f"message {index}"))
+            with pytest.raises(CaptureIncomplete):
+                client.close(5)
+            deadline = time.monotonic() + 2
+            while len(_spooled_events(client.spool)) < 28 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            spooled = _spooled_events(client.spool)
+            assert len(spooled) == 28
+            assert set(emitted) <= {item["event_id"] for item in spooled}
+            assert len({item["event_id"] for item in spooled}) == 28
+        finally:
+            server.close()
+
+    def test_without_a_spool_close_still_reports_the_queued_events(self) -> None:
+        from anvil import CaptureIncomplete, HTTPTransport
+
+        server = _Unanswering()
+        try:
+            client = AnvilClient(project_id=uuid7(), transport=HTTPTransport(server.endpoint, "key"),
+                                 redaction=RedactionPolicy(allow=("/content",)))
+            for number in range(4):
+                with client.run(f"agent-{number}", run_id=uuid7()) as run:
+                    for index in range(5):
+                        run.message("user", f"message {index}")
+            with pytest.raises(CaptureIncomplete):
+                client.close(5)
+            assert client.status.buffered_events > 0
+            assert client.status.incomplete
+        finally:
+            server.close()
+
+
+class _HoldsEventBatches:
+    """Answers run creation at once and holds every event batch until its request times out."""
+
+    def __init__(self) -> None:
+        import threading
+
+        self.entered = threading.Event()
+        self.never = threading.Event()
+
+    def post(self, path, body, key, timeout):
+        if path.endswith("/runs"):
+            return Response(201, {}, json.dumps({"id": uuid7()}).encode())
+        self.entered.set()
+        self.never.wait(timeout)
+        raise CaptureError("test transport timeout")
+
+
+class TestSpoolKeepsSequenceOrderAtClose:
+    @pytest.mark.parametrize("request_timeout", [1.0, 60.0])
+    def test_the_in_flight_batch_is_spooled_before_the_queued_rest_of_its_run(
+            self, tmp_path: Path, request_timeout: float) -> None:
+        from anvil import CaptureIncomplete
+
+        transport = _HoldsEventBatches()
+        client = AnvilClient(project_id=uuid7(), transport=transport,
+                             exporter=ExporterConfig(request_timeout=request_timeout),
+                             spool=SpoolConfig(directory=tmp_path / "spool"),
+                             redaction=RedactionPolicy(allow=("/content",)))
+        with client.run("agent", run_id=uuid7()) as run:
+            # The worker takes run.started (sequence 0) as a batch on its own.
+            assert transport.entered.wait(5)
+            for index in range(5):
+                run.message("user", f"message {index}")
+        with pytest.raises(CaptureIncomplete):
+            client.close(0.5)
+        # Everything is on disk when close() returns, even while the in-flight
+        # request is still pending, and in the order a drain must send it.
+        spooled = _spooled_events(client.spool)
+        assert [item["sequence"] for item in spooled] == list(range(7))
+        # The worker, giving up on the in-flight request later, adds nothing.
+        transport.never.set()
+        client._exporter._thread.join(5)
+        assert [item["sequence"] for item in _spooled_events(client.spool)] == list(range(7))
+
+
+class _AcceptsThenHolds:
+    """Accepts event batches until told to hold, then holds each until its request times out."""
+
+    def __init__(self) -> None:
+        import threading
+
+        self.holding = False
+        self.entered = threading.Event()
+        self.never = threading.Event()
+        self.sequences: list[int] = []
+
+    def post(self, path, body, key, timeout):
+        if path.endswith("/runs"):
+            return Response(201, {}, json.dumps({"id": uuid7()}).encode())
+        if self.holding:
+            self.entered.set()
+            self.never.wait(timeout)
+            raise CaptureError("test transport timeout")
+        events = json.loads(body)["events"]
+        self.sequences += [item["sequence"] for item in events]
+        return Response(200, {}, json.dumps({"accepted": len(events), "duplicates": 0}).encode())
+
+
+class TestCloseSpoolsAtWireSequences:
+    def test_events_spooled_at_close_continue_the_wire_sequence_past_a_local_hole(
+            self, tmp_path: Path) -> None:
+        from anvil import CaptureIncomplete
+
+        transport = _AcceptsThenHolds()
+        client = AnvilClient(project_id=uuid7(), transport=transport,
+                             exporter=ExporterConfig(request_timeout=60.0),
+                             spool=SpoolConfig(directory=tmp_path / "spool"),
+                             redaction=RedactionPolicy(allow=("/content",)))
+        with client.run("agent", run_id=uuid7()) as run:
+            # Too large to send: it and its gap marker take local sequences
+            # 1 and 2, but on the wire the gap is 1, so the server expects 2.
+            run.message("user", "x" * 300_000)
+            with pytest.raises(CaptureIncomplete):
+                client.flush(5)
+            assert transport.sequences == [0, 1]
+            transport.holding = True
+            run.message("user", "in flight")
+            assert transport.entered.wait(5)
+            run.message("user", "queued")
+        with pytest.raises(CaptureIncomplete):
+            client.close(0.5)
+        spooled = _spooled_events(client.spool)
+        assert [(item["sequence"], item["type"]) for item in spooled] == [
+            (2, "message.created"), (3, "message.created"), (4, "run.completed")]
+        transport.never.set()
+        client._exporter._thread.join(5)
+        assert [item["sequence"] for item in _spooled_events(client.spool)] == [2, 3, 4]
+        # So a drain sends them where the server's copy of the stream ends.
+        accepting = _Accepting()
+        assert Spool(SpoolConfig(directory=tmp_path / "spool")).drain(accepting) == 3
+        assert [e["sequence"] for _, body, _, _ in accepting.calls
+                for e in json.loads(body)["events"]] == [2, 3, 4]
+
+
+class TestWorkerAndCloseSpoolABatchOnce:
+    def test_close_in_the_window_after_the_worker_spools_a_failed_batch_adds_nothing(
+            self, tmp_path: Path) -> None:
+        import threading
+
+        class FailsBatches:
+            def post(self, path, body, key, timeout):
+                if path.endswith("/runs"):
+                    return Response(201, {}, json.dumps({"id": uuid7()}).encode())
+                raise CaptureError("network down")
+
+        client = AnvilClient(project_id=uuid7(), transport=FailsBatches(),
+                             exporter=ExporterConfig(max_attempts=1),
+                             spool=SpoolConfig(directory=tmp_path / "spool"),
+                             redaction=RedactionPolicy(allow=("/content",)))
+        exporter = client._exporter
+        real, worker = exporter._condition, exporter._thread
+        stored, triggered = threading.Event(), threading.Event()
+        original_store = client.spool.store
+
+        def store(event):
+            if threading.current_thread() is worker:
+                stored.set()
+            return original_store(event)
+
+        client.spool.store = store
+
+        class Window:
+            """Runs close()'s spooling step right after the worker leaves the block that spooled."""
+
+            def __enter__(self):
+                return real.__enter__()
+
+            def __exit__(self, *exc):
+                result = real.__exit__(*exc)
+                if (threading.current_thread() is worker and stored.is_set()
+                        and not triggered.is_set()):
+                    triggered.set()
+                    exporter._spool_queued()
+                return result
+
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+        exporter._condition = Window()
+        with client.run("agent", run_id=uuid7()):
+            pass
+        with pytest.raises(CaptureError):
+            client.close(5)
+        assert triggered.is_set()
+        spooled = _spooled_events(client.spool)
+        # Each event once. Their sequences are wire sequences, which depend on
+        # whether the worker sent run.started's gap marker before run.completed.
+        assert [item["type"] for item in spooled] == ["run.started", "run.completed"]
+        assert len({item["event_id"] for item in spooled}) == 2

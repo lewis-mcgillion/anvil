@@ -81,7 +81,7 @@ class TestGate:
         output = json.loads(result.stdout)
         assert output["blocked_successful_runs"] == ["00000000-0000-7000-8000-000000000101"]
         assert output["summary"] == {"unchanged": 1, "newly_blocked": 2, "newly_allowed": 0,
-                                     "newly_needs_approval": 0}
+                                     "newly_needs_approval": 0, "indeterminate": 0, "unevaluated": 0}
         assert [run["run_id"] for run in output["runs"]] == ["00000000-0000-7000-8000-000000000101",
                                                             "00000000-0000-7000-8000-000000000201"]
 
@@ -132,6 +132,19 @@ class TestFailures:
         assert result.returncode == 2
         output = json.loads(result.stdout)
         assert output["unprojectable_runs"] == ["00000000-0000-7000-8000-000000000401"]
+
+    def test_an_incomplete_recording_exits_2_after_reporting(self, policies):
+        incomplete = GOLDEN / "recordings/unmatched-completion.json"
+        result = replay(policies, "deny-payments", incomplete, FAILED)
+        assert result.returncode == 2, result.stderr
+        output = json.loads(result.stdout)
+        assert output["incomplete_runs"] == [str(incomplete)]
+        assert output["unprojectable_runs"] == []
+        assert output["summary"]["unevaluated"] == 1
+
+    def test_an_incomplete_recording_is_not_hidden_by_never(self, policies):
+        result = replay(policies, "allow", GOLDEN / "recordings/capture-gap.json", extra=("--fail-on", "never"))
+        assert result.returncode == 2, result.stderr
 
     @pytest.mark.parametrize(("arguments", "message"), [
         (("--format", "xml"), "--format must be json or markdown"),
@@ -218,8 +231,10 @@ class StubApi:
 
 
 def _item(run_id: str, blocks: bool, error: str | None = None) -> dict:
-    report = None if error else {"summary": {"unchanged": 0, "newly_blocked": int(blocks), "newly_allowed": 0,
-                                             "newly_needs_approval": 0}, "invocations": []}
+    report = None if error else {"complete": True,
+                                 "summary": {"unchanged": 0, "newly_blocked": int(blocks), "newly_allowed": 0,
+                                             "newly_needs_approval": 0, "indeterminate": 0, "unevaluated": 0},
+                                 "invocations": [], "unevaluated": []}
     return {"run_id": run_id, "execution_state": "succeeded", "capture_state": "sealed_complete",
             "blocks_successful_run": blocks, "report": report, "report_hash": None if error else "0" * 64,
             "error": error}
@@ -271,6 +286,18 @@ class TestApi:
             result = self.call(policies, base, "--runs", "all")
         assert result.returncode == 2
         assert json.loads(result.stdout)["unprojectable_runs"] == [RUN_A]
+
+    @pytest.mark.parametrize("complete", [False, None])
+    def test_an_incomplete_report_from_the_api_exits_2(self, policies, complete):
+        item = _item(RUN_A, False)
+        if complete is None:
+            del item["report"]["complete"]
+        else:
+            item["report"]["complete"] = complete
+        with StubApi([(200, {"items": [item], "next_cursor": None})]) as base:
+            result = self.call(policies, base, "--runs", "all", "--fail-on", "never")
+        assert result.returncode == 2
+        assert json.loads(result.stdout)["incomplete_runs"] == [RUN_A]
 
     @pytest.mark.parametrize(("status", "code"), [(400, 1), (404, 1), (401, 3), (403, 3), (500, 3)])
     def test_refusals_map_to_exit_codes(self, policies, status, code):

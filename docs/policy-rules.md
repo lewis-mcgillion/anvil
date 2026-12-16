@@ -48,9 +48,11 @@ other character it is an error. Every other character matches itself.
 
 The parser refuses everything the schema does: unknown fields, unknown
 effects, an empty `match`, malformed pointers or globs, a missing `default`,
-and documents over 1 MiB. Beyond the schema, it also refuses:
+an explicit `null` for an optional field (omit the field instead), and
+documents over 1 MiB. Beyond the schema, it also refuses:
 
 - duplicate keys in any JSON object, and `NaN` or `Infinity`;
+- JSON nested too deeply to parse, and text that is not valid UTF-8;
 - a repeated rule `id`;
 - a rule with the same match as an earlier rule, which could never apply.
   Matches compare after collapsing runs of `*`, and argument conditions
@@ -92,18 +94,37 @@ How recorded calls are read:
 
 Evaluation fails closed:
 
-- A call without a tool name is denied.
+- A call without a tool name is denied, and the decision is marked
+  `indeterminate`.
+- A call whose tool name the capture policy hid is decided the same way. The
+  name counts as hidden when a `redactions` pointer covers `/tool_name` (or
+  the whole payload), or when the name contains the redaction marker
+  `[REDACTED]`, which credential scrubbing writes into any payload string. No
+  rule is matched against the placeholder, and the default never decides it.
 - The capture policy may have redacted an argument (`redactions` on the
   request). A condition on a pointer that overlaps a redacted path cannot be
   known. If the first rule not already ruled out depends on such a condition,
   the call is denied, and the decision names that rule and is marked
-  `indeterminate`.
+  `indeterminate`. A redaction of the whole payload hides every argument.
+- Tool activity the projection cannot tie to a recorded request cannot be
+  decided at all. The report lists each replay blocker that may hide a tool
+  call under `unevaluated` (`event_id` and the projection's `reason`): a
+  `tool.completed` or `tool.failed` without a matching request, a
+  `capture.gap`, or an event of an unknown type. Such a report has
+  `complete: false`. Blockers that cannot hide a tool call are not listed:
+  an event marked replay unsafe, an invocation that never resolved (its
+  request was recorded and is decided), and model activity.
 
 The report records the evaluator version, the projection version and hash, and
-the canonical hash of each policy, with a summary count per change and one
-entry per invocation. Its canonical hash (`report_hash`) is repeatable for a
+the canonical hash of each policy, `complete`, a summary, one entry per
+invocation, and the `unevaluated` list. The summary counts each kind of
+change, the invocations with an `indeterminate` decision under either policy,
+and the `unevaluated` events. Read a report with `complete: false` as unknown,
+not as "no change". Its canonical hash (`report_hash`) is repeatable for a
 pinned recording, pair of policies and evaluator version.
-`fixtures/policy-replay/v1` holds the golden reports for the conformance corpus.
+`fixtures/policy-replay/v1` holds the golden reports for the conformance
+corpus, and for recordings of each fail-closed path (`cases` in its
+`index.json`).
 
 ## API and CLI
 
@@ -118,7 +139,8 @@ both policies over the project's sealed runs.
 - Each item carries the run's states and `blocks_successful_run`, which is
   true when the run succeeded and the proposed policy newly blocks one of its
   calls. It also carries the report and its hash, or an `error` when the
-  recording cannot be projected.
+  recording cannot be projected. A report with `complete: false` lists what
+  it could not evaluate.
 - Malformed or ambiguous policies are `400`, with the parser's message in
   `detail`. A listed run that is not a sealed run of the project is `404`.
 - Nothing is scheduled and nothing executes.
@@ -139,6 +161,6 @@ from `ANVIL_TOKEN` or `--token`.
 |---|---|
 | 0 | The gate did not trip. |
 | 1 | Bad input: an invalid or ambiguous policy, a bad option, an unreadable file, or a run the server does not know. |
-| 2 | A recording could not be projected. The report is still printed. |
+| 2 | A recording could not be projected, or it holds tool activity that could not be evaluated (`incomplete_runs`). The report is still printed. This takes precedence over 4. |
 | 3 | The API could not be reached or refused the request. |
 | 4 | The gate tripped. By default (`--fail-on blocked-success`) that means the proposed policy newly blocks a call in a run that succeeded. `--fail-on any-block` counts any newly blocked call, and `--fail-on never` turns the gate off. |

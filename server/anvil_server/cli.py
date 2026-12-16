@@ -698,7 +698,8 @@ def policy_replay_command(
 
     Exits 0, or 4 when the gate chosen by --fail-on trips: by default, when the
     proposed policy newly blocks a call in a run that succeeded. Exits 2 when a
-    recording cannot be projected, 1 on bad input and 3 on API errors.
+    recording cannot be projected or holds tool activity that cannot be evaluated,
+    1 on bad input and 3 on API errors.
     """
     from .policy_replay import combine, render_markdown
 
@@ -723,7 +724,7 @@ def policy_replay_command(
         _emit(result)
     else:
         sys.stdout.write(render_markdown(result) + "\n")
-    if result["unprojectable_runs"]:
+    if result["unprojectable_runs"] or result["incomplete_runs"]:
         raise typer.Exit(EXIT_UNPROJECTABLE)
     blocked = (result["blocked_successful_runs"] if fail_on == "blocked-success"
                else result["summary"]["newly_blocked"] if fail_on == "any-block" else 0)
