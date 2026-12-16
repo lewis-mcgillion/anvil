@@ -547,3 +547,48 @@ class TestCloseDuringAnOutage:
             assert client.status.incomplete
         finally:
             server.close()
+
+
+class _HoldsEventBatches:
+    """Answers run creation at once and holds every event batch until its request times out."""
+
+    def __init__(self) -> None:
+        import threading
+
+        self.entered = threading.Event()
+        self.never = threading.Event()
+
+    def post(self, path, body, key, timeout):
+        if path.endswith("/runs"):
+            return Response(201, {}, json.dumps({"id": uuid7()}).encode())
+        self.entered.set()
+        self.never.wait(timeout)
+        raise CaptureError("test transport timeout")
+
+
+class TestSpoolKeepsSequenceOrderAtClose:
+    @pytest.mark.parametrize("request_timeout", [1.0, 60.0])
+    def test_the_in_flight_batch_is_spooled_before_the_queued_rest_of_its_run(
+            self, tmp_path: Path, request_timeout: float) -> None:
+        from anvil import CaptureIncomplete
+
+        transport = _HoldsEventBatches()
+        client = AnvilClient(project_id=uuid7(), transport=transport,
+                             exporter=ExporterConfig(request_timeout=request_timeout),
+                             spool=SpoolConfig(directory=tmp_path / "spool"),
+                             redaction=RedactionPolicy(allow=("/content",)))
+        with client.run("agent", run_id=uuid7()) as run:
+            # The worker takes run.started (sequence 0) as a batch on its own.
+            assert transport.entered.wait(5)
+            for index in range(5):
+                run.message("user", f"message {index}")
+        with pytest.raises(CaptureIncomplete):
+            client.close(0.5)
+        # Everything is on disk when close() returns, even while the in-flight
+        # request is still pending, and in the order a drain must send it.
+        spooled = _spooled_events(client.spool)
+        assert [item["sequence"] for item in spooled] == list(range(7))
+        # The worker, giving up on the in-flight request later, adds nothing.
+        transport.never.set()
+        client._exporter._thread.join(5)
+        assert [item["sequence"] for item in _spooled_events(client.spool)] == list(range(7))

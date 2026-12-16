@@ -80,6 +80,8 @@ class Exporter:
         self._gaps: dict[tuple[str, str], _Entry] = {}
         self._events = self._bytes = self._dropped = self._failed = 0
         self._active = False
+        # The worker's current batch, until close() hands it to the spool.
+        self._in_flight: list[_Entry] = []
         self._closed = False
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._work, name="anvil-exporter", daemon=True)
@@ -177,11 +179,18 @@ class Exporter:
 
         The worker has stopped, so nothing else will send them, and the process
         may exit next. They still count as buffered: the server never received them.
+
+        A batch the worker still has in flight is spooled first, so the spool
+        keeps each run's events in sequence order: the queued events follow it,
+        and a drain that sent them first would be answered 409. Spooling it
+        here, rather than when its request finally fails, also keeps it if
+        the process exits before then. The worker then spools it no more.
         """
         if self._spool is None:
             return
         with self._condition:
-            entries = list(self._queue)
+            entries = self._in_flight + list(self._queue)
+            self._in_flight = []
             self._queue.clear()
         for entry in entries:
             self._persist(entry.event)
@@ -258,6 +267,8 @@ class Exporter:
                         entries.append(self._queue.popleft())
                         size += len(candidate.wire) + 1
                 self._active = True
+                if not control:
+                    self._in_flight = entries
             backoff = False
             sending: list[_Entry] = []
             try:
@@ -282,11 +293,14 @@ class Exporter:
                         self._requeue_gap(entries[0])
                         backoff = True
                     elif not control:
+                        # Empty if close() already spooled this batch.
+                        unspooled = self._in_flight
                         for entry in entries:
                             # Spooled evidence survives this process; the gap
                             # still stands, because the server has not accepted
                             # the event and may never be given it.
-                            self._persist(entry.event)
+                            if unspooled:
+                                self._persist(entry.event)
                             self._gap(entry.event, "exporter_failure", entry.sequence)
                     if not backoff:
                         self._failed += 1
@@ -296,6 +310,7 @@ class Exporter:
                         self._events -= len(entries)
                         self._bytes -= sum(len(e.wire) for e in entries)
                     self._active = False
+                    self._in_flight = []
                     self._condition.notify_all()
             if backoff:
                 self._stop.wait(self.config.max_retry_delay)
