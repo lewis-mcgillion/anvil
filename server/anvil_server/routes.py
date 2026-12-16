@@ -18,7 +18,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from .capture import CaptureConflict, create_run, ingest, seal_run, queue_seal
-from .comparisons import (ComparisonError, create_comparison, get_comparison,
+from .comparisons import (ComparisonError, get_comparison, queue_comparison,
                           get_report, list_divergences)
 from .divergence import CATEGORIES as DIVERGENCE_CATEGORIES
 from .auth import bearer_token, issue_key, key_hash, validate_scopes
@@ -1193,6 +1193,9 @@ async def create_comparison_job(request: Request, project_id: UUID, payload: Com
     if key is None:
         return failure(request, 400, "invalid_request")
     digest = hashlib.sha256(payload.model_dump_json().encode()).hexdigest()
+    # The key check, the comparison and the stored key share one transaction
+    # under the key's advisory lock, so concurrent retries queue exactly one
+    # comparison and every one of them answers with its job.
     async with project_connection(engine, project_id) as connection:
         await connection.execute(text("""
             SELECT pg_advisory_xact_lock(hashtextextended(:lock, 0))
@@ -1207,23 +1210,21 @@ async def create_comparison_job(request: Request, project_id: UUID, payload: Com
             if previous["request_hash"] != digest:
                 return failure(request, 409, "conflict")
             return _accepted_comparison(project_id, previous["response"])
-    try:
-        queued = await create_comparison(
-            engine, project_id,
-            baseline_recording_id=payload.baseline_recording_id,
-            candidate_run_id=payload.candidate_run_id,
-            judge_profile=payload.judge)
-    except ComparisonError:
-        return failure(request, 404, "not_found")
-    result = {"job_id": str(queued["job_id"]),
-              "job_url": f"/v1/projects/{project_id}/jobs/{queued['job_id']}",
-              "status": queued["status"],
-              "comparison_id": str(queued["comparison_id"])}
-    async with project_connection(engine, project_id) as connection:
+        try:
+            queued = await queue_comparison(
+                connection, project_id,
+                baseline_recording_id=payload.baseline_recording_id,
+                candidate_run_id=payload.candidate_run_id,
+                judge_profile=payload.judge)
+        except ComparisonError:
+            return failure(request, 404, "not_found")
+        result = {"job_id": str(queued["job_id"]),
+                  "job_url": f"/v1/projects/{project_id}/jobs/{queued['job_id']}",
+                  "status": queued["status"],
+                  "comparison_id": str(queued["comparison_id"])}
         await connection.execute(text("""
             INSERT INTO idempotency_keys(project_id, key, request_hash, status_code, response)
             VALUES (:project, :key, :hash, 202, CAST(:response AS jsonb))
-            ON CONFLICT (project_id, key) DO NOTHING
         """), {"project": project_id, "key": key, "hash": digest,
                "response": json.dumps(result)})
         # A comparison re-derives behaviour from a sealed recording, so it is
