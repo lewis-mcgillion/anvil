@@ -95,6 +95,11 @@ Error and chunk evidence is intentionally replay-ineligible.
 
 ## Bounds, retries, errors and cleanup
 
+A client survives `os.fork()`. The child gets its own exporter worker and an
+empty queue: anything queued before the fork is sent by the parent alone, so
+it is delivered once. `multiprocessing` spawn mode starts a fresh interpreter
+and needs its own client.
+
 `ExporterConfig` defaults to 2,000 events / 16 MiB including in-flight data,
 with at most 500 events / 4 MiB per same-run, same-stream batch. Events over
 256 KiB are dropped with a `size_limit` signal. The event path never waits

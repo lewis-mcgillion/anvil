@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import threading
 import time
@@ -530,3 +531,173 @@ def test_refused_gap_marker_is_sent_later_so_the_loss_stays_visible() -> None:
     assert gap["payload"]["expected_count"] == 1
     assert gap["payload"]["after_sequence"] == gap["sequence"] - 1
     assert_contract(stored)
+
+
+class _BatchServer:
+    """A local HTTP server that acknowledges every event batch and records its event ids.
+
+    It holds the first batch for half a second, so later evidence is still queued meanwhile.
+    """
+
+    def __init__(self) -> None:
+        import http.server
+
+        # The server runs in the parent, so a forked child's batches land here too.
+        received: list[str] = []
+        self.received = received
+        first = threading.Lock()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                if first.acquire(blocking=False):
+                    time.sleep(0.5)
+                events = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["events"]
+                received.extend(event["event_id"] for event in events)
+                body = json.dumps({"accepted": len(events), "duplicates": 0}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @property
+    def endpoint(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}/v1"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork is POSIX only")
+def test_a_forked_child_delivers_its_events_and_the_parent_delivers_its_own_once() -> None:
+    import warnings
+
+    from anvil import HTTPTransport
+
+    server = _BatchServer()
+    try:
+        sdk = AnvilClient(project_id=uuid7(), transport=HTTPTransport(server.endpoint, "key"),
+                          exporter=ExporterConfig(request_timeout=5.0),
+                          redaction=RedactionPolicy(allow=("/content",)))
+        with sdk.run("parent", run_id=uuid7()) as run:
+            parent_events = [run.message("user", f"parent {index}") for index in range(3)]
+        # The first batch is held by the server, so this run is still queued at
+        # the fork. That unsent evidence is the parent's alone.
+        with sdk.run("parent-again", run_id=uuid7()) as run:
+            parent_events += [run.message("user", f"parent again {index}") for index in range(3)]
+        assert sdk.status.buffered_events > 0
+        read, write = os.pipe()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            child = os.fork()
+        if child == 0:  # pragma: no cover - runs in the forked child
+            os.close(read)
+            try:
+                with sdk.run("child", run_id=uuid7()) as run:
+                    emitted = [run.message("user", f"child {index}") for index in range(3)]
+                sdk.flush(5)
+                os.write(write, json.dumps(emitted).encode())
+                os._exit(0)
+            except BaseException as error:
+                os.write(write, json.dumps({"error": repr(error), "status": repr(sdk.status)}).encode())
+                os._exit(1)
+        os.close(write)
+        with os.fdopen(read) as pipe:
+            report = json.loads(pipe.read() or "null")
+        _, status = os.waitpid(child, 0)
+        assert os.waitstatus_to_exitcode(status) == 0, report
+        sdk.flush(5)
+        sdk.close()
+        received = list(server.received)
+        assert set(report) <= set(received)
+        assert [received.count(event_id) for event_id in parent_events] == [1] * 6
+        assert len(received) == len(set(received))
+    finally:
+        server.close()
+
+
+def _child_after_fork(exporter):
+    """Leave ``exporter`` as a fork leaves it in the child: state intact, worker gone."""
+    exporter._stop.set()
+    with exporter._condition:
+        exporter._condition.notify_all()
+    exporter._thread.join(5)
+    assert not exporter._thread.is_alive()
+    exporter._stop.clear()
+
+
+def test_a_forked_child_starts_an_empty_exporter_of_its_own() -> None:
+    from anvil._exporter import ExportStatus, _after_fork_in_child
+
+    transport = RecordingTransport()
+    sdk = client(transport, redaction=RedactionPolicy(allow=("/content",)))
+    exporter = sdk._exporter
+    _child_after_fork(exporter)
+    with sdk.run("parent", run_id=uuid7()) as run:
+        run.message("user", "queued before the fork")
+    exporter._dropped, exporter._failed = 2, 3
+    exporter._gaps[("run", "stream")] = exporter._queue[0]
+    old_condition, old_stop, old_thread = exporter._condition, exporter._stop, exporter._thread
+
+    _after_fork_in_child()
+
+    assert exporter.status == ExportStatus(0, 0, 0, 0, 0, False)
+    assert exporter._condition is not old_condition
+    assert exporter._stop is not old_stop and not exporter._stop.is_set()
+    assert exporter._thread is not old_thread and exporter._thread.is_alive()
+    # A daemon worker never keeps an exiting process alive; the name identifies it in dumps.
+    assert [(thread.name, thread.daemon) for thread in (old_thread, exporter._thread)] == [
+        ("anvil-exporter", True), ("anvil-exporter", True)]
+    assert exporter._active is False
+    with sdk.run("child", run_id=uuid7()) as run:
+        sent = run.message("user", "after the fork")
+    sdk.flush(5)
+    sdk.close()
+    assert [e["payload"].get("content") for e in transport.events if e["type"] == "message.created"] == [
+        "after the fork"]
+    assert sent in {e["event_id"] for e in transport.events}
+
+
+def test_a_closed_exporter_stays_closed_in_a_forked_child() -> None:
+    from anvil._exporter import _after_fork_in_child
+
+    sdk = client(RecordingTransport())
+    sdk.close()
+    _after_fork_in_child()
+    assert sdk.status.closed
+    assert not sdk._exporter._thread.is_alive()
+
+
+def test_every_exporter_lock_is_held_across_a_fork() -> None:
+    from anvil._exporter import _after_fork_in_parent, _before_fork
+
+    clients = [client(RecordingTransport()), client(RecordingTransport())]
+
+    def free(sdk) -> bool:
+        """Whether another thread can take the exporter's lock right now."""
+        outcome = []
+
+        def attempt() -> None:
+            outcome.append(sdk._exporter._condition.acquire(False))
+            if outcome[0]:
+                sdk._exporter._condition.release()
+
+        thread = threading.Thread(target=attempt)
+        thread.start()
+        thread.join()
+        return outcome[0]
+
+    _before_fork()
+    try:
+        assert [free(sdk) for sdk in clients] == [False, False]
+    finally:
+        _after_fork_in_parent()
+    assert [free(sdk) for sdk in clients] == [True, True]
+    for sdk in clients:
+        sdk.close()
