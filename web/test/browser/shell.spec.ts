@@ -848,3 +848,70 @@ test("the sought event is the only current row", async ({ page }) => {
   const results = await new AxeBuilder({ page }).include('[aria-label="Read-only event inspector"]').analyze();
   expect(results.violations).toEqual([]);
 });
+
+async function openProject(page: Page) {
+  await projects(page, [first]);
+  await page.goto("/");
+  await signIn(page);
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+}
+
+test("a missing run says it was not found, not that the project list is unavailable", async ({ page }) => {
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
+  await page.route("**/v1/runs/*/events?*", (route) => route.fulfill({ status: 404, json: {} }));
+  await openProject(page);
+  await page.getByLabel("Run ID").fill("0199b167-0000-7000-8000-000000000099");
+  await page.getByRole("button", { name: "Inspect run" }).click();
+  const alert = page.getByRole("alert");
+  await expect(alert).toContainText("not found");
+  await expect(alert).toContainText("run events");
+  await expect(alert).not.toContainText("project-list");
+});
+
+test("a forbidden deletion lookup names the admin scope", async ({ page }) => {
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
+  await page.route("**/v1/deletions/**", (route) => route.fulfill({ status: 403, json: {} }));
+  await openProject(page);
+  await page.getByLabel("Deletion ID").fill("0199b167-0000-7000-8000-000000000099");
+  await page.getByRole("button", { name: "Inspect deletion status" }).click();
+  const alert = page.getByRole("alert");
+  await expect(alert).toContainText("admin");
+  await expect(alert).not.toContainText("list projects");
+});
+
+test("a forbidden comparison names the comparison", async ({ page }) => {
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
+  await page.route("**/v1/comparisons/**", (route) => route.fulfill({ status: 403, json: {} }));
+  await openProject(page);
+  await page.getByLabel("Comparison ID").fill("0199b167-0000-7000-8000-000000000099");
+  await page.getByRole("button", { name: "Inspect comparison" }).click();
+  await expect(page.getByRole("alert").first()).toContainText("comparison");
+  await expect(page.getByRole("alert").first()).toContainText("runs:read");
+});
+
+for (const [name, setup] of [
+  ["run list", async (page: Page) => {
+    await page.route("**/v1/runs?*", (route) => route.fulfill({ status: 401, json: {} }));
+    await openProject(page);
+  }],
+  ["deletion lookup", async (page: Page) => {
+    await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
+    await page.route("**/v1/deletions/**", (route) => route.fulfill({ status: 401, json: {} }));
+    await openProject(page);
+    await page.getByLabel("Deletion ID").fill("0199b167-0000-7000-8000-000000000099");
+    await page.getByRole("button", { name: "Inspect deletion status" }).click();
+  }],
+  ["live updates", async (page: Page) => {
+    await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [runRow(0)], next_cursor: null } }));
+    await page.route("**/v1/projects/*/runs/*/watch", (route) => route.fulfill({ status: 401, json: {} }));
+    await openProject(page);
+    await page.getByRole("button", { name: "Watch agent-0" }).click();
+  }],
+] as const) {
+  test(`a 401 from the ${name} returns to the sign-in form`, async ({ page }) => {
+    await setup(page);
+    await expect(page.getByRole("heading", { name: "Sign in to Anvil" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
+    await expect(page.getByRole("alert")).toContainText("invalid or expired");
+  });
+}

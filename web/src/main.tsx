@@ -237,14 +237,15 @@ function ComparisonInspector({ client, projectId, comparisonId }: {
   </section>;
 }
 
-function ProjectOverview({ projects, client, token }: { projects: Project[]; client: ReturnType<typeof dashboardClient>; token: string }) {
+type SessionProps = { projects: Project[]; client: ReturnType<typeof dashboardClient>; token: string;
+  onSignOut: (message?: string) => void };
+
+function ProjectOverview(props: SessionProps) {
   const { projectId } = useParams();
-  return <ProjectOverviewContent key={projectId} projectId={projectId} projects={projects} client={client} token={token} />;
+  return <ProjectOverviewContent key={projectId} projectId={projectId} {...props} />;
 }
 
-function ProjectOverviewContent({ projectId, projects, client, token }: {
-  projectId?: string; projects: Project[]; client: ReturnType<typeof dashboardClient>; token: string;
-}) {
+function ProjectOverviewContent({ projectId, projects, client, token, onSignOut }: SessionProps & { projectId?: string }) {
   const project = projects.find((item) => item.id === projectId);
   const [deletionId, setDeletionId] = useState("");
   const [selectedDeletion, setSelectedDeletion] = useState("");
@@ -341,13 +342,15 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
       setWatchedRun(undefined);
       setWatchStatus("Live updates ended.");
     }).catch((error: unknown) => {
-      if (!controller.signal.aborted) setWatchError(error instanceof Error ? error.message : "Live updates unavailable");
+      if (controller.signal.aborted) return;
+      if (error instanceof ApiError && error.status === 401) onSignOut(error.message);
+      else setWatchError(error instanceof Error ? error.message : "Live updates unavailable");
     });
     return () => {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [token, project?.id, watchedRun]);
+  }, [token, project?.id, watchedRun, onSignOut]);
   const visibleRuns = runs.filter((run) =>
     (captureFilter === "all" || run.capture_state === captureFilter) &&
     (`${run.agent_name} ${run.id}`.toLowerCase().includes(runQuery.toLowerCase())));
@@ -474,7 +477,7 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
 }
 
 function Workspace({ token, projectId, onSignOut }: { token: string; projectId: string; onSignOut: (message?: string) => void }) {
-  const client = useMemo(() => dashboardClient(token), [token]);
+  const client = useMemo(() => dashboardClient(token, (error) => onSignOut(error.message)), [token, onSignOut]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [cursor, setCursor] = useState<string>();
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -540,7 +543,7 @@ function Workspace({ token, projectId, onSignOut }: { token: string; projectId: 
         <Route path="/" element={<Page title="Projects">
           {projects.length === 0 ? <p>No projects are visible to this key. Ask an administrator for a project grant.</p> : <ul>{projects.map((project) => <li key={project.id}><Link to={`/projects/${project.id}`}>{project.name}</Link></li>)}</ul>}
         </Page>} />
-        <Route path="/projects/:projectId" element={<ProjectOverview projects={projects} client={client} token={token} />} />
+        <Route path="/projects/:projectId" element={<ProjectOverview projects={projects} client={client} token={token} onSignOut={onSignOut} />} />
         <Route path="/login" element={<Navigate to="/" replace />} />
         <Route path="*" element={<Page title="Page not found"><Link to="/">Return to projects</Link></Page>} />
       </Routes>}
