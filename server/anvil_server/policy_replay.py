@@ -314,6 +314,11 @@ def _cell(value: object) -> str:
     return text.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
 
 
+def _recorded_tool(entry: Mapping[str, Any]) -> str:
+    """The tool an ambiguous resolution names, for the entries that record one."""
+    return "" if entry.get("tool_name") is None else f" (recorded tool `{_cell(entry['tool_name'])}`)"
+
+
 def render_markdown(result: Mapping[str, Any]) -> str:
     """A reviewer-facing summary of :func:`combine` output: totals, then every changed call."""
     lines = ["# Policy replay", "",
@@ -340,7 +345,8 @@ def render_markdown(result: Mapping[str, Any]) -> str:
         if missed:
             noun = "event" if len(missed) == 1 else "events"
             lines += [f"Incomplete: {len(missed)} tool {noun} could not be evaluated.", ""]
-            lines += [f"- `{_cell(entry['event_id'])}`: {_cell(entry['reason'])}" for entry in missed]
+            lines += [f"- `{_cell(entry['event_id'])}`: {_cell(entry['reason'])}{_recorded_tool(entry)}"
+                      for entry in missed]
             lines.append("")
         changed = [call for call in item["report"]["invocations"] if call["change"] != "unchanged"]
         if not changed and missed:

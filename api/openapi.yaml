@@ -2445,7 +2445,9 @@ components:
           type: array
           description: >-
             Tool activity the projection could not tie to a recorded request: a tool resolution
-            without a request, a capture gap, or an unknown event type.
+            without a request, an ambiguous resolution (a second resolution of an already resolved
+            request, or one naming a different tool from its request), a capture gap, or an unknown
+            event type.
           items:
             type: object
             additionalProperties: false
@@ -2453,6 +2455,12 @@ components:
             properties:
               event_id: { type: string }
               reason: { type: string }
+              tool_name:
+                type: string
+                nullable: true
+                description: >-
+                  The tool the ambiguous resolution names, as recorded; null when its payload names
+                  none. Present only on ambiguous resolutions.
     PolicyReplayItem:
       type: object
       additionalProperties: false

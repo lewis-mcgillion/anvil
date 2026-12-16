@@ -19,6 +19,7 @@ from anvil_server.events import Event
 from anvil_server.policy_replay import evaluate, report_hash
 from anvil_server.policy_rules import parse_policy
 
+from openapi_schema import published_validator
 from test_postgres_capture import LiveServer, _project, api  # noqa: F401  (fixture)
 from test_postgres_integration import engine, new_uuid7  # noqa: F401  (fixture)
 
@@ -274,26 +275,6 @@ async def _run(command, env):
                                    env=environment, timeout=60)
 
 
-def _published_validator(name: str):
-    import jsonschema
-    import yaml
-
-    schemas = yaml.safe_load((ROOT / "api/openapi.yaml").read_text())["components"]["schemas"]
-
-    def convert(node):
-        if isinstance(node, dict):
-            converted = {key: convert(value) for key, value in node.items() if key != "nullable"}
-            if "$ref" in converted:
-                converted["$ref"] = converted["$ref"].replace("#/components/schemas/", "#/$defs/")
-            if node.get("nullable"):
-                return {"anyOf": [converted, {"type": "null"}]}
-            return converted
-        return [convert(item) for item in node] if isinstance(node, list) else node
-
-    return jsonschema.Draft202012Validator(
-        {"$ref": f"#/$defs/{name}", "$defs": {key: convert(value) for key, value in schemas.items()}})
-
-
 @pytest.mark.asyncio
 async def test_responses_match_the_published_schema(engine, api):
     project, headers = await _project(engine, ("runs:read",))
@@ -308,7 +289,7 @@ async def test_responses_match_the_published_schema(engine, api):
         await connection.execute(text("""
             UPDATE runs SET capture_status = 'sealed_complete' WHERE project_id = :project AND id = :run
         """), {"project": project, "run": run_id})
-    validator = _published_validator("PolicyReplayPage")
+    validator = published_validator("PolicyReplayPage")
     first = (await _replay(api, project, headers, limit=2)).json()
     second = (await _replay(api, project, headers, limit=2, cursor=first["next_cursor"])).json()
     for page in (first, second):

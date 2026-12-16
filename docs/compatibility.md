@@ -348,8 +348,10 @@ operation, so adding it is compatible. Its request and response schemas
 `evaluator_version: "1"`. A change to evaluation that alters any decision
 needs a new evaluator version, because report hashes are pinned to it
 (`fixtures/policy-replay/v1`). A report states whether it is `complete` and
-lists the tool activity it could not evaluate under `unevaluated`; a client
-must read an incomplete report as unknown, not as "no change".
+lists the tool activity it could not evaluate under `unevaluated` (each entry
+has `event_id` and `reason`; an ambiguous resolution also carries the
+`tool_name` it recorded, which may be null); a client must read an incomplete
+report as unknown, not as "no change".
 
 ## Sunset and migration
 

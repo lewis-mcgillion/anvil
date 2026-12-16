@@ -16,6 +16,7 @@ from anvil_server.policy_replay import (CHANGES, EVALUATOR_VERSION, Call, Decisi
                                         call_identity, change, decide, evaluate, matches, report_hash,
                                         resolve)
 from anvil_server.policy_rules import Match, parse_policy
+from openapi_schema import published_validator
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFORMANCE = ROOT / "fixtures/conformance/v1"
@@ -64,6 +65,17 @@ class TestGoldenReports:
         report = evaluate(events, BASELINE, PROPOSED)
         assert report == json.loads((GOLDEN / entry["file"]).read_text())
         assert report_hash(report) == entry["sha256"]
+
+    @pytest.mark.parametrize("file", [entry["file"] for entry in INDEX["reports"] + INDEX["cases"] if "file" in entry])
+    def test_every_golden_report_matches_the_published_schema(self, file: str):
+        report = json.loads((GOLDEN / file).read_text())
+        assert [error.message for error in published_validator("PolicyReport").iter_errors(report)] == []
+
+    def test_an_unevaluated_entry_may_name_no_tool(self):
+        report = json.loads((GOLDEN / "reports/ambiguous-resolution.json").read_text())
+        report["unevaluated"][0]["tool_name"] = None
+        del report["unevaluated"][1]["tool_name"]
+        assert [error.message for error in published_validator("PolicyReport").iter_errors(report)] == []
 
     def test_the_fail_closed_cases_cover_every_fail_closed_path(self):
         reports = {entry["case"]: json.loads((GOLDEN / entry["file"]).read_text()) for entry in INDEX["cases"]}
@@ -312,6 +324,18 @@ class TestRunsAndRendering:
         assert "Incomplete: 1 tool event could not be evaluated." in lines
         assert f"- `{events[1]['event_id']}`: tool.completed without a matching request" in lines
         assert "No decision changes." not in lines
+
+    def test_markdown_names_the_tool_an_ambiguous_resolution_recorded(self):
+        events = json.loads((GOLDEN / "recordings/ambiguous-resolution.json").read_text())["events"]
+        item = policy_replay.run_item("twice", "succeeded", None, events, BASELINE, PROPOSED)
+        item["report"]["unevaluated"].append({"event_id": "e|1", "reason": "tool.failed for an already resolved "
+                                              "request", "tool_name": None})
+        lines = policy_replay.render_markdown(policy_replay.combine([item], BASELINE, PROPOSED)).splitlines()
+        assert ("- `00000000-0000-7000-8000-000000003604`: tool.completed for an already resolved request "
+                "(recorded tool `payments.refund`)") in lines
+        assert ("- `00000000-0000-7000-8000-000000003606`: tool.completed names a different tool from its "
+                "request (recorded tool `payments.refund`)") in lines
+        assert "- `e\\|1`: tool.failed for an already resolved request" in lines
 
     def test_markdown_marks_indeterminate_decisions_and_escapes_cells(self):
         report = {"invocations": [{"tool": "a|b\\c\nd", "mcp_server": "srv", "change": "newly_blocked",
