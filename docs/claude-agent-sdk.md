@@ -291,8 +291,9 @@ canary.
   any hook runs or any tool is called, so a hook cannot stop a production server
   from starting.
   `anvil_server.mcp_fixtures` generates such a fixture server from a sealed,
-  replay-eligible recording (see "MCP fixture server" in
-  [recorded-reexecution.md](recorded-reexecution.md)).
+  replay-eligible recording, and `replay_sdk_options` / `replay_cli_arguments`
+  return the substituted servers with both exclusions set (see "MCP fixture
+  server" in [recorded-reexecution.md](recorded-reexecution.md)).
 
 Substitution is **not** possible for built-in tools (`Bash`, `Write`, `Edit` and
 the rest). No hook can skip a built-in tool's execution and hand the model a
@@ -326,7 +327,8 @@ tools.
 | Exact model request from the transcript | Undocumented `api-request*` records. Not reconstructed. The format may change in any release |
 | Streaming chunks | Not in hooks or transcripts. The adapter's model relay sees every stream event. SDK `include_partial_messages` is not used or tested |
 | MCP protocol traffic (`initialize`, `tools/list`, resources, prompts, notifications) | Not visible in hooks or transcripts. Server start-up and discovery run before any hook |
-| MCP tools added by plugins or settings files, or under a different server name | Untested. Excluded only by `--strict-mcp-config` or `setting_sources=[]`. Same-name user-scope and project `.mcp.json` servers are tested |
+| MCP servers under a different server name | Excluded only by `--strict-mcp-config` or `setting_sources=[]`, not by substitution. `tests/test_mcp_fixture_replay.py` configures user-scope and project `.mcp.json` servers under the same name, another name and a case-different name, runs the SDK with `replay_sdk_options` and the CLI with `replay_cli_arguments` (both options each) and fails on any contact. A control run with neither option contacts the other-name and case-different servers. Project scope hides a user-scope server of the same name |
+| MCP tools added by plugins or settings files | Untested. Excluded only by `--strict-mcp-config` or `setting_sources=[]`, which `replay_sdk_options` and `replay_cli_arguments` set |
 | System-wide managed settings (`/etc/claude-code`, referenced by the 2.1.348 binary) | Untested. A fresh `HOME` and `CLAUDE_CONFIG_DIR` do not isolate them, so administrator hooks, permissions or MCP servers on the host would load into spike or replay runs. Whether managed MCP configuration overrides `--strict-mcp-config` is untested. Check before relying on MCP substitution on a managed host |
 | `CLAUDE.md` files in parent directories of `cwd` | Untested. Not isolated by `HOME` or `CLAUDE_CONFIG_DIR`. Claude Code may read them into the system prompt, which changes the recorded requests |
 | Subagents (`Agent` tool) | Foreground subagents nested two deep are captured (see [Capture adapter](#capture-adapter)). Background subagents are untested. Built-in tools inside them have the same execution gap |

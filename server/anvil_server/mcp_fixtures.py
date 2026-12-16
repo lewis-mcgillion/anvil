@@ -3,7 +3,8 @@
 A re-executed agent keeps its MCP tool names when its server configuration is
 replaced under the same name (docs/claude-agent-sdk.md, "Substitution
 boundaries"). This module builds the replacement: it verifies a recording
-archive the way an import does, accepts it only when it is sealed complete,
+archive exactly as ``POST /imports:verified`` does (one shared function,
+:func:`anvil_server.bundles.verify_importable_recording`), accepts it only when it is sealed complete,
 replay-eligible and payload-attested, builds the recorded calls of one MCP
 server into strict fixtures with the same pairing re-execution uses, and
 writes a plan that ``anvil_server.mcp_fixture_server`` serves over stdio.
@@ -25,7 +26,7 @@ from pathlib import Path
 
 import anvil_server
 
-from .bundles import validate_recording_archive
+from .bundles import RecordingPolicyError, verify_importable_recording
 from .canonical import CanonicalizationError, canonical_bytes
 from .reexecutions import ReexecutionError, recorded_fixtures
 from .replay.fixtures import ReplayError
@@ -33,7 +34,13 @@ from .replay.mcp import PLAN_VERSION, McpFixtureServer, schema_digest
 
 _SERVER_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
-_BOOT = ("import sys;sys.path.insert(0,sys.argv[1]);"
+# The fixture server's package is loaded by explicit path and ``sys.path`` is
+# left as ``-I`` sets it, so nothing beside the package in its root (a
+# site-packages directory holding stdlib-named backports, say) can shadow the
+# standard library, and no other installed ``anvil_server`` is picked up.
+_BOOT = ("import sys,importlib.util as u;p=sys.argv[1]+'/anvil_server';"
+         "s=u.spec_from_file_location('anvil_server',p+'/__init__.py',submodule_search_locations=[p]);"
+         "m=u.module_from_spec(s);sys.modules['anvil_server']=m;s.loader.exec_module(m);"
          "from anvil_server.mcp_fixture_server import main;raise SystemExit(main(sys.argv[2:]))")
 
 
@@ -89,7 +96,12 @@ def build_plan(archive: bytes, *, server_name: str, tools: list[dict],
     declared = _declarations(tools)
     prefix = f"mcp__{server_name}__" if tool_prefix is None else tool_prefix
     try:
-        recording, events, _ = validate_recording_archive(archive)
+        recording, events, _ = verify_importable_recording(archive)
+    except RecordingPolicyError as error:
+        # The verified-import route refuses this archive too: ingest would
+        # have redacted these values, so they must never reach a plan.
+        raise McpFixtureError("RECORDING_POLICY_REFUSED",
+                              "Recording holds values the server's redaction policy refuses") from error
     except ValueError as error:
         raise McpFixtureError("RECORDING_INVALID", "Recording archive failed verification") from error
     manifest = recording["manifest"]
@@ -181,3 +193,32 @@ def substitute_mcp_servers(production: Mapping[str, object],
                               f"MCP servers without a fixture server: {missing}; "
                               f"fixture servers not configured: {sorted(set(servers) - configured)}")
     return servers
+
+
+def replay_sdk_options(production: Mapping[str, object],
+                       generated: Iterable[GeneratedMcpServer]) -> dict:
+    """``ClaudeAgentOptions`` keyword arguments for a replay: the required way to run one.
+
+    Substitution covers only the servers in ``production``. Claude Code also
+    loads MCP servers from user scope, a project ``.mcp.json``, settings files
+    and plugins, under any name, and those are excluded only when no settings
+    source is loaded (``setting_sources=[]``) and MCP configuration is strict
+    (``strict_mcp_config=True``, the CLI's ``--strict-mcp-config``). Both are
+    set here; pass the result unchanged, as
+    ``ClaudeAgentOptions(**replay_sdk_options(...), model=..., ...)``, and set
+    neither option, nor ``mcp_servers``, anywhere else.
+    """
+    return {"mcp_servers": substitute_mcp_servers(production, generated),
+            "setting_sources": [], "strict_mcp_config": True}
+
+
+def replay_cli_arguments(production: Mapping[str, object],
+                         generated: Iterable[GeneratedMcpServer]) -> list[str]:
+    """``claude`` command-line arguments for a replay, equivalent to :func:`replay_sdk_options`.
+
+    Pass them unchanged and add no other ``--mcp-config``, ``--setting-sources``
+    or ``--plugin-dir`` argument.
+    """
+    servers = substitute_mcp_servers(production, generated)
+    return ["--strict-mcp-config", "--setting-sources=", "--mcp-config",
+            json.dumps({"mcpServers": servers}, sort_keys=True)]

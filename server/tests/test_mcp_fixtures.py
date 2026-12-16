@@ -21,6 +21,7 @@ from anvil_server.events import Event
 from anvil_server.identifiers import new_uuid7
 from anvil_server.mcp_fixture_server import serve
 from anvil_server.mcp_fixtures import (McpFixtureError, build_plan, generate_mcp_fixture_server,
+                                       replay_cli_arguments, replay_sdk_options,
                                        substitute_mcp_servers)
 from anvil_server.policy import enforce
 from anvil_server.replay.mcp import McpFixtureServer, schema_digest
@@ -256,6 +257,46 @@ def test_generation_refuses_recordings_that_are_not_sealed_and_replay_eligible(a
     assert raised.value.code == code
 
 
+CREDENTIAL = "sk-ant-api03-" + "A" * 90
+
+
+def _unredacted_credential_in(kind_to_change, field):
+    def mutate(kind, payload):
+        if kind != kind_to_change:
+            return payload
+        if field == "result":
+            return {**payload, "result": {"content": [{"type": "text", "text": "ok"}],
+                                          "api_key": CREDENTIAL}}
+        return {**payload, "arguments": {"sku": "A", "token": CREDENTIAL}}
+    return mutate
+
+
+@pytest.mark.parametrize("kind, field", [("tool.completed", "result"),
+                                         ("tool.requested", "arguments")])
+def test_generation_refuses_what_the_verified_import_route_refuses(kind, field):
+    """A sealed, eligible archive holding a value the server would redact is not served.
+
+    ``POST /imports:verified`` refuses it, because ingest would have redacted
+    it and sealed the recording ineligible; generation must refuse it too and
+    never write the credential into a plan.
+    """
+    archive = recording([lookup("A")], mutate=_unredacted_credential_in(kind, field))
+    with pytest.raises(McpFixtureError) as raised:
+        build_plan(archive, server_name="inventory", tools=TOOLS)
+    assert raised.value.code == "RECORDING_POLICY_REFUSED"
+    assert CREDENTIAL not in str(raised.value)
+
+
+def test_generation_and_the_import_route_share_one_import_verification():
+    from anvil_server import bundles, mcp_fixtures, routes
+
+    assert mcp_fixtures.verify_importable_recording is bundles.verify_importable_recording
+    assert routes.verify_importable_recording is bundles.verify_importable_recording
+    archive = recording([lookup("A")], mutate=_unredacted_credential_in("tool.completed", "result"))
+    with pytest.raises(bundles.RecordingPolicyError):
+        bundles.verify_importable_recording(archive)
+
+
 def test_generation_refuses_a_recording_whose_results_changed_after_sealing():
     def forge(events):
         for event in events:
@@ -317,6 +358,31 @@ def test_substitution_replaces_every_production_server_without_reading_it(tmp_pa
     assert "production-canary" not in str(raised.value)
 
 
+def test_replay_options_exclude_every_mcp_server_but_the_fixture_servers(tmp_path):
+    """The no-production guarantee is built in, not left to the caller.
+
+    Substitution only covers the mapping it is given; servers in user scope,
+    project ``.mcp.json``, settings or plugins are excluded only by loading no
+    settings source and by strict MCP configuration, so both helpers set both.
+    """
+    generated = generate_mcp_fixture_server(recording([lookup("A")]), server_name="inventory",
+                                            tools=TOOLS, directory=tmp_path)
+    canary = {"type": "http", "url": "http://127.0.0.1:9/production-canary"}
+    options = replay_sdk_options({"inventory": canary}, [generated])
+    assert options == {"mcp_servers": {"inventory": generated.config}, "setting_sources": [],
+                       "strict_mcp_config": True}
+    arguments = replay_cli_arguments({"inventory": canary}, [generated])
+    assert arguments[:2] == ["--strict-mcp-config", "--setting-sources="]
+    assert arguments[2] == "--mcp-config"
+    assert json.loads(arguments[3]) == {"mcpServers": {"inventory": generated.config}}
+    assert len(arguments) == 4
+    for helper in (replay_sdk_options, replay_cli_arguments):
+        assert "production-canary" not in json.dumps(helper({"inventory": canary}, [generated]))
+        with pytest.raises(McpFixtureError) as raised:
+            helper({"inventory": canary, "billing": canary}, [generated])
+        assert raised.value.code == "SERVER_NOT_SUBSTITUTED"
+
+
 # The generated stdio process
 
 
@@ -346,6 +412,37 @@ def test_generated_stdio_server_answers_from_fixtures_and_writes_evidence(tmp_pa
     evidence = json.loads(generated.evidence_path.read_text())
     assert evidence["status"] == "finished" and evidence["served"] == 1
     assert evidence["fixtures_manifest_sha256"] == generated.fixtures_manifest_sha256
+
+
+def test_the_package_root_never_shadows_the_standard_library(tmp_path):
+    """Installed in site-packages, the package root holds stdlib-named backports.
+
+    The boot keeps ``-I`` semantics: the standard library still wins over
+    anything beside ``anvil_server`` in its root, and the fixture server is
+    the one under that root.
+    """
+    from pathlib import Path
+
+    import anvil_server
+
+    root = tmp_path / "site-packages"
+    root.mkdir()
+    (root / "anvil_server").symlink_to(Path(anvil_server.__file__).resolve().parent)
+    for shadow in ("json", "enum", "dataclasses", "typing", "hashlib", "argparse"):
+        (root / f"{shadow}.py").write_text("raise SystemExit('shadowed the standard library')\n")
+    generated = generate_mcp_fixture_server(recording([lookup("A")]), server_name="inventory",
+                                            tools=TOOLS, directory=tmp_path)
+    args = list(generated.config["args"])
+    package_root = str(Path(anvil_server.__file__).resolve().parent.parent)
+    assert args.count(package_root) == 1
+    args[args.index(package_root)] = str(root)
+    done = subprocess.run([generated.config["command"], *args], input=_rpc(
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+         "params": {"name": "lookup", "arguments": {"sku": "A"}}},
+    ), capture_output=True, text=True, timeout=60, env={}, cwd=tmp_path)
+    assert done.returncode == 0, done.stderr
+    assert "shadowed" not in done.stderr
+    assert json.loads(done.stdout.splitlines()[0])["result"] == recorded_result("A")
 
 
 def test_stdio_server_refuses_to_start_when_the_plan_on_disk_changed(tmp_path):

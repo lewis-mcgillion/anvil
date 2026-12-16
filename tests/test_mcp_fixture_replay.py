@@ -6,19 +6,28 @@ fixture server with ``anvil_server.mcp_fixtures``; the pinned Claude Agent SDK
 against the scripted local model from ``adapters/claude-agent-sdk/tests``, with
 its production MCP configuration substituted by the fixture server.
 
-The production server is a network canary: an MCP-over-HTTP endpoint on
-127.0.0.1 that records every connection. It is configured where a real setup
-would have it (the agent's ``mcp_servers``, user scope and a project
-``.mcp.json``), and any connection to it fails the test. A control run without
-the substitution shows that the canary is reached when it is configured.
+Production servers are network canaries: MCP-over-HTTP endpoints on 127.0.0.1
+that record every connection, one per placement. The agent's own
+``mcp_servers`` name ``inventory``; user scope and a project ``.mcp.json``
+each configure ``inventory`` too, plus a name of their own that substitution
+never sees (``inventory_user``, ``inventory_project``) and one differing only
+in case (``Inventory``, ``INVENTORY``).
+The agent runs with ``replay_sdk_options``, the required way to run a replay,
+and any connection to any canary fails the test. Control runs show that each
+canary is reached when nothing excludes it: the agent's server without
+substitution, and the user-scope and project servers when ``setting_sources``
+(and strict MCP configuration) are left unset.
 
 Isolation: the SDK runs in a subprocess with an explicit environment (nothing
 inherited), a fresh HOME and CLAUDE_CONFIG_DIR, a dummy API key, a scripted
 model on 127.0.0.1 and ``CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1``.
 HTTP(S)_PROXY points at a local proxy that refuses and records every request,
 so any non-local attempt fails the test. ``ANVIL_CLAUDE_AGENT_SDK_PYTHON``
-names a Python with the pinned SDK installed; the test skips only when it is
-unset or the pinned SDK or bundled CLI is not installed there.
+names a Python with the pinned SDK installed. The tests skip when it is unset,
+and when the driver exits 77 there: ``claude-agent-sdk`` is not installed, is
+not 0.2.197, has no bundled ``claude`` CLI for the platform, or bundles a CLI
+other than 2.1.350. No CI job sets the variable, so in CI these tests always
+skip; run them by hand with the adapter's lock installed.
 """
 
 from __future__ import annotations
@@ -41,7 +50,8 @@ from anvil_server.bundles import export_bundle, sealed_summary
 from anvil_server.canonical import canonical_bytes
 from anvil_server.events import Event
 from anvil_server.identifiers import new_uuid7
-from anvil_server.mcp_fixtures import generate_mcp_fixture_server, substitute_mcp_servers
+from anvil_server.mcp_fixtures import (generate_mcp_fixture_server, replay_cli_arguments,
+                                       replay_sdk_options)
 from anvil_server.policy import enforce
 from anvil_server.sealing import seal
 
@@ -55,6 +65,12 @@ TOOL = {"name": "lookup", "description": "Look up stock for a SKU.",
                         "required": ["sku"]}}
 RECORDED_TEXT = json.dumps({"sku": "A", "available": True, "source": "recorded"})
 RUN_TIMEOUT = 180
+# Claude Code merges scopes by name (project over user), so each scope's other
+# and case-different names are its own, or one scope would hide the other.
+SCOPED_NAMES = {"user": ("inventory", "inventory_user", "Inventory"),
+                "project": ("inventory", "inventory_project", "INVENTORY")}
+CANARY_PLACEMENTS = ("agent:inventory", *(f"{scope}:{name}" for scope, names in SCOPED_NAMES.items()
+                                          for name in names))
 
 
 def _scripted_model():
@@ -72,7 +88,8 @@ scripted = _scripted_model()
 def sdk_python() -> str:
     python = os.environ.get("ANVIL_CLAUDE_AGENT_SDK_PYTHON")
     if not python:
-        pytest.skip("ANVIL_CLAUDE_AGENT_SDK_PYTHON does not name a Python with claude-agent-sdk 0.2.197")
+        pytest.skip("ANVIL_CLAUDE_AGENT_SDK_PYTHON is unset; set it to a Python with "
+                    "claude-agent-sdk 0.2.197 and its bundled Claude Code 2.1.350")
     return python
 
 
@@ -151,28 +168,46 @@ class Sandbox:
             path.mkdir()
         self.model = scripted.ScriptedModel(MCP_TOOL, tool_input)
         self.proxy = scripted.RefusingProxy()
-        self.canary = NetworkCanary()
+        # One canary per placement, so a failure names what was contacted.
+        self.canaries = {placement: NetworkCanary() for placement in CANARY_PLACEMENTS}
 
     def __enter__(self) -> "Sandbox":
         self.model.__enter__()
         self.proxy.__enter__()
-        self.canary.__enter__()
+        for canary in self.canaries.values():
+            canary.__enter__()
         return self
 
     def __exit__(self, *exc) -> None:
-        self.canary.__exit__(*exc)
+        for canary in self.canaries.values():
+            canary.__exit__(*exc)
         self.proxy.__exit__(*exc)
         self.model.__exit__(*exc)
 
+    def _servers(self, scope: str) -> dict:
+        return {name: {"type": "http", "url": self.canaries[f"{scope}:{name}"].url}
+                for name in SCOPED_NAMES[scope]}
+
     def production(self) -> dict:
-        return {"inventory": {"type": "http", "url": self.canary.url}}
+        """The agent's own MCP configuration: what substitution replaces."""
+        return {"inventory": {"type": "http", "url": self.canaries["agent:inventory"].url}}
 
     def configure_production(self) -> None:
-        """Put the production server where a real setup would: user and project scope."""
-        servers = json.dumps({"mcpServers": self.production()})
-        (self.config / ".claude.json").write_text(servers)
+        """Put production servers where a real setup would: user scope and project ``.mcp.json``.
+
+        Each scope has the agent's server name, another name and a name that
+        differs only in case; substitution never sees any of them.
+        """
+        (self.config / ".claude.json").write_text(json.dumps({"mcpServers": self._servers("user")}))
         (self.config / "settings.json").write_text(json.dumps({"enableAllProjectMcpServers": True}))
-        (self.work / ".mcp.json").write_text(servers)
+        (self.work / ".mcp.json").write_text(json.dumps({"mcpServers": self._servers("project")}))
+
+    def contacted(self) -> dict[str, list[str]]:
+        return {placement: canary.connections for placement, canary in self.canaries.items()
+                if canary.connections}
+
+    def assert_production_never_contacted(self) -> None:
+        assert self.contacted() == {}, f"production MCP servers were contacted: {sorted(self.contacted())}"
 
     def env(self) -> dict[str, str]:
         return {
@@ -185,12 +220,14 @@ class Sandbox:
             "ENABLE_TOOL_SEARCH": "false",
         }
 
-    def run(self, python: str, mcp_servers: dict) -> dict:
+    def run(self, python: str, options: dict | None = None, *, cli_arguments: list | None = None) -> dict:
+        """Run the agent through the SDK with ``options`` (``replay_sdk_options``),
+        or through the bundled CLI with ``cli_arguments`` (``replay_cli_arguments``)."""
         config = self.root / "driver.json"
+        mode = {"options": options} if cli_arguments is None else {"cli_arguments": cli_arguments}
         config.write_text(json.dumps({
             "env": self.env(), "cwd": str(self.work), "prompt": "Is SKU A in stock?",
-            "model": MODEL, "mcp_servers": mcp_servers, "allowed_tools": [MCP_TOOL],
-            "timeout": RUN_TIMEOUT,
+            "model": MODEL, **mode, "allowed_tools": [MCP_TOOL], "timeout": RUN_TIMEOUT,
         }))
         done = subprocess.run([python, "-I", str(DRIVER), str(config)], cwd=self.work, env=self.env(),
                               capture_output=True, text=True, timeout=RUN_TIMEOUT + 30,
@@ -242,9 +279,10 @@ def test_reexecuted_agent_gets_recorded_results_and_never_reaches_production(sdk
         box.configure_production()
         generated = generate_mcp_fixture_server(sealed_recording("A"), server_name="inventory",
                                                 tools=[TOOL], directory=tmp_path)
-        outcome = box.run(sdk_python, substitute_mcp_servers(box.production(), [generated]))
+        outcome = box.run(sdk_python, replay_sdk_options(box.production(), [generated]))
         box.assert_local_only()
-        assert box.canary.connections == [], "the production MCP server was contacted"
+        box.assert_production_never_contacted()
+    assert outcome["mcp_servers"] == ["inventory"]
     assert outcome["result"] == {"type": "ResultMessage", "subtype": "success", "is_error": False,
                                  "text": scripted.FINAL_TEXT}
     [received] = outcome["tool_results"]
@@ -264,9 +302,10 @@ def test_reexecuted_agent_with_changed_arguments_gets_an_explicit_mismatch(sdk_p
         box.configure_production()
         generated = generate_mcp_fixture_server(sealed_recording("A"), server_name="inventory",
                                                 tools=[TOOL], directory=tmp_path)
-        outcome = box.run(sdk_python, substitute_mcp_servers(box.production(), [generated]))
+        outcome = box.run(sdk_python, replay_sdk_options(box.production(), [generated]))
         box.assert_local_only()
-        assert box.canary.connections == [], "the production MCP server was contacted"
+        box.assert_production_never_contacted()
+    assert outcome["mcp_servers"] == ["inventory"]
     [received] = outcome["tool_results"]
     assert received["is_error"]
     seen = box.tool_result_seen_by_model()
@@ -279,10 +318,51 @@ def test_reexecuted_agent_with_changed_arguments_gets_an_explicit_mismatch(sdk_p
                                        "tool": "lookup", "position": 0}]
 
 
-def test_control_without_substitution_the_network_canary_is_reached(sdk_python, tmp_path):
-    """Shows the canary detects contact: the same configuration, not substituted, reaches it."""
+def test_cli_with_replay_arguments_gets_recorded_results_and_never_reaches_production(sdk_python,
+                                                                                    tmp_path):
     with Sandbox(tmp_path, {"sku": "A"}) as box:
         box.configure_production()
-        box.run(sdk_python, box.production())
+        generated = generate_mcp_fixture_server(sealed_recording("A"), server_name="inventory",
+                                                tools=[TOOL], directory=tmp_path)
+        outcome = box.run(sdk_python, cli_arguments=replay_cli_arguments(box.production(), [generated]))
         box.assert_local_only()
-        assert box.canary.connections, "control run never reached the canary; the canary proves nothing"
+        box.assert_production_never_contacted()
+    assert outcome["mcp_servers"] == ["inventory"]
+    assert outcome["result"] == {"type": "ResultMessage", "subtype": "success", "is_error": False,
+                                 "text": scripted.FINAL_TEXT}
+    first, *_ = box.tool_result_seen_by_model()["content"]
+    assert first["type"] == "text" and first["text"].rstrip("\n") == RECORDED_TEXT
+    evidence = _final_evidence(generated.evidence_path)
+    assert evidence["status"] == "finished" and evidence["served"] == 1, evidence
+
+
+def test_control_without_substitution_the_network_canary_is_reached(sdk_python, tmp_path):
+    """Shows the canary detects contact: the agent's server, not substituted, is reached."""
+    with Sandbox(tmp_path, {"sku": "A"}) as box:
+        box.configure_production()
+        box.run(sdk_python, {"mcp_servers": box.production(), "setting_sources": [],
+                             "strict_mcp_config": True})
+        box.assert_local_only()
+        assert set(box.contacted()) == {"agent:inventory"}, box.contacted()
+
+
+def test_control_with_setting_sources_unset_user_and_project_servers_are_reached(sdk_python, tmp_path):
+    """Shows the user-scope and project canaries detect contact.
+
+    Substituted, but run without what ``replay_sdk_options`` adds, Claude Code
+    loads user scope and project ``.mcp.json`` and contacts the servers there
+    whose names substitution never saw. The replay tests above would fail.
+    """
+    with Sandbox(tmp_path, {"sku": "A"}) as box:
+        box.configure_production()
+        generated = generate_mcp_fixture_server(sealed_recording("A"), server_name="inventory",
+                                                tools=[TOOL], directory=tmp_path)
+        options = replay_sdk_options(box.production(), [generated])
+        del options["setting_sources"], options["strict_mcp_config"]
+        outcome = box.run(sdk_python, options)
+        box.assert_local_only()
+        contacted = set(box.contacted())
+    assert {"inventory_user", "Inventory", "inventory_project", "INVENTORY"} <= set(outcome["mcp_servers"])
+    assert {"user:inventory_user", "user:Inventory", "project:inventory_project",
+            "project:INVENTORY"} <= contacted, contacted
+    assert "agent:inventory" not in contacted

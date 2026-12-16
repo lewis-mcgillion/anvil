@@ -24,7 +24,7 @@ from .divergence import CATEGORIES as DIVERGENCE_CATEGORIES
 from .auth import bearer_token, issue_key, key_hash, validate_scopes
 from . import audit
 from .bundles import (MAX_ARTIFACT, MAX_BUNDLE, export_bundle, validate_artifact_name,
-                      validate_recording_archive)
+                      verify_importable_recording)
 from .identifiers import new_uuid7
 from .database import project_connection
 from .events import (Conflict, is_unique_violation, EVENT_TYPES, Event, MAX_RUN_BYTES, PayloadTooLarge, RunNotFound,
@@ -32,7 +32,6 @@ from .events import (Conflict, is_unique_violation, EVENT_TYPES, Event, MAX_RUN_
 from .repositories import RunRepository, run_resource
 from .jobs import JobQueue, LeaseLost, cancellation_resource, job_resource
 from .metric_labels import resource_gauge
-from .policy import enforce
 from .reexecutions import (RecordingNotReplayable, ReexecutionError, ReexecutionRequest,
                            create_reexecution, get_reexecution)
 from .pagination import CursorCodec
@@ -779,10 +778,7 @@ async def import_verified_recording(request: Request, project_id: UUID, payload:
         return failure(request, 413, "payload_too_large")
     try:
         archive = base64.b64decode(payload.archive_base64, validate=True)
-        recording, events, artifacts = validate_recording_archive(archive)
-        policy_results = [enforce(event.type, event.payload) for event in events]
-        if any(redacted for _, redacted in policy_results):
-            return failure(request, 400, "invalid_request")
+        recording, events, artifacts = verify_importable_recording(archive)
     except (ValueError, binascii.Error, OSError, KeyError, TypeError):
         return failure(request, 400, "invalid_request")
     if recording["manifest"]["project_id"] != str(project_id):

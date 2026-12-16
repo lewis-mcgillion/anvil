@@ -11,6 +11,7 @@ from uuid import UUID
 from pydantic import ValidationError
 
 from .events import Event, event_hash
+from .policy import enforce
 from .sealing import seal
 
 MAX_ARTIFACT = 8 * 1024 * 1024
@@ -245,4 +246,23 @@ def validate_recording_archive(data: bytes) -> tuple[dict, list[Event], dict[str
             {entry.get("name"): entry.get("sha256") for entry in listed_artifacts if isinstance(entry, dict)} !=
             {name: hashlib.sha256(content).hexdigest() for name, content in artifacts.items()}):
         raise ValueError("Recording artifact evidence mismatch")
+    return recording, events, artifacts
+
+
+class RecordingPolicyError(ValueError):
+    """A verified archive holds a payload the server's redaction policy would change."""
+
+
+def verify_importable_recording(data: bytes) -> tuple[dict, list[Event], dict[str, bytes]]:
+    """Verify a recording archive exactly as ``POST /imports:verified`` does.
+
+    Beyond :func:`validate_recording_archive`, every event payload must pass
+    the server's redaction policy unchanged: ingest would have redacted such a
+    value (and sealed the recording ineligible), so an archive that still holds
+    one was not sealed by this policy and is refused. The error never carries
+    the payload.
+    """
+    recording, events, artifacts = validate_recording_archive(data)
+    if any(redacted for _, redacted in (enforce(event.type, event.payload) for event in events)):
+        raise RecordingPolicyError("Recording holds values the redaction policy refuses")
     return recording, events, artifacts
