@@ -204,6 +204,13 @@ already documented in `docs/api-contract.md`:
   lost the first response cannot recover the secret; it revokes the key and
   creates a new one. This is a deliberate breaking change to replay
   behavior, made because a stored credential is a defect, not a contract.
+- **Artifact names must be exportable (`400`, `409`).** An upload whose name
+  contains `/` or `\`, or is `.` or `..`, is now `400 invalid_request`, and
+  a second artifact with a name the run already uses is `409 conflict`.
+  These uploads used to succeed, but the sealed recording could then never
+  be exported (`413` on download) or silently lost an artifact from its
+  archive. This is a deliberate tightening: it turns a later, unrecoverable
+  failure into an immediate one.
 - **Migration `0012_scrub_key_secrets`** removes the `secret` field from
   every stored idempotency response. Earlier keyed creations then replay
   without a secret, as above. The keys themselves stay valid.
@@ -214,6 +221,16 @@ Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
 `0008_privacy_deletion`, `0008_attempt_evidence`, `0009_fault_reports`,
 `0010_background_jobs`, `0011_capture_quota`, `0012_scrub_key_secrets`,
 `0013_reexecutions`, then `0014_suites`.
+
+## Capture key scopes
+
+A key with `capture:write` may now hold only `metrics:read` besides it.
+Creating one that also holds `suites:write`, `suites:read` or `admin` is
+`400 invalid_request`, as `runs:read` and `replay:write` already were. This is
+a deliberate tightening of a security rule (capture keys cannot read or
+replay). An existing key with such a combination authorizes nothing, as an
+existing `capture:write` plus `runs:read` key already did; replace it with
+separate keys.
 
 ## Re-execution routes
 
