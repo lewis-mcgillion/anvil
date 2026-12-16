@@ -155,7 +155,10 @@ def test_python_capture_routes_are_published():
     assert "/v1/projects/{project_id}/recordings/{recording_id}/archive" in paths
 
 
-def test_capture_without_credentials_is_rejected():
+def test_capture_without_credentials_is_rejected(monkeypatch):
+    # Configured persistence, so the missing credentials are what is refused,
+    # not the missing database. The engine is never reached.
+    monkeypatch.setattr(app.state, "engine", object(), raising=False)
     response = client.post("/v1/projects/0199b167-0000-7000-8000-000000000011/runs",
                            json={"agent_name": "test", "adapter": "adk", "adapter_version": "1"})
     assert response.status_code == 401
@@ -372,14 +375,14 @@ def test_ready_when_every_migration_is_applied_and_the_secret_is_set(monkeypatch
 def test_not_ready_when_a_migration_is_missing(monkeypatch, caplog):
     from anvil_server.app import REQUIRED_MIGRATIONS
 
-    assert REQUIRED_MIGRATIONS[-1] == "0017_open_capture_index"
+    assert REQUIRED_MIGRATIONS[-1] == "0018_retention_index"
     response, _ = _ready_with(monkeypatch, REQUIRED_MIGRATIONS[:-1])
 
     assert response.status_code == 503
     assert response.headers["content-type"] == "application/problem+json"
     assert response.json()["code"] == "not_ready"
     assert response.json()["detail"] == "Database schema is not fully migrated"
-    assert "Readiness: migrations not applied: 0017_open_capture_index" in caplog.text
+    assert "Readiness: migrations not applied: 0018_retention_index" in caplog.text
 
 
 def test_not_ready_names_every_missing_migration_in_order(monkeypatch, caplog):
