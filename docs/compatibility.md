@@ -214,13 +214,29 @@ already documented in `docs/api-contract.md`:
 - **Migration `0012_scrub_key_secrets`** removes the `secret` field from
   every stored idempotency response. Earlier keyed creations then replay
   without a secret, as above. The keys themselves stay valid.
+- **Migration `0015_artifact_run_scope`** makes an artifact's content hash
+  unique per run instead of per project. The same bytes can now be uploaded
+  to any number of runs, each getting its own artifact `id`; a repeated
+  identical upload to one run still returns the existing artifact. This
+  only relaxes a rule: every request that succeeded before succeeds the
+  same way.
 
 Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
 `0002_administration`, `0003_run_metadata`, `0004_seal_jobs`,
 `0005_agent_versions`, `0006_archive_jobs`, `0007_comparisons`,
 `0008_privacy_deletion`, `0008_attempt_evidence`, `0009_fault_reports`,
 `0010_background_jobs`, `0011_capture_quota`, `0012_scrub_key_secrets`,
-`0013_reexecutions`, then `0014_suites`.
+`0013_reexecutions`, `0014_suites`, `0015_artifact_run_scope`, then `0016_project_rls`.
+
+## Project row-level security
+
+Migration `0016_project_rls` enables and forces row-level security on
+`projects`, as on every other project-owned table. The runtime role sees and
+updates only the project its transaction is scoped to with `anvil.project_id`;
+an unscoped query sees no projects. A plain `INSERT` of a project is still
+unscoped, but `INSERT … ON CONFLICT` must be scoped to the new project. This
+is a deliberate tightening: SQL that read or changed projects without a scope
+now finds no rows. Every API and worker path already scopes its transaction.
 
 ## Capture key scopes
 
@@ -270,6 +286,16 @@ defines as invalid, raises `ValueError` instead of mapping. Records stay
 `replay_safe: false` and `replay_eligibility: ineligible`.
 `opentelemetry-sdk` is a test-only dependency, and the SDK runtime does not
 import it.
+
+## Project creation over HTTP
+
+`POST /v1/projects` (`createProject`) used to answer `503 not_ready` to
+every caller, credentials or not, although the server was ready. It now
+answers `401` with `WWW-Authenticate: Bearer` when the request carries no
+bearer credential, and `501` with the new error code `not_implemented`
+otherwise, because projects are provisioned by an operator. Both statuses
+are documented on the operation. A new error code is an additive change;
+no response that used to succeed changes.
 
 ## Sunset and migration
 
