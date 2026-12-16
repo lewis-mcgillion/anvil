@@ -10,6 +10,7 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
+COMPOSE_README = "deploy/compose/README.md"
 MIGRATIONS = (
     "0001_core",
     "0002_authorization",
@@ -45,6 +46,14 @@ def validate_migrations(root: Path = ROOT, migrations: tuple[str, ...] = MIGRATI
     if documented != migrations:
         raise ValueError(
             f"documented migration order mismatch: expected={migrations}, documented={documented}"
+        )
+
+    compose = (root / COMPOSE_README).read_text(encoding="utf-8")
+    loop = re.search(r"for migration in (.*?); do", compose, re.DOTALL)
+    listed = tuple(re.findall(r"\d{4}_\w+", loop.group(1))) if loop else ()
+    if listed != migrations:
+        raise ValueError(
+            f"{COMPOSE_README} migration order mismatch: expected={migrations}, documented={listed}"
         )
 
 
