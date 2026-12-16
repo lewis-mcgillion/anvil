@@ -50,6 +50,14 @@ async def authorize_job(engine: AsyncEngine, request: Request, project_id: UUID,
         raise AccessDenied("Permission denied")
 
 
+def bearer_token(request: Request) -> str:
+    """Return the request's bearer credential, unverified, or raise Unauthenticated."""
+    parts = request.headers.get("authorization", "").split()
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        raise Unauthenticated("Missing or invalid credentials")
+    return parts[1]
+
+
 async def _scopes(engine: AsyncEngine, request: Request, project_id: UUID) -> frozenset[str]:
     header = request.headers.get("authorization")
     parts = header.split() if header else []
