@@ -340,3 +340,110 @@ def test_json_safe_renders_naive_timestamps_as_utc():
     from datetime import datetime
 
     assert json_safe(datetime(2026, 1, 2, 3, 4, 5)) == "2026-01-02T03:04:05.000Z"
+
+
+def test_version_2_projects_message_content(client):
+    StubRunRepository.capture_status = "sealed_complete"
+    StubEventRepository.events = [
+        event("e0", 0, "run.started"),
+        event("e1", 1, "message.created", payload={"role": "user", "content": "hi"}),
+    ]
+    response = client.get(projection_url(), params={"projection_version": "2"}, headers=AUTH)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["projection_version"] == "2"
+    assert body["projection"]["messages"][0]["content"] == "hi"
+
+
+def test_version_3_is_rejected(client):
+    response = client.get(projection_url(), params={"projection_version": "3"}, headers=AUTH)
+    assert response.status_code == 400
+    assert response.json()["code"] == "unsupported_projection_version"
+
+
+def fan_out(requests):
+    """A run that issues ``requests`` tool calls before any of them completes."""
+    events = [event("start", 0, "run.started")]
+    for number in range(requests):
+        events.append(event(f"req-{number}", len(events), "tool.requested", invocation=f"inv-{number}",
+                            payload={"tool_name": "inventory.lookup", "arguments": {"n": number}}))
+    for number in range(requests):
+        events.append(event(f"done-{number}", len(events), "tool.completed", invocation=f"inv-{number}",
+                            parents=(f"req-{number}",), payload={"result": {"n": number}}))
+    events.append(event("end", len(events), "run.completed"))
+    return events
+
+
+def test_a_sealed_fan_out_run_is_projected_within_the_seek_target(client, monkeypatch):
+    import time
+
+    StubRunRepository.capture_status = "sealed_complete"
+    StubEventRepository.events = fan_out(4999)
+    monkeypatch.setattr(app_module, "sealed_indexes", app_module.SealedIndexCache(max_events=200_000))
+    assert len(StubEventRepository.events) == 10_000
+    timings = []
+    for _ in range(20):
+        started = time.perf_counter()
+        response = client.get(projection_url(), headers=AUTH)
+        timings.append(time.perf_counter() - started)
+        assert response.status_code == 200
+    body = response.json()
+    assert body["projection"]["replay_eligible"] is True
+    assert {item["status"] for item in body["projection"]["invocations"]} == {"completed"}
+    assert sorted(timings)[18] < 0.25, timings
+
+
+@pytest.mark.asyncio
+async def test_liveness_answers_while_a_projection_is_folding(monkeypatch):
+    import asyncio
+    import threading
+    import time
+
+    from httpx import ASGITransport, AsyncClient
+
+    StubEventRepository.events = recording()
+    StubRunRepository.capture_status = "open"
+    StubRunRepository.deleted = False
+
+    async def allow(engine, request, project_id, required):
+        return None
+
+    folding, answered = threading.Event(), threading.Event()
+    signalled = []
+
+    class SlowIndex(ProjectionIndex):
+        def at(self, position):
+            folding.set()
+            # Waits for liveness to answer; on a blocked event loop it never can, so this times out.
+            signalled.append(answered.wait(5))
+            return super().at(position)
+
+    monkeypatch.setattr(app_module, "authorize", allow)
+    monkeypatch.setattr(app_module, "RunRepository", StubRunRepository)
+    monkeypatch.setattr(app_module, "EventRepository", StubEventRepository)
+    monkeypatch.setattr(app_module, "ProjectionIndex", SlowIndex)
+    monkeypatch.setattr(app.state, "engine", object(), raising=False)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        projection = asyncio.create_task(http.get(projection_url(), headers=AUTH))
+        assert await asyncio.to_thread(folding.wait, 5)
+        started = time.perf_counter()
+        live = await http.get("/health/live")
+        elapsed = time.perf_counter() - started
+        answered.set()
+        assert (await projection).status_code == 200
+    assert live.status_code == 200
+    assert signalled == [True]
+    assert elapsed < 0.5, elapsed
+
+
+def test_a_long_stream_response_grows_linearly(client):
+    events = [event("r0", 0, "model.requested", invocation="inv-1", payload={"model": "gpt"})]
+    for index in range(10_000):
+        events.append(event(f"k{index}", index + 1, "model.chunk", invocation="inv-1",
+                            payload={"chunk": "abcdef"}))
+    events.append(event("done", 10_001, "model.completed", invocation="inv-1", payload={}))
+    StubEventRepository.events = events
+    response = client.get(streams_url(), headers=AUTH)
+    assert response.status_code == 200, response.text[:500]
+    assert len(response.content) < 5_000_000
+    assert len(response.json()["streams"][0]["text"]) == 60_000

@@ -41,6 +41,10 @@ document for anyone deciding whether to depend on Anvil today.
   blocks the agent, and emits a gap marker rather than silently losing
   history. — proof:
   `sdk/python/tests/test_capture.py::test_overflow_is_nonblocking_bounded_and_emits_gap`
+- An unexpected export error, including one a custom transport raises
+  outside `CaptureError`, costs only its batch: the batch is counted as
+  failed, a gap is recorded, and later events are still exported. — proof:
+  `sdk/python/tests/test_capture.py::test_unexpected_transport_error_costs_one_batch_and_export_continues`
 - A retried export keeps its identity and its exact request bytes, so a
   retry cannot be mistaken for a second event. — proof:
   `sdk/python/tests/test_capture.py::test_retries_preserve_identity_and_request_bytes`
@@ -124,6 +128,9 @@ See [playback.md](playback.md).
   `server/tests/test_playback.py::TestProjection::test_replay_unsafe_payload_blocks_replay`
 - An unresolved tool invocation blocks replay rather than being skipped. —
   proof: `server/tests/test_playback.py::TestProjection::test_unresolved_invocation_blocks_replay`
+- A recording seals complete only when every tool and model request is
+  resolved by a later event of its own kind. — proof:
+  `server/tests/test_sealing.py::test_each_request_needs_a_later_resolution_of_its_own_kind`
 - An event type the projection does not understand is a blocker, not silent
   success. — proof:
   `server/tests/test_playback.py::TestProjection::test_unknown_event_type_is_a_blocker_not_silent_success`

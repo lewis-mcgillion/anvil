@@ -10,10 +10,16 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncConnection, create_async_engine
 
 
+# asyncpg waits 60 seconds by default for a server that accepted the TCP
+# connection to answer. Readiness probes must fail well inside 5 seconds.
+CONNECT_TIMEOUT_SECONDS = 3.0
+
+
 def engine_for(database_url: str) -> AsyncEngine:
     if not database_url.startswith("postgresql+asyncpg://"):
         raise ValueError("Anvil requires an asyncpg PostgreSQL URL")
-    return create_async_engine(database_url, pool_pre_ping=True)
+    return create_async_engine(database_url, pool_pre_ping=True,
+                               connect_args={"timeout": CONNECT_TIMEOUT_SECONDS})
 
 
 @asynccontextmanager
