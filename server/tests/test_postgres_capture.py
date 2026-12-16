@@ -870,6 +870,19 @@ async def test_run_started_ahead_of_the_server_clock_still_seals(engine, api):
     assert job == "succeeded"
 
 
+@pytest.mark.asyncio
+async def test_the_open_bytes_check_is_served_by_an_index(engine):
+    from anvil_server.quota import OPEN_BYTES_SQL
+
+    async with project_connection(engine, PROJECT) as connection:
+        # With sequential scans priced out, the plan avoids one only if an index serves the query.
+        await connection.execute(text("SET LOCAL enable_seqscan = off"))
+        plan = "\n".join((await connection.execute(
+            text("EXPLAIN " + OPEN_BYTES_SQL), {"project": PROJECT})).scalars())
+    assert "Seq Scan on runs" not in plan, plan
+    assert "runs_unsealed_capture_bytes" in plan, plan
+
+
 def _same_bytes(name="shot.png", contents=b"identical artifact bytes"):
     return {"name": name, "content_type": "image/png",
             "content_base64": base64.b64encode(contents).decode()}
