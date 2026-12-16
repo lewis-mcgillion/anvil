@@ -170,6 +170,21 @@ class Exporter:
             with self._condition:
                 self._condition.notify_all()
             self._thread.join(max(0.0, deadline - time.monotonic()))
+            self._spool_queued()
+
+    def _spool_queued(self) -> None:
+        """Hand every event still queued at close to the spool, if one is configured.
+
+        The worker has stopped, so nothing else will send them, and the process
+        may exit next. They still count as buffered: the server never received them.
+        """
+        if self._spool is None:
+            return
+        with self._condition:
+            entries = list(self._queue)
+            self._queue.clear()
+        for entry in entries:
+            self._persist(entry.event)
 
     def _persist(self, event: Event) -> None:
         """Best-effort hand-off to the optional crash-recovery spool.

@@ -468,3 +468,82 @@ def _everything(directory: Path) -> str:
         path.read_bytes().decode("utf-8", "replace")
         for path in directory.rglob("*") if path.is_file()
     )
+
+
+class _Unanswering:
+    """A server that accepts connections and never answers them."""
+
+    def __init__(self) -> None:
+        import socket
+        import threading
+
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.connections: list = []
+        self.thread = threading.Thread(target=self._accept, daemon=True)
+        self.thread.start()
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                connection, _ = self.listener.accept()
+            except OSError:
+                return
+            self.connections.append(connection)
+
+    @property
+    def endpoint(self) -> str:
+        return f"http://127.0.0.1:{self.listener.getsockname()[1]}/v1"
+
+    def close(self) -> None:
+        self.listener.close()
+        for connection in self.connections:
+            connection.close()
+
+
+def _spooled_events(spool) -> list[dict]:
+    return [item for _, item in spool.recover() if item["type"] != "capture.gap"]
+
+
+class TestCloseDuringAnOutage:
+    def test_every_event_still_queued_at_close_is_spooled(self, tmp_path: Path) -> None:
+        from anvil import CaptureIncomplete, HTTPTransport
+
+        server = _Unanswering()
+        try:
+            client = AnvilClient(project_id=uuid7(), transport=HTTPTransport(server.endpoint, "key"),
+                                 spool=SpoolConfig(directory=tmp_path / "spool"),
+                                 redaction=RedactionPolicy(allow=("/content",)))
+            emitted = []
+            for number in range(4):
+                with client.run(f"agent-{number}", run_id=uuid7()) as run:
+                    for index in range(5):
+                        emitted.append(run.message("user", f"message {index}"))
+            with pytest.raises(CaptureIncomplete):
+                client.close(5)
+            deadline = time.monotonic() + 2
+            while len(_spooled_events(client.spool)) < 28 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            spooled = _spooled_events(client.spool)
+            assert len(spooled) == 28
+            assert set(emitted) <= {item["event_id"] for item in spooled}
+            assert len({item["event_id"] for item in spooled}) == 28
+        finally:
+            server.close()
+
+    def test_without_a_spool_close_still_reports_the_queued_events(self) -> None:
+        from anvil import CaptureIncomplete, HTTPTransport
+
+        server = _Unanswering()
+        try:
+            client = AnvilClient(project_id=uuid7(), transport=HTTPTransport(server.endpoint, "key"),
+                                 redaction=RedactionPolicy(allow=("/content",)))
+            for number in range(4):
+                with client.run(f"agent-{number}", run_id=uuid7()) as run:
+                    for index in range(5):
+                        run.message("user", f"message {index}")
+            with pytest.raises(CaptureIncomplete):
+                client.close(5)
+            assert client.status.buffered_events > 0
+            assert client.status.incomplete
+        finally:
+            server.close()

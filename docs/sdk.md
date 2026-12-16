@@ -145,6 +145,10 @@ server creation: no context activates, but an open server run may remain.
 The exporter holds events in memory, so a process that dies takes its
 unexported evidence with it. The spool is the optional answer: a small
 on-disk queue that survives the crash and can be drained by the next process.
+Events in a batch the server never accepted are spooled, and so is every event
+still queued when `close()` returns, so a process exiting during an outage
+leaves all of its unexported evidence on disk. Spooled events still count as
+`buffered_events` in `ExportStatus`, because the server has not received them.
 
 ```python
 client = AnvilClient(
