@@ -10,6 +10,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from .database import project_connection
@@ -85,6 +86,17 @@ def require_storable(value: object) -> None:
 
 class Conflict(ValueError):
     pass
+
+
+def is_unique_violation(error: IntegrityError) -> bool:
+    """Whether an insert collided with an existing key.
+
+    Identifiers are global, but row-level security hides other projects'
+    rows from the lookups that precede an insert. A collision with an
+    invisible row therefore surfaces only as this violation, and is answered
+    as the same conflict a visible one gets.
+    """
+    return getattr(error.orig, "sqlstate", None) == "23505"
 
 
 class RunNotFound(ValueError):
@@ -195,19 +207,24 @@ async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
                 raise Conflict("Sequence mismatch")
             if current_bytes + sizes[event.event_id] > MAX_RUN_BYTES:
                 raise PayloadTooLarge("Run storage limit exceeded")
-            await connection.execute(text("""
-                INSERT INTO events (event_id, project_id, run_id, stream_id, sequence,
-                  schema_version, event_type, occurred_at, trace_id, span_id,
-                  parent_event_ids, invocation_id, payload, content_hash, replay_safe)
-                VALUES (:event, :project, :run, :stream, :sequence, '1', :type,
-                  :occurred_at, :trace_id, :span_id, CAST(:parents AS jsonb),
-                  :invocation, CAST(:payload AS jsonb), :hash, :replay_safe)
-            """), {"event": event.event_id, "project": project_id, "run": run_id,
-                   "stream": stream_id, "sequence": event.sequence, "type": event.type,
-                   "occurred_at": event.occurred_at, "trace_id": event.trace_id,
-                   "span_id": event.span_id, "parents": json.dumps([str(item) for item in event.parent_event_ids]),
-                   "invocation": event.invocation_id, "payload": json.dumps(event.payload),
-                   "hash": digest, "replay_safe": event.replay_safe})
+            try:
+                await connection.execute(text("""
+                    INSERT INTO events (event_id, project_id, run_id, stream_id, sequence,
+                      schema_version, event_type, occurred_at, trace_id, span_id,
+                      parent_event_ids, invocation_id, payload, content_hash, replay_safe)
+                    VALUES (:event, :project, :run, :stream, :sequence, '1', :type,
+                      :occurred_at, :trace_id, :span_id, CAST(:parents AS jsonb),
+                      :invocation, CAST(:payload AS jsonb), :hash, :replay_safe)
+                """), {"event": event.event_id, "project": project_id, "run": run_id,
+                       "stream": stream_id, "sequence": event.sequence, "type": event.type,
+                       "occurred_at": event.occurred_at, "trace_id": event.trace_id,
+                       "span_id": event.span_id, "parents": json.dumps([str(item) for item in event.parent_event_ids]),
+                       "invocation": event.invocation_id, "payload": json.dumps(event.payload),
+                       "hash": digest, "replay_safe": event.replay_safe})
+            except IntegrityError as error:
+                if is_unique_violation(error):
+                    raise Conflict("Event identity already exists") from None
+                raise
             sequence += 1
             accepted += 1
             charged += sizes[event.event_id]

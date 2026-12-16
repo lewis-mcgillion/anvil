@@ -107,3 +107,13 @@ def test_raw_non_finite_number_is_400_before_any_database_access(literal):
     assert response.status_code == 400, response.text
     assert response.headers["content-type"].startswith("application/problem+json")
     assert response.json()["code"] == "invalid_request"
+
+
+@pytest.mark.parametrize(("sqlstate", "unique"), [("23505", True), ("23514", False),
+                                                  ("23503", False), (None, False)])
+def test_only_a_unique_violation_counts_as_an_identity_collision(sqlstate, unique):
+    from types import SimpleNamespace
+    from sqlalchemy.exc import IntegrityError
+    from anvil_server.events import is_unique_violation
+    original = SimpleNamespace() if sqlstate is None else SimpleNamespace(sqlstate=sqlstate)
+    assert is_unique_violation(IntegrityError("INSERT", {}, original)) is unique
