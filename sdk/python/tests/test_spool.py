@@ -647,7 +647,7 @@ class TestCloseDuringAnOutage:
                                  redaction=RedactionPolicy(allow=("/content",)))
             emitted = []
             for number in range(4):
-                with client.run(f"agent-{number}", run_id=uuid7()) as run:
+                with client.run(f"agent-{number}", run_id=uuid7(), stream_id=uuid7()) as run:
                     for index in range(5):
                         emitted.append(run.message("user", f"message {index}"))
             with pytest.raises(CaptureIncomplete):
@@ -670,7 +670,7 @@ class TestCloseDuringAnOutage:
             client = AnvilClient(project_id=uuid7(), transport=HTTPTransport(server.endpoint, "key"),
                                  redaction=RedactionPolicy(allow=("/content",)))
             for number in range(4):
-                with client.run(f"agent-{number}", run_id=uuid7()) as run:
+                with client.run(f"agent-{number}", run_id=uuid7(), stream_id=uuid7()) as run:
                     for index in range(5):
                         run.message("user", f"message {index}")
             with pytest.raises(CaptureIncomplete):
@@ -709,7 +709,7 @@ class TestSpoolKeepsSequenceOrderAtClose:
                              exporter=ExporterConfig(request_timeout=request_timeout),
                              spool=SpoolConfig(directory=tmp_path / "spool"),
                              redaction=RedactionPolicy(allow=("/content",)))
-        with client.run("agent", run_id=uuid7()) as run:
+        with client.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
             # The worker takes run.started (sequence 0) as a batch on its own.
             assert transport.entered.wait(5)
             for index in range(5):
@@ -759,7 +759,7 @@ class TestCloseSpoolsAtWireSequences:
                              exporter=ExporterConfig(request_timeout=60.0),
                              spool=SpoolConfig(directory=tmp_path / "spool"),
                              redaction=RedactionPolicy(allow=("/content",)))
-        with client.run("agent", run_id=uuid7()) as run:
+        with client.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
             # Too large to send: it and its gap marker take local sequences
             # 1 and 2, but on the wire the gap is 1, so the server expects 2.
             run.message("user", "x" * 300_000)
@@ -830,7 +830,7 @@ class TestWorkerAndCloseSpoolABatchOnce:
                 return getattr(real, name)
 
         exporter._condition = Window()
-        with client.run("agent", run_id=uuid7()):
+        with client.run("agent", run_id=uuid7(), stream_id=uuid7()):
             pass
         with pytest.raises(CaptureError):
             client.close(5)
