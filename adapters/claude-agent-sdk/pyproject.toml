@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anvil-claude-agent-sdk-spike"
+version = "0.0.0"
+description = "Pinned Claude Agent SDK and Claude Code interception spike for Anvil"
+requires-python = ">=3.12,<3.13"
+license = "Apache-2.0"
+dependencies = ["claude-agent-sdk==0.2.197"]
+
+[project.optional-dependencies]
+test = ["pytest==8.3.5"]
+
+[tool.setuptools]
+packages = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
