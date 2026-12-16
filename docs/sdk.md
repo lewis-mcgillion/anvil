@@ -96,8 +96,11 @@ Error and chunk evidence is intentionally replay-ineligible.
 ## Bounds, retries, errors and cleanup
 
 `ExporterConfig` defaults to 2,000 events / 16 MiB including in-flight data,
-with at most 500 events / 4 MiB per same-run, same-stream batch. Events over
-256 KiB are dropped with a `size_limit` signal. The event path never waits
+with at most 500 events / 4 MiB per same-run, same-stream batch. The server
+measures each event as its own re-serialization, which is slightly larger than
+the SDK's encoding, so the exporter budgets `SERVER_EVENT_OVERHEAD` (64) extra
+bytes per event against both limits. Events within that allowance of 256 KiB
+are dropped with a `size_limit` signal. The event path never waits
 for queue space. Overflow emits a static `CaptureWarning`, increments sticky
 loss counters and reserves out-of-band `capture.gap` evidence. At most
 128 pending stream summaries (or `max_events`, whichever is smaller) are

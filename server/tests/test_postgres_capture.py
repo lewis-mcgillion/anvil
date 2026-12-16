@@ -184,6 +184,67 @@ async def test_sdk_reuses_sequences_after_long_retry_after_429(engine, monkeypat
         engine, monkeypatch, [Response(429, {"Retry-After": "30"}, b"")], later_messages=1)
 
 
+class SlowFirstBatchTransport:
+    """Real HTTP transport that holds the first event batch so a backlog builds up."""
+
+    def __init__(self, inner, delay):
+        self.inner = inner
+        self.delay = delay
+        self.statuses: list[int] = []
+
+    def post(self, path, body, idempotency_key, timeout):
+        batch = path.split("?")[0].endswith("events:batch")
+        if batch and not self.statuses:
+            time.sleep(self.delay)
+        response = self.inner.post(path, body, idempotency_key, timeout)
+        if batch:
+            self.statuses.append(response.status)
+        return response
+
+
+@pytest.mark.asyncio
+async def test_sdk_batches_of_large_events_fit_the_servers_batch_limit(engine, monkeypatch):
+    capture = await _key(engine, ["capture:write"])
+    reader = await _key(engine, ["runs:read"])
+    monkeypatch.setenv("ANVIL_DATABASE_URL", os.environ["ANVIL_TEST_DATABASE_URL"])
+    monkeypatch.setenv("ANVIL_CURSOR_SECRET", CURSOR_SECRET.decode())
+
+    def upload(endpoint):
+        transport = SlowFirstBatchTransport(HTTPTransport(endpoint, capture), delay=0.8)
+        sdk = AnvilClient(project_id=str(PROJECT), transport=transport,
+                          redaction=RedactionPolicy(allow=("/content",)))
+        with sdk.run("backlog-agent") as run:
+            for index in range(900):
+                run.message("user", f"{index:06d}" + "x" * 10_000)
+        try:
+            sdk.close(timeout=60)
+        except CaptureIncomplete:
+            pass  # Reported through the status assertions below, which name the cause.
+        return run.run_id, transport.statuses, sdk.status
+
+    with LiveServer(app) as endpoint:
+        run_id, statuses, status = await asyncio.to_thread(upload, endpoint)
+    assert 413 not in statuses, statuses
+    assert status.dropped_events == 0, status
+    assert status.failed_batches == 0, status
+
+    app.state.engine = engine
+    app.state.cursor_secret = CURSOR_SECRET
+    stored, cursor = [], None
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        while True:
+            params = {"project_id": str(PROJECT), "limit": 500} | ({"cursor": cursor} if cursor else {})
+            response = await client.get(f"/v1/runs/{run_id}/events", params=params,
+                                        headers={"Authorization": f"Bearer {reader}"})
+            assert response.status_code == 200, response.text
+            stored.extend(response.json()["items"])
+            cursor = response.json().get("next_cursor")
+            if cursor is None:
+                break
+    assert len(stored) == 902
+    assert [item["sequence"] for item in stored] == list(range(902))
+
+
 async def _project(engine, scopes=("capture:write",)):
     """A fresh project and key, so size and quota state never leaks between tests."""
     project, principal, key_id, token = new_uuid7(), new_uuid7(), new_uuid7(), issue_key()
