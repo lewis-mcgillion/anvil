@@ -952,3 +952,37 @@ for (const [name, setup] of [
     await expect(page.getByRole("alert")).toContainText("invalid or expired");
   });
 }
+
+test("moving between projects and home keeps the loaded project list", async ({ page }) => {
+  const finished: string[] = [];
+  page.on("requestfinished", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path === "/v1/projects" || path === "/v1/runs") finished.push(path);
+  });
+  await projects(page);
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
+  await page.goto("/");
+  await signIn(page);
+  await expect(page.getByRole("link", { name: "Alpha", exact: true })).toBeVisible();
+  await page.evaluate(() => {
+    new MutationObserver(() => {
+      if (document.body.textContent?.includes("Loading projects...")) document.documentElement.dataset.flashed = "true";
+    }).observe(document.body, { childList: true, subtree: true, characterData: true });
+  });
+  const before = finished.filter((path) => path === "/v1/projects").length;
+  finished.length = 0;
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await expect(page.getByText("No recorded runs in this project.")).toBeVisible();
+  await page.waitForTimeout(300);
+  expect(before).toBeGreaterThan(0);
+  expect(finished.filter((path) => path === "/v1/projects")).toHaveLength(0);
+  expect(finished.filter((path) => path === "/v1/runs")).toHaveLength(1);
+  await page.goBack();
+  await expect(page.getByRole("heading", { name: "Projects", exact: true })).toBeVisible();
+  await page.goForward();
+  await expect(page.getByRole("heading", { name: "Alpha", exact: true })).toBeVisible();
+  await page.getByLabel("Project", { exact: true }).selectOption({ label: "Beta" });
+  await expect(page.getByRole("heading", { name: "Beta", exact: true })).toBeVisible();
+  await expect(page.locator("html[data-flashed]")).toHaveCount(0);
+  expect(finished.filter((path) => path === "/v1/projects")).toHaveLength(0);
+});
