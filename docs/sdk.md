@@ -174,6 +174,14 @@ server creation: no context activates, but an open server run may remain.
 The exporter holds events in memory, so a process that dies takes its
 unexported evidence with it. The spool is the optional answer: a small
 on-disk queue that survives the crash and can be drained by the next process.
+Events in a batch the server never accepted are spooled, and so is every event
+still queued when `close()` returns, so a process exiting during an outage
+leaves all of its unexported evidence on disk. A batch still in flight at
+`close()` is spooled then, ahead of the queued events, so the spool keeps each
+run's events in sequence order and a drain can deliver them. If that request
+succeeds after all, the drain re-sends those events and the server
+acknowledges them as duplicates. Spooled events still count as
+`buffered_events` in `ExportStatus`, because the server has not received them.
 
 ```python
 from pathlib import Path
@@ -237,7 +245,9 @@ confirmed.
 
 The server stores a stream's events only at consecutive sequences. An event
 is spooled with the sequence the server refused it at, so after an outage
-several records can share one number. Before sending, the drain numbers each
+several records can share one number. An event spooled by `close()` that was
+never sent carries the sequence the exporter would have sent it at next, so a
+stream's lowest spooled number is where the server's copy of it ends. Before sending, the drain numbers each
 stream's records on from the lowest one, in the order they were spooled, and
 writes the new numbers back to the records (keeping their age). A drain that
 fails or crashes then re-sends identical events, which the server counts as
