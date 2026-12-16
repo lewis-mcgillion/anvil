@@ -196,9 +196,14 @@ deletes. `Spool.drain(transport, project_id=...)` re-sends recovered records
 in per-run batches of at most `max_batch` events (default 100). Each serialized
 request body is at most 4 MiB, including the JSON envelope and separators.
 The drain deletes each record only after the server acknowledges it, so a crash mid-drain
-re-sends rather than loses — the idempotency key makes that safe. A drain
-stops at the first transport failure and leaves everything it has not
-confirmed.
+re-sends rather than loses — the idempotency key makes that safe.
+
+A batch the server permanently rejects (`400`, `404`, `409` or `422`) cannot
+succeed on any later attempt. The drain deletes it, counts its records in
+`SpoolStatus.rejected` (which makes `SpoolStatus.incomplete` true) and moves on,
+so one bad run cannot block the others. Any other failure, such as a network
+error, `401`, `403`, `413`, `429` or a `5xx`, stops the drain and leaves
+everything it has not confirmed.
 
 A spool failure never becomes a capture failure: the exporter's hand-off is
 best effort, because the event is already lost from the server's point of

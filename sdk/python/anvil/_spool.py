@@ -55,7 +55,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from ._transport import CaptureError, Transport, acknowledged, batch_path
+from ._transport import CaptureError, CaptureRejected, Transport, acknowledged, batch_path
 from ._types import uuid7
 
 __all__ = ["SPOOL_VERSION", "SpoolConfig", "SpoolStatus", "SpoolError", "Spool"]
@@ -101,11 +101,12 @@ class SpoolStatus:
     corrupt: int
     expired: int
     drained: int
+    rejected: int = 0
 
     @property
     def incomplete(self) -> bool:
         """Whether evidence was lost rather than merely delayed."""
-        return bool(self.refused or self.corrupt or self.expired)
+        return bool(self.refused or self.corrupt or self.expired or self.rejected)
 
 
 class Spool:
@@ -113,7 +114,7 @@ class Spool:
 
     def __init__(self, config: SpoolConfig) -> None:
         self.config = config
-        self._refused = self._corrupt = self._expired = self._drained = 0
+        self._refused = self._corrupt = self._expired = self._drained = self._rejected = 0
         self._prepare()
 
     # -- directory ---------------------------------------------------------
@@ -312,8 +313,11 @@ class Spool:
 
         Records are grouped per run, sent with an idempotency key and deleted
         only after the server acknowledges them, so a crash mid-drain
-        re-sends rather than loses. Stops at the first failure and leaves
-        every unconfirmed record in place; the caller can retry later.
+        re-sends rather than loses. A batch the server permanently rejects
+        (400, 404, 409 or 422) is deleted, counted in ``status.rejected``
+        and skipped, so one bad run cannot block the others. Any other
+        failure stops the drain and leaves every unconfirmed record in
+        place; the caller can retry later.
         """
         if max_batch < 1:
             raise ValueError("max_batch must be positive")
@@ -329,16 +333,22 @@ class Spool:
             if not batch:
                 return True
             body = prefix + b",".join(wire for _, wire in batch) + suffix
+            rejected = False
             try:
                 response = transport.post(batch_path(run_id, project_id), body,
                                           uuid7(), timeout)
                 acknowledged(response, len(batch))
+            except CaptureRejected:
+                rejected = True
             except CaptureError:
                 return False
             for path, _ in batch:
                 self.release(path)
-            accepted += len(batch)
-            self._drained += len(batch)
+            if rejected:
+                self._rejected += len(batch)
+            else:
+                accepted += len(batch)
+                self._drained += len(batch)
             batch.clear()
             return True
 
@@ -362,4 +372,4 @@ class Spool:
         records, held = self._usage()
         return SpoolStatus(records=records, bytes=held, refused=self._refused,
                            corrupt=self._corrupt, expired=self._expired,
-                           drained=self._drained)
+                           drained=self._drained, rejected=self._rejected)

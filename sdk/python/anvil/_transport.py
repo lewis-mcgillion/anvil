@@ -23,6 +23,16 @@ class CaptureIncomplete(CaptureError):
     """Capture lost evidence or could not drain within the caller's deadline."""
 
 
+class CaptureRejected(CaptureError):
+    """The server permanently rejected a batch: sending it again cannot succeed."""
+
+
+#: Statuses that reject the batch itself rather than the request's context.
+#: Authentication, size and server failures are absent: a later attempt, with
+#: other credentials or smaller batches, can still succeed.
+REJECTIONS = frozenset({400, 404, 409, 422})
+
+
 @dataclass(frozen=True)
 class Response:
     status: int
@@ -102,6 +112,8 @@ def retry_after(headers: Mapping[str, str]) -> float:
 
 
 def acknowledged(response: Response, count: int) -> None:
+    if response.status in REJECTIONS:
+        raise CaptureRejected(f"capture HTTP status {response.status}")
     if response.status != 200:
         raise CaptureError(f"capture HTTP status {response.status}")
     try:

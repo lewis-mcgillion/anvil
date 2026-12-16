@@ -180,3 +180,20 @@ def test_duplicate_acknowledgement_and_retry_exhaustion() -> None:
         sdk.close()
     assert transport.calls[0][1:3] == transport.calls[1][1:3]
     assert sdk.status.incomplete
+
+
+@pytest.mark.parametrize("status", [400, 404, 409, 422])
+def test_a_permanent_rejection_is_its_own_error(status) -> None:
+    from anvil._transport import CaptureRejected, acknowledged
+
+    with pytest.raises(CaptureRejected, match=f"^capture HTTP status {status}$"):
+        acknowledged(Response(status, {}, b""), 1)
+
+
+@pytest.mark.parametrize("status", [401, 403, 408, 413, 429, 500, 503])
+def test_other_failures_are_not_rejections(status) -> None:
+    from anvil._transport import CaptureRejected, acknowledged
+
+    with pytest.raises(CaptureError, match=f"^capture HTTP status {status}$") as raised:
+        acknowledged(Response(status, {}, b""), 1)
+    assert not isinstance(raised.value, CaptureRejected)

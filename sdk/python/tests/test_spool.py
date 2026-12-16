@@ -468,3 +468,59 @@ def _everything(directory: Path) -> str:
         path.read_bytes().decode("utf-8", "replace")
         for path in directory.rglob("*") if path.is_file()
     )
+
+
+class _AnswersOneRunWith(_Accepting):
+    """Answers ``status`` for one run and accepts every other run."""
+
+    def __init__(self, run_id: str, status: int) -> None:
+        super().__init__()
+        self.run_id, self.status = run_id, status
+
+    def post(self, path, body, key, timeout):
+        if f"/runs/{self.run_id}/" in path:
+            self.calls.append((path, body, key, timeout))
+            return Response(self.status, {}, b"")
+        return super().post(path, body, key, timeout)
+
+
+def _posted_runs(transport) -> list[str]:
+    return [json.loads(body)["events"][0]["run_id"] for _, body, _, _ in transport.calls]
+
+
+class TestPermanentRejection:
+    @staticmethod
+    def three_runs(spool) -> list[str]:
+        runs = [uuid7(), uuid7(), uuid7()]
+        for run in runs:
+            assert spool.store(event(run))
+        return runs
+
+    @pytest.mark.parametrize("status", [400, 404, 409, 422])
+    def test_a_rejected_run_is_skipped_and_the_others_are_delivered(self, spool, status) -> None:
+        first, second, third = self.three_runs(spool)
+        transport = _AnswersOneRunWith(first, status)
+        assert spool.drain(transport) == 2
+        assert _posted_runs(transport) == [first, second, third]
+        assert spool.status.rejected == 1
+        assert spool.status.records == 0
+        assert spool.status.drained == 2
+        assert spool.status.incomplete is True
+
+    def test_a_rejected_record_is_never_posted_again(self, spool) -> None:
+        first, _, _ = self.three_runs(spool)
+        spool.drain(_AnswersOneRunWith(first, 409))
+        again = _AnswersOneRunWith(first, 409)
+        assert spool.drain(again) == 0
+        assert again.calls == []
+        assert spool.status.rejected == 1
+
+    @pytest.mark.parametrize("status", [401, 403, 408, 413, 429, 500, 503])
+    def test_a_transient_failure_stops_the_drain_and_keeps_every_record(self, spool, status) -> None:
+        first, _, _ = self.three_runs(spool)
+        transport = _AnswersOneRunWith(first, status)
+        assert spool.drain(transport) == 0
+        assert _posted_runs(transport) == [first]
+        assert spool.status.records == 3
+        assert spool.status.rejected == 0
+        assert spool.status.incomplete is False
