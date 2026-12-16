@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 import os
 import json
+import logging
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 
@@ -14,6 +15,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError, TimeoutError as SQLAlchemyTimeoutError
 
 from .database import engine_for, project_connection
 from .secret_files import deployment_secret
@@ -135,24 +137,65 @@ class BodyLimitMiddleware:
         await send({"type": "http.response.body", "body": body})
 
 
+logger = logging.getLogger("anvil_server")
+
+#: OS errors that say where a file is, not whether the database answers.
+_FILE_ERRORS = (FileNotFoundError, FileExistsError, PermissionError,
+                IsADirectoryError, NotADirectoryError)
+
+
+def database_unreachable(error: BaseException) -> bool:
+    """Whether a fault means the database could not be reached at all.
+
+    Follows SQLAlchemy's wrapped driver error and explicit ``raise ... from``
+    causes, but not implicit context, which may be an unrelated earlier error.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, OSError) and not isinstance(current, _FILE_ERRORS):
+            return True
+        if isinstance(current, DBAPIError) and current.connection_invalidated:
+            return True
+        if isinstance(current, SQLAlchemyTimeoutError):
+            return True
+        orig = getattr(current, "orig", None)
+        current = orig if isinstance(orig, BaseException) else current.__cause__
+    return False
+
+
 app.add_middleware(BodyLimitMiddleware)
-# Outermost, so every response -- including a rejected oversized body and an
-# unhandled error -- carries the security headers.
-app.add_middleware(SecurityMiddleware)
-
-
-@app.exception_handler(RequestValidationError)
-async def invalid_request(request: Request, exc: RequestValidationError):
-    return problem(request, 400, "invalid_request", "Request failed schema validation")
 
 
 @app.middleware("http")
 async def request_context(request: Request, call_next):
     request_id = str(uuid.uuid4())
     request.state.request_id = request_id
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    except Exception as error:
+        # The detail never names the exception, its SQL or a table: the
+        # request id is the client's handle on the logged traceback.
+        if database_unreachable(error):
+            logger.error("Database unreachable request_id=%s", request_id, exc_info=error)
+            response = problem(request, 503, "not_ready", "Database unavailable")
+        else:
+            logger.error("Unhandled error request_id=%s", request_id, exc_info=error)
+            response = problem(request, 500, "internal", "An internal error occurred")
     response.headers["X-Request-ID"] = request_id
     return response
+
+
+# Outermost, so every response -- including a rejected oversized body and an
+# unhandled error turned into a problem by request_context -- carries the
+# security headers.
+app.add_middleware(SecurityMiddleware)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request: Request, exc: RequestValidationError):
+    return problem(request, 400, "invalid_request", "Request failed schema validation")
 
 
 def problem(request: Request, status: int, code: str, detail: str) -> JSONResponse:
