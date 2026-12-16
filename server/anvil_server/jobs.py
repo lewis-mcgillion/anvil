@@ -203,6 +203,30 @@ class JobQueue:
             """), {"project": project_id, "id": job_id, "token": lease_token,
                    "error": error})).scalar_one_or_none()
 
+    async def abandon(self, project_id: UUID, job_id: UUID, error: str) -> str | None:
+        """Fail a job whose processor raised before it could finish the job itself.
+
+        The caller holds no lease token, so only a job whose lease is still live
+        is touched: that lease is the one the failed processor took in this
+        tick, since no other worker can claim a job before its lease expires.
+        A seal job's run is reopened so it can be sealed again.
+        """
+        async with project_connection(self.engine, project_id) as connection:
+            status = (await connection.execute(text("""
+                UPDATE jobs SET
+                  status = CASE WHEN status = 'cancelling' THEN 'cancelled' ELSE 'failed' END,
+                  outcome = CASE WHEN status = 'cancelling' THEN 'cancelled' ELSE 'failed' END,
+                  error = :error, finished_at = clock_timestamp(),
+                  lease_token = NULL, lease_expires_at = NULL, heartbeat_at = NULL
+                WHERE project_id = :project AND id = :id
+                  AND status IN ('running', 'cancelling')
+                  AND lease_expires_at > clock_timestamp()
+                RETURNING status
+            """), {"project": project_id, "id": job_id, "error": error})).scalar_one_or_none()
+            if status is not None:
+                await _reopen_seal_run(connection, project_id, job_id)
+            return status
+
     async def recover_expired(self, project_id: UUID) -> int:
         async with project_connection(self.engine, project_id) as connection:
             rows = (await connection.execute(text("""
