@@ -78,6 +78,21 @@ allowlists omit unselected siblings. Unknown top-level fields are discarded.
 
 Credential-shaped keys (authorization, cookies, passwords, secrets, tokens,
 API keys and credentials) are recursively scrubbed even in allowed data.
+A key is credential-shaped when any of its words names a credential, the rule
+the server uses (`access_token`, `X-API-Key`, `client_secret_jwt`,
+`password_confirmation`, `private_key_pem`). Words split on case changes and
+digits, so `apiKey2` and `new_password1` count too, and plurals count
+(`api_keys`, `refresh_tokens`, `secrets`, `cookies`). The exception is `tokens`
+as a usage count: it is kept when it is the first word or every word before it
+is a usage word such as `max`, `input`, `output`, `total`, `prompt`,
+`completion`, `reasoning` or `cached`, so `max_tokens`, `input_tokens` and
+`cache_read_input_tokens` are kept while `access_tokens` is scrubbed. Words that
+merely contain a credential word are not credentials, so `tokenizer`,
+`secretary` and `passwordless` are kept. A key whose
+last word says it describes a credential rather than holds one (`count(s)`,
+`limit(s)`, `budget`, `usage`, `length`, `size`, `total`, `enabled`, `disabled`,
+`required`, `shown`, `banner`, `policy` or `type`) is also kept, so
+`prompt_token_count` and `cookie_banner_shown` survive.
 Built-in patterns scrub bearer credentials, common inline credential
 assignments and `sk-` keys. Custom regular expressions also scrub metadata,
 values and matching object keys. This is not a universal secret detector:
@@ -96,8 +111,11 @@ Error and chunk evidence is intentionally replay-ineligible.
 ## Bounds, retries, errors and cleanup
 
 `ExporterConfig` defaults to 2,000 events / 16 MiB including in-flight data,
-with at most 500 events / 4 MiB per same-run, same-stream batch. Events over
-256 KiB are dropped with a `size_limit` signal. The event path never waits
+with at most 500 events / 4 MiB per same-run, same-stream batch. The server
+measures each event as its own re-serialization, which is slightly larger than
+the SDK's encoding, so the exporter budgets `SERVER_EVENT_OVERHEAD` (64) extra
+bytes per event against both limits. Events within that allowance of 256 KiB
+are dropped with a `size_limit` signal. The event path never waits
 for queue space. Overflow emits a static `CaptureWarning`, increments sticky
 loss counters and reserves out-of-band `capture.gap` evidence. At most
 128 pending stream summaries (or `max_events`, whichever is smaller) are
@@ -145,6 +163,14 @@ server creation: no context activates, but an open server run may remain.
 The exporter holds events in memory, so a process that dies takes its
 unexported evidence with it. The spool is the optional answer: a small
 on-disk queue that survives the crash and can be drained by the next process.
+Events in a batch the server never accepted are spooled, and so is every event
+still queued when `close()` returns, so a process exiting during an outage
+leaves all of its unexported evidence on disk. A batch still in flight at
+`close()` is spooled then, ahead of the queued events, so the spool keeps each
+run's events in sequence order and a drain can deliver them. If that request
+succeeds after all, the drain re-sends those events and the server
+acknowledges them as duplicates. Spooled events still count as
+`buffered_events` in `ExportStatus`, because the server has not received them.
 
 ```python
 from pathlib import Path
@@ -208,7 +234,9 @@ confirmed.
 
 The server stores a stream's events only at consecutive sequences. An event
 is spooled with the sequence the server refused it at, so after an outage
-several records can share one number. Before sending, the drain numbers each
+several records can share one number. An event spooled by `close()` that was
+never sent carries the sequence the exporter would have sent it at next, so a
+stream's lowest spooled number is where the server's copy of it ends. Before sending, the drain numbers each
 stream's records on from the lowest one, in the order they were spooled, and
 writes the new numbers back to the records (keeping their age). A drain that
 fails or crashes then re-sends identical events, which the server counts as

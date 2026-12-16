@@ -740,7 +740,8 @@ async def test_verified_archive_import_is_scoped_and_immutable(engine):
         falsified = {**recording, "events": [{**recording["events"][0], "payload": {"changed": True}}]}
         validate_recording_archive(export_bundle(sealed["recording_id"], {}, falsified))
     import_project = UUID("0199b167-0000-7000-8000-000000000012")
-    async with engine.begin() as connection:
+    # ON CONFLICT checks the new row against the projects read policy, so scope it.
+    async with project_connection(engine, import_project) as connection:
         await connection.execute(text("""
             INSERT INTO projects(id, organization_id, slug, name)
             VALUES (:id, '0199b167-0000-7000-8000-000000000001', 'import-target', 'Import target')
@@ -873,6 +874,7 @@ async def test_a_comparison_detects_changed_arguments_and_pages_its_findings(eng
     candidate_run, candidate_stream = await create_run(engine, PROJECT)
     await ingest(engine, PROJECT, candidate_run, candidate_stream,
                  _tool_events(candidate_run, candidate_stream, arguments={"sku": "XYZ"}))
+    await seal_run(engine, PROJECT, candidate_run)
 
     queued = await create_comparison(engine, PROJECT,
                                      baseline_recording_id=baseline_recording,
@@ -907,6 +909,8 @@ async def test_an_identical_candidate_passes_and_has_no_findings(engine):
     candidate_run, candidate_stream = await create_run(engine, PROJECT)
     await ingest(engine, PROJECT, candidate_run, candidate_stream,
                  _tool_events(candidate_run, candidate_stream, arguments={"sku": "ABC"}))
+    # Only complete evidence can pass (#277), so the candidate is sealed too.
+    await seal_run(engine, PROJECT, candidate_run)
     queued = await create_comparison(engine, PROJECT,
                                      baseline_recording_id=baseline_recording,
                                      candidate_run_id=candidate_run)
@@ -916,6 +920,68 @@ async def test_an_identical_candidate_passes_and_has_no_findings(engine):
     page, cursor = await list_divergences(engine, PROJECT, queued["comparison_id"])
     # No findings is an empty page, not a missing resource.
     assert page == [] and cursor is None
+
+
+async def _compared(engine, baseline_recording, candidate_run):
+    queued = await create_comparison(engine, PROJECT, baseline_recording_id=baseline_recording,
+                                     candidate_run_id=candidate_run)
+    assert await process_comparison(engine, PROJECT, queued["job_id"])
+    resolved = await get_comparison(engine, PROJECT, queued["comparison_id"])
+    page, _cursor = await list_divergences(engine, PROJECT, queued["comparison_id"], limit=100)
+    gaps = [row["summary"] for row in page if row["category"] == "capture_gap"]
+    return resolved, page, gaps
+
+
+def _started_event(run_id, stream_id):
+    return _tool_events(run_id, stream_id, arguments={"sku": "ABC"})[:1]
+
+
+@pytest.mark.asyncio
+async def test_an_incomplete_baseline_and_open_candidate_are_inconclusive(engine):
+    baseline_run, baseline_stream = await create_run(engine, PROJECT)
+    await ingest(engine, PROJECT, baseline_run, baseline_stream,
+                 _started_event(baseline_run, baseline_stream))
+    sealed = await seal_run(engine, PROJECT, baseline_run, acknowledge_incomplete=True)
+    candidate_run, candidate_stream = await create_run(engine, PROJECT)
+    await ingest(engine, PROJECT, candidate_run, candidate_stream,
+                 _started_event(candidate_run, candidate_stream))
+
+    resolved, _page, gaps = await _compared(engine, UUID(sealed["recording_id"]), candidate_run)
+    assert resolved["status"] == "succeeded"
+    assert resolved["deterministic"] == "inconclusive"
+    assert resolved["infrastructure"] == "ok"
+    assert any(gap.startswith("run: baseline:") for gap in gaps)
+    assert any(gap.startswith("run: candidate:") for gap in gaps)
+
+
+@pytest.mark.asyncio
+async def test_an_open_candidate_is_inconclusive_with_a_gap_for_the_candidate_only(engine):
+    baseline_recording = await _sealed_baseline(engine, {"sku": "ABC"})
+    candidate_run, candidate_stream = await create_run(engine, PROJECT)
+    await ingest(engine, PROJECT, candidate_run, candidate_stream,
+                 _tool_events(candidate_run, candidate_stream, arguments={"sku": "ABC"}))
+
+    resolved, _page, gaps = await _compared(engine, baseline_recording, candidate_run)
+    assert resolved["deterministic"] == "inconclusive"
+    assert gaps and all(gap.startswith("run: candidate:") for gap in gaps)
+
+
+@pytest.mark.asyncio
+async def test_a_real_difference_still_fails_against_an_incomplete_baseline(engine):
+    baseline_run, baseline_stream = await create_run(engine, PROJECT)
+    events = _tool_events(baseline_run, baseline_stream, arguments={"sku": "ABC"})
+    events[-1] = events[-1].model_copy(update={"payload": {"outcome": "succeeded", "output": "a"}})
+    await ingest(engine, PROJECT, baseline_run, baseline_stream, events)
+    sealed = await seal_run(engine, PROJECT, baseline_run, acknowledge_incomplete=True)
+    candidate_run, candidate_stream = await create_run(engine, PROJECT)
+    events = _tool_events(candidate_run, candidate_stream, arguments={"sku": "ABC"})
+    events[-1] = events[-1].model_copy(update={"payload": {"outcome": "succeeded", "output": "b"}})
+    await ingest(engine, PROJECT, candidate_run, candidate_stream, events)
+    await seal_run(engine, PROJECT, candidate_run)
+
+    resolved, page, _gaps = await _compared(engine, UUID(sealed["recording_id"]), candidate_run)
+    assert resolved["deterministic"] == "fail"
+    assert "changed_output" in [row["category"] for row in page]
 
 
 def _chained_tool_events(run_id, stream_id, calls):
@@ -1380,3 +1446,86 @@ async def test_immutable_rows_can_only_be_deleted_by_a_declared_deletion(engine)
         assert (await connection.execute(text("""
             SELECT count(*) FROM events WHERE project_id = :project AND event_id = :event
         """), {"project": PROJECT, "event": event_id})).scalar_one() == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_comparison_retries_with_one_key_create_one_comparison(engine):
+    baseline_recording = await _sealed_baseline(engine, {"sku": "ABC"})
+    candidate_run, candidate_stream = await create_run(engine, PROJECT)
+    await ingest(engine, PROJECT, candidate_run, candidate_stream,
+                 _tool_events(candidate_run, candidate_stream, arguments={"sku": "ABC"}))
+    token = await _key(engine, ["replay:write"])
+    key = "same-key-" + new_uuid7().hex[:12]
+    body = {"baseline_recording_id": str(baseline_recording), "candidate_run_id": str(candidate_run)}
+    url = f"/v1/projects/{PROJECT}/comparisons"
+    headers = {"Authorization": f"Bearer {token}", "Idempotency-Key": key}
+    app.state.engine = engine
+
+    async def count():
+        async with project_connection(engine, PROJECT) as connection:
+            return (await connection.execute(text("""
+                SELECT count(*) FROM comparisons
+                WHERE project_id = :project AND candidate_run_id = :run
+            """), {"project": PROJECT, "run": candidate_run})).scalar_one()
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        responses = await asyncio.gather(*(client.post(url, json=body, headers=headers)
+                                           for _ in range(6)))
+        assert [response.status_code for response in responses] == [202] * 6, \
+            [response.text for response in responses]
+        assert len({response.json()["job_id"] for response in responses}) == 1
+        assert len({response.headers["Location"] for response in responses}) == 1
+        assert await count() == 1
+        seventh = await client.post(url, json=body, headers=headers)
+        assert seventh.status_code == 202, seventh.text
+        assert seventh.json()["job_id"] == responses[0].json()["job_id"]
+        changed = await client.post(url, json={**body, "judge": "strict"}, headers=headers)
+        assert changed.status_code == 409, changed.text
+    assert await count() == 1
+
+
+@pytest.mark.asyncio
+async def test_runtime_role_sees_and_changes_only_the_scoped_project(engine):
+    other = UUID("0199b167-0000-7000-8000-000000000012")
+    async with engine.begin() as connection:
+        assert (await connection.execute(text("SELECT count(*) FROM projects"))).scalar_one() == 0
+        unscoped = await connection.execute(text("UPDATE projects SET name = name"))
+        assert unscoped.rowcount == 0
+    async with project_connection(engine, PROJECT) as connection:
+        visible = (await connection.execute(text("SELECT id FROM projects"))).scalars().all()
+        assert visible == [PROJECT]
+        foreign = await connection.execute(text("UPDATE projects SET name = name WHERE id = :other"),
+                                           {"other": other})
+        assert foreign.rowcount == 0
+        scoped = await connection.execute(text("UPDATE projects SET name = name"))
+        assert scoped.rowcount == 1
+
+
+@pytest.mark.asyncio
+async def test_ready_reads_migrations_as_the_runtime_role_which_cannot_write_them(engine, monkeypatch):
+    monkeypatch.setattr(app.state, "engine", engine, raising=False)
+    monkeypatch.setattr(app.state, "cursor_secret", b"0123456789abcdef0123456789abcdef", raising=False)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/health/ready")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "ok"}
+
+    from sqlalchemy.exc import ProgrammingError
+    with pytest.raises(ProgrammingError, match="permission denied"):
+        async with engine.begin() as connection:
+            await connection.execute(text("INSERT INTO schema_migrations (version) VALUES ('9999_forged')"))
+
+
+@pytest.mark.asyncio
+async def test_readiness_against_a_healthy_database_answers_within_a_second(engine, monkeypatch):
+    import time
+
+    monkeypatch.setattr(app.state, "engine", engine, raising=False)
+    monkeypatch.setattr(app.state, "cursor_secret", b"0123456789abcdef0123456789abcdef", raising=False)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        started = time.monotonic()
+        response = await client.get("/health/ready")
+        elapsed = time.monotonic() - started
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "ok"}
+    assert elapsed < 1
