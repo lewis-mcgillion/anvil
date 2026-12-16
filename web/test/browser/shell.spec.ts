@@ -960,11 +960,13 @@ const archiveBody = "PK\u0003\u0004mocked-anvil-archive";
 
 type SeenRequest = { method: string; path: string; search: URLSearchParams;
   headers: Record<string, string>; body: string | null };
+// A job entry with `httpStatus` answers that poll with an error response instead
+// of a job. The jobs array is used as given, so a test can append to it.
 type ExportMock = { post?: { status: number; json: unknown }; jobs?: object[] };
 
 async function exportDashboard(page: Page, mock: ExportMock = {}) {
   const seen: SeenRequest[] = [];
-  const jobs = [...(mock.jobs ?? [])];
+  const jobs = mock.jobs ?? [];
   await page.route("**/v1/**", (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -976,7 +978,8 @@ async function exportDashboard(page: Page, mock: ExportMock = {}) {
         execution_state: "succeeded", recording_id: exportRecordingId },
       { id: "0199b167-0000-7000-8000-000000000032", project_id: first.id, agent_name: "unrecorded-agent",
         capture_state: "open", execution_state: "running", recording_id: null },
-    ], next_cursor: null } });
+    ].filter((run) => !url.searchParams.has("capture_state") ||
+      run.capture_state === url.searchParams.get("capture_state")), next_cursor: null } });
     if (url.pathname === `/v1/recordings/${exportRecordingId}/exports`) {
       const post = mock.post ?? { status: 202, json: { job_id: exportJobId,
         job_url: `/v1/projects/${first.id}/jobs/${exportJobId}`, status: "queued" } };
@@ -984,6 +987,11 @@ async function exportDashboard(page: Page, mock: ExportMock = {}) {
     }
     if (url.pathname === `/v1/projects/${first.id}/jobs/${exportJobId}`) {
       const job = jobs.length > 1 ? jobs.shift() : jobs[0];
+      if (job && "httpStatus" in job) {
+        const status = (job as { httpStatus: number }).httpStatus;
+        return route.fulfill({ status, json: { type: "https://anvil.dev/problems/error", title: "Error",
+          status, code: "error", request_id: `request-${status}` } });
+      }
       return route.fulfill({ json: job });
     }
     if (url.pathname === `/v1/projects/${first.id}/exports/${exportJobId}/archive`) {
@@ -1062,6 +1070,115 @@ test("export recording shows a rejected export request without polling", async (
   await expect(recordedRun(page).getByRole("button", { name: "Export recording" })).toBeEnabled();
   expect(seen.some((request) => request.path.includes("/jobs/"))).toBe(false);
   expect(seen.some((request) => request.path.endsWith("/archive"))).toBe(false);
+});
+
+function jobPolls(seen: SeenRequest[]) {
+  return seen.filter((request) => request.path === `/v1/projects/${first.id}/jobs/${exportJobId}`).length;
+}
+
+test("changing the capture status filter mid-export keeps polling and downloads", async ({ page }) => {
+  const jobs: object[] = [{ status: "running" }];
+  const seen = await exportDashboard(page, { jobs });
+  const button = () => recordedRun(page).getByRole("button", { name: "Export recording" });
+  await button().click();
+  await expect(recordedRun(page).getByRole("status")).toContainText("running");
+  await page.getByLabel("Capture status").selectOption("sealed_complete");
+  await expect(page.getByText("recorded-agent", { exact: true })).toBeVisible();
+  await expect(button()).toBeDisabled();
+  await expect(recordedRun(page).getByRole("status")).toContainText("running");
+  const before = jobPolls(seen);
+  await expect.poll(() => jobPolls(seen)).toBeGreaterThan(before + 1);
+  await expect(button()).toBeDisabled();
+  const download = page.waitForEvent("download");
+  jobs.push({ status: "succeeded", outcome: "succeeded", kind: "export" });
+  expect((await download).suggestedFilename()).toBe(`${exportRecordingId}.anvil`);
+  await expect(button()).toBeEnabled();
+  expect(seen.filter((request) => request.method === "POST")).toHaveLength(1);
+});
+
+test("an export whose run the text filter hides still finishes and downloads", async ({ page }) => {
+  const jobs: object[] = [{ status: "running" }];
+  const seen = await exportDashboard(page, { jobs });
+  const button = () => recordedRun(page).getByRole("button", { name: "Export recording" });
+  await button().click();
+  await expect(recordedRun(page).getByRole("status")).toContainText("running");
+  const filter = page.getByLabel("Filter runs by agent or ID");
+  await filter.fill("unrecorded");
+  await expect(page.getByText("recorded-agent", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("status").filter({ hasText: exportRecordingId })).toContainText("running");
+  const before = jobPolls(seen);
+  await expect.poll(() => jobPolls(seen)).toBeGreaterThan(before + 1);
+  await filter.fill("");
+  await expect(button()).toBeDisabled();
+  await filter.fill("unrecorded");
+  const download = page.waitForEvent("download");
+  jobs.push({ status: "succeeded", outcome: "succeeded", kind: "export" });
+  expect((await download).suggestedFilename()).toBe(`${exportRecordingId}.anvil`);
+  await filter.fill("");
+  await expect(button()).toBeEnabled();
+  expect(seen.filter((request) => request.method === "POST")).toHaveLength(1);
+});
+
+test("an export hidden by the text filter reports its failure", async ({ page }) => {
+  const jobs: object[] = [{ status: "running" }];
+  await exportDashboard(page, { jobs });
+  await recordedRun(page).getByRole("button", { name: "Export recording" }).click();
+  await expect(recordedRun(page).getByRole("status")).toContainText("running");
+  await page.getByLabel("Filter runs by agent or ID").fill("unrecorded");
+  jobs.push({ status: "failed", outcome: "failed", error: "archive too large" });
+  await expect(page.getByRole("alert").filter({ hasText: exportRecordingId })).toContainText("archive too large");
+});
+
+test("a 429 while polling an export is retried and the export still downloads", async ({ page }) => {
+  const seen = await exportDashboard(page, { jobs: [
+    { status: "running" },
+    { httpStatus: 429 },
+    { httpStatus: 503 },
+    { status: "succeeded", outcome: "succeeded", kind: "export" },
+  ] });
+  const download = page.waitForEvent("download");
+  await recordedRun(page).getByRole("button", { name: "Export recording" }).click();
+  await expect(recordedRun(page).getByRole("button", { name: "Export recording" })).toBeDisabled();
+  expect((await download).suggestedFilename()).toBe(`${exportRecordingId}.anvil`);
+  expect(jobPolls(seen)).toBe(4);
+  await expect(recordedRun(page).getByRole("alert")).toHaveCount(0);
+  await expect(recordedRun(page).getByRole("button", { name: "Export recording" })).toBeEnabled();
+});
+
+test("export polling gives up after repeated 429s and reports it", async ({ page }) => {
+  const seen = await exportDashboard(page, { jobs: [{ status: "running" }, { httpStatus: 429 }] });
+  await page.clock.install();
+  await recordedRun(page).getByRole("button", { name: "Export recording" }).click();
+  for (let step = 0; step < 12 && !(await recordedRun(page).getByRole("alert").count()); step++) {
+    await page.clock.runFor(30_000);
+  }
+  await expect(recordedRun(page).getByRole("alert")).toContainText("HTTP 429");
+  await expect(recordedRun(page).getByRole("button", { name: "Export recording" })).toBeEnabled();
+  const polls = jobPolls(seen);
+  await page.clock.runFor(60_000);
+  expect(jobPolls(seen)).toBe(polls);
+});
+
+test("a 401 while polling an export returns to the sign-in form", async ({ page }) => {
+  const seen = await exportDashboard(page, { jobs: [{ status: "running" }, { httpStatus: 401 }] });
+  await recordedRun(page).getByRole("button", { name: "Export recording" }).click();
+  await expect(page.getByRole("heading", { name: "Sign in to Anvil" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
+  await expect(page.getByRole("alert")).toContainText("invalid or expired");
+  const polls = jobPolls(seen);
+  await page.waitForTimeout(1500);
+  expect(jobPolls(seen)).toBe(polls);
+});
+
+test("leaving the project mid-export stops polling", async ({ page }) => {
+  const seen = await exportDashboard(page, { jobs: [{ status: "running" }] });
+  await recordedRun(page).getByRole("button", { name: "Export recording" }).click();
+  await expect(recordedRun(page).getByRole("status")).toContainText("running");
+  await page.getByRole("link", { name: "Anvil projects" }).click();
+  await expect(page.getByRole("heading", { name: "Projects", exact: true })).toBeVisible();
+  const polls = jobPolls(seen);
+  await page.waitForTimeout(1500);
+  expect(jobPolls(seen)).toBe(polls);
 });
 
 test("moving between projects and home keeps the loaded project list", async ({ page }) => {

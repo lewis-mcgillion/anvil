@@ -97,6 +97,16 @@ and restarts pagination, so it covers every run, not only loaded pages. The text
 filter searches loaded runs only; when it finds none and more pages exist, it
 says so instead of reporting that no runs match.
 
+Export recording jobs belong to the project overview, keyed by run ID, not to
+the run row. Changing either filter, or a refresh of the run list, does not stop
+an export: its button stays disabled until the job finishes, and the archive
+downloads or the error is shown. While a filter hides the run, its export status
+or error is listed under "Exports of runs not shown". Leaving the project
+overview stops polling. A 429 or 5xx while polling the job or fetching the
+archive is retried up to five times in a row, honouring `Retry-After` or backing
+off exponentially from one second (each wait capped at 30 seconds); a 401 ends
+the session like any other dashboard request.
+
 Watching a run refreshes the first page of the run list at most once a second,
 however many frames arrive, and merges it into the runs already loaded. When the
 stream ends the Watch control returns to idle and a status says live updates
