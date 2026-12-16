@@ -54,6 +54,11 @@ paths:
       tags: [capture]
       operationId: createProject
       summary: Create a project.
+      description: |
+        Reserved. This server does not create projects over HTTP: an
+        operator provisions them. A request without a bearer credential
+        receives `401`; any other well-formed request receives `501`
+        with code `not_implemented`.
       security:
         - bearerAuth: [admin]
       parameters:
@@ -76,6 +81,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
     get:
       tags: [capture]
       operationId: listProjects
@@ -215,10 +221,7 @@ paths:
       security:
         - bearerAuth: [runs:read]
       parameters:
-        - name: project_id
-          in: query
-          schema:
-            $ref: '#/components/schemas/Uuid'
+        - $ref: '#/components/parameters/ProjectIdQuery'
         - name: execution_state
           in: query
           schema:
@@ -250,6 +253,7 @@ paths:
         - bearerAuth: [runs:read]
       parameters:
         - $ref: '#/components/parameters/RunId'
+        - $ref: '#/components/parameters/ProjectIdQuery'
       responses:
         '200':
           description: The run.
@@ -507,6 +511,7 @@ paths:
         - bearerAuth: [runs:read]
       parameters:
         - $ref: '#/components/parameters/RecordingId'
+        - $ref: '#/components/parameters/ProjectIdQuery'
         - name: projection_version
           in: query
           schema:
@@ -707,6 +712,7 @@ paths:
       security:
         - bearerAuth: [replay:write]
       parameters:
+        - $ref: '#/components/parameters/ProjectIdQuery'
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
@@ -733,6 +739,7 @@ paths:
         - bearerAuth: [runs:read]
       parameters:
         - $ref: '#/components/parameters/ReexecutionId'
+        - $ref: '#/components/parameters/ProjectIdQuery'
       responses:
         '200':
           description: Re-execution with status and manifest.
@@ -1191,6 +1198,8 @@ paths:
       summary: Prometheus metrics. Operator scope required.
       security:
         - bearerAuth: [metrics:read]
+      parameters:
+        - $ref: '#/components/parameters/ProjectIdQuery'
       responses:
         '200':
           description: Prometheus text exposition format.
@@ -1412,6 +1421,19 @@ components:
             detail: Scope replay:write is required for this operation.
             code: forbidden
             request_id: 018f3c4a-9c6b-7c2e-9f5a-2d1f0b9a8c7d
+    NotImplemented:
+      description: The operation is published but this server does not offer it.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: https://anvil.dev/problems/not-implemented
+            title: Not implemented
+            status: 501
+            detail: Project creation is not available over HTTP; projects are provisioned by an operator
+            code: not_implemented
+            request_id: 018f3c4a-9c6b-7c2e-9f5a-2d1f0b9a8c7d
     NotFound:
       description: Resource does not exist in the caller's scope.
       content:
@@ -1566,6 +1588,7 @@ components:
             - infrastructure_error
             - internal
             - method_not_allowed
+            - not_implemented
         request_id:
           type: string
           description: Server-generated request correlation ID.
