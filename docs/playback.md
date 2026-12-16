@@ -57,6 +57,16 @@ Google ADK adapter emit, and the fields playback and stream reconstruction
 read. A regression test asserts all four agree, because a producer/consumer
 field-name split silently drops streamed content from every projection.
 
+Stream reconstruction checks each invocation's `chunk_index` values against
+their causal order. A missing, duplicate or out-of-order index marks the
+stream `truncated` and adds `chunk_gaps`, which names each index and its
+problem (`missing`, `duplicate` or `out_of_order`, with the chunk's
+`event_id` where one exists). A duplicate chunk is dropped, so its text is
+never presented twice. A stream whose indexes run contiguously from 0 has no
+`chunk_gaps` and reconstructs exactly as before. A chunk without an index is
+presented as recorded and is not checked. An index that is not a
+non-negative integer makes the stream unreconstructable.
+
 ## REST interface
 
 Both endpoints require the `runs:read` scope and are project-scoped.
@@ -76,7 +86,11 @@ events in memory between requests, least recently used first out, up to
 200,000 events across runs. Every request still checks authorization and that
 the run exists before using them. `streams` returns the
 reconstructed presentation per invocation: the text a user saw, its frames and
-whether the stream was `truncated`.
+whether the stream was `truncated`. The full `text` appears once per stream.
+Each frame carries only its own `delta`, its `index` and its presentation
+`offset`; the text shown at frame *i* is the concatenation of the deltas of
+frames `0..i`. Repeating the cumulative text in every frame made a response
+grow with the square of the stream's length.
 
 Failure responses use the standard problem shape, where the stable identifier
 is in `code` (`type` stays `about:blank`):

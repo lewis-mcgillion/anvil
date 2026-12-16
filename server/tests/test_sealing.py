@@ -42,3 +42,63 @@ def test_schema_two_requires_event_content_hashes():
     with pytest.raises(ValueError, match="content hash"):
         seal("run", "project", [event], [{"stream_id": "main", "terminal": True}], [],
              schema_version="2")
+
+
+def _run(*middle):
+    """A one-stream run: run.started, the given (type, invocation) events, run.completed."""
+    kinds = [("run.started", None), *middle, ("run.completed", None)]
+    return [{"event_id": f"e{index}", "stream_id": "main", "sequence": index, "type": kind,
+             "invocation_id": invocation, "replay_safe": True}
+            for index, (kind, invocation) in enumerate(kinds)]
+
+
+TERMINAL = [{"stream_id": "main", "terminal": True}]
+
+
+@pytest.mark.parametrize("middle", [
+    [("tool.requested", "x"), ("model.completed", "x")],
+    [("model.requested", "x"), ("tool.failed", "x")],
+    [("tool.completed", "x"), ("tool.requested", "x")],
+    [("model.failed", "x"), ("model.requested", "x")],
+    [("tool.requested", "x"), ("tool.completed", "x"), ("tool.completed", "x"), ("tool.requested", "x")],
+    [("tool.requested", "x")],
+    [("model.completed", "x")],
+    [("tool.requested", None), ("tool.completed", None)],
+])
+def test_each_request_needs_a_later_resolution_of_its_own_kind(middle):
+    events = _run(*middle)
+    with pytest.raises(IncompleteCapture, match="unmatched or ambiguous invocation"):
+        seal("run", "project", events, TERMINAL, [])
+    acknowledged = seal("run", "project", events, TERMINAL, [], True)
+    assert acknowledged["capture_completeness"] == "sealed_incomplete"
+    assert acknowledged["replay_eligibility"] == "ineligible"
+
+
+def test_resolution_order_follows_sequence_not_list_order():
+    events = _run(("tool.requested", "x"), ("tool.completed", "x"))
+    # Listed request-first, but stored with the completion at the earlier sequence.
+    events[1]["sequence"], events[2]["sequence"] = 2, 1
+    with pytest.raises(IncompleteCapture, match="unmatched or ambiguous invocation"):
+        seal("run", "project", events, TERMINAL, [])
+    # Listed completion-first, but stored request-first: complete.
+    events = _run(("tool.requested", "x"), ("tool.completed", "x"))
+    result = seal("run", "project", [events[0], events[2], events[1], events[3]], TERMINAL, [])
+    assert result["capture_completeness"] == "sealed_complete"
+
+
+@pytest.mark.parametrize("middle", [
+    [("tool.requested", "x"), ("tool.completed", "x")],
+    [("tool.requested", "x"), ("tool.failed", "x")],
+    [("model.requested", "x"), ("model.completed", "x")],
+    [("model.requested", "x"), ("model.failed", "x")],
+    [("model.requested", "x"), ("tool.requested", "x"), ("tool.completed", "x"),
+     ("model.completed", "x")],
+    [("tool.requested", "x"), ("tool.completed", "x"), ("tool.requested", "x"),
+     ("tool.completed", "x")],
+    [("tool.requested", "x"), ("tool.requested", "y"), ("tool.completed", "y"),
+     ("tool.completed", "x")],
+])
+def test_requests_resolved_by_their_own_later_completion_seal_complete(middle):
+    result = seal("run", "project", _run(*middle), TERMINAL, [])
+    assert result["capture_completeness"] == "sealed_complete"
+    assert result["replay_eligibility"] == "eligible"
