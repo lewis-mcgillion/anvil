@@ -92,6 +92,11 @@ project in the path or in a required `project_id` query parameter:
 - `GET /v1/recordings/{recording_id}?project_id=...` returns manifest
   eligibility.
 
+The run list's capture-status filter is sent to the server as `capture_state`
+and restarts pagination, so it covers every run, not only loaded pages. The text
+filter searches loaded runs only; when it finds none and more pages exist, it
+says so instead of reporting that no runs match.
+
 Watching a run refreshes the first page of the run list at most once a second,
 however many frames arrive, and merges it into the runs already loaded. When the
 stream ends the Watch control returns to idle and a status says live updates

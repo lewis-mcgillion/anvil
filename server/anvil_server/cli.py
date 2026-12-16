@@ -40,6 +40,7 @@ from typing import Any, Iterable, Mapping
 
 import typer
 
+from .canonical import NO_CANONICAL_FORM, CanonicalizationError
 from .playback import (
     PROJECTION_VERSION,
     SUPPORTED_PROJECTION_VERSIONS,
@@ -273,6 +274,13 @@ def _token_or_env(token: str | None) -> str | None:
     return token or os.environ.get("ANVIL_TOKEN")
 
 
+def _hash(projection) -> str:
+    try:
+        return projection_hash(projection)
+    except CanonicalizationError:
+        raise CliError("Recording cannot be projected: " + NO_CANONICAL_FORM, EXIT_UNPROJECTABLE)
+
+
 @playback_app.command("projection")
 def projection_command(
     recording: pathlib.Path = _RECORDING,
@@ -299,6 +307,7 @@ def projection_command(
                 "Cursor does not identify an event in this recording", EXIT_USAGE
             )
     projection = index.at(position)
+    digest = _hash(projection)
     _emit(
         {
             **PLAYBACK_MODE,
@@ -308,7 +317,7 @@ def projection_command(
             "event_count": len(index),
             "cursor": index.cursor(position),
             "next_cursor": index.cursor(position + 1) if position < len(index) else None,
-            "projection_hash": projection_hash(projection),
+            "projection_hash": digest,
             "projection": projection,
         }
     )
@@ -408,7 +417,7 @@ def verify_command(
     """
     events, run_id = _load(recording, api, project, run, _token_or_env(token), timeout)
     index = _index(events, run_id, projection_version)
-    actual = projection_hash(index.full())
+    actual = _hash(index.full())
     matched = expect is None or actual == expect
     _emit(
         {

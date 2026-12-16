@@ -286,15 +286,20 @@ export async function listProjects(
   return data;
 }
 
+export type CaptureState = Run["capture_state"];
+
 export async function listProjectRuns(client: ReturnType<typeof dashboardClient>,
-                                      signal: AbortSignal, projectId: string, cursor?: string) {
+                                      signal: AbortSignal, projectId: string, cursor?: string,
+                                      captureState?: CaptureState) {
   const { data } = await client.GET("/runs", {
-    params: { query: { project_id: projectId, limit: 100, ...(cursor ? { cursor } : {}) } },
+    params: { query: { project_id: projectId, limit: 100, ...(cursor ? { cursor } : {}),
+      ...(captureState ? { capture_state: captureState } : {}) } },
     signal,
   });
   if (!data || !Array.isArray(data.items) ||
       !(data.next_cursor === null || (typeof data.next_cursor === "string" && data.next_cursor.length > 0)) ||
       data.items.some((run) => !run || run.project_id !== projectId || typeof run.id !== "string" ||
+        (captureState !== undefined && run.capture_state !== captureState) ||
         typeof run.capture_state !== "string" || typeof run.execution_state !== "string" ||
         typeof run.agent_name !== "string") ||
       new Set(data.items.map((run) => run.id)).size !== data.items.length) {

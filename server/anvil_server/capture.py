@@ -131,9 +131,11 @@ async def seal_run(engine: AsyncEngine, project_id: UUID, run_id: UUID,
         """), {"id": recording_id, "project": project_id, "run": run_id,
                "schema": manifest["schema_version"], "manifest": manifest_bytes.decode(),
                "hash": hashlib.sha256(manifest_bytes).hexdigest()})
+        # A client clock that runs ahead can record started_at in the future;
+        # the run still ends no earlier than it started (runs_check).
         await connection.execute(text("""
             UPDATE runs SET capture_status = :capture, execution_outcome = :outcome,
-              finished_at = clock_timestamp()
+              finished_at = GREATEST(clock_timestamp(), started_at)
             WHERE id = :run AND project_id = :project
         """), {"capture": manifest["capture_completeness"], "outcome": manifest["execution_outcome"],
                "run": run_id, "project": project_id})
