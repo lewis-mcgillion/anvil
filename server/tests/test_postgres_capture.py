@@ -490,8 +490,8 @@ def _invalid(response):
     assert response.json()["code"] == "invalid_request"
 
 
-async def _listed_sequences(engine, api, project, run_id):
-    # Capture keys may not also read runs, so list through a separate reader key.
+async def _reader_headers(engine, project):
+    """Capture keys may not also read runs, so reads use a separate reader key."""
     principal, key_id, token = new_uuid7(), new_uuid7(), issue_key()
     async with engine.begin() as connection:
         await connection.execute(text("""
@@ -507,8 +507,12 @@ async def _listed_sequences(engine, api, project, run_id):
         """), {"id": key_id, "organization": ORGANIZATION, "project": project,
                "principal": principal, "name": str(key_id), "prefix": token[:16],
                "hash": key_hash(token), "scopes": ["runs:read"]})
+    return {"Authorization": f"Bearer {token}"}
+
+
+async def _listed_sequences(engine, api, project, run_id):
     response = await api.get(f"/v1/projects/{project}/runs/{run_id}/events",
-                             headers={"Authorization": f"Bearer {token}"})
+                             headers=await _reader_headers(engine, project))
     assert response.status_code == 200, response.text
     return [item["sequence"] for item in response.json()["items"]]
 
@@ -579,3 +583,41 @@ async def test_nul_in_artifact_name_is_400_and_stores_nothing(engine, api):
         assert (await connection.execute(text(
             "SELECT count(*) FROM artifacts WHERE project_id = :project AND run_id = :run"),
             {"project": project, "run": run_id})).scalar_one() == 0
+
+
+@pytest.mark.asyncio
+async def test_run_started_ahead_of_the_server_clock_still_seals(engine, api):
+    from datetime import timedelta
+    from anvil_server.worker import work_once
+    project, headers = await _project(engine)
+    started_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+    opened = await api.post(f"/v1/projects/{project}/runs", headers={
+        **headers, "Idempotency-Key": str(new_uuid7())},
+        json={"agent_name": "agent", "adapter": "manual", "adapter_version": "1",
+              "started_at": started_at.isoformat()})
+    assert opened.status_code == 201, opened.text
+    run_id, stream_id = opened.json()["id"], opened.json()["stream_id"]
+    events = [
+        {**_event(run_id, stream_id, 0, {"agent_name": "agent", "adapter": "manual",
+                                         "adapter_version": "1"}), "type": "run.started"},
+        {**_event(run_id, stream_id, 1, {"outcome": "succeeded"}), "type": "run.completed"},
+    ]
+    stored = await api.post(f"/v1/projects/{project}/runs/{run_id}/events:batch",
+                            headers={**headers, "Idempotency-Key": str(new_uuid7())},
+                            json={"events": events})
+    assert stored.status_code == 200, stored.text
+    sealed = await api.post(f"/v1/runs/{run_id}:seal", params={"project_id": str(project)},
+                            headers=headers)
+    assert sealed.status_code == 202, sealed.text
+    assert await work_once(engine, project)
+    reader = await _reader_headers(engine, project)
+    run = await api.get(f"/v1/runs/{run_id}", params={"project_id": str(project)}, headers=reader)
+    assert run.status_code == 200, run.text
+    assert run.json()["capture_state"] == "sealed_complete"
+    assert datetime.fromisoformat(run.json()["started_at"]) == started_at
+    assert datetime.fromisoformat(run.json()["ended_at"]) >= started_at
+    async with project_connection(engine, project) as connection:
+        job = (await connection.execute(text(
+            "SELECT status FROM jobs WHERE project_id = :project AND id = :job"),
+            {"project": project, "job": UUID(sealed.json()["job_id"])})).scalar_one()
+    assert job == "succeeded"
