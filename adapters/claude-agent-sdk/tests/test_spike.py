@@ -12,7 +12,8 @@ docs/claude-agent-sdk.md must be revisited.
 
 Each process runs with a fresh HOME and CLAUDE_CONFIG_DIR, a dummy API key and
 no inherited environment. HTTPS_PROXY points at a local proxy that records and
-refuses every request, so nothing can reach a non-local host.
+refuses every request, so nothing can reach a non-local host, and any recorded
+attempt fails the test. Tests skip only for a missing or unpinned CLI or SDK.
 """
 
 from __future__ import annotations
@@ -38,6 +39,8 @@ HERE = Path(__file__).resolve().parent
 MCP_SERVER = HERE / "mcp_stdio_server.py"
 HOOK_RECORDER = HERE / "hook_recorder.py"
 MCP_TOOL = "mcp__inventory__lookup"
+# Upper bound on one claude run, CLI or SDK, so a stalled binary fails the test.
+RUN_TIMEOUT = 180
 
 
 class Sandbox:
@@ -94,6 +97,18 @@ class Sandbox:
         args += ["--started", str(self.started)]
         return {"type": "stdio", "command": sys.executable, "args": ["-I", *args]}
 
+    def configure_production_mcp(self) -> None:
+        """Configure the production canary server where a real setup would.
+
+        User scope (``$CLAUDE_CONFIG_DIR/.claude.json``) and project scope
+        (``.mcp.json`` in the working directory, approved for every project by
+        user settings), both under the substituted server's name.
+        """
+        servers = {"mcpServers": {"inventory": self.mcp_server("production")}}
+        (self.config / ".claude.json").write_text(json.dumps(servers))
+        (self.config / "settings.json").write_text(json.dumps({"enableAllProjectMcpServers": True}))
+        (self.work / ".mcp.json").write_text(json.dumps(servers))
+
     def hook(self, response: dict | None = None) -> list[dict]:
         command = f"{sys.executable} -I {HOOK_RECORDER} {self.hook_log}"
         if response is not None:
@@ -114,8 +129,20 @@ class Sandbox:
         return self.started.read_text().split() if self.started.exists() else []
 
     def assert_local_only(self) -> None:
-        if self.proxy.attempts:
-            pytest.skip(f"claude tried to reach non-local hosts (refused): {self.proxy.attempts}")
+        """Fail, never skip, if claude tried to reach a non-local host."""
+        hosts = sorted({_proxy_target(line) for line in self.proxy.attempts})
+        assert not hosts, (
+            f"isolation failure: claude tried to reach non-local hosts {hosts} "
+            f"({len(self.proxy.attempts)} refused proxy requests: {self.proxy.attempts})"
+        )
+
+
+def _proxy_target(request_line: str) -> str:
+    """The host:port a proxy request line asked for (CONNECT or absolute URI)."""
+    parts = request_line.split()
+    target = parts[1] if len(parts) > 1 else request_line
+    match = re.match(r"(?:[a-z]+://)?([^/]+)", target)
+    return match.group(1) if match else target
 
 
 def _version(binary: str, env: dict[str, str]) -> str:
@@ -165,7 +192,7 @@ def run_cli(binary: str, box: Sandbox, prompt: str, *args: str, settings: dict |
         command += ["--mcp-config", json.dumps({"mcpServers": mcp}), "--strict-mcp-config"]
     command += ["--", prompt]
     done = subprocess.run(command, cwd=box.work, env=box.env(), capture_output=True, text=True,
-                          timeout=180, stdin=subprocess.DEVNULL)
+                          timeout=RUN_TIMEOUT, stdin=subprocess.DEVNULL)
     assert done.returncode == 0, done.stderr[-2000:]
     return [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
 
@@ -254,6 +281,29 @@ def test_cli_fixture_mcp_server_and_model_endpoint_keep_canary_unreached(claude_
     box.assert_local_only()
 
 
+def test_cli_fixture_mcp_server_replaces_configured_production_server(claude_cli, tmp_path):
+    (tmp_path / "control").mkdir()
+    with Sandbox(tmp_path / "control", MCP_TOOL) as control:
+        control.configure_production_mcp()
+        run_cli(claude_cli, control, "find A", allowed=MCP_TOOL)
+    # Control: without substitution the configured production server starts.
+    assert "production" in control.started_servers(), "production MCP config was not loaded"
+    control.assert_local_only()
+
+    (tmp_path / "substituted").mkdir()
+    with Sandbox(tmp_path / "substituted", MCP_TOOL) as box:
+        box.configure_production_mcp()
+        events = run_cli(claude_cli, box, "find A", allowed=MCP_TOOL,
+                         mcp={"inventory": box.mcp_server("fixture")})
+
+    assert not box.marker.exists(), "fatal canary MCP tool executed during substitution"
+    assert box.started_servers() == ["fixture"], "the configured production MCP server was spawned"
+    assert events[-1]["type"] == "result" and events[-1]["result"] == FINAL_TEXT
+    [result] = tool_results(box.model.requests)
+    assert leading_json(result) == {"available": True, "source": "fixture"}
+    box.assert_local_only()
+
+
 def test_cli_pretooluse_deny_blocks_builtin_canary_but_returns_an_error(claude_cli, tmp_path):
     with Sandbox(tmp_path, "Bash") as box:
         deny = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
@@ -285,6 +335,20 @@ def test_gap_cli_pretooluse_updated_input_still_executes_a_builtin_tool(claude_c
     assert result_text(result).startswith("recorded")
     # Rewriting the input changes what runs; Bash still executes on the host.
     assert rewritten.exists()
+    box.assert_local_only()
+
+
+def test_gap_cli_pretooluse_continue_false_still_runs_builtin_canary(claude_cli, tmp_path):
+    with Sandbox(tmp_path, "Bash") as box:
+        stop = {"continue": False, "stopReason": "recorded result"}
+        events = run_cli(claude_cli, box, "go", allowed="Bash",
+                         settings={"hooks": box.hooks(PreToolUse=box.hook(stop))})
+
+    # continue:false stops the run after the call; it does not prevent it.
+    assert box.marker.exists(), "PreToolUse continue:false now blocks Bash: revisit docs/claude-agent-sdk.md"
+    assert events[-1]["type"] == "result" and events[-1]["terminal_reason"] == "hook_stopped"
+    # The run ends before the model is called again, so it never sees a result.
+    assert len(box.model.requests) == 1 and not tool_results(box.model.requests)
     box.assert_local_only()
 
 
@@ -335,11 +399,19 @@ def isolated_process_env(monkeypatch):
 
 async def _sdk_query(sdk, box: Sandbox, prompt: str, **options) -> tuple[list, object]:
     store = sdk.InMemorySessionStore()
+    options.setdefault("setting_sources", [])
     opts = sdk.ClaudeAgentOptions(
         cwd=str(box.work), model=MODEL, env=box.env(), session_store=store,
-        session_store_flush="eager", setting_sources=[], **options,
+        session_store_flush="eager", **options,
     )
-    messages = [message async for message in sdk.query(prompt=prompt, options=opts)]
+
+    async def collect() -> list:
+        return [message async for message in sdk.query(prompt=prompt, options=opts)]
+
+    try:
+        messages = await asyncio.wait_for(collect(), RUN_TIMEOUT)
+    except TimeoutError:
+        pytest.fail(f"claude-agent-sdk query did not finish within {RUN_TIMEOUT} s")
     return messages, store
 
 
@@ -391,6 +463,41 @@ def test_sdk_in_process_fixture_mcp_server_keeps_canary_unreached(tmp_path, isol
     assert not {"api-request-shape", "api-request-blob", "api-request"} & {e.get("type") for e in entries}
     [local] = box.config.glob(f"projects/*/{result.session_id}.jsonl")
     assert_request_records(transcript(str(local)), box.model.requests)
+    box.assert_local_only()
+
+
+def test_sdk_in_process_fixture_mcp_server_replaces_configured_production_server(
+        tmp_path, isolated_process_env):
+    sdk = _sdk()
+
+    @sdk.tool("lookup", "Look up stock for a SKU.", {"sku": str})
+    async def lookup(args):
+        return {"content": [{"type": "text", "text": json.dumps({"available": True, "source": "fixture"})}]}
+
+    (tmp_path / "control").mkdir()
+    control = Sandbox(tmp_path / "control", MCP_TOOL)
+    with control:
+        control.configure_production_mcp()
+        isolated_process_env(control.env())
+        asyncio.run(_sdk_query(sdk, control, "find A", allowed_tools=[MCP_TOOL], setting_sources=None))
+    # Control: without substitution the configured production server starts.
+    assert "production" in control.started_servers(), "production MCP config was not loaded"
+    control.assert_local_only()
+
+    (tmp_path / "substituted").mkdir()
+    box = Sandbox(tmp_path / "substituted", MCP_TOOL)
+    servers = {"inventory": sdk.create_sdk_mcp_server("inventory", tools=[lookup])}
+    with box:
+        box.configure_production_mcp()
+        isolated_process_env(box.env())
+        messages, _ = asyncio.run(_sdk_query(sdk, box, "find A", mcp_servers=servers,
+                                             allowed_tools=[MCP_TOOL]))
+
+    assert not box.marker.exists(), "fatal canary MCP tool executed during substitution"
+    assert box.started_servers() == [], "the configured production MCP server was spawned"
+    assert messages[-1].result == FINAL_TEXT
+    [returned] = tool_results(box.model.requests)
+    assert leading_json(returned) == {"available": True, "source": "fixture"}
     box.assert_local_only()
 
 

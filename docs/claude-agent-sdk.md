@@ -35,9 +35,11 @@ uv pip sync --python .venv-casdk/bin/python adapters/claude-agent-sdk/requiremen
 .venv-casdk/bin/python -m pytest -q adapters/claude-agent-sdk/tests
 ```
 
-Without `claude-agent-sdk` the three SDK tests skip. Without a `claude` binary the
-five CLI tests skip. Neither needs provider credentials or network beyond
-`127.0.0.1`:
+Without `claude-agent-sdk` the four SDK tests skip. Without a `claude` binary the
+seven CLI tests skip. A missing or unpinned CLI or SDK is the only reason a test
+skips. Neither needs provider credentials or network beyond `127.0.0.1`. Every
+CLI run and every SDK query is bounded at 180 seconds, so a stalled `claude`
+fails the test instead of hanging the suite:
 
 - `tests/scripted_model.py` is a standard-library HTTP server that speaks enough of
   the Anthropic Messages API to return scripted assistant turns. It sends a
@@ -50,11 +52,12 @@ five CLI tests skip. Neither needs provider credentials or network beyond
   `os.environ` into the CLI's environment (`ClaudeAgentOptions.env` only adds to it
   and overrides it), so the SDK tests empty `os.environ` first.
 - `HTTPS_PROXY` and `HTTP_PROXY` point at a local proxy that records every request
-  and refuses it. If a run records a non-local attempt, the test skips and names
+  and refuses it. If a run records a non-local attempt, the test fails and names
   the hosts. With `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` no attempt was
-  recorded. Without that variable, Claude Code 2.1.348 made five
-  `CONNECT api.anthropic.com:443` attempts during one run, even though
-  `ANTHROPIC_BASE_URL` was local. The proxy refused them.
+  recorded. Without that variable, Claude Code 2.1.348 made several
+  `CONNECT api.anthropic.com:443` attempts in every run (four or five per run in
+  the spike's reruns), even though `ANTHROPIC_BASE_URL` was local. The proxy
+  refused them, and every test failed.
 - `ENABLE_TOOL_SEARCH=false` is required. Without it MCP tools are deferred behind
   `ToolSearch` and are missing from the first request's tool list.
 
@@ -108,9 +111,13 @@ canary.
   `--strict-mcp-config`, which ignores every other MCP configuration. For the SDK,
   pass `mcp_servers=` with an in-process `create_sdk_mcp_server` fixture or a
   fixture stdio server, and `setting_sources=[]`. The production server is never
-  started. This must happen in configuration. Claude Code spawns stdio MCP servers
-  at session start, before any hook runs or any tool is called, so a hook cannot
-  stop a production server from starting.
+  started. The tests pin this with the production server configured under the
+  same name in user scope (`$CLAUDE_CONFIG_DIR/.claude.json`) and in a project
+  `.mcp.json` approved by `enableAllProjectMcpServers`. A control run without
+  the substitution starts that production server. This must happen in
+  configuration. Claude Code spawns stdio MCP servers at session start, before
+  any hook runs or any tool is called, so a hook cannot stop a production server
+  from starting.
 
 Substitution is **not** possible for built-in tools (`Bash`, `Write`, `Edit` and
 the rest). No hook can skip a built-in tool's execution and hand the model a
@@ -121,6 +128,7 @@ recorded result. The tests prove each of these on 2.1.348 and 2.1.350:
 | `PreToolUse` `permissionDecision: "deny"` | Not run | `tool_result` with `is_error: true`, `"PreToolUse:Bash hook error: <reason>"`. This blocks the call and does not substitute it |
 | `PreToolUse` `updatedInput` | Not run, but the rewritten command still runs on the host | Output of the rewritten command |
 | `PostToolUse` `updatedToolOutput` | **Runs** before the hook fires | The replacement |
+| `PreToolUse` `continue: false` (CLI 2.1.348 only) | **Runs.** The run then ends with `terminal_reason: "hook_stopped"` | Nothing. The model is not called again |
 | `PreToolUse` `permissionDecision: "defer"` | Not run. The run ends with `terminal_reason: "tool_deferred"` and `deferred_tool_use` | Nothing. **Resuming the session runs the deferred call** |
 
 MCP tools take the same hook outputs (`updatedMCPToolOutput` also runs after the
@@ -133,17 +141,19 @@ tools.
 | Surface | Evidence / limitation |
 |---|---|
 | Model endpoint substitution (CLI and SDK) | Scripted SSE endpoint on 127.0.0.1. Every test runs against it |
-| MCP server substitution, CLI stdio fixture | `--strict-mcp-config` fixture. Canary absent, production server never spawned |
-| MCP server substitution, SDK in-process fixture | `create_sdk_mcp_server`. Canary absent, production server never spawned |
+| MCP server substitution, CLI stdio fixture | `--strict-mcp-config` fixture. Canary absent, production server never spawned, also when configured in user scope and project `.mcp.json` |
+| MCP server substitution, SDK in-process fixture | `create_sdk_mcp_server`. Canary absent, production server never spawned, also when configured in user scope and project `.mcp.json` |
 | Tool call capture from hooks | `PreToolUse`/`PostToolUse` name, input, `tool_use_id`, response (CLI and SDK) |
 | Transcript and `SessionStore` capture | `tool_use`/`tool_result` present. `api-request*` records in the file only |
 | Built-in tool blocking | `deny` prevents execution and returns an error (CLI and SDK) |
-| Built-in tool substitution | **Impossible.** `PostToolUse` replacement runs the tool first (CLI and SDK). A deferred call runs on resume. `updatedInput` still runs a command |
+| Built-in tool substitution | **Impossible.** `PostToolUse` replacement runs the tool first (CLI and SDK). A deferred call runs on resume. `updatedInput` still runs a command. `continue: false` still runs the tool (CLI) |
 | Model call capture from hooks | **None.** No model hook exists. Only the endpoint sees complete requests |
 | Exact model request from the transcript | Undocumented `api-request*` records. Not reconstructed. The format may change in any release |
 | Streaming chunks | Not in hooks or transcripts. SDK `include_partial_messages` only, and not tested |
 | MCP protocol traffic (`initialize`, `tools/list`, resources, prompts, notifications) | Not visible in hooks or transcripts. Server start-up and discovery run before any hook |
-| MCP tools added by plugins, settings files or `claude mcp add` | Untested. Excluded only by `--strict-mcp-config` or `setting_sources=[]` |
+| MCP tools added by plugins or settings files, or under a different server name | Untested. Excluded only by `--strict-mcp-config` or `setting_sources=[]`. Same-name user-scope and project `.mcp.json` servers are tested |
+| System-wide managed settings (`/etc/claude-code`, referenced by the 2.1.348 binary) | Untested. A fresh `HOME` and `CLAUDE_CONFIG_DIR` do not isolate them, so administrator hooks, permissions or MCP servers on the host would load into spike or replay runs. Whether managed MCP configuration overrides `--strict-mcp-config` is untested. Check before relying on MCP substitution on a managed host |
+| `CLAUDE.md` files in parent directories of `cwd` | Untested. Not isolated by `HOME` or `CLAUDE_CONFIG_DIR`. Claude Code may read them into the system prompt, which changes the recorded requests |
 | Subagents (`Agent` tool), skills, slash commands, background tasks, `Monitor` | Untested. Hook payloads may carry `agent_id`. Built-in tools inside them have the same execution gap |
 | Server-side tools (`WebSearch`) and client fetches (`WebFetch`) | Untested. `WebFetch` would reach the network from the host |
 | Non-essential traffic (telemetry, feature flags, update checks) | Reaches `api.anthropic.com` unless `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` is set |
