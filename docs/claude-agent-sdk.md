@@ -1,12 +1,14 @@
-# Claude Agent SDK and Claude Code interception spike
+# Claude Agent SDK and Claude Code: capture adapter and interception spike
 
-The spike lives in `adapters/claude-agent-sdk` (`anvil-claude-agent-sdk-spike`,
-version `0.0.0`, Apache-2.0). It holds no adapter code yet, only the pinned
-dependency matrix and the spike tests. The tests drive the **real
+The package lives in `adapters/claude-agent-sdk` (`anvil-claude-agent-sdk`,
+adapter version `0.1.0`, Apache-2.0). It holds the capture adapter
+(`anvil_claude_agent_sdk`, see [Capture adapter](#capture-adapter)) and the
+interception spike tests (ANVIL-085). The tests drive the **real
 `claude-agent-sdk==0.2.197`** package and the **real `claude` binary**, not an
 imitation of either. The tested matrix is pinned in
 `adapters/claude-agent-sdk/requirements.lock`. The tests skip other versions
-with a reason, rather than assume they behave the same.
+with a reason, rather than assume they behave the same, and the adapter raises
+`Ineligible` on import for any other SDK or bundled CLI version.
 
 Verified versions:
 
@@ -22,8 +24,8 @@ does not collect `adapters/`.
 
 Licensing: `claude-agent-sdk` declares MIT, and its README says use of the SDK is
 governed by Anthropic's Commercial Terms. The `claude` binary, bundled or
-standalone, is not open source. The spike is a test-only extra. Neither is a
-server or SDK runtime dependency.
+standalone, is not open source. Only the adapter package depends on them.
+Neither is a server or capture SDK runtime dependency.
 
 ## Installation and offline conformance
 
@@ -32,10 +34,13 @@ From the repository root, with `uv` available:
 ```sh
 uv venv --python 3.12 .venv-casdk
 uv pip sync --python .venv-casdk/bin/python adapters/claude-agent-sdk/requirements.lock
+uv pip install --python .venv-casdk/bin/python --no-deps -e ./sdk/python -e adapters/claude-agent-sdk
 .venv-casdk/bin/python -m pytest -q adapters/claude-agent-sdk/tests
 ```
 
-Without `claude-agent-sdk` the four SDK tests skip. Without a `claude` binary the
+The capture tests also need the Python capture SDK (`anvil`, the `sdk` extra),
+installed beside the lock as above. Without `claude-agent-sdk` the four SDK
+spike tests and the 22 capture tests skip. Without a `claude` binary the
 seven CLI tests skip. A missing or unpinned CLI or SDK is the only reason a test
 skips. Neither needs provider credentials or network beyond `127.0.0.1`. Every
 CLI run and every SDK query is bounded at 180 seconds, so a stalled `claude`
@@ -68,6 +73,173 @@ failure does not fail the run. The model receives
 `tool_result` `"Connection closed"` with `is_error: true`, and the run still ends
 `subtype: success`. Only the marker file shows that the canary ran, so the tests
 check the marker and never the run outcome.
+
+## Capture adapter
+
+`anvil_claude_agent_sdk.capture.ClaudeCapture` records one Claude Agent SDK
+conversation into an active capture SDK run. Every event goes through
+`RunCapture.emit`, so the client's `RedactionPolicy` runs before the exporter,
+spool or transport sees anything.
+
+```python
+from anvil import AsyncAnvilClient, RedactionPolicy
+from anvil_claude_agent_sdk import ADAPTER_VERSION
+from anvil_claude_agent_sdk.capture import ClaudeCapture
+
+policy = RedactionPolicy(allow=("/content", "/arguments", "/result", "/request", "/response"),
+                         patterns=(r"customer-secret-[A-Za-z0-9]+",))
+async with AsyncAnvilClient(endpoint, api_key, project_id=project_id, redaction=policy) as client:
+    async with client.run("support-agent", adapter="claude-agent-sdk",
+                          adapter_version=ADAPTER_VERSION) as run:
+        capture = ClaudeCapture(run)
+        async for message in capture.query(prompt=prompt, options=options):
+            ...  # the same messages claude_agent_sdk.query yields
+    await client.flush(10)
+```
+
+For `ClaudeSDKClient`, enter `capture.instrument(options)`, build the client
+from the options it yields, and pass every received message to
+`capture.observe(message)`.
+
+Sources, all passive:
+
+| Source | Events |
+|---|---|
+| Model relay: a stdlib HTTP server on `127.0.0.1`. `instrument` points `ANTHROPIC_BASE_URL` in the options' `env` at it (`http://127.0.0.1:<port>/<random token>`) and forwards to the previous base URL (from `options.env`, then the process environment, else `https://api.anthropic.com`) | `model.requested` (the complete Messages request body, `provider: "anthropic"`), one `model.chunk` per stream event, `model.completed` (the message assembled from the stream, and `usage`), `model.failed` (HTTP error status, `error` stream event, truncated stream, unreachable upstream, cancellation, or a capture failure after the request was recorded) |
+| SDK hook callbacks, appended after the caller's own matchers. They return `{}`, which is no decision | `tool.requested`, `tool.completed` and `tool.failed` for built-in and MCP tools (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`), and the user prompt as `message.created` (`UserPromptSubmit`) |
+| SDK message stream | `message.created` for assistant and user or tool turns, `state.checkpoint` labelled `claude-agent-sdk.session` (from the `init` message) and `claude-agent-sdk.result` (from `ResultMessage`). `task_started` emits no event; it only maps a subagent to its `Agent` call |
+
+The relay forwards request and response bodies unchanged and only reads them.
+Forwarding never depends on the capture's result: every capture step
+(decoding, parsing, assembling, calling the capture) runs under a guard that
+records a failure in `capture.errors`. For a stream, the relay copies each
+upstream line to the client before the capture reads it. For a whole
+(non-streamed or error) response, it reads the body, records it, then writes
+it to the client, so the capture is complete before the client can act. The
+capture can delay that write by its own processing time (redaction and schema
+validation, done under a lock shared with other calls), but it never changes
+the bytes.
+Request headers, credentials included, go upstream and are never recorded. It
+forwards other paths, such as `count_tokens`, without recording them. It is not
+a byte-identical proxy at the HTTP layer: it sends `Accept-Encoding: identity`
+so it can parse the stream, drops hop-by-hop, length and `Content-Encoding`
+headers, forwards a chunked request body with a `Content-Length`, and adds its
+own `Server` and `Date` headers. An upstream that compresses despite
+`identity` would reach the client undecodable. Claude Code 2.1.350 and
+the Anthropic API do neither. The relay binds `127.0.0.1` only, and the random
+path token in its URL keeps other local users from injecting calls into the
+capture: a request without the token gets a 404 and never reaches upstream.
+
+Invocations and logical paths. Every model and tool call gets its own SDK
+invocation: request, chunks and terminal event share it, and no two calls share
+one. `capture.invocations()` returns, apart from the closed v1 envelope, each
+invocation's logical path, kind, status (`requested`, `completed`, `failed`,
+`cancelled`, `abandoned`) and SDK identifiers. Paths start at `root`. A tool
+call adds `<tool name>:<tool_use_id>`. A subagent's calls sit under the path of
+the `Agent` call that started it, so nested subagents nest. Each agent numbers
+its own model calls `model.0`, `model.1` and so on. The relay attributes a model
+call to a subagent by the `x-claude-code-agent-id` request header, and the
+adapter maps an agent id to its `Agent` call from the `task_started` message or
+the `Agent` result. For the sample agent in the tests, parallel calls are
+`root/mcp__inventory__lookup:toolu_main_a` and `...:toolu_main_b`, and the leaf
+subagent's call is
+`root/Agent:toolu_agent/Agent:toolu_sub_agent/mcp__inventory__lookup:toolu_leaf_1`.
+Claude Code 2.1.350 does not surface the messages of a subagent nested two deep
+in the SDK stream. Its model and tool calls are still captured by the relay and
+the hooks.
+
+Errors and cancellation. A hook or relay capture failure is recorded in
+`capture.errors` and raised as `Ineligible` when `instrument` exits normally.
+Examples are a payload nested deeper than 64 levels, a Messages request that
+`json.loads` rejects (an integer over 4300 digits, nesting past the recursion
+limit, a body that is not a JSON object), and a stream line that is not UTF-8
+or not JSON. It never changes the bytes of the agent's model call or the hook's
+answer: the relay forwards the call whatever the capture does, and stops
+observing a call once its capture fails. A model invocation opens together with
+its `model.requested`, so a model invocation whose request could not be
+recorded gets no events at all, and so does one that begins after `instrument`
+has started to exit (its status is that exit's `cancelled` or `abandoned`). One
+that fails after its request ends with `model.failed`, so `model.requested`
+always comes first. An exception from the SDK propagates unchanged.
+When the block exits by cancellation or by closing the generator, every open
+invocation ends with `*.failed` and status `cancelled`. Otherwise an invocation
+still open at exit ends `abandoned`. The relay then stops and shuts down every
+upstream connection it holds, also one still waiting for response headers. A
+connection that completes after that is closed before a request is sent. A
+tool result with no `PostToolUse`, such as a denied call, ends its invocation
+from the tool result message. The adapter
+also raises `Ineligible` when an assistant message never passed through the
+relay, which happens if settings override `ANTHROPIC_BASE_URL`.
+
+Redaction and replay. The adapter keeps no tool or model payload after emitting
+it. It retains identifiers, tool and model names and paths, plus
+`capture.session` and `capture.result`: unredacted copies of the session
+metadata keys from the `init` message and the result summary (subtype, turns,
+stop reason, duration, cost, usage), which hold no tool output or prompt.
+Every payload it emits sets `replay_safe: false`: Claude Code runs built-in
+tools itself and no hook can substitute them (see
+[Substitution boundaries](#substitution-boundaries)), so this capture must not become a fixture that a replay trusts. Chunk bodies and
+error detail are always omitted by the capture SDK. Content is omitted unless
+the policy allows its pointer, and allowed content is scrubbed by the policy's
+patterns, as `docs/sdk.md` describes.
+
+Rejected configurations raise `Ineligible`: an unverified SDK or bundled CLI
+version, any `cli_path` (even one naming the bundled binary), and Bedrock,
+Vertex or Foundry routing (`CLAUDE_CODE_USE_BEDROCK` and the others), which
+bypasses the relay. Other routes the 2.1.350 binary knows, such as
+`CLAUDE_CODE_USE_GATEWAY`, are not rejected up front; their model responses
+never pass the relay, so the run raises `Ineligible` when `instrument` exits.
+
+Instrumentation can change behavior outside the tested setup:
+
+- The relay connects upstream with the Python process's own `HTTPS_PROXY`,
+  `NO_PROXY` and CA trust store, not with `options.env`. A host that reaches the
+  API only through a proxy or CA given in `options.env` (`HTTPS_PROXY`,
+  `NODE_EXTRA_CA_CERTS`) works without capture and gets a 502 from the relay
+  with it.
+- Rewriting `ANTHROPIC_BASE_URL` from `api.anthropic.com` to
+  `http://127.0.0.1` moves Claude Code onto its code paths for a
+  non-Anthropic host: the 2.1.350 binary, for example, does not send the API
+  key for remote settings to such a host, and has gateway and bootstrap
+  branches. The conformance tests use a `127.0.0.1` base URL in both the plain
+  and the captured run, so they cannot see these differences. Against the
+  production API they are untested.
+
+The conformance tests (`tests/test_capture.py`, sample agent in
+`tests/sample_agent.py`) run the pinned SDK against a scripted model on
+`127.0.0.1` under the same isolation as the spike, and check:
+
+- outcome: the same messages, result, tool calls, user hook calls and model
+  conversation with and without capture;
+- paths: distinct paths and invocations for parallel calls, which the sample
+  tool forces to overlap, and for subagents nested two deep;
+- redaction: a canary secret in tool output reaches the model but no event the
+  exporter buffers or sends, with all content allowed and with the default
+  policy;
+- streaming: ordered chunks between request and completion, one per stream
+  event, and assembled responses equal to the messages the SDK delivered;
+- errors: a mid-stream model error that Claude Code retries, a raising tool in
+  the nested subagent, an HTTP 400 that ends the run with the same SDK
+  exception, and a call the user's own hook denies;
+- cancellation: during a stalled model stream and during a tool call, with
+  every invocation closed and the relay stopped;
+- the relay alone: response bytes reach the client unchanged, credentials go
+  upstream untouched, and a stream the capture cannot parse fails only the
+  captured call;
+- capture failures: a request nested 70 levels deep, a stream event nested
+  80 deep, a stream line that is not UTF-8, a 2xx whole response that is not
+  JSON or not a JSON object, and requests `json.loads` rejects (a 5000-digit
+  integer, nesting past the recursion limit, a JSON array) pass
+  through the real relay byte for byte, and the capture records each error and
+  raises at exit, keeping request-first event order;
+- request first at exit: a model request still being recorded when the block
+  exits gets no events, rather than an ending with no request;
+- relay hardening: a URL without the token is refused, a chunked request body
+  is forwarded whole, a `begin` that raises (on a whole or a streamed
+  response) or a stream observer that raises does not change the response and
+  is reported, closing the
+  relay aborts an upstream call still waiting for headers, and an upstream
+  connection that completes after close is closed before a request is sent.
 
 ## What is capturable
 
@@ -149,12 +321,13 @@ tools.
 | Built-in tool substitution | **Impossible.** `PostToolUse` replacement runs the tool first (CLI and SDK). A deferred call runs on resume. `updatedInput` still runs a command. `continue: false` still runs the tool (CLI) |
 | Model call capture from hooks | **None.** No model hook exists. Only the endpoint sees complete requests |
 | Exact model request from the transcript | Undocumented `api-request*` records. Not reconstructed. The format may change in any release |
-| Streaming chunks | Not in hooks or transcripts. SDK `include_partial_messages` only, and not tested |
+| Streaming chunks | Not in hooks or transcripts. The adapter's model relay sees every stream event. SDK `include_partial_messages` is not used or tested |
 | MCP protocol traffic (`initialize`, `tools/list`, resources, prompts, notifications) | Not visible in hooks or transcripts. Server start-up and discovery run before any hook |
 | MCP tools added by plugins or settings files, or under a different server name | Untested. Excluded only by `--strict-mcp-config` or `setting_sources=[]`. Same-name user-scope and project `.mcp.json` servers are tested |
 | System-wide managed settings (`/etc/claude-code`, referenced by the 2.1.348 binary) | Untested. A fresh `HOME` and `CLAUDE_CONFIG_DIR` do not isolate them, so administrator hooks, permissions or MCP servers on the host would load into spike or replay runs. Whether managed MCP configuration overrides `--strict-mcp-config` is untested. Check before relying on MCP substitution on a managed host |
 | `CLAUDE.md` files in parent directories of `cwd` | Untested. Not isolated by `HOME` or `CLAUDE_CONFIG_DIR`. Claude Code may read them into the system prompt, which changes the recorded requests |
-| Subagents (`Agent` tool), skills, slash commands, background tasks, `Monitor` | Untested. Hook payloads may carry `agent_id`. Built-in tools inside them have the same execution gap |
+| Subagents (`Agent` tool) | Foreground subagents nested two deep are captured (see [Capture adapter](#capture-adapter)). Background subagents are untested. Built-in tools inside them have the same execution gap |
+| Skills, slash commands, background tasks, `Monitor` | Untested |
 | Server-side tools (`WebSearch`) and client fetches (`WebFetch`) | Untested. `WebFetch` would reach the network from the host |
 | Non-essential traffic (telemetry, feature flags, update checks) | Reaches `api.anthropic.com` unless `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` is set |
 | Environment inheritance through the SDK | `os.environ` is merged into the CLI. The caller must scrub credentials |
