@@ -312,6 +312,72 @@ def test_size_limit_gap_and_byte_limit() -> None:
         assert any(e["type"] == "capture.gap" and e["payload"]["reason"] == reason for e in transport.events)
 
 
+def server_measured_bytes(event: dict) -> int:
+    """Bytes the server counts for one event: its own re-serialization of every field.
+
+    The server adds ``replay_safe`` and writes microsecond timestamps; it does
+    not escape non-ASCII text, so the payload never grows.
+    """
+    stored = {**event, "occurred_at": event["occurred_at"][:-1] + "000Z",
+              "replay_safe": event.get("replay_safe", False)}
+    return len(json.dumps(stored, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+@pytest.mark.parametrize(("spare", "reason"), [(0, None), (1, "size_limit")])
+def test_the_event_size_limit_leaves_room_for_the_servers_measure(spare, reason) -> None:
+    from anvil._exporter import SERVER_EVENT_OVERHEAD
+
+    probe = RecordingTransport()
+    with client(probe, redaction=RedactionPolicy(allow=("/content",))) as sdk:
+        with sdk.run("agent", run_id=uuid7()) as run:
+            run.message("user", "")
+    [empty] = [e for e in probe.events if e["type"] == "message.created"]
+    base = len(json.dumps(empty, separators=(",", ":")).encode())
+    content = "x" * (256 * 1024 - SERVER_EVENT_OVERHEAD - base + spare)
+
+    transport = RecordingTransport()
+    sdk = client(transport, redaction=RedactionPolicy(allow=("/content",)))
+    with sdk.run("agent", run_id=uuid7()) as run:
+        if reason:
+            with pytest.warns(CaptureWarning):
+                run.message("user", content)
+        else:
+            run.message("user", content)
+    if reason:
+        with pytest.raises(CaptureIncomplete):
+            sdk.close()
+    else:
+        sdk.close()
+    gaps = [e["payload"]["reason"] for e in transport.events if e["type"] == "capture.gap"]
+    messages = [e for e in transport.events if e["type"] == "message.created"]
+    assert gaps == ([reason] if reason else [])
+    assert [len(json.dumps(e, separators=(",", ":")).encode()) + SERVER_EVENT_OVERHEAD
+            for e in messages] == ([] if reason else [256 * 1024])
+
+
+def test_a_backlog_of_large_events_is_sent_in_batches_the_server_accepts() -> None:
+    transport = RecordingTransport()
+    sdk = client(transport, exporter=ExporterConfig(request_timeout=120.0),
+                 redaction=RedactionPolicy(allow=("/content",)))
+    transport.release.clear()
+    # Hold the first request until the whole backlog is queued, as a slow
+    # server would. Releasing on emission finishing, not on a timer, keeps
+    # the test independent of how fast this machine emits.
+    with sdk.run("agent", run_id=uuid7()) as run:
+        for index in range(900):
+            run.message("user", f"{index:06d}" + "x" * 10_000)
+        assert transport.entered.wait(30)
+        transport.release.set()
+    sdk.close(timeout=60)
+    batches = [json.loads(body)["events"] for path, body, _, _ in transport.calls
+               if path.split("?")[0].endswith("events:batch")]
+    assert sdk.status.dropped_events == 0
+    assert sum(len(batch) for batch in batches) == 902
+    assert max(len(batch) for batch in batches) > 300
+    for batch in batches:
+        assert sum(server_measured_bytes(event) for event in batch) <= 4 * 1024 * 1024
+
+
 @pytest.mark.parametrize("first", [
     Response(429, {"Retry-After": "0"}, b""),
     Response(503, {}, b""),

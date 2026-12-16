@@ -186,6 +186,71 @@ async def test_sdk_reuses_sequences_after_long_retry_after_429(engine, monkeypat
         engine, monkeypatch, [Response(429, {"Retry-After": "30"}, b"")], later_messages=1)
 
 
+class HeldFirstBatchTransport:
+    """Real HTTP transport that holds the first event batch until released, so a backlog builds up."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.release = threading.Event()
+        self.statuses: list[int] = []
+        self.sizes: list[int] = []
+
+    def post(self, path, body, idempotency_key, timeout):
+        batch = path.split("?")[0].endswith("events:batch")
+        if batch and not self.statuses:
+            assert self.release.wait(60)
+        response = self.inner.post(path, body, idempotency_key, timeout)
+        if batch:
+            self.statuses.append(response.status)
+            self.sizes.append(len(json.loads(body)["events"]))
+        return response
+
+
+@pytest.mark.asyncio
+async def test_sdk_batches_of_large_events_fit_the_servers_batch_limit(engine, monkeypatch):
+    capture = await _key(engine, ["capture:write"])
+    reader = await _key(engine, ["runs:read"])
+    monkeypatch.setenv("ANVIL_DATABASE_URL", os.environ["ANVIL_TEST_DATABASE_URL"])
+    monkeypatch.setenv("ANVIL_CURSOR_SECRET", CURSOR_SECRET.decode())
+
+    def upload(endpoint):
+        transport = HeldFirstBatchTransport(HTTPTransport(endpoint, capture))
+        sdk = AnvilClient(project_id=str(PROJECT), transport=transport,
+                          redaction=RedactionPolicy(allow=("/content",)))
+        with sdk.run("backlog-agent") as run:
+            for index in range(900):
+                run.message("user", f"{index:06d}" + "x" * 10_000)
+            transport.release.set()
+        try:
+            sdk.close(timeout=60)
+        except CaptureIncomplete:
+            pass  # Reported through the status assertions below, which name the cause.
+        return run.run_id, transport.statuses, transport.sizes, sdk.status
+
+    with LiveServer(app) as endpoint:
+        run_id, statuses, sizes, status = await asyncio.to_thread(upload, endpoint)
+    assert 413 not in statuses, statuses
+    assert max(sizes) > 300, sizes  # A batch near the 4 MiB boundary was formed.
+    assert status.dropped_events == 0, status
+    assert status.failed_batches == 0, status
+
+    app.state.engine = engine
+    app.state.cursor_secret = CURSOR_SECRET
+    stored, cursor = [], None
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        while True:
+            params = {"project_id": str(PROJECT), "limit": 500} | ({"cursor": cursor} if cursor else {})
+            response = await client.get(f"/v1/runs/{run_id}/events", params=params,
+                                        headers={"Authorization": f"Bearer {reader}"})
+            assert response.status_code == 200, response.text
+            stored.extend(response.json()["items"])
+            cursor = response.json().get("next_cursor")
+            if cursor is None:
+                break
+    assert len(stored) == 902
+    assert [item["sequence"] for item in stored] == list(range(902))
+
+
 @pytest.mark.asyncio
 async def test_spool_drains_an_outage_of_several_batches_into_a_real_server(
         engine, monkeypatch, tmp_path):
@@ -866,6 +931,19 @@ async def test_importing_another_projects_identifier_is_a_conflict(engine, api, 
                            json=_importable_archive(project_b))
     assert fresh.status_code == 201, fresh.text
     await _a_is_unchanged(engine, api, project_a, run_a, event)
+
+
+@pytest.mark.asyncio
+async def test_the_open_bytes_check_is_served_by_an_index(engine):
+    from anvil_server.quota import OPEN_BYTES_SQL
+
+    async with project_connection(engine, PROJECT) as connection:
+        # With sequential scans priced out, the plan avoids one only if an index serves the query.
+        await connection.execute(text("SET LOCAL enable_seqscan = off"))
+        plan = "\n".join((await connection.execute(
+            text("EXPLAIN " + OPEN_BYTES_SQL), {"project": PROJECT})).scalars())
+    assert "Seq Scan on runs" not in plan, plan
+    assert "runs_unsealed_capture_bytes" in plan, plan
 
 
 def _same_bytes(name="shot.png", contents=b"identical artifact bytes"):
