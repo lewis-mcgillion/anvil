@@ -267,11 +267,17 @@ class Exporter:
                         self._requeue_gap(entries[0])
                         backoff = True
                     elif not control:
-                        for entry in entries:
+                        # Every entry was given a wire sequence unless numbering
+                        # itself failed part-way; the rest keep their local one.
+                        unsent = [entry.event for entry in entries[len(sending):]]
+                        for spooled, entry in zip([e.event for e in sending] + unsent, entries):
                             # Spooled evidence survives this process; the gap
                             # still stands, because the server has not accepted
-                            # the event and may never be given it.
-                            self._persist(entry.event)
+                            # the event and may never be given it. It is spooled
+                            # with the wire sequence it was sent at, not its
+                            # local one: gap markers consume local numbers, so
+                            # those have holes the server would refuse.
+                            self._persist(spooled)
                             self._gap(entry.event, "exporter_failure", entry.sequence)
                     if not backoff:
                         self._failed += 1
