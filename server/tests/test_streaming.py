@@ -215,6 +215,79 @@ class TestReconstruction:
         assert canonical_hash(events) == snapshot
 
 
+def indexed_run(chunks, *, complete: bool = True) -> list[dict]:
+    """A streamed run whose chunks carry explicit ``chunk_index`` values."""
+    events = [event("m0", 0, "model.requested", invocation="inv-m", payload={"model": "m"})]
+    previous = "m0"
+    for position, (index, delta) in enumerate(chunks, start=1):
+        identifier = f"c{position}"
+        events.append(event(identifier, position, "model.chunk", invocation="inv-m",
+                            parents=(previous,), payload={"chunk_index": index, "chunk": delta}))
+        previous = identifier
+    if complete:
+        events.append(event("done", len(events), "model.completed", invocation="inv-m",
+                            parents=(previous,), payload={"response": {}}))
+    return events
+
+
+class TestChunkIndexes:
+    def test_a_missing_index_truncates_the_stream_and_is_named(self):
+        [record] = reconstruct_streams(indexed_run([(0, "Hel"), (2, "world")]))
+        assert record["truncated"] is True
+        assert record["status"] == "completed"
+        assert record["chunk_gaps"] == [{"chunk_index": 1, "problem": "missing"}]
+
+    def test_every_missing_index_is_named_in_order(self):
+        [record] = reconstruct_streams(indexed_run([(1, "b"), (4, "e")]))
+        assert record["chunk_gaps"] == [
+            {"chunk_index": 0, "problem": "missing"},
+            {"chunk_index": 2, "problem": "missing"},
+            {"chunk_index": 3, "problem": "missing"},
+        ]
+
+    def test_a_duplicate_is_reported_and_never_concatenated_twice(self):
+        [record] = reconstruct_streams(indexed_run([(0, "Hel"), (0, "Hel"), (1, "lo")]))
+        assert record["text"] == "Hello"
+        assert [frame.delta for frame in record["frames"]] == ["Hel", "lo"]
+        assert [frame.index for frame in record["frames"]] == [0, 1]
+        assert [frame.final for frame in record["frames"]] == [False, True]
+        assert record["truncated"] is True
+        assert record["chunk_gaps"] == [{"chunk_index": 0, "problem": "duplicate", "event_id": "c2"}]
+
+    def test_a_chunk_arriving_after_a_later_index_is_out_of_order(self):
+        [record] = reconstruct_streams(indexed_run([(2, "world"), (0, "Hel"), (1, "lo ")]))
+        assert record["truncated"] is True
+        assert record["chunk_gaps"] == [
+            {"chunk_index": 0, "problem": "out_of_order", "event_id": "c2"},
+            {"chunk_index": 1, "problem": "out_of_order", "event_id": "c3"},
+        ]
+
+    def test_contiguous_indexes_reconstruct_exactly_as_unindexed_chunks_do(self):
+        indexed = reconstruct_streams(indexed_run([(0, "Hel"), (1, "lo, "), (2, "world")]))
+        plain = reconstruct_streams(indexed_run([(None, "Hel"), (None, "lo, "), (None, "world")]))
+        assert [{**record, "frames": [frame.as_dict() for frame in record["frames"]]}
+                for record in indexed] == [
+            {**record, "frames": [frame.as_dict() for frame in record["frames"]]} for record in plain]
+        assert "chunk_gaps" not in indexed[0]
+        assert indexed[0]["truncated"] is False
+
+    def test_indexes_are_checked_per_invocation(self):
+        events = [
+            event("a0", 0, "model.chunk", invocation="inv-a", payload={"chunk_index": 0, "chunk": "A"}),
+            event("b0", 0, "model.chunk", stream=STREAM_B, invocation="inv-b",
+                  payload={"chunk_index": 0, "chunk": "B"}),
+            event("done-a", 1, "model.completed", invocation="inv-a", parents=("a0",)),
+            event("done-b", 1, "model.completed", stream=STREAM_B, invocation="inv-b", parents=("b0",)),
+        ]
+        assert [(record["text"], record["truncated"], "chunk_gaps" in record)
+                for record in reconstruct_streams(events)] == [("A", False, False), ("B", False, False)]
+
+    @pytest.mark.parametrize("index", [-1, "1", 1.0, True])
+    def test_a_malformed_index_fails_closed(self, index):
+        with pytest.raises(StreamingError, match="invalid chunk_index"):
+            reconstruct_streams(indexed_run([(index, "x")]))
+
+
 class TestPlaybackClock:
     def frames(self) -> list[Frame]:
         return reconstruct_streams(streamed_run())[0]["frames"]
@@ -337,3 +410,30 @@ class TestPlaybackClock:
     def test_manual_clock_rejects_negative_sleep(self):
         with pytest.raises(ValueError, match="negative duration"):
             ManualClock().sleep(-1)
+
+
+class TestResponseSize:
+    """Frames carry their own delta; the full text appears once per stream."""
+
+    def test_a_long_stream_serialises_in_linear_size(self):
+        import json
+        records = reconstruct_streams(streamed_run(tuple("abcdef" for _ in range(10_000))))
+        body = json.dumps([{**record, "frames": [frame.as_dict() for frame in record["frames"]]}
+                           for record in records])
+        assert len(body) < 5_000_000
+        assert len(records[0]["text"]) == 60_000
+
+    def test_a_frame_serialises_its_delta_and_offset_but_not_cumulative_text(self):
+        frames = reconstruct_streams(streamed_run())[0]["frames"]
+        assert [frame.as_dict() for frame in frames] == [
+            {"invocation_id": "inv-m", "event_id": f"c{index}", "index": index, "delta": delta,
+             "offset": frame.offset, "final": index == 2}
+            for index, (delta, frame) in enumerate(zip(("Hel", "lo, ", "world"), frames))]
+
+    def test_the_transcript_at_each_position_is_still_the_cumulative_text(self):
+        session = PlaybackSession(reconstruct_streams(streamed_run())[0]["frames"],
+                                  clock=ManualClock())
+        seen = []
+        while session.step() is not None:
+            seen.append(session.transcript())
+        assert seen == ["Hel", "Hello, ", "Hello, world"]

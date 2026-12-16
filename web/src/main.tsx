@@ -237,7 +237,10 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
   const [selectedRun, setSelectedRun] = useState("");
   const [comparisonId, setComparisonId] = useState("");
   const [selected, setSelected] = useState("");
-  const [lookup, setLookup] = useState(0);
+  // Each lookup form has its own counter, so resubmitting one form refetches
+  // its own inspector without remounting the other.
+  const [comparisonLookup, setComparisonLookup] = useState(0);
+  const [runLookup, setRunLookup] = useState(0);
   const [agentVersion, setAgentVersion] = useState("");
   const [mode, setMode] = useState<ReplayConfig["mode"]>("recorded");
   const [maxModelCalls, setMaxModelCalls] = useState(20);
@@ -401,19 +404,19 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
     <p role="status" aria-label="Deletion confirmation">{confirmationStatus}</p>
     <button disabled>Deletion submission unavailable</button>
     <h3>Comparison evidence</h3>
-    <form onSubmit={(event) => { event.preventDefault(); setSelected(comparisonId); setLookup((value) => value + 1); }}>
+    <form onSubmit={(event) => { event.preventDefault(); setSelected(comparisonId); setComparisonLookup((value) => value + 1); }}>
       <label>Comparison ID <input required pattern={UUID_PATTERN} value={comparisonId}
         onChange={(event) => setComparisonId(event.target.value)} /></label>
       <button type="submit">Inspect comparison</button>
     </form>
-    {selected && <ComparisonInspector key={`${selected}:${lookup}`} client={client} projectId={project.id} comparisonId={selected} />}
+    {selected && <ComparisonInspector key={`${selected}:${comparisonLookup}`} client={client} projectId={project.id} comparisonId={selected} />}
     <p role="note">Replay eligibility is not verified by run summaries. A sealed recording manifest is required before any run can be considered replay-eligible. This dashboard never executes agent code.</p>
-    <form onSubmit={(event) => { event.preventDefault(); setSelectedRun(runId); setLookup((value) => value + 1); }}>
+    <form onSubmit={(event) => { event.preventDefault(); setSelectedRun(runId); setRunLookup((value) => value + 1); }}>
       <label>Run ID <input required pattern={UUID_PATTERN} value={runId}
         onChange={(event) => setRunId(event.target.value)} /></label>
       <button type="submit">Inspect run</button>
     </form>
-    {selectedRun && <EventInspector key={`${selectedRun}:${lookup}`} client={client} projectId={project.id} runId={selectedRun} />}
+    {selectedRun && <EventInspector key={`${selectedRun}:${runLookup}`} client={client} projectId={project.id} runId={selectedRun} />}
     <p>No capture completeness, execution outcome or replay eligibility is inferred from missing evidence. This page never schedules execution.</p>
     <section aria-label="Re-execution configuration">
       <h3>Re-execution configuration (preview)</h3>
