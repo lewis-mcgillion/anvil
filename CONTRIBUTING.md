@@ -25,6 +25,26 @@ Pull requests should explain the problem, the chosen approach, compatibility
 impact, and any operational or security considerations. Keep unrelated
 refactors out of the change.
 
+## Running the Postgres tests
+
+The Postgres tests skip unless `ANVIL_TEST_DATABASE_URL` is set. They need
+PostgreSQL 16 with the migrations applied and the runtime role created, and
+they connect as that role. Against a local server where the `postgres` user's
+password is `anvil_test`:
+
+```bash
+export PGHOST=localhost PGUSER=postgres PGPASSWORD=anvil_test PGDATABASE=postgres
+export POSTGRES_USER=postgres POSTGRES_DB=postgres ANVIL_POSTGRES_RUNTIME_PASSWORD=anvil_runtime_test
+python scripts/apply_migrations.py
+deploy/compose/init-runtime-role.sh
+export ANVIL_TEST_DATABASE_URL="postgresql+asyncpg://anvil_runtime:${ANVIL_POSTGRES_RUNTIME_PASSWORD}@localhost:5432/postgres"
+python -m pytest -q server/tests/test_postgres_*.py
+```
+
+No seed step is needed: `server/tests/conftest.py` inserts the shared test
+tenants before the first test, and does nothing if they already exist. The
+suite can run again on the same database without resetting it.
+
 ## Design and compatibility
 
 Public interfaces require an explicit compatibility assessment. Document

@@ -1,9 +1,15 @@
-"""Record every secret the tests send so test_secret_canary_scan.py can prove none was stored.
+"""Shared setup for the server tests.
 
+Record every secret the tests send so test_secret_canary_scan.py can prove none was stored.
 Set ANVIL_CANARY_FILE to collect them. Each line is a JSON object with the canary's kind
 and value. Without the variable nothing is recorded.
+
+With ANVIL_TEST_DATABASE_URL set, seed the tenants the Postgres tests share before any test
+runs. The seed is idempotent, so a migrated database is enough, and it matches the rows
+tests/tenant-isolation.sql and CI insert.
 """
 
+import asyncio
 import json
 import os
 
@@ -40,3 +46,49 @@ async def _send_planting_idempotency_key(self, request, **kwargs):
 if CANARY_FILE:
     anvil_server.auth.issue_key = _issue_planted_key
     httpx.AsyncClient.send = _send_planting_idempotency_key
+
+
+ORGANIZATION = "0199b167-0000-7000-8000-000000000001"
+# (project, slug, run, stream or None)
+SEED = (("0199b167-0000-7000-8000-000000000011", "one", "0199b167-0000-7000-8000-000000000021",
+         "0199b167-0000-7000-8000-000000000031"),
+        ("0199b167-0000-7000-8000-000000000012", "two", "0199b167-0000-7000-8000-000000000022", None))
+
+
+async def seed(url: str) -> None:
+    from uuid import UUID
+
+    from sqlalchemy import text
+
+    from anvil_server.database import engine_for, project_connection
+
+    engine = engine_for(url)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text("""
+                INSERT INTO organizations (id, slug, name) VALUES (:id, 'tenant-test', 'Tenant test')
+                ON CONFLICT DO NOTHING
+            """), {"id": ORGANIZATION})
+        for project, slug, run, stream in SEED:
+            async with project_connection(engine, UUID(project)) as connection:
+                await connection.execute(text("""
+                    INSERT INTO projects (id, organization_id, slug, name)
+                    VALUES (:project, :organization, :slug, :name) ON CONFLICT DO NOTHING
+                """), {"project": project, "organization": ORGANIZATION, "slug": slug,
+                       "name": slug.capitalize()})
+                await connection.execute(text("""
+                    INSERT INTO runs (id, project_id) VALUES (:run, :project) ON CONFLICT DO NOTHING
+                """), {"run": run, "project": project})
+                if stream:
+                    await connection.execute(text("""
+                        INSERT INTO run_streams (id, run_id, project_id, name)
+                        VALUES (:stream, :run, :project, 'main') ON CONFLICT DO NOTHING
+                    """), {"stream": stream, "run": run, "project": project})
+    finally:
+        await engine.dispose()
+
+
+def pytest_sessionstart(session):
+    url = os.environ.get("ANVIL_TEST_DATABASE_URL")
+    if url:
+        asyncio.run(seed(url))
