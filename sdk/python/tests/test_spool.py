@@ -602,6 +602,103 @@ def _everything(directory: Path) -> str:
     )
 
 
+class _AnswersOneRunWith(_Accepting):
+    """Answers ``status`` for one run and accepts every other run."""
+
+    def __init__(self, run_id: str, status: int) -> None:
+        super().__init__()
+        self.run_id, self.status = run_id, status
+
+    def post(self, path, body, key, timeout):
+        if f"/runs/{self.run_id}/" in path:
+            self.calls.append((path, body, key, timeout))
+            return Response(self.status, {}, b"")
+        return super().post(path, body, key, timeout)
+
+
+def _posted_runs(transport) -> list[str]:
+    return [json.loads(body)["events"][0]["run_id"] for _, body, _, _ in transport.calls]
+
+
+class TestPermanentRejection:
+    PROJECT = "0192f2c4-0000-7000-8000-000000000001"
+
+    @staticmethod
+    def three_runs(spool) -> list[str]:
+        runs = [uuid7(), uuid7(), uuid7()]
+        for run in runs:
+            assert spool.store(event(run))
+        return runs
+
+    @pytest.mark.parametrize("status", [400, 409, 422])
+    def test_a_rejected_run_is_skipped_and_the_others_are_delivered(self, spool, status) -> None:
+        first, second, third = self.three_runs(spool)
+        transport = _AnswersOneRunWith(first, status)
+        assert spool.drain(transport, project_id=self.PROJECT) == 2
+        assert _posted_runs(transport) == [first, second, third]
+        assert spool.status.rejected == 1
+        assert spool.status.records == 0
+        assert spool.status.drained == 2
+        assert spool.status.incomplete is True
+
+    def test_a_rejected_record_is_never_posted_again(self, spool) -> None:
+        first, _, _ = self.three_runs(spool)
+        spool.drain(_AnswersOneRunWith(first, 409), project_id=self.PROJECT)
+        again = _AnswersOneRunWith(first, 409)
+        assert spool.drain(again, project_id=self.PROJECT) == 0
+        assert again.calls == []
+        assert spool.status.rejected == 1
+
+    @pytest.mark.parametrize("status", [401, 403, 404, 408, 413, 429, 500, 503])
+    def test_a_transient_failure_stops_the_drain_and_keeps_every_record(self, spool, status) -> None:
+        first, _, _ = self.three_runs(spool)
+        transport = _AnswersOneRunWith(first, status)
+        assert spool.drain(transport, project_id=self.PROJECT) == 0
+        assert _posted_runs(transport) == [first]
+        assert spool.status.records == 3
+        assert spool.status.rejected == 0
+        assert spool.status.incomplete is False
+
+    @pytest.mark.parametrize("status", [400, 409, 422])
+    def test_a_drain_without_project_id_never_discards_records(self, spool, status) -> None:
+        # The server answers 400 to every batch that lacks project_id, so the
+        # answer says nothing about the records: keep them for a retry.
+        first, _, _ = self.three_runs(spool)
+        transport = _AnswersOneRunWith(first, status)
+        assert spool.drain(transport) == 0
+        assert _posted_runs(transport) == [first]
+        assert spool.status.records == 3
+        assert spool.status.rejected == 0
+        assert spool.status.incomplete is False
+
+    @pytest.mark.parametrize("project_id", ["my-project", "", "0192F2C4-0000-7000-8000-000000000001",
+                                            "6ba7b810-9dad-11d1-80b4-00c04fd430c8"])
+    def test_a_malformed_project_id_is_refused_before_any_request(self, spool, project_id) -> None:
+        # The server answers 400 to a malformed project_id before reading the
+        # batch, which the drain would otherwise take as a content rejection.
+        self.three_runs(spool)
+        transport = _Accepting()
+        with pytest.raises(ValueError):
+            spool.drain(transport, project_id=project_id)
+        assert transport.calls == []
+        assert spool.status.records == 3
+        assert spool.status.rejected == 0
+
+    def test_a_wrong_base_url_answering_404_keeps_every_record(self, spool) -> None:
+        self.three_runs(spool)
+
+        class NotFound(_Accepting):
+            def post(self, path, body, key, timeout):
+                self.calls.append((path, body, key, timeout))
+                return Response(404, {}, b"")
+
+        transport = NotFound()
+        assert spool.drain(transport, project_id=self.PROJECT) == 0
+        assert len(transport.calls) == 1
+        assert spool.status.records == 3
+        assert spool.status.rejected == 0
+
+
 class _Unanswering:
     """A server that accepts connections and never answers them."""
 
