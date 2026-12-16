@@ -128,6 +128,9 @@ See [playback.md](playback.md).
   `server/tests/test_playback.py::TestProjection::test_replay_unsafe_payload_blocks_replay`
 - An unresolved tool invocation blocks replay rather than being skipped. —
   proof: `server/tests/test_playback.py::TestProjection::test_unresolved_invocation_blocks_replay`
+- A recording seals complete only when every tool and model request is
+  resolved by a later event of its own kind. — proof:
+  `server/tests/test_sealing.py::test_each_request_needs_a_later_resolution_of_its_own_kind`
 - An event type the projection does not understand is a blocker, not silent
   success. — proof:
   `server/tests/test_playback.py::TestProjection::test_unknown_event_type_is_a_blocker_not_silent_success`
