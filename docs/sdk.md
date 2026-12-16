@@ -206,6 +206,16 @@ re-sends rather than loses — the idempotency key makes that safe. A drain
 stops at the first transport failure and leaves everything it has not
 confirmed.
 
+The server stores a stream's events only at consecutive sequences. An event
+is spooled with the sequence the server refused it at, so after an outage
+several records can share one number. Before sending, the drain numbers each
+stream's records on from the lowest one, in the order they were spooled, and
+writes the new numbers back to the records (keeping their age). A drain that
+fails or crashes then re-sends identical events, which the server counts as
+duplicates. This fits the stream as the failed process left it; if that
+process later stored more events on the stream, the drain is refused and the
+records stay until they expire.
+
 A spool failure never becomes a capture failure: the exporter's hand-off is
 best effort, because the event is already lost from the server's point of
 view and raising there would replace a recorded gap with an exception.
