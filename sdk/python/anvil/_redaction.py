@@ -29,11 +29,19 @@ _SENSITIVE = {
     "input", "output", "content", "request", "response", "arguments", "result",
     "state", "parameters", "detail", "label",
 }
-# A key names a credential when the thing it names is a credential: its last
-# word (or last two words) is one, optionally followed by `value` or `header`.
-# Matching substrings anywhere in the key redacted `max_tokens`, `tokenizer`,
-# `prompt_token_count` and `secretary`, which destroyed real evidence and broke
-# schema types such as integer usage counts.
+# A key names a credential when any of its words (or adjacent word pairs) is a
+# credential word: the same rule the server applies, so the SDK never exports a
+# value the server would have to scrub. Words split on case changes and on
+# letter/digit boundaries, so `apiKey2`, `new_password1` and `token1` count.
+# Matching is word-aware rather than substring-based, so `tokenizer`,
+# `secretary`, `passwordless` and `max_tokens` (plural `tokens` is a count, not
+# a credential) are kept.
+#
+# One narrowing, which the server does not need because it only removes and
+# never fails a schema: a key whose last word says it describes a credential
+# rather than holds one (`prompt_token_count`, `token_limit`, `auth_enabled`,
+# `cookie_banner_shown`) is kept. Its value is a count, flag or label, and
+# redacting it destroyed usage evidence and broke integer usage fields.
 _CREDENTIAL_WORDS = frozenset({
     "authorization", "auth", "token", "secret", "password", "passwd",
     "passphrase", "credential", "credentials", "cookie", "apikey", "bearer",
@@ -42,16 +50,26 @@ _CREDENTIAL_PAIRS = frozenset({
     ("api", "key"), ("private", "key"), ("secret", "key"), ("session", "key"),
     ("access", "key"), ("signing", "key"), ("encryption", "key"), ("set", "cookie"),
 })
-_QUALIFIERS = frozenset({"value", "header"})
-_WORD_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_METADATA = frozenset({
+    "count", "counts", "limit", "limits", "budget", "usage", "length", "size", "total",
+    "enabled", "disabled", "required", "shown", "banner", "policy", "type",
+})
+_WORD_BREAK = re.compile(
+    r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])"
+)
 _WORDS = re.compile(r"[A-Za-z0-9]+")
 
 
 def _is_credential_key(key: str) -> bool:
     words = [word.lower() for word in _WORDS.findall(_WORD_BREAK.sub(" ", key))]
-    if words and words[-1] in _QUALIFIERS:
-        words.pop()
-    return bool(words) and (words[-1] in _CREDENTIAL_WORDS or tuple(words[-2:]) in _CREDENTIAL_PAIRS)
+    named = any(word in _CREDENTIAL_WORDS for word in words) or any(
+        pair in _CREDENTIAL_PAIRS for pair in zip(words, words[1:])
+    )
+    if not named:
+        return False
+    described = [word for word in words if not word.isdigit()]
+    return described[-1] not in _METADATA
+
 
 _PATTERNS = (
     r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*",

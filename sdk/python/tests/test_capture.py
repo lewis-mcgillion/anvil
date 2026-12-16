@@ -585,3 +585,33 @@ def test_redaction_scrubs_credential_keys(key: str) -> None:
     )
     assert payload["request"] == {key: "[REDACTED]"}
     assert payload["redactions"] == ["/request/" + key]
+
+
+@pytest.mark.parametrize("key", [
+    # A credential word followed by another word: the server redacts these and so did the old SDK rule.
+    "password_confirmation", "client_secret_jwt", "GITHUB_TOKEN_ENTERPRISE", "private_key_pem",
+    "secret_b64", "token_secret_value", "auth_header_raw", "api_key_id", "cookie_jar",
+    "passwordConfirmation", "accessTokenEncrypted",
+    # Numbered suffixes: the credential word is glued to a digit.
+    "apiKey2", "new_password1", "token1", "secret2", "API_KEY_2", "client_secret_v2", "Token3Value",
+])
+def test_redaction_scrubs_keys_with_a_credential_word_anywhere(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: "hunter2"}},
+    )
+    assert payload["request"] == {key: "[REDACTED]"}
+    assert payload["redactions"] == ["/request/" + key]
+
+
+@pytest.mark.parametrize("key", [
+    "input_tokens", "output_tokens", "max_tokens", "total_tokens", "cached_tokens",
+    "max_output_tokens", "prompt_token_count", "candidates_token_count", "total_token_count",
+    "token_count", "token_limit", "tokenCount", "promptTokenCount", "token_budget",
+    "auth_enabled", "password_required", "cookie_banner_shown", "token_count2",
+])
+def test_redaction_keeps_token_counts_and_credential_metadata(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: 7}},
+    )
+    assert payload["request"] == {key: 7}
+    assert payload["redactions"] == []

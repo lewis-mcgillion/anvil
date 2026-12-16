@@ -78,11 +78,16 @@ allowlists omit unselected siblings. Unknown top-level fields are discarded.
 
 Credential-shaped keys (authorization, cookies, passwords, secrets, tokens,
 API keys and credentials) are recursively scrubbed even in allowed data.
-A key is credential-shaped when it names a credential: its last word, or last
-two words, is one (`access_token`, `X-API-Key`, `client_secret`, `privateKey`),
-optionally followed by `value` or `header`. A credential word elsewhere in the
-key does not count, so `max_tokens`, `prompt_token_count`, `tokenizer`,
-`secretary` and `cookie_banner_shown` are kept.
+A key is credential-shaped when any of its words names a credential, the rule
+the server uses (`access_token`, `X-API-Key`, `client_secret_jwt`,
+`password_confirmation`, `private_key_pem`). Words split on case changes and
+digits, so `apiKey2` and `new_password1` count too. Plural `tokens` and words
+that merely contain a credential word are not credentials, so `max_tokens`,
+`input_tokens`, `tokenizer`, `secretary` and `passwordless` are kept. A key whose
+last word says it describes a credential rather than holds one (`count(s)`,
+`limit(s)`, `budget`, `usage`, `length`, `size`, `total`, `enabled`, `disabled`,
+`required`, `shown`, `banner`, `policy` or `type`) is also kept, so
+`prompt_token_count` and `cookie_banner_shown` survive.
 Built-in patterns scrub bearer credentials, common inline credential
 assignments and `sk-` keys. Custom regular expressions also scrub metadata,
 values and matching object keys. This is not a universal secret detector:
