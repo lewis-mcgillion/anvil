@@ -207,7 +207,9 @@ others. Any other failure, such as a network error, `401`, `403`, `404`, `413`,
 `404` is not a rejection because a wrong base URL or proxy answers it for every
 batch. A drain without `project_id` never deletes a record on a rejection: the
 server answers `400` to every such batch, whatever it holds, so the drain stops
-and keeps the records for a retry with the right `project_id`.
+and keeps the records for a retry with the right `project_id`. A `project_id`
+that is not a canonical UUIDv7 raises `ValueError` before any request, since the
+server answers `400` to it whatever the batch holds.
 
 A spool failure never becomes a capture failure: the exporter's hand-off is
 best effort, because the event is already lost from the server's point of

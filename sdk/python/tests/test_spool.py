@@ -539,6 +539,19 @@ class TestPermanentRejection:
         assert spool.status.rejected == 0
         assert spool.status.incomplete is False
 
+    @pytest.mark.parametrize("project_id", ["my-project", "", "0192F2C4-0000-7000-8000-000000000001",
+                                            "6ba7b810-9dad-11d1-80b4-00c04fd430c8"])
+    def test_a_malformed_project_id_is_refused_before_any_request(self, spool, project_id) -> None:
+        # The server answers 400 to a malformed project_id before reading the
+        # batch, which the drain would otherwise take as a content rejection.
+        self.three_runs(spool)
+        transport = _Accepting()
+        with pytest.raises(ValueError):
+            spool.drain(transport, project_id=project_id)
+        assert transport.calls == []
+        assert spool.status.records == 3
+        assert spool.status.rejected == 0
+
     def test_a_wrong_base_url_answering_404_keeps_every_record(self, spool) -> None:
         self.three_runs(spool)
 

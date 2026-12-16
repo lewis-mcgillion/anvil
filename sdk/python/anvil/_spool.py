@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Iterator
 
 from ._transport import CaptureError, CaptureRejected, Transport, acknowledged, batch_path
-from ._types import uuid7
+from ._types import check_uuid7, uuid7
 
 __all__ = ["SPOOL_VERSION", "SpoolConfig", "SpoolStatus", "SpoolError", "Spool"]
 
@@ -309,7 +309,9 @@ class Spool:
         """Re-send recovered records and return how many were accepted.
 
         ``project_id`` scopes the upload; the Anvil server rejects event
-        batches without it.
+        batches without it. It must be a canonical UUIDv7, checked before any
+        request (``ValueError`` otherwise), because the server answers 400 to
+        a malformed one whatever the batch holds.
 
         Records are grouped per run, sent with an idempotency key and deleted
         only after the server acknowledges them, so a crash mid-drain
@@ -323,6 +325,8 @@ class Spool:
         """
         if max_batch < 1:
             raise ValueError("max_batch must be positive")
+        if project_id is not None:
+            check_uuid7(project_id)
         batch: list[tuple[Path, bytes]] = []
         prefix, suffix = b'{"events":[', b"]}"
         envelope_bytes = len(prefix) + len(suffix)
