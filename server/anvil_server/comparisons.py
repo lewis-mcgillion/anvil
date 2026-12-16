@@ -224,6 +224,19 @@ async def _events(connection, project_id: UUID, run_id: UUID) -> list[dict]:
     return [{key: json_safe(value) for key, value in row.items()} for row in rows]
 
 
+async def _sealed_complete(connection, project_id: UUID, run_ids) -> set:
+    """The runs among ``run_ids`` sealed complete when the job runs.
+
+    Read at comparison time, not creation time: a candidate still open when
+    the comparison was queued is judged on the evidence it has now.
+    """
+    rows = (await connection.execute(text("""
+        SELECT id FROM runs
+        WHERE project_id = :project AND id = ANY(:runs) AND capture_status = 'sealed_complete'
+    """), {"project": project_id, "runs": list(run_ids)})).scalars().all()
+    return set(rows)
+
+
 async def _fail(engine: AsyncEngine, project_id: UUID, job_id: UUID, lease_token: UUID,
                 detail: str) -> None:
     """Record a non-deterministic failure and fail the job, in one fenced commit.
@@ -274,7 +287,11 @@ async def process_comparison(engine: AsyncEngine, project_id: UUID, job_id: UUID
             async with project_connection(engine, project_id) as connection:
                 baseline = await _events(connection, project_id, entry["baseline_run_id"])
                 candidate = await _events(connection, project_id, entry["candidate_run_id"])
-            comparison = compare(baseline, candidate)
+                complete = await _sealed_complete(
+                    connection, project_id, (entry["baseline_run_id"], entry["candidate_run_id"]))
+            comparison = compare(baseline, candidate,
+                                 baseline_complete=entry["baseline_run_id"] in complete,
+                                 candidate_complete=entry["candidate_run_id"] in complete)
         except Exception as error:  # noqa: BLE001 - recorded, not swallowed
             await _fail(engine, project_id, job_id, token,
                         f"comparison failed: {type(error).__name__}")
