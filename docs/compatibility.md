@@ -198,6 +198,13 @@ already documented in `docs/api-contract.md`:
   lost the first response cannot recover the secret; it revokes the key and
   creates a new one. This is a deliberate breaking change to replay
   behavior, made because a stored credential is a defect, not a contract.
+- **Artifact names must be exportable (`400`, `409`).** An upload whose name
+  contains `/` or `\`, or is `.` or `..`, is now `400 invalid_request`, and
+  a second artifact with a name the run already uses is `409 conflict`.
+  These uploads used to succeed, but the sealed recording could then never
+  be exported (`413` on download) or silently lost an artifact from its
+  archive. This is a deliberate tightening: it turns a later, unrecoverable
+  failure into an immediate one.
 - **Migration `0012_scrub_key_secrets`** removes the `secret` field from
   every stored idempotency response. Earlier keyed creations then replay
   without a secret, as above. The keys themselves stay valid.
