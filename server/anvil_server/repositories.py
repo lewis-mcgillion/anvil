@@ -9,6 +9,25 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from .database import project_connection
 
 
+def run_resource(run: dict, stream_id: UUID | None = None) -> dict:
+    """Render a `RunRepository.get` row as the published `Run` resource.
+
+    `trace_id` is optional in the schema and not nullable, so it is omitted
+    when the run has none; `started_at` falls back to the creation time.
+    """
+    resource = {"id": str(run["id"]), "project_id": str(run["project_id"]),
+                "execution_state": run["execution_outcome"], "capture_state": run["capture_status"],
+                "agent_name": run["agent_name"], "adapter": run["adapter"],
+                "adapter_version": run["adapter_version"],
+                "started_at": (run["started_at"] or run["created_at"]).isoformat(),
+                "ended_at": run["finished_at"].isoformat() if run["finished_at"] else None}
+    if stream_id is not None:
+        resource["stream_id"] = str(stream_id)
+    if run["trace_id"] is not None:
+        resource["trace_id"] = run["trace_id"]
+    return resource
+
+
 class RunRepository:
     def __init__(self, engine: AsyncEngine):
         self.engine = engine

@@ -952,3 +952,239 @@ for (const [name, setup] of [
     await expect(page.getByRole("alert")).toContainText("invalid or expired");
   });
 }
+
+const exportRunId = "0199b167-0000-7000-8000-000000000031";
+const exportRecordingId = "0199b167-0000-7000-8000-000000000041";
+const exportJobId = "0199b167-0000-7000-8000-000000000051";
+const archiveBody = "PK\u0003\u0004mocked-anvil-archive";
+
+type SeenRequest = { method: string; path: string; search: URLSearchParams;
+  headers: Record<string, string>; body: string | null };
+type ExportMock = { post?: { status: number; json: unknown }; jobs?: object[] };
+
+async function exportDashboard(page: Page, mock: ExportMock = {}) {
+  const seen: SeenRequest[] = [];
+  const jobs = [...(mock.jobs ?? [])];
+  await page.route("**/v1/**", (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    seen.push({ method: request.method(), path: url.pathname, search: url.searchParams,
+      headers: request.headers(), body: request.postData() });
+    if (url.pathname === "/v1/projects") return route.fulfill({ json: { items: [first], next_cursor: null } });
+    if (url.pathname === "/v1/runs") return route.fulfill({ json: { items: [
+      { id: exportRunId, project_id: first.id, agent_name: "recorded-agent", capture_state: "sealed_complete",
+        execution_state: "succeeded", recording_id: exportRecordingId },
+      { id: "0199b167-0000-7000-8000-000000000032", project_id: first.id, agent_name: "unrecorded-agent",
+        capture_state: "open", execution_state: "running", recording_id: null },
+    ], next_cursor: null } });
+    if (url.pathname === `/v1/recordings/${exportRecordingId}/exports`) {
+      const post = mock.post ?? { status: 202, json: { job_id: exportJobId,
+        job_url: `/v1/projects/${first.id}/jobs/${exportJobId}`, status: "queued" } };
+      return route.fulfill({ status: post.status, json: post.json });
+    }
+    if (url.pathname === `/v1/projects/${first.id}/jobs/${exportJobId}`) {
+      const job = jobs.length > 1 ? jobs.shift() : jobs[0];
+      return route.fulfill({ json: job });
+    }
+    if (url.pathname === `/v1/projects/${first.id}/exports/${exportJobId}/archive`) {
+      return route.fulfill({ status: 200, contentType: "application/vnd.anvil.archive+zip",
+        headers: { "Content-Disposition": `attachment; filename="${exportRecordingId}.anvil"` }, body: archiveBody });
+    }
+    return route.fulfill({ status: 404, json: {} });
+  });
+  await page.goto("/");
+  await signIn(page);
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await expect(page.getByText("recorded-agent", { exact: true })).toBeVisible();
+  return seen;
+}
+
+function recordedRun(page: Page) {
+  return page.getByRole("listitem").filter({ has: page.getByText("recorded-agent", { exact: true }) });
+}
+
+test("export recording posts one job, polls it and downloads the redacted archive", async ({ page }) => {
+  const seen = await exportDashboard(page, { jobs: [
+    { status: "running" },
+    { status: "succeeded", outcome: "succeeded", kind: "export" },
+  ] });
+  await expect(page.getByRole("listitem").filter({ has: page.getByText("unrecorded-agent", { exact: true }) })
+    .getByRole("button", { name: "Export recording" })).toHaveCount(0);
+  const download = page.waitForEvent("download");
+  await recordedRun(page).getByRole("button", { name: "Export recording" }).click();
+  const file = await download;
+  expect(file.suggestedFilename()).toBe(`${exportRecordingId}.anvil`);
+  const fs = await import("node:fs/promises");
+  expect(await fs.readFile(await file.path(), "latin1")).toBe(archiveBody);
+  const writes = seen.filter((request) => request.method !== "GET");
+  expect(writes).toHaveLength(1);
+  expect(writes[0].method).toBe("POST");
+  expect(writes[0].path).toBe(`/v1/recordings/${exportRecordingId}/exports`);
+  expect(writes[0].search.get("project_id")).toBe(first.id);
+  expect(writes[0].headers["idempotency-key"]?.length).toBeGreaterThan(0);
+  expect(JSON.parse(writes[0].body ?? "null")).toEqual({ include_artifacts: true });
+  const polls = seen.filter((request) => request.path === `/v1/projects/${first.id}/jobs/${exportJobId}`);
+  expect(polls.length).toBeGreaterThanOrEqual(2);
+  expect(polls.every((request) => request.method === "GET")).toBe(true);
+  const archive = seen.filter((request) => request.path === `/v1/projects/${first.id}/exports/${exportJobId}/archive`);
+  expect(archive).toHaveLength(1);
+  expect(archive[0].method).toBe("GET");
+  expect(archive[0].headers.authorization).toBe("Bearer test-read-key");
+  await expect(recordedRun(page).getByRole("button", { name: "Export recording" })).toBeEnabled();
+});
+
+test("export recording disables the button and shows the job status while it runs", async ({ page }) => {
+  await exportDashboard(page, { jobs: [{ status: "running" }] });
+  await recordedRun(page).getByRole("button", { name: "Export recording" }).click();
+  await expect(recordedRun(page).getByRole("button", { name: "Export recording" })).toBeDisabled();
+  await expect(recordedRun(page).getByRole("status")).toContainText("running");
+});
+
+for (const [job, text] of [
+  [{ status: "failed", outcome: "failed", error: "archive too large" }, "archive too large"],
+  [{ status: "cancelled", outcome: "cancelled", error: null }, "cancelled"],
+] as const) {
+  test(`export recording shows the ${job.status} job error instead of downloading`, async ({ page }) => {
+    const seen = await exportDashboard(page, { jobs: [job] });
+    await recordedRun(page).getByRole("button", { name: "Export recording" }).click();
+    await expect(recordedRun(page).getByRole("alert")).toContainText(text);
+    await expect(recordedRun(page).getByRole("button", { name: "Export recording" })).toBeEnabled();
+    expect(seen.some((request) => request.path.endsWith("/archive"))).toBe(false);
+  });
+}
+
+test("export recording shows a rejected export request without polling", async ({ page }) => {
+  const seen = await exportDashboard(page, { post: { status: 403, json: {
+    type: "https://anvil.dev/problems/forbidden", title: "Forbidden", status: 403, code: "forbidden",
+    request_id: "request-403" } } });
+  await recordedRun(page).getByRole("button", { name: "Export recording" }).click();
+  await expect(recordedRun(page).getByRole("alert")).toContainText("HTTP 403");
+  await expect(recordedRun(page).getByRole("button", { name: "Export recording" })).toBeEnabled();
+  expect(seen.some((request) => request.path.includes("/jobs/"))).toBe(false);
+  expect(seen.some((request) => request.path.endsWith("/archive"))).toBe(false);
+});
+
+test("moving between projects and home keeps the loaded project list", async ({ page }) => {
+  const finished: string[] = [];
+  page.on("requestfinished", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path === "/v1/projects" || path === "/v1/runs") finished.push(path);
+  });
+  await projects(page);
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
+  await page.goto("/");
+  await signIn(page);
+  await expect(page.getByRole("link", { name: "Alpha", exact: true })).toBeVisible();
+  await page.evaluate(() => {
+    new MutationObserver(() => {
+      if (document.body.textContent?.includes("Loading projects...")) document.documentElement.dataset.flashed = "true";
+    }).observe(document.body, { childList: true, subtree: true, characterData: true });
+  });
+  const before = finished.filter((path) => path === "/v1/projects").length;
+  finished.length = 0;
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await expect(page.getByText("No recorded runs in this project.")).toBeVisible();
+  await page.waitForTimeout(300);
+  expect(before).toBeGreaterThan(0);
+  expect(finished.filter((path) => path === "/v1/projects")).toHaveLength(0);
+  expect(finished.filter((path) => path === "/v1/runs")).toHaveLength(1);
+  await page.goBack();
+  await expect(page.getByRole("heading", { name: "Projects", exact: true })).toBeVisible();
+  await page.goForward();
+  await expect(page.getByRole("heading", { name: "Alpha", exact: true })).toBeVisible();
+  await page.getByLabel("Project", { exact: true }).selectOption({ label: "Beta" });
+  await expect(page.getByRole("heading", { name: "Beta", exact: true })).toBeVisible();
+  await expect(page.locator("html[data-flashed]")).toHaveCount(0);
+  expect(finished.filter((path) => path === "/v1/projects")).toHaveLength(0);
+});
+
+async function filterFixture(page: Page) {
+  const runs = Array.from({ length: 116 }, (_, index) => ({ ...runRow(index),
+    capture_state: index === 110 ? "sealed_complete" : "open" }));
+  const queries: URLSearchParams[] = [];
+  await page.route("**/v1/runs?*", (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    queries.push(query);
+    const capture = query.get("capture_state");
+    const matching = runs.filter((run) => !capture || run.capture_state === capture);
+    const start = query.get("cursor") ? Number(query.get("cursor")) : 0;
+    return route.fulfill({ json: { items: matching.slice(start, start + 100),
+      next_cursor: start + 100 < matching.length ? String(start + 100) : null } });
+  });
+  await openProject(page);
+  await expect(page.getByText("agent-0", { exact: true })).toBeVisible();
+  return queries;
+}
+
+test("the capture status filter is applied by the server", async ({ page }) => {
+  const queries = await filterFixture(page);
+  await page.getByLabel("Capture status").selectOption("sealed_complete");
+  await expect(page.getByText("agent-110", { exact: true })).toBeVisible();
+  expect(queries.some((query) => query.get("capture_state") === "sealed_complete" && !query.get("cursor"))).toBe(true);
+  await expect(page.getByText("agent-0", { exact: true })).toHaveCount(0);
+  await page.getByLabel("Capture status").selectOption("all");
+  await expect(page.getByText("agent-0", { exact: true })).toBeVisible();
+  expect(queries.at(-1)?.has("capture_state")).toBe(false);
+});
+
+test("an empty text filter says more runs can be loaded", async ({ page }) => {
+  await filterFixture(page);
+  await page.getByLabel("Filter runs by agent or ID").fill("agent-115");
+  await expect(page.getByText("Load more runs to search them", { exact: false })).toBeVisible();
+  await page.getByRole("button", { name: "Load more runs" }).click();
+  await expect(page.getByText("agent-115", { exact: true })).toBeVisible();
+});
+
+test("the capture status filter offers every capture state", async ({ page }) => {
+  await filterFixture(page);
+  const options = await page.getByLabel("Capture status").locator("option").evaluateAll((items) =>
+    items.map((item) => (item as HTMLOptionElement).value));
+  expect(options).toEqual(["all", "open", "sealing", "sealed_complete", "sealed_incomplete"]);
+});
+
+async function comparisonFixture(page: Page, statuses: string[]) {
+  const comparisonId = "0199b167-0000-7000-8000-000000000031";
+  const state = { reads: 0 };
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
+  await page.route("**/v1/comparisons/**", (route) => {
+    if (new URL(route.request().url()).pathname.endsWith("/divergences")) {
+      return route.fulfill({ json: { items: [], next_cursor: null } });
+    }
+    const status = statuses[Math.min(state.reads, statuses.length - 1)];
+    state.reads++;
+    return route.fulfill({ json: { id: comparisonId, status,
+      deterministic: status === "succeeded" ? "pass" : "inconclusive", judge: "not_run",
+      infrastructure: "ok", alignment_confidence: "partial" } });
+  });
+  await openProject(page);
+  await page.getByLabel("Comparison ID").fill(comparisonId);
+  await page.getByRole("button", { name: "Inspect comparison" }).click();
+  return state;
+}
+
+test("a queued comparison says its results are not final and can be refreshed", async ({ page }) => {
+  const state = await comparisonFixture(page, ["queued", "queued", "succeeded"]);
+  const inspector = page.getByRole("region", { name: "Read-only comparison inspector" });
+  await expect(inspector).toContainText("Status: queued");
+  await expect(inspector).toContainText("not final");
+  const before = state.reads;
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect.poll(() => state.reads).toBeGreaterThan(before);
+  await expect(inspector).toContainText("Status: succeeded");
+  await expect(inspector).toContainText("Deterministic: pass");
+  await expect(inspector).not.toContainText("not final");
+});
+
+test("a succeeded comparison is not marked provisional", async ({ page }) => {
+  await comparisonFixture(page, ["succeeded"]);
+  const inspector = page.getByRole("region", { name: "Read-only comparison inspector" });
+  await expect(inspector).toContainText("Status: succeeded");
+  await expect(inspector).not.toContainText("not final");
+});
+
+test("a failed comparison is not presented as a result", async ({ page }) => {
+  await comparisonFixture(page, ["failed"]);
+  const inspector = page.getByRole("region", { name: "Read-only comparison inspector" });
+  await expect(inspector).toContainText("Status: failed");
+  await expect(inspector).toContainText("did not finish");
+});

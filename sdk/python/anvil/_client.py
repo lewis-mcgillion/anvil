@@ -67,11 +67,18 @@ class _ClientBase:
         return self._exporter.status
 
     def run(
-        self, agent_name: str, *, run_id: str | None = None, adapter: str = "manual",
-        adapter_version: str = "0.1.0", input: JSON = None,
+        self, agent_name: str, *, run_id: str | None = None, stream_id: str | None = None,
+        adapter: str = "manual", adapter_version: str = "0.1.0", input: JSON = None,
         trace_id: str | None = None,
     ) -> RunCapture:
-        return RunCapture(self, agent_name, run_id, adapter, adapter_version, input, trace_id)
+        """Capture a run. Without ``run_id`` the server creates the run on entry.
+
+        To attach to a run created through the API, pass both its ``run_id``
+        and the ``stream_id`` the server returned: the server accepts events
+        only on streams it registered.
+        """
+        return RunCapture(self, agent_name, run_id, adapter, adapter_version, input, trace_id,
+                          stream_id)
 
     def _create_run(self, payload: dict[str, JSON]) -> tuple[str, str | None]:
         if self.project_id is None:
@@ -140,10 +147,15 @@ class RunCapture:
     def __init__(
         self, client: _ClientBase, agent_name: str, run_id: str | None, adapter: str,
         adapter_version: str, input: JSON, trace_id: str | None,
+        stream_id: str | None = None,
     ) -> None:
+        if run_id is not None and stream_id is None:
+            raise ValueError("run_id requires the run's stream_id")
+        if stream_id is not None and run_id is None:
+            raise ValueError("stream_id requires run_id")
         self.client = client
         self.run_id = check_uuid7(run_id) if run_id is not None else None
-        self.stream_id = uuid7()
+        self.stream_id = check_uuid7(stream_id) if stream_id is not None else uuid7()
         self.trace_id = trace_id if trace_id is not None else secrets.token_hex(16)
         if not re.fullmatch(r"[0-9a-f]{32}", self.trace_id):
             raise ValueError("trace_id must be 32 lowercase hex characters")
