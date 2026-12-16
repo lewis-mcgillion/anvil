@@ -986,3 +986,47 @@ test("moving between projects and home keeps the loaded project list", async ({ 
   await expect(page.locator("html[data-flashed]")).toHaveCount(0);
   expect(finished.filter((path) => path === "/v1/projects")).toHaveLength(0);
 });
+
+async function filterFixture(page: Page) {
+  const runs = Array.from({ length: 116 }, (_, index) => ({ ...runRow(index),
+    capture_state: index === 110 ? "sealed_complete" : "open" }));
+  const queries: URLSearchParams[] = [];
+  await page.route("**/v1/runs?*", (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    queries.push(query);
+    const capture = query.get("capture_state");
+    const matching = runs.filter((run) => !capture || run.capture_state === capture);
+    const start = query.get("cursor") ? Number(query.get("cursor")) : 0;
+    return route.fulfill({ json: { items: matching.slice(start, start + 100),
+      next_cursor: start + 100 < matching.length ? String(start + 100) : null } });
+  });
+  await openProject(page);
+  await expect(page.getByText("agent-0", { exact: true })).toBeVisible();
+  return queries;
+}
+
+test("the capture status filter is applied by the server", async ({ page }) => {
+  const queries = await filterFixture(page);
+  await page.getByLabel("Capture status").selectOption("sealed_complete");
+  await expect(page.getByText("agent-110", { exact: true })).toBeVisible();
+  expect(queries.some((query) => query.get("capture_state") === "sealed_complete" && !query.get("cursor"))).toBe(true);
+  await expect(page.getByText("agent-0", { exact: true })).toHaveCount(0);
+  await page.getByLabel("Capture status").selectOption("all");
+  await expect(page.getByText("agent-0", { exact: true })).toBeVisible();
+  expect(queries.at(-1)?.has("capture_state")).toBe(false);
+});
+
+test("an empty text filter says more runs can be loaded", async ({ page }) => {
+  await filterFixture(page);
+  await page.getByLabel("Filter runs by agent or ID").fill("agent-115");
+  await expect(page.getByText("Load more runs to search them", { exact: false })).toBeVisible();
+  await page.getByRole("button", { name: "Load more runs" }).click();
+  await expect(page.getByText("agent-115", { exact: true })).toBeVisible();
+});
+
+test("the capture status filter offers every capture state", async ({ page }) => {
+  await filterFixture(page);
+  const options = await page.getByLabel("Capture status").locator("option").evaluateAll((items) =>
+    items.map((item) => (item as HTMLOptionElement).value));
+  expect(options).toEqual(["all", "open", "sealing", "sealed_complete", "sealed_incomplete"]);
+});
