@@ -144,7 +144,15 @@ def world(monkeypatch):
         assert engine is ENGINE
         world.calls.append(("fail", project_id, job_id, token, detail))
 
-    def compare(baseline, candidate):
+    async def sealed_complete(connection, project_id, run_ids):
+        assert isinstance(connection, Connection)
+        assert world.open == 1
+        assert project_id == PROJECT
+        assert tuple(run_ids) == (BASELINE_RUN, CANDIDATE_RUN)
+        return {BASELINE_RUN, CANDIDATE_RUN}
+
+    def compare(baseline, candidate, *, baseline_complete, candidate_complete):
+        assert baseline_complete is True and candidate_complete is True
         world.calls.append(("compare", baseline, candidate))
         if world.compare_error is not None:
             raise world.compare_error
@@ -173,6 +181,7 @@ def world(monkeypatch):
     monkeypatch.setattr(comparisons, "JobQueue", Queue)
     monkeypatch.setattr(comparisons, "project_connection", project_connection)
     monkeypatch.setattr(comparisons, "_events", events)
+    monkeypatch.setattr(comparisons, "_sealed_complete", sealed_complete)
     monkeypatch.setattr(comparisons, "_fail", fail)
     monkeypatch.setattr(comparisons, "compare", compare)
     monkeypatch.setattr(comparisons, "aggregate", aggregate)

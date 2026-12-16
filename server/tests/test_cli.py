@@ -233,6 +233,27 @@ class TestStreams:
         assert code == 0
         assert out == "hello\n"
 
+    def test_a_missing_chunk_index_is_reported_not_presented_as_complete(self, capsys, tmp_path):
+        stream, invocation = "00000000-0000-7000-8000-000000000002", "00000000-0000-7000-8000-000000000020"
+
+        def chunk(number, index, text, parents=()):
+            return {"event_id": f"00000000-0000-7000-8000-00000000001{number}", "stream_id": stream,
+                    "sequence": number, "type": "model.chunk", "parent_event_ids": list(parents),
+                    "invocation_id": invocation, "payload": {"chunk_index": index, "chunk": text}}
+
+        first, second = chunk(0, 0, "Hel"), chunk(1, 2, "world", ("00000000-0000-7000-8000-000000000010",))
+        done = {"event_id": "00000000-0000-7000-8000-000000000012", "stream_id": stream, "sequence": 2,
+                "type": "model.completed", "parent_event_ids": [second["event_id"]],
+                "invocation_id": invocation, "payload": {}}
+        recording = tmp_path / "gap.json"
+        recording.write_text(json.dumps({"run": {"run_id": "00000000-0000-7000-8000-000000000001"},
+                                         "events": [first, second, done]}))
+        code, out, _ = run(capsys, "playback", "streams", "--recording", str(recording))
+        assert code == 0
+        [record] = json.loads(out)["streams"]
+        assert record["truncated"] is True
+        assert record["chunk_gaps"] == [{"chunk_index": 1, "problem": "missing"}]
+
     def test_a_non_string_chunk_fails_closed(self, capsys, tmp_path):
         bad = tmp_path / "chunk.json"
         bad.write_text(

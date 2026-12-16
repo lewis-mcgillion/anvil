@@ -16,6 +16,13 @@ from ._transport import (CaptureError, CaptureIncomplete, Transport, acknowledge
 from ._types import Event, Sequence, timestamp, uuid7
 
 
+#: Bytes the server may count per event beyond its SDK encoding. The server
+#: measures each event as its own re-serialization, which adds
+#: ``"replay_safe":false`` (20 bytes) and microsecond timestamps (3 bytes); it
+#: writes text unescaped, so a payload never grows. The rest is headroom.
+SERVER_EVENT_OVERHEAD = 64
+
+
 def encode(value: object) -> bytes:
     return json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode()
 
@@ -132,7 +139,7 @@ class Exporter:
         with self._condition:
             if self._closed:
                 raise CaptureError("capture exporter is closed")
-            if len(wire) > 256 * 1024 or len(wire) + 13 > self.config.batch_bytes:
+            if len(wire) + SERVER_EVENT_OVERHEAD > 256 * 1024 or len(wire) + 13 > self.config.batch_bytes:
                 self._gap(snapshot, "size_limit", sequence)
                 return False
             if self._events >= self.config.max_events or self._bytes + len(wire) > self.config.max_bytes:
@@ -230,7 +237,7 @@ class Exporter:
                     entries = [self._gaps.pop(key)]
                 else:
                     entries = [self._queue.popleft()]
-                    size = len(entries[0].wire) + 13
+                    size = len(entries[0].wire) + 13 + SERVER_EVENT_OVERHEAD
                     while self._queue and len(entries) < self.config.batch_events:
                         candidate = self._queue[0]
                         if (
@@ -238,10 +245,11 @@ class Exporter:
                             or candidate.event["stream_id"] != entries[0].event["stream_id"]
                         ):
                             break
-                        if size + len(candidate.wire) + 1 > self.config.batch_bytes:
+                        added = len(candidate.wire) + 1 + SERVER_EVENT_OVERHEAD
+                        if size + added > self.config.batch_bytes:
                             break
                         entries.append(self._queue.popleft())
-                        size += len(candidate.wire) + 1
+                        size += added
                 self._active = True
             backoff = False
             sending: list[_Entry] = []
@@ -252,7 +260,10 @@ class Exporter:
                         event["payload"] = {**event["payload"], "after_sequence": event["sequence"] - 1}
                     sending.append(_Entry(event, encode(event), entry.sequence))
                 self._send(sending)
-            except CaptureError as error:
+            except Exception as error:
+                # Any failure, including one from a custom transport outside
+                # the CaptureError hierarchy, costs this batch only: the
+                # exporter thread must survive to deliver later events.
                 refused = isinstance(error, _Refused)
                 if refused:
                     # The server stored nothing, so its numbers go back to the

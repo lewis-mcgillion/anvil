@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 import os
 import json
@@ -12,6 +13,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from starlette.types import ASGIApp, Receive, Scope, Send
 from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
@@ -56,6 +58,33 @@ class Problem(BaseModel):
     detail: str
     code: str
     request_id: str
+
+
+# Every migration the API needs, in order. tests/test_migration_order.py keeps
+# it equal to scripts/apply_migrations.py, and readiness fails until all of
+# them are recorded in schema_migrations.
+REQUIRED_MIGRATIONS = (
+    "0001_core",
+    "0002_authorization",
+    "0002_jobs",
+    "0002_administration",
+    "0003_run_metadata",
+    "0004_seal_jobs",
+    "0005_agent_versions",
+    "0006_archive_jobs",
+    "0007_comparisons",
+    "0008_privacy_deletion",
+    "0008_attempt_evidence",
+    "0009_fault_reports",
+    "0010_background_jobs",
+    "0011_capture_quota",
+    "0012_scrub_key_secrets",
+    "0013_reexecutions",
+    "0014_suites",
+    "0015_artifact_run_scope",
+    "0016_project_rls",
+    "0017_open_capture_index",
+)
 
 
 class ProjectCreate(BaseModel):
@@ -199,6 +228,21 @@ async def invalid_request(request: Request, exc: RequestValidationError):
     return problem(request, 400, "invalid_request", "Request failed schema validation")
 
 
+@app.exception_handler(StarletteHTTPException)
+async def unrouted(request: Request, exc: StarletteHTTPException):
+    """Render routing failures as problems; routes return their own problems directly."""
+    if exc.status_code == 405:
+        response = problem(request, 405, "method_not_allowed",
+                           f"This path does not accept {request.method}")
+    elif exc.status_code == 404:
+        response = problem(request, 404, "not_found", "No route matches this path")
+    else:
+        response = problem(request, exc.status_code,
+                           "internal" if exc.status_code >= 500 else "invalid_request", str(exc.detail))
+    response.headers.update(exc.headers or {})
+    return response
+
+
 def problem(request: Request, status: int, code: str, detail: str) -> JSONResponse:
     content = Problem(type=f"https://anvil.dev/problems/{code.replace('_', '-')}",
                       title=code.replace("_", " ").capitalize(), status=status,
@@ -219,11 +263,19 @@ async def ready(request: Request):
     engine = getattr(request.app.state, "engine", None)
     if engine is None:
         return problem(request, 503, "not_ready", "Persistence and authorization are not configured")
+    if getattr(request.app.state, "cursor_secret", None) is None:
+        logger.error("Readiness: ANVIL_CURSOR_SECRET is unset or shorter than 16 characters")
+        return problem(request, 503, "not_ready", "Cursor secret is not configured")
     try:
         async with engine.connect() as connection:
-            await connection.execute(text("SELECT 1"))
-    except Exception:
+            applied = set((await connection.execute(text("SELECT version FROM schema_migrations"))).scalars())
+    except Exception as error:
+        logger.error("Readiness: cannot read schema_migrations", exc_info=error)
         return problem(request, 503, "not_ready", "Database unavailable")
+    missing = [migration for migration in REQUIRED_MIGRATIONS if migration not in applied]
+    if missing:
+        logger.error("Readiness: migrations not applied: %s", ", ".join(missing))
+        return problem(request, 503, "not_ready", "Database schema is not fully migrated")
     return {"status": "ok"}
 
 
@@ -332,12 +384,18 @@ async def _playback_index(request: Request, project_id: uuid.UUID, run_id: uuid.
         return index
     events = await EventRepository(engine).list_for_run(project_id, run_id)
     try:
-        index = ProjectionIndex(events, version=version, run_id=str(run_id))
+        # Ordering a long recording is CPU-bound; a worker thread keeps the event loop serving.
+        index = await asyncio.to_thread(ProjectionIndex, events, version=version, run_id=str(run_id))
     except PlaybackError as error:
         return problem(request, 422, "unprojectable_recording", str(error))
     if sealed:
         sealed_indexes.put(key, index)
     return index
+
+
+def _fold(index: ProjectionIndex, position: int) -> tuple[dict, str]:
+    projection = index.at(position)
+    return projection, projection_hash(projection)
 
 
 @app.get("/v1/projects/{project_id}/runs/{run_id}/projection")
@@ -357,9 +415,8 @@ async def get_projection(request: Request, project_id: uuid.UUID, run_id: uuid.U
     except PlaybackError:
         return problem(request, 400, "invalid_cursor",
                        "Cursor does not identify an event in this recording")
-    projection = index.at(position)
     try:
-        digest = projection_hash(projection)
+        projection, digest = await asyncio.to_thread(_fold, index, position)
     except CanonicalizationError:
         return problem(request, 422, "unprojectable_recording",
                        "Recording cannot be projected: " + NO_CANONICAL_FORM)
