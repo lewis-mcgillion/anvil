@@ -330,6 +330,15 @@ otherwise, because projects are provisioned by an operator. Both statuses
 are documented on the operation. A new error code is an additive change;
 no response that used to succeed changes.
 
+## Tool policy schema
+
+`schemas/policy/v1/policy.schema.json` is new: version 1 of the tool policy
+language (`docs/policy-rules.md`). Nothing that existed before reads it, so the
+addition breaks nothing. From now on it follows the same rules as the capture
+schemas. Version 1 is closed (`additionalProperties: false`), and adding a
+field, an effect or a matcher requires `schema_version: "2"`. The parser
+refuses any other version rather than guessing.
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one

@@ -25,6 +25,11 @@ Every schema under `v1/` is JSON Schema draft 2020-12 and carries a stable
 | `manifest.schema.json` | Immutable recording manifest, including re-execution provenance (image digest, adapter, fixtures, model mode, fault plan, budgets) |
 | `../v2/manifest.schema.json` | Recording manifest version 2: same shape, but `payload_sha256` also attests each event's content hash |
 
+Tool policies are versioned separately: `policy/v1/policy.schema.json`
+(`$id` `https://anvil.dev/schemas/policy/v1/policy.json`) defines the allow,
+ask and deny rules of `docs/policy-rules.md`, with fixtures in
+`fixtures/policy/v1/`.
+
 ## Versioning and compatibility
 
 - `schema_version` is pinned to `"1"` everywhere except recording manifests.
