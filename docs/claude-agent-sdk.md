@@ -290,6 +290,9 @@ canary.
   configuration. Claude Code spawns stdio MCP servers at session start, before
   any hook runs or any tool is called, so a hook cannot stop a production server
   from starting.
+  `anvil_server.mcp_fixtures` generates such a fixture server from a sealed,
+  replay-eligible recording (see "MCP fixture server" in
+  [recorded-reexecution.md](recorded-reexecution.md)).
 
 Substitution is **not** possible for built-in tools (`Bash`, `Write`, `Edit` and
 the rest). No hook can skip a built-in tool's execution and hand the model a
