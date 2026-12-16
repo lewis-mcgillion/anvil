@@ -60,6 +60,28 @@ class TestSecurityHeaders:
         assert response.headers["x-content-type-options"] == "nosniff"
         assert "default-src 'none'" in response.headers["content-security-policy"]
 
+    def test_an_unhandled_fault_is_hardened_too(self, client, monkeypatch) -> None:
+        import anvil_server.security
+
+        async def broken(*_args, **_kwargs):
+            raise RuntimeError("boom")
+
+        class Engine:
+            async def dispose(self):
+                pass
+
+        monkeypatch.setattr(anvil_server.security, "_api_key_scopes", broken)
+        monkeypatch.setattr(app.state, "engine", Engine())
+        response = client.get("/v1/projects/0199b167-0000-7000-8000-000000000011/runs",
+                              headers={"authorization": "Bearer anv_x", "origin": ALLOWED})
+        assert response.status_code == 500
+        assert response.headers["content-type"] == "application/problem+json"
+        assert response.json()["request_id"] == response.headers["x-request-id"]
+        for header, value in hs.SECURITY_HEADERS.items():
+            assert response.headers[header] == value
+        assert response.headers["access-control-allow-origin"] == ALLOWED
+        assert "Origin" in response.headers["vary"]
+
     def test_a_not_found_is_hardened_too(self, client) -> None:
         response = client.get("/nope")
         assert response.status_code == 404

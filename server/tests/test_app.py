@@ -123,3 +123,104 @@ def test_unscoped_run_list_is_rejected():
     response = client.get("/v1/runs")
     assert response.status_code == 400
     assert response.headers["content-type"] == "application/problem+json"
+
+
+UNREACHABLE_DATABASE = "postgresql+asyncpg://anvil:anvil@127.0.0.1:1/anvil"
+PROJECT = "7b0c1a52-3f1e-4c55-9d1e-0a6f2f6f7a01"
+RUN = "0b9d6a0e-2c1d-4d7e-8f3a-5e6b7c8d9e0f"
+CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; sandbox"
+
+
+def create_run(test_client):
+    return test_client.post(f"/v1/projects/{PROJECT}/runs",
+                            headers={"Authorization": "Bearer anv_doesnotexist",
+                                     "Idempotency-Key": "key-00000001"},
+                            json={"agent_name": "a", "adapter": "b", "adapter_version": "1"})
+
+
+def assert_hardened_problem(response, status, code):
+    assert response.status_code == status
+    assert response.headers["content-type"] == "application/problem+json"
+    body = response.json()
+    assert body["code"] == code
+    assert body["status"] == status
+    assert body["type"] == f"https://anvil.dev/problems/{code.replace('_', '-')}"
+    assert response.headers["X-Request-ID"] == body["request_id"]
+    assert response.headers["Content-Security-Policy"] == CSP
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["Cache-Control"] == "no-store"
+    return body
+
+
+def test_unreachable_database_on_capture_is_not_ready(monkeypatch):
+    monkeypatch.setenv("ANVIL_DATABASE_URL", UNREACHABLE_DATABASE)
+    with TestClient(app) as test_client:
+        assert_hardened_problem(create_run(test_client), 503, "not_ready")
+
+
+def test_unreachable_database_on_run_read_is_not_ready(monkeypatch):
+    monkeypatch.setenv("ANVIL_DATABASE_URL", UNREACHABLE_DATABASE)
+    with TestClient(app) as test_client:
+        response = test_client.get(f"/v1/projects/{PROJECT}/runs/{RUN}",
+                                   headers={"Authorization": "Bearer anv_doesnotexist"})
+        assert_hardened_problem(response, 503, "not_ready")
+
+
+def test_unhandled_fault_is_a_hardened_internal_problem_logged_once(monkeypatch, caplog):
+    import logging
+
+    import anvil_server.security
+
+    class UndefinedTable(Exception):
+        pass
+
+    async def broken(*_args, **_kwargs):
+        raise UndefinedTable('relation "api_keys" does not exist [SQL: SELECT scopes FROM api_keys]')
+
+    class Engine:
+        async def dispose(self):
+            pass
+
+    monkeypatch.delenv("ANVIL_DATABASE_URL", raising=False)
+    monkeypatch.setattr(anvil_server.security, "_api_key_scopes", broken)
+    with TestClient(app, raise_server_exceptions=False) as test_client:
+        monkeypatch.setattr(app.state, "engine", Engine())
+        caplog.set_level(logging.ERROR)
+        response = create_run(test_client)
+    body = assert_hardened_problem(response, 500, "internal")
+    for leak in ("api_keys", "UndefinedTable", "SELECT"):
+        assert leak not in body["detail"]
+    records = [record for record in caplog.records
+               if record.levelno >= logging.ERROR and body["request_id"] in record.getMessage()]
+    assert len(records) == 1
+    assert records[0].exc_info and records[0].exc_info[0] is UndefinedTable
+
+
+def test_only_an_unreachable_database_is_not_ready():
+    from sqlalchemy.exc import InterfaceError, ProgrammingError
+
+    from anvil_server.app import database_unreachable
+
+    refused = ConnectionRefusedError(111, "Connect call failed")
+    assert database_unreachable(refused)
+    assert database_unreachable(InterfaceError("SELECT 1", {}, refused))
+    try:
+        try:
+            raise refused
+        except OSError as cause:
+            raise RuntimeError("wrapped") from cause
+    except RuntimeError as wrapped:
+        assert database_unreachable(wrapped)
+    assert not database_unreachable(ProgrammingError("SELECT 1", {}, Exception("UndefinedTable")))
+    assert not database_unreachable(FileNotFoundError("missing"))
+    assert not database_unreachable(RuntimeError("bug"))
+
+
+def test_successful_responses_are_unchanged_without_a_database(monkeypatch):
+    monkeypatch.delenv("ANVIL_DATABASE_URL", raising=False)
+    with TestClient(app) as test_client:
+        response = test_client.get("/v1/health/live")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+    assert response.headers["X-Request-ID"]
+    assert response.headers["Content-Security-Policy"] == CSP
