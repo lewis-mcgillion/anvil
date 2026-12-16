@@ -67,12 +67,18 @@ name stays readable:
   `export DB_PASSWORD="correct horse battery staple"` becomes
   `export DB_PASSWORD="[REDACTED]"`, and `API_TOKEN='…'` likewise. The quotes
   are kept. A quoted value ends at the next quote of its kind on the same
-  line; backslash escapes are not honoured, so the part of a value after an
-  escaped quote can survive.
+  line; backslash escapes are not honoured. An escaped quote therefore ends
+  the value early: if 6 or more characters come before it, only they are
+  replaced and the rest survives (`PASSWORD="abcdefgh\"ijkl"` becomes
+  `PASSWORD="[REDACTED]"ijkl"`); if fewer do, the whole value is kept
+  (`PASSWORD="ab\"cdefghijkl"` is stored unchanged).
 - YAML block scalars: under `password: |` (or `>`, `|-`, `>+` and other
-  indicators), every following line that is blank or indented more than the
-  name is the value, and the block is replaced by one indented `[REDACTED]`
-  line. The header and the lines after the block are kept.
+  indicators, optionally followed by a `#` comment), every following line
+  that is blank or indented past the column where the name starts is the
+  value, and the block is replaced by one indented `[REDACTED]` line. For a
+  list item, `- password: |`, the name starts after the dash, so the item's
+  sibling keys (`  role: admin` under `- password: |`) end the block and are
+  kept. The header and the lines after the block are kept.
 - JSON-encoded pairs inside a string value, such as a tool's `arguments`
   string: `"password": "…"` becomes `"password": "[REDACTED]"`. The value
   stays a string; it is not parsed.
@@ -88,9 +94,27 @@ innocent headers are kept.
 (`password: x`, `TOKEN="abc"`, a YAML block of `short`). Short values after a
 credential-looking name are far more often flags, placeholders and enum values
 (`auth: none`, `token: true`) than secrets, and removing them would destroy
-evidence for little protection. The floor is deliberate. `Basic` credentials
-after `Authorization` are the exception: any value of 4 or more base64
-characters is removed, because the context leaves no innocent reading.
+evidence for little protection. The floor is deliberate. For a YAML block it
+counts the value's characters only: each line's text without its indentation,
+trailing spaces or line break, so `password: |` over the lines `ab` and `cd`
+is 4 characters and is kept. `Basic` credentials after `Authorization` are the
+exception: any value of 4 or more base64 characters on the same line is
+removed, because the context leaves no innocent reading. Only spaces and tabs
+may follow `Basic`, so a bare `Authorization: Basic` at the end of a line
+leaves the next line alone.
+
+**Size and layout limits let some values through.** Each pattern is bounded,
+and a value beyond a bound is not fully removed:
+
+- A quoted value longer than 4096 characters is kept whole, because its
+  closing quote is out of reach. A bare value longer than 4096 characters, and
+  a `Basic` credential longer than 4096 base64 characters, lose their first
+  4096 characters and keep the rest.
+- A name longer than 128 characters, or more than 16 spaces or tabs on either
+  side of the `=` or `:`, is not recognised as a named assignment.
+- A YAML block header indented more than 64 columns (before any list dash), or
+  with a quoted name such as `"db_password": |`, is not recognised, and its
+  block is kept.
 
 Every pattern is bounded, so scanning stays linear in the length of the string
 however it is crafted. YAML blocks are walked line by line rather than with a

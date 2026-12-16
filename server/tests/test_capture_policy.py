@@ -514,3 +514,99 @@ class TestMoreCredentialShapes:
         started = time.perf_counter()
         enforce("tool.requested", {"text": value})
         assert time.perf_counter() - started < 2.0
+
+
+class TestCredentialShapeBoundaries:
+    """#447 review: YAML list items, Basic across lines, and each floor pinned."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("users:\n  - password: |\n      supersecretvalue\n    role: admin\n    name: bob\n",
+         f"users:\n  - password: |\n      {MARKER}\n    role: admin\n    name: bob\n"),
+        ("apps:\n  - client_secret: >\n      abcdefghijkl\n    scope: read\n  - name: other\n",
+         f"apps:\n  - client_secret: >\n      {MARKER}\n    scope: read\n  - name: other\n"),
+        ("- password: |-\n    supersecretvalue\n  role: admin\n",
+         f"- password: |-\n    {MARKER}\n  role: admin\n"),
+    ])
+    def test_a_yaml_list_item_block_ends_at_the_key_column(self, text, expected):
+        result, redacted = enforce("tool.requested", {"config": text})
+        assert result["config"] == expected and redacted == ["/config"]
+
+    def test_a_yaml_block_in_a_nested_map_keeps_its_siblings(self):
+        text = ("a:\n  b:\n    password: |\n      supersecretvalue\n"
+                "    user: bob\n  c: 1\nd: 2\n")
+        result, _ = enforce("tool.requested", {"config": text})
+        assert result["config"] == ("a:\n  b:\n    password: |\n      "
+                                    f"{MARKER}\n    user: bob\n  c: 1\nd: 2\n")
+
+    def test_a_yaml_block_header_with_a_comment(self):
+        result, _ = enforce("tool.requested",
+                            {"config": "password: |  # database\n  supersecretvalue\nport: 1\n"})
+        assert result["config"] == f"password: |  # database\n  {MARKER}\nport: 1\n"
+
+    def test_a_walked_yaml_block_is_not_scanned_again(self):
+        text = "password: |\n  api_token: |\n    abcdefghijkl\nport: 1\n"
+        result, _ = enforce("tool.requested", {"config": text})
+        assert result["config"] == f"password: |\n  {MARKER}\nport: 1\n"
+
+    @pytest.mark.parametrize("text, redacted_expected", [
+        ("password: |\n  ab\n  cd\n", False),
+        ("password: |\n      ab\n\n      cd\n", False),
+        ("password: |\n  abc\n  def\n", True),
+        ("password: |\n  abcdef\n", True),
+        ("password: |\n  abcde\n", False),
+    ])
+    def test_the_yaml_floor_counts_value_characters_only(self, text, redacted_expected):
+        result, redacted = enforce("tool.requested", {"config": text})
+        assert (redacted == ["/config"]) is redacted_expected
+        assert (result["config"] != text) is redacted_expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ('password: "abcdef"', f'password: "{MARKER}"'),
+        ('password: "abcde"', 'password: "abcde"'),
+        ("password: 'abcdef'", f"password: '{MARKER}'"),
+    ])
+    def test_the_quoted_value_floor_is_six_characters(self, text, expected):
+        result, _ = enforce("tool.requested", {"cmd": text})
+        assert result["cmd"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("Authorization: Basic dXNl", f"Authorization: Basic {MARKER}"),
+        ("Authorization: Basic dXN", "Authorization: Basic dXN"),
+    ])
+    def test_the_basic_floor_is_four_characters(self, text, expected):
+        result, _ = enforce("tool.requested", {"log": text})
+        assert result["log"] == expected
+
+    def test_a_quoted_basic_value_after_a_quoted_name(self):
+        # A Python dict repr: no other rule matches a single-quoted name, so
+        # only the optional quote before `Basic` removes this credential.
+        text = "{'Authorization': 'Basic dXNlcjpwYXNz'}"
+        result, _ = enforce("tool.requested", {"log": text})
+        assert result["log"] == f"{{'Authorization': 'Basic {MARKER}'}}"
+
+    @pytest.mark.parametrize("text", [
+        "Authorization: Basic\nContent-Type: application/json",
+        "Authorization: basic\nUsername: alice",
+        "Authorization: Basic\r\nContent-Type: application/json",
+    ])
+    def test_basic_does_not_reach_the_next_line(self, text):
+        result, redacted = enforce("tool.requested", {"log": text})
+        assert result["log"] == text and redacted == []
+
+    def test_basic_followed_by_a_tab_is_redacted(self):
+        result, _ = enforce("tool.requested", {"log": "Authorization: Basic\tdXNlcjpwYXNz\nX: y"})
+        assert result["log"] == f"Authorization: Basic\t{MARKER}\nX: y"
+
+    @pytest.mark.parametrize("value", [
+        "  - password: |\n" * 15_000,
+        "- password: |\n" + "    a\n" * 50_000,
+        "".join(" " * (i % 60) + "- password: |\n" for i in range(5_000)),
+        "authorization: Basic\n" * 10_000,
+        "password: |\n" + "  " + " " * 60 + "a\n" * 50_000,
+    ])
+    def test_boundary_shapes_are_scanned_in_linear_time(self, value):
+        import time
+
+        started = time.perf_counter()
+        enforce("tool.requested", {"text": value})
+        assert time.perf_counter() - started < 2.0

@@ -109,15 +109,19 @@ _URL_PASSWORD = re.compile(
     r"(?P<password>[^/\s@]{1,256})@")
 # `Authorization: Basic <base64>`. `Basic` is an ordinary English word, so
 # unlike `Bearer` it is only a credential straight after an Authorization
-# name (which also covers `Proxy-Authorization`). The scheme is kept.
+# name (which also covers `Proxy-Authorization`). The scheme is kept. The gap
+# after `Basic` is spaces and tabs only, so a bare `Authorization: Basic` at the
+# end of a line never reaches into the next line.
 _BASIC_AUTHORIZATION = re.compile(
-    r"(?i)(?P<prefix>\bauthorization[\"']?\s{0,16}[:=]\s{0,16}[\"']?basic\s{1,16})"
+    r"(?i)(?P<prefix>\bauthorization[\"']?\s{0,16}[:=]\s{0,16}[\"']?basic[ \t]{1,16})"
     r"[A-Za-z0-9+/]{4,4096}={0,2}")
 # The header line of a YAML block scalar, `name: |` or `name: >-`, whose value
-# is the more-indented lines below it. The header is matched here and the
-# lines are walked in `_redact_yaml_blocks`, without a regex.
+# is the lines below it indented past the name's column. For a list item
+# (`- name: |`) that column is after the dash, not before it. The header is
+# matched here and the lines are walked in `_redact_yaml_blocks`, without a
+# regex.
 _YAML_BLOCK_HEADER = re.compile(
-    rf"(?m)^(?P<indent>[ \t]{{0,64}})(?:-[ \t]{{1,16}})?(?P<name>{_NAME})[ \t]{{0,16}}:[ \t]{{0,16}}"
+    rf"(?m)^(?P<indent>[ \t]{{0,64}}(?:-[ \t]{{1,16}})?)(?P<name>{_NAME})[ \t]{{0,16}}:[ \t]{{0,16}}"
     r"[|>][1-9+-]{0,2}[ \t]{0,64}(?:#[^\r\n]{0,1024})?\r?$\n?")
 
 
@@ -139,10 +143,12 @@ def _redact_quoted_value(match: re.Match[str]) -> str:
 def _redact_yaml_blocks(value: str) -> str:
     """Replace the lines of a credential-named YAML block scalar.
 
-    The block is every following line that is blank or indented more than the
-    header. Trailing blank lines stay outside it. Each scan resumes after the
-    lines it walked, and an innocent header walks none, so every line is read
-    a bounded number of times.
+    The block is every following line that is blank or indented past the
+    column where the name starts, which for a list item is after the dash.
+    Trailing blank lines stay outside it. The 6-character floor counts the
+    value's characters: each line without its indentation, trailing spaces or
+    line break. Each scan resumes after the lines it walked, and an innocent
+    header walks none, so every line is read a bounded number of times.
     """
     parts: list[str] = []
     position = search_from = 0
@@ -152,6 +158,7 @@ def _redact_yaml_blocks(value: str) -> str:
             continue
         cursor = end = header.end()
         content_indent = None
+        characters = 0
         while cursor < len(value):
             newline = value.find("\n", cursor)
             line_end = len(value) if newline == -1 else newline + 1
@@ -163,10 +170,11 @@ def _redact_yaml_blocks(value: str) -> str:
                     break
                 if content_indent is None:
                     content_indent = lead
+                characters += len(body.rstrip(" \t"))
                 end = line_end
             cursor = line_end
         search_from = max(search_from, end)
-        if content_indent is None or len(value[header.end():end].strip()) < 6:
+        if content_indent is None or characters < 6:
             continue
         block = value[header.end():end]
         ending = block[len(block.rstrip("\r\n")):]
