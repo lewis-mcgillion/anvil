@@ -10,7 +10,12 @@ proves it was put back.
 
 from fastapi.testclient import TestClient
 
-from anvil_server.app import app
+from anvil_server.app import REQUIRED_MIGRATIONS, app
+
+
+class _Result:
+    def scalars(self):
+        return iter(REQUIRED_MIGRATIONS)
 
 
 class _Engine:
@@ -26,7 +31,7 @@ class _Engine:
         return False
 
     async def execute(self, *_args, **_kwargs):
-        return None
+        return _Result()
 
     async def dispose(self):
         pass
