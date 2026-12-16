@@ -40,7 +40,11 @@ __all__ = [
 ]
 
 PROJECTION_VERSION = "1"
-SUPPORTED_PROJECTION_VERSIONS = frozenset({"1"})
+#: Version 2 reads the field names schemas/v1 and the SDK emit (message
+#: ``content``, capture-gap ``expected_count``, fault ``fault_type``), and keeps
+#: falsy arguments and results. Version 1 is frozen: its published hashes and
+#: output never change, and it stays the default.
+SUPPORTED_PROJECTION_VERSIONS = frozenset({"1", "2"})
 
 _TERMINAL_STATUS = {
     "run.completed": "succeeded",
@@ -202,12 +206,13 @@ def _apply(state: dict[str, Any], event: Mapping[str, Any]) -> None:
     if event_type == "run.started":
         state["status"] = "running"
         return
+    v2 = state["projection_version"] == "2"
     if event_type == "message.created":
         state["messages"].append(
             {
                 "event_id": event_id,
                 "role": payload.get("role"),
-                "text": payload.get("text"),
+                ("content" if v2 else "text"): payload.get("content" if v2 else "text"),
                 "invocation_id": invocation_id,
             }
         )
@@ -216,25 +221,24 @@ def _apply(state: dict[str, Any], event: Mapping[str, Any]) -> None:
         state["checkpoints"].append({"event_id": event_id, "state": payload.get("state")})
         return
     if event_type == "capture.gap":
-        state["capture_gaps"].append(
-            {
-                "event_id": event_id,
-                "stream_id": stream_id,
-                "reason": payload.get("reason"),
-                "dropped_events": payload.get("dropped_events"),
-            }
-        )
+        gap = {"event_id": event_id, "stream_id": stream_id, "reason": payload.get("reason")}
+        if v2:
+            gap.update(after_sequence=payload.get("after_sequence"),
+                       expected_count=payload.get("expected_count"),
+                       detail=payload.get("detail"))
+        else:
+            gap["dropped_events"] = payload.get("dropped_events")
+        state["capture_gaps"].append(gap)
         state["replay_blockers"].append({"event_id": event_id, "reason": "capture gap"})
         return
     if event_type == "fault.applied":
-        state["faults"].append(
-            {
-                "event_id": event_id,
-                "fault_id": payload.get("fault_id"),
-                "kind": payload.get("kind"),
-                "target": payload.get("target"),
-            }
-        )
+        fault = {"event_id": event_id, "fault_id": payload.get("fault_id")}
+        if v2:
+            fault.update(fault_type=payload.get("fault_type"),
+                         target_invocation_id=payload.get("target_invocation_id"))
+        else:
+            fault.update(kind=payload.get("kind"), target=payload.get("target"))
+        state["faults"].append(fault)
         return
     if event_type in _REQUEST_TYPES:
         state["invocations"].append(
@@ -244,7 +248,7 @@ def _apply(state: dict[str, Any], event: Mapping[str, Any]) -> None:
                 "name": payload.get("tool_name") or payload.get("model"),
                 "status": "pending",
                 "request_event_id": event_id,
-                "arguments": payload.get("arguments") or payload.get("request"),
+                "arguments": _either(payload, "arguments", "request", present=v2),
                 "result": None,
                 "error": None,
                 "chunks": [],
@@ -260,7 +264,7 @@ def _apply(state: dict[str, Any], event: Mapping[str, Any]) -> None:
             )
             return
         record["status"] = status
-        record["result"] = payload.get("result") or payload.get("response")
+        record["result"] = _either(payload, "result", "response", present=v2)
         record["error"] = payload.get("error")
         return
     if event_type == "model.chunk":
@@ -282,6 +286,19 @@ def _apply(state: dict[str, Any], event: Mapping[str, Any]) -> None:
         )
         return
     state["replay_blockers"].append({"event_id": event_id, "reason": f"unknown event type {event_type}"})
+
+
+def _either(payload: Mapping[str, Any], first: str, second: str, *, present: bool) -> Any:
+    """``first`` if the payload has it, else ``second``.
+
+    Version 2 asks whether the field is *present*, so a recorded ``0``,
+    ``False``, ``""`` or ``[]`` is kept. Version 1 asked whether it was truthy,
+    which replaced those values with the other field or ``None``; it keeps that
+    behaviour so its published hashes stay valid.
+    """
+    if present:
+        return payload[first] if first in payload else payload.get(second)
+    return payload.get(first) or payload.get(second)
 
 
 def _find_pending(state: dict[str, Any], invocation_id: str | None, kind: str) -> dict[str, Any] | None:

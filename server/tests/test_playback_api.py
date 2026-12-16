@@ -340,3 +340,22 @@ def test_json_safe_renders_naive_timestamps_as_utc():
     from datetime import datetime
 
     assert json_safe(datetime(2026, 1, 2, 3, 4, 5)) == "2026-01-02T03:04:05.000Z"
+
+
+def test_version_2_projects_message_content(client):
+    StubRunRepository.capture_status = "sealed_complete"
+    StubEventRepository.events = [
+        event("e0", 0, "run.started"),
+        event("e1", 1, "message.created", payload={"role": "user", "content": "hi"}),
+    ]
+    response = client.get(projection_url(), params={"projection_version": "2"}, headers=AUTH)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["projection_version"] == "2"
+    assert body["projection"]["messages"][0]["content"] == "hi"
+
+
+def test_version_3_is_rejected(client):
+    response = client.get(projection_url(), params={"projection_version": "3"}, headers=AUTH)
+    assert response.status_code == 400
+    assert response.json()["code"] == "unsupported_projection_version"
