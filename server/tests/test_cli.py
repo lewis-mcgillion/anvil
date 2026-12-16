@@ -683,3 +683,17 @@ class TestApiPagination:
         )
         assert "cursor=" not in calls[0]
         assert f"limit={cli.PAGE_SIZE}" in calls[0]
+
+
+def test_a_recording_with_an_uncanonical_integer_fails_closed(capsys, tmp_path):
+    recording = json.loads((CORPUS / "parallel-calls.json").read_text())
+    requested = next(e for e in recording["events"] if e["type"] == "tool.requested")
+    requested["payload"]["arguments"] = {"user_id": 1152921504606846976}
+    path = tmp_path / "big-integer.json"
+    path.write_text(json.dumps(recording))
+    for command in ("projection", "verify"):
+        code, out, err = run(capsys, "playback", command, "--recording", str(path))
+        assert code == EXIT_UNPROJECTABLE
+        assert out == ""
+        assert err.count("\n") == 1 and err.startswith("error:")
+        assert "integer" in err and "Traceback" not in err

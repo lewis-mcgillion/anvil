@@ -36,6 +36,7 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from .canonical import NO_CANONICAL_FORM, CanonicalizationError
 from .database import project_connection
 from .divergence import compare
 from .divergence.gating import Gate, aggregate
@@ -276,8 +277,10 @@ async def process_comparison(engine: AsyncEngine, project_id: UUID, job_id: UUID
                 candidate = await _events(connection, project_id, entry["candidate_run_id"])
             comparison = compare(baseline, candidate)
         except Exception as error:  # noqa: BLE001 - recorded, not swallowed
-            await _fail(engine, project_id, job_id, token,
-                        f"comparison failed: {type(error).__name__}")
+            detail = f"comparison failed: {type(error).__name__}"
+            if isinstance(error, CanonicalizationError):
+                detail += ": " + NO_CANONICAL_FORM
+            await _fail(engine, project_id, job_id, token, detail)
             return False
 
         outcome = aggregate(deterministic=comparison.deterministic, gate=Gate())

@@ -23,6 +23,7 @@ from .oidc_config import oidc_settings
 from .quota import capture_limits
 from .http_security import SecurityMiddleware
 from .bundles import MAX_BUNDLE
+from .canonical import NO_CANONICAL_FORM, CanonicalizationError
 from .playback import (
     PROJECTION_VERSION,
     SUPPORTED_PROJECTION_VERSIONS,
@@ -348,6 +349,11 @@ async def get_projection(request: Request, project_id: uuid.UUID, run_id: uuid.U
         return problem(request, 400, "invalid_cursor",
                        "Cursor does not identify an event in this recording")
     projection = index.at(position)
+    try:
+        digest = projection_hash(projection)
+    except CanonicalizationError:
+        return problem(request, 422, "unprojectable_recording",
+                       "Recording cannot be projected: " + NO_CANONICAL_FORM)
     # The projection holds JSON values only, so it skips FastAPI's per-value
     # encoder walk, which costs more than the serialization itself.
     return JSONResponse({
@@ -358,7 +364,7 @@ async def get_projection(request: Request, project_id: uuid.UUID, run_id: uuid.U
         "event_count": len(index),
         "cursor": index.cursor(position),
         "next_cursor": index.cursor(position + 1) if position < len(index) else None,
-        "projection_hash": projection_hash(projection),
+        "projection_hash": digest,
         "projection": projection,
     })
 
