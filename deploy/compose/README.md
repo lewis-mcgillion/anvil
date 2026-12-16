@@ -22,7 +22,7 @@ for migration in 0001_core 0002_authorization 0002_jobs 0002_administration \
   0007_comparisons 0008_privacy_deletion 0008_attempt_evidence 0009_fault_reports \
   0010_background_jobs 0011_capture_quota 0012_scrub_key_secrets 0013_reexecutions \
   0014_suites 0015_artifact_run_scope 0016_project_rls \
-  0017_open_capture_index; do
+  0017_open_capture_index 0018_retention_index; do
   docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U anvil -d anvil \
     -f "/anvil-migrations/${migration}.sql" || exit 1
 done
