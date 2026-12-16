@@ -156,7 +156,9 @@ def reconstruct_streams(events: Iterable[Mapping[str, Any]]) -> list[dict[str, A
 
     Returns one record per streamed invocation in deterministic causal order,
     each containing the reconstructed ``text``, its ``frames`` and whether the
-    stream was ``truncated`` (chunks present with no terminal resolution).
+    stream was ``truncated``: chunks present with no terminal resolution, or a
+    missing, duplicate or out-of-order ``chunk_index``. A stream with such a
+    problem also carries ``chunk_gaps``, naming each index and the problem.
 
     Raises :class:`StreamingError` if a chunk carries no invocation identity or
     a non-string ``chunk`` payload, because the reconstruction would otherwise
@@ -193,12 +195,17 @@ def reconstruct_streams(events: Iterable[Mapping[str, Any]]) -> list[dict[str, A
                 raise StreamingError(
                     f"Event {event['event_id']} has a non-string chunk payload"
                 )
+            index = payload.get("chunk_index")
+            if index is not None and (type(index) is not int or index < 0):
+                raise StreamingError(
+                    f"Event {event['event_id']} has an invalid chunk_index {index!r}"
+                )
             record = records.get(invocation)
             if record is None:
                 order.append(invocation)
                 record = records[invocation] = _new_record(invocation)
             record["_chunks"].append(
-                (str(event["event_id"]), delta, _parse_time(event.get("occurred_at")))
+                (str(event["event_id"]), index, delta, _parse_time(event.get("occurred_at")))
             )
             continue
 
@@ -210,7 +217,7 @@ def reconstruct_streams(events: Iterable[Mapping[str, Any]]) -> list[dict[str, A
     results: list[dict[str, Any]] = []
     for invocation in order:
         record = records[invocation]
-        chunks = record.pop("_chunks")
+        chunks, gaps = _checked_chunks(record.pop("_chunks"))
         base = next((moment for _, _, moment in chunks if moment is not None), None)
         text = ""
         previous_offset = 0.0
@@ -227,9 +234,45 @@ def reconstruct_streams(events: Iterable[Mapping[str, Any]]) -> list[dict[str, A
             )
         record["text"] = text
         record["frames"] = frames
-        record["truncated"] = bool(chunks) and record["status"] == "pending"
+        record["truncated"] = bool(gaps) or (bool(chunks) and record["status"] == "pending")
+        if gaps:
+            record["chunk_gaps"] = gaps
         results.append(record)
     return results
+
+
+def _checked_chunks(
+    chunks: list[tuple[str, int | None, str, float | None]],
+) -> tuple[list[tuple[str, str, float | None]], list[dict[str, Any]]]:
+    """Check one stream's ``chunk_index`` values against their causal order.
+
+    Returns the chunks to present and the problems found. A duplicate index is
+    reported and dropped, so its text is never presented twice. An index that
+    arrives after a later one is reported as out of order, and every index
+    below the highest one seen that never arrived is reported as missing. A
+    chunk without an index is presented as recorded and is not checked.
+    """
+    kept: list[tuple[str, str, float | None]] = []
+    gaps: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    # One past the highest index seen so far: an unseen index below it arrived late.
+    following = 0
+    for event_id, index, delta, moment in chunks:
+        if index is not None:
+            if index in seen:
+                gaps.append({"chunk_index": index, "problem": "duplicate", "event_id": event_id})
+                continue
+            if index < following:
+                gaps.append({"chunk_index": index, "problem": "out_of_order", "event_id": event_id})
+            seen.add(index)
+            following = max(following, index + 1)
+        kept.append((event_id, delta, moment))
+    gaps.extend(
+        {"chunk_index": index, "problem": "missing"}
+        for index in range(following)
+        if index not in seen
+    )
+    return kept, gaps
 
 
 class PlaybackSession:
