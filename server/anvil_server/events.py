@@ -158,11 +158,15 @@ def apply_policy(events: list[Event]) -> list[Event]:
     enforced = []
     for event in events:
         payload, redacted = enforce(event.type, event.payload)
+        # The schema and the SDK put the flag in the payload. The legacy
+        # top-level field only counts when the payload does not carry one.
+        declared = event.payload.get("replay_safe")
+        declared_safe = declared is True if declared is not None else event.replay_safe
         enforced.append(event.model_copy(update={
             "payload": payload,
             # Combined, never granted: replaying a redacted placeholder would
             # fabricate evidence of an exchange that never happened.
-            "replay_safe": event.replay_safe and not redacted,
+            "replay_safe": declared_safe and not redacted,
         }))
     return enforced
 
