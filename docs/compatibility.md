@@ -175,7 +175,13 @@ already documented in `docs/api-contract.md`:
   for size should branch on `413`.
 - **`project_id` query parameter.** `POST /runs/{run_id}/events:batch`,
   `/runs/{run_id}/artifacts` and `/runs/{run_id}:seal` already required it
-  at runtime; `api/openapi.yaml` now declares it.
+  at runtime; `api/openapi.yaml` now declares it. The same correction covers
+  `listRuns`, `getRun`, `getRecordingProjection`, `createReexecution`,
+  `getReexecution` and `metrics`: each already returned `400 invalid_request`
+  without `project_id`, and the contract now marks it `in: query`,
+  `required: true`. No server behavior changed. A client generated from the
+  older contract could not call these operations; regenerated clients must
+  pass `project_id`.
 - **`Run.stream_id`.** `createRun` already returned the stream registered for
   the run; the schema now declares it. The Python SDK records on that stream
   and sends `project_id` on every batch, which it previously omitted.
@@ -264,6 +270,16 @@ defines as invalid, raises `ValueError` instead of mapping. Records stay
 `replay_safe: false` and `replay_eligibility: ineligible`.
 `opentelemetry-sdk` is a test-only dependency, and the SDK runtime does not
 import it.
+
+## Project creation over HTTP
+
+`POST /v1/projects` (`createProject`) used to answer `503 not_ready` to
+every caller, credentials or not, although the server was ready. It now
+answers `401` with `WWW-Authenticate: Bearer` when the request carries no
+bearer credential, and `501` with the new error code `not_implemented`
+otherwise, because projects are provisioned by an operator. Both statuses
+are documented on the operation. A new error code is an additive change;
+no response that used to succeed changes.
 
 ## Sunset and migration
 
