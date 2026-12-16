@@ -515,3 +515,306 @@ test("a later load does not steal focus from the reader", async ({ page }) => {
   await expect(selector).toBeFocused();
   await expect(page.getByRole("heading", { name: "Alpha", exact: true })).not.toBeFocused();
 });
+
+function regexWarnings(page: Page): string[] {
+  const warnings: string[] = [];
+  page.on("console", (message) => {
+    if (message.text().includes("not a valid regular expression")) warnings.push(message.text());
+  });
+  return warnings;
+}
+
+async function patternMismatch(page: Page, label: string, value: string): Promise<boolean> {
+  const input = page.getByLabel(label, { exact: true });
+  await input.fill(value);
+  return input.evaluate((element) => (element as HTMLInputElement).validity.patternMismatch);
+}
+
+test("a malformed project ID is refused by the form before any request", async ({ page }) => {
+  const warnings = regexWarnings(page);
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname.startsWith("/v1")) requests.push(request.url());
+  });
+  await page.goto("/");
+  await page.getByLabel("API key", { exact: true }).fill("test-read-key");
+  expect(await patternMismatch(page, "Project ID", "not-a-uuid")).toBe(true);
+  expect(await patternMismatch(page, "Project ID", "0199b167-0000-7000-8000-0000000000111")).toBe(true);
+  expect(await patternMismatch(page, "Project ID", "------------------------------------")).toBe(true);
+  expect(await patternMismatch(page, "Project ID", "not-a-uuid")).toBe(true);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Sign in to Anvil" })).toBeVisible();
+  expect(requests).toEqual([]);
+  expect(await patternMismatch(page, "Project ID", "0199B167-0000-7000-8000-00000000001A")).toBe(false);
+  expect(warnings).toEqual([]);
+});
+
+test("investigation ID inputs validate UUIDs without console errors", async ({ page }) => {
+  const warnings = regexWarnings(page);
+  await page.route("**/v1/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/projects")) return route.fulfill({ json: { items: [first], next_cursor: null } });
+    return route.fulfill({ json: { items: [], next_cursor: null } });
+  });
+  await page.goto("/");
+  await signIn(page);
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Alpha", exact: true })).toBeVisible();
+  for (const label of ["Deletion ID", "Comparison ID", "Run ID"]) {
+    expect(await patternMismatch(page, label, "not-a-uuid"), label).toBe(true);
+    expect(await patternMismatch(page, label, first.id), label).toBe(false);
+  }
+  expect(warnings).toEqual([]);
+});
+
+test("the project load failure screen has its own heading and title", async ({ page }) => {
+  await page.route("**/v1/projects?*", (route) => route.fulfill({ status: 400, json: {} }));
+  await page.goto("/");
+  await signIn(page);
+  await expect(page.getByRole("heading", { level: 1, name: "Projects could not be loaded" })).toBeVisible();
+  await expect(page).toHaveTitle("Projects could not be loaded | Anvil");
+  await expect(page.getByRole("alert")).toContainText("HTTP 400");
+});
+
+function eventPage(runId: string, start: number, next: string | null) {
+  return { items: Array.from({ length: 500 }, (_, offset) => ({
+    schema_version: "1", event_id: `0199b167-0000-7000-8000-${String(start + offset).padStart(12, "0")}`,
+    run_id: runId, stream_id: first.id, sequence: start + offset, type: "llm.token.chunk",
+    occurred_at: "2026-01-01T12:00:00Z", payload: { chunk: start + offset },
+  })), next_cursor: next };
+}
+
+test("a failed page of events can be requested again", async ({ page }) => {
+  const runId = "0199b167-0000-7000-8000-000000000021";
+  let secondPageRequests = 0;
+  let failing = true;
+  await projects(page, [first]);
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
+  await page.route("**/v1/runs/*/events?*", (route) => {
+    const cursor = new URL(route.request().url()).searchParams.get("cursor");
+    if (!cursor) return route.fulfill({ json: eventPage(runId, 0, "500") });
+    secondPageRequests++;
+    if (failing) return route.fulfill({ status: 429, headers: { "Retry-After": "1" }, json: {} });
+    return route.fulfill({ json: eventPage(runId, 500, null) });
+  });
+  await page.goto("/");
+  await signIn(page);
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await page.getByLabel("Run ID").fill(runId);
+  await page.getByRole("button", { name: "Inspect run" }).click();
+  await expect(page.getByText("500 events loaded", { exact: false })).toBeVisible();
+  await page.getByRole("button", { name: "Load more events" }).click();
+  await expect(page.getByText("Too many requests", { exact: false })).toBeVisible();
+  const failedRequests = secondPageRequests;
+  failing = false;
+  await page.getByRole("button", { name: "Load more events" }).click();
+  await expect(page.getByText("1000 events loaded", { exact: false })).toBeVisible();
+  expect(secondPageRequests).toBe(failedRequests + 1);
+});
+
+test("a failed first page of events offers a retry", async ({ page }) => {
+  const runId = "0199b167-0000-7000-8000-000000000021";
+  let failing = true;
+  await projects(page, [first]);
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
+  await page.route("**/v1/runs/*/events?*", (route) => {
+    if (failing) return route.fulfill({ status: 500, json: {} });
+    return route.fulfill({ json: eventPage(runId, 0, null) });
+  });
+  await page.goto("/");
+  await signIn(page);
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await page.getByLabel("Run ID").fill(runId);
+  await page.getByRole("button", { name: "Inspect run" }).click();
+  await expect(page.getByRole("alert")).toBeVisible();
+  failing = false;
+  await page.getByRole("button", { name: "Retry loading events" }).click();
+  await expect(page.getByText("500 events loaded", { exact: false })).toBeVisible();
+});
+
+test("a failed run list offers a retry", async ({ page }) => {
+  const run = { id: "0199b167-0000-7000-8000-000000000021", project_id: first.id, agent_name: "planner",
+    capture_state: "sealed_complete", execution_state: "succeeded", recording_id: null,
+    started_at: "2026-01-01T12:00:00Z" };
+  let failing = true;
+  await projects(page, [first]);
+  await page.route("**/v1/runs?*", (route) => {
+    if (failing) return route.fulfill({ status: 500, json: {} });
+    return route.fulfill({ json: { items: [run], next_cursor: null } });
+  });
+  await page.goto("/");
+  await signIn(page);
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await expect(page.getByRole("alert")).toBeVisible();
+  failing = false;
+  await page.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(page.getByText("planner", { exact: true })).toBeVisible();
+});
+
+test("resubmitting a lookup with the same ID fetches it again", async ({ page }) => {
+  const comparisonId = "0199b167-0000-7000-8000-000000000021";
+  const deletionId = "0199b167-0000-7000-8000-000000000022";
+  const runId = "0199b167-0000-7000-8000-000000000023";
+  const counts = { comparison: 0, deletion: 0, events: 0 };
+  await projects(page, [first]);
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
+  await page.route("**/v1/runs/*/events?*", (route) => {
+    counts.events++;
+    return route.fulfill({ json: eventPage(runId, 0, null) });
+  });
+  await page.route("**/v1/comparisons/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/divergences")) return route.fulfill({ json: { items: [], next_cursor: null } });
+    counts.comparison++;
+    return route.fulfill({ json: { id: comparisonId, status: "succeeded", deterministic: "pass",
+      judge: "not_run", infrastructure: "ok", alignment_confidence: "high" } });
+  });
+  await page.route("**/v1/deletions/**", (route) => {
+    counts.deletion++;
+    return route.fulfill({ json: { id: deletionId, project_id: first.id, status: "queued" } });
+  });
+  await page.goto("/");
+  await signIn(page);
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await page.getByLabel("Comparison ID").fill(comparisonId);
+  await page.getByRole("button", { name: "Inspect comparison" }).click();
+  await expect(page.getByText("Deterministic: pass")).toBeVisible();
+  const comparisonBefore = counts.comparison;
+  await page.getByRole("button", { name: "Inspect comparison" }).click();
+  await expect.poll(() => counts.comparison).toBeGreaterThan(comparisonBefore);
+  await page.getByLabel("Deletion ID").fill(deletionId);
+  await page.getByRole("button", { name: "Inspect deletion status" }).click();
+  await expect(page.getByText("Deletion status: queued")).toBeVisible();
+  const deletionBefore = counts.deletion;
+  await page.getByRole("button", { name: "Inspect deletion status" }).click();
+  await expect.poll(() => counts.deletion).toBeGreaterThan(deletionBefore);
+  await page.getByLabel("Run ID").fill(runId);
+  await page.getByRole("button", { name: "Inspect run" }).click();
+  await expect(page.getByText("500 events loaded", { exact: false })).toBeVisible();
+  const eventsBefore = counts.events;
+  await page.getByRole("button", { name: "Inspect run" }).click();
+  await expect.poll(() => counts.events).toBeGreaterThan(eventsBefore);
+});
+
+test("submitting one lookup form leaves the other inspector alone", async ({ page }) => {
+  const comparisonId = "0199b167-0000-7000-8000-000000000021";
+  const runId = "0199b167-0000-7000-8000-000000000023";
+  const counts = { comparison: 0, events: 0 };
+  await projects(page, [first]);
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
+  await page.route("**/v1/runs/*/events?*", (route) => {
+    counts.events++;
+    return route.fulfill({ json: eventPage(runId, 0, null) });
+  });
+  await page.route("**/v1/comparisons/**", (route) => {
+    if (new URL(route.request().url()).pathname.endsWith("/divergences")) {
+      return route.fulfill({ json: { items: [], next_cursor: null } });
+    }
+    counts.comparison++;
+    return route.fulfill({ json: { id: comparisonId, status: "succeeded", deterministic: "pass",
+      judge: "not_run", infrastructure: "ok", alignment_confidence: "high" } });
+  });
+  await page.goto("/");
+  await signIn(page);
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await page.getByLabel("Run ID").fill(runId);
+  await page.getByRole("button", { name: "Inspect run" }).click();
+  await expect(page.getByText("500 events loaded", { exact: false })).toBeVisible();
+  await page.getByLabel("Seek to event").fill("10");
+  await expect(page.getByText("Event ID:", { exact: false })).toBeVisible();
+  const eventsBefore = counts.events;
+  await page.getByLabel("Comparison ID").fill(comparisonId);
+  await page.getByRole("button", { name: "Inspect comparison" }).click();
+  await expect(page.getByText("Deterministic: pass")).toBeVisible();
+  const comparisonsBefore = counts.comparison;
+  await page.getByRole("button", { name: "Inspect run" }).click();
+  await expect.poll(() => counts.events).toBeGreaterThan(eventsBefore);
+  await page.waitForTimeout(300);
+  expect(counts.comparison).toBe(comparisonsBefore);
+});
+
+function runRow(index: number) {
+  return { id: `0199b167-0000-7000-8000-${String(1000 + index).padStart(12, "0")}`, project_id: first.id,
+    agent_name: `agent-${index}`, capture_state: "sealed_complete", execution_state: "succeeded",
+    recording_id: null, started_at: "2026-01-01T12:00:00Z" };
+}
+
+async function watchFixture(page: Page, frames: number, rows = 1) {
+  const runs = Array.from({ length: rows }, (_, index) => runRow(index));
+  const state = { runRequests: 0, release: () => {} };
+  const streamClosed = new Promise<void>((resolve) => { state.release = resolve; });
+  await projects(page, [first]);
+  await page.route("**/v1/runs?*", (route) => {
+    state.runRequests++;
+    const cursor = new URL(route.request().url()).searchParams.get("cursor");
+    const start = cursor ? Number(cursor) : 0;
+    return route.fulfill({ json: { items: runs.slice(start, start + 100),
+      next_cursor: start + 100 < runs.length ? String(start + 100) : null } });
+  });
+  await page.route("**/v1/projects/*/runs/*/watch", async (route) => {
+    await streamClosed;
+    return route.fulfill({ status: 200, headers: { "Content-Type": "text/event-stream" },
+      body: Array.from({ length: frames }, (_, index) => `data: {"sequence": ${index}}\n\n`).join("") });
+  });
+  await page.goto("/");
+  await signIn(page);
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await expect(page.getByText("agent-0", { exact: true })).toBeVisible();
+  return state;
+}
+
+test("a burst of watch frames refreshes the run list a bounded number of times", async ({ page }) => {
+  // Deliver 1,000 frames as 40 separate chunks, the way a server replaying
+  // stored events flushes them; route.fulfill would send a single chunk.
+  await page.addInitScript(() => {
+    const original = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      if (!String(input).endsWith("/watch")) return original(input, init);
+      const encoder = new TextEncoder();
+      let sent = 0;
+      const body = new ReadableStream<Uint8Array>({
+        pull: (controller) => new Promise((resolve) => setTimeout(() => {
+          if (sent === 1000) {
+            controller.close();
+            document.documentElement.dataset.watchDone = "true";
+          }
+          else for (let batch = 0; batch < 25; batch++) {
+            controller.enqueue(encoder.encode(`data: {"sequence": ${sent++}}\n\n`));
+          }
+          resolve();
+        }, 1)),
+      });
+      return Promise.resolve(new Response(body, { headers: { "Content-Type": "text/event-stream" } }));
+    };
+  });
+  const state = await watchFixture(page, 0);
+  const before = state.runRequests;
+  await page.getByRole("button", { name: "Watch agent-0" }).click();
+  await expect(page.locator("html[data-watch-done]")).toHaveCount(1, { timeout: 15000 });
+  await page.waitForTimeout(1500);
+  expect(state.runRequests - before).toBeGreaterThan(0);
+  expect(state.runRequests - before).toBeLessThanOrEqual(5);
+});
+
+test("the watch control returns to idle when the stream ends", async ({ page }) => {
+  const state = await watchFixture(page, 1);
+  await page.getByRole("button", { name: "Watch agent-0" }).click();
+  await expect(page.getByRole("button", { name: "Stop live updates" })).toBeVisible();
+  state.release();
+  await expect(page.getByRole("button", { name: "Stop live updates" })).toHaveCount(0, { timeout: 1000 });
+  await expect(page.getByRole("status").filter({ hasText: "Live updates ended" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Watch agent-0" })).toBeVisible();
+});
+
+test("a watch frame keeps every loaded page of runs", async ({ page }) => {
+  const state = await watchFixture(page, 1, 116);
+  await page.getByRole("button", { name: "Load more runs" }).click();
+  const inspectButtons = page.getByRole("button", { name: /^Inspect agent-\d+ events$/ });
+  await expect(inspectButtons).toHaveCount(116);
+  const before = state.runRequests;
+  await page.getByRole("button", { name: "Watch agent-0" }).click();
+  state.release();
+  await expect.poll(() => state.runRequests).toBeGreaterThan(before);
+  await page.waitForTimeout(500);
+  await expect(inspectButtons).toHaveCount(116);
+});

@@ -283,6 +283,43 @@ class TestProjection:
         assert canonical_hash(events) == snapshot
 
 
+    def test_a_resolution_settles_the_latest_request_of_its_identity(self):
+        projection = project([
+            event("e0", 0, "tool.requested", invocation="inv-1", payload={"tool_name": "t"}),
+            event("e1", 1, "tool.completed", invocation="inv-1", payload={"result": 1}),
+            event("e2", 2, "tool.requested", invocation="inv-1", payload={"tool_name": "t"}),
+            event("e3", 3, "tool.failed", invocation="inv-1", payload={"error": "boom"}),
+        ])
+        assert [(item["request_event_id"], item["status"], item["result"], item["error"])
+                for item in projection["invocations"]] == [
+            ("e0", "completed", 1, None),
+            ("e2", "failed", None, "boom"),
+        ]
+
+    def test_a_tool_and_a_model_call_sharing_an_id_resolve_separately(self):
+        projection = project([
+            event("e0", 0, "tool.requested", invocation="inv-1", payload={"tool_name": "t"}),
+            event("e1", 1, "model.requested", invocation="inv-1", payload={"model": "m"}),
+            event("e2", 2, "model.chunk", invocation="inv-1", payload={"chunk": "a", "chunk_index": 0}),
+            event("e3", 3, "tool.completed", invocation="inv-1", payload={"result": 1}),
+        ])
+        tool, model = projection["invocations"]
+        assert (tool["kind"], tool["status"], tool["result"], tool["chunks"]) == ("tool", "completed", 1, [])
+        assert (model["kind"], model["status"], [item["chunk"] for item in model["chunks"]]) == (
+            "model", "pending", ["a"])
+
+    def test_requests_without_an_invocation_id_are_never_resolved(self):
+        projection = project([
+            event("e0", 0, "tool.requested", payload={"tool_name": "t"}),
+            event("e1", 1, "tool.completed", payload={"result": 1}),
+        ])
+        assert projection["invocations"][0]["status"] == "pending"
+        assert [item["reason"] for item in projection["replay_blockers"]] == [
+            "tool.completed without a matching request",
+            "tool invocation never resolved",
+        ]
+
+
 class TestProjectionIndex:
     def build(self, count: int = 37) -> tuple[ProjectionIndex, list[dict]]:
         events = [event("e0", 0, "run.started")]

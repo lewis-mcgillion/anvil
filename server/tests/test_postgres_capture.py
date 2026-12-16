@@ -24,7 +24,8 @@ from anvil_server.app import app
 from anvil_server.auth import issue_key, key_hash
 from anvil_server.bundles import MAX_ARTIFACT
 from anvil_server.database import project_connection
-from anvil_server.events import MAX_EVENT_BYTES, MAX_RUN_BYTES
+from anvil_server.capture import create_run
+from anvil_server.events import MAX_EVENT_BYTES, MAX_RUN_BYTES, Event, accept_batch
 from anvil_server.quota import CaptureLimits, claim_in_flight_slot
 from anvil_server.worker import process_seal
 
@@ -221,6 +222,71 @@ async def test_sdk_reuses_sequences_after_three_503s_so_the_run_is_stored(engine
 async def test_sdk_reuses_sequences_after_long_retry_after_429(engine, monkeypatch):
     await _capture_through_outage(
         engine, monkeypatch, [Response(429, {"Retry-After": "30"}, b"")], later_messages=1)
+
+
+class HeldFirstBatchTransport:
+    """Real HTTP transport that holds the first event batch until released, so a backlog builds up."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.release = threading.Event()
+        self.statuses: list[int] = []
+        self.sizes: list[int] = []
+
+    def post(self, path, body, idempotency_key, timeout):
+        batch = path.split("?")[0].endswith("events:batch")
+        if batch and not self.statuses:
+            assert self.release.wait(60)
+        response = self.inner.post(path, body, idempotency_key, timeout)
+        if batch:
+            self.statuses.append(response.status)
+            self.sizes.append(len(json.loads(body)["events"]))
+        return response
+
+
+@pytest.mark.asyncio
+async def test_sdk_batches_of_large_events_fit_the_servers_batch_limit(engine, monkeypatch):
+    capture = await _key(engine, ["capture:write"])
+    reader = await _key(engine, ["runs:read"])
+    monkeypatch.setenv("ANVIL_DATABASE_URL", os.environ["ANVIL_TEST_DATABASE_URL"])
+    monkeypatch.setenv("ANVIL_CURSOR_SECRET", CURSOR_SECRET.decode())
+
+    def upload(endpoint):
+        transport = HeldFirstBatchTransport(HTTPTransport(endpoint, capture))
+        sdk = AnvilClient(project_id=str(PROJECT), transport=transport,
+                          redaction=RedactionPolicy(allow=("/content",)))
+        with sdk.run("backlog-agent") as run:
+            for index in range(900):
+                run.message("user", f"{index:06d}" + "x" * 10_000)
+            transport.release.set()
+        try:
+            sdk.close(timeout=60)
+        except CaptureIncomplete:
+            pass  # Reported through the status assertions below, which name the cause.
+        return run.run_id, transport.statuses, transport.sizes, sdk.status
+
+    with LiveServer(app) as endpoint:
+        run_id, statuses, sizes, status = await asyncio.to_thread(upload, endpoint)
+    assert 413 not in statuses, statuses
+    assert max(sizes) > 300, sizes  # A batch near the 4 MiB boundary was formed.
+    assert status.dropped_events == 0, status
+    assert status.failed_batches == 0, status
+
+    app.state.engine = engine
+    app.state.cursor_secret = CURSOR_SECRET
+    stored, cursor = [], None
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        while True:
+            params = {"project_id": str(PROJECT), "limit": 500} | ({"cursor": cursor} if cursor else {})
+            response = await client.get(f"/v1/runs/{run_id}/events", params=params,
+                                        headers={"Authorization": f"Bearer {reader}"})
+            assert response.status_code == 200, response.text
+            stored.extend(response.json()["items"])
+            cursor = response.json().get("next_cursor")
+            if cursor is None:
+                break
+    assert len(stored) == 902
+    assert [item["sequence"] for item in stored] == list(range(902))
 
 
 @pytest.mark.asyncio
@@ -445,6 +511,10 @@ async def test_event_retries_ignore_existing_bytes_at_run_cap(engine, api):
             """), {"id": new_uuid7(), "project": project, "run": run_id,
                    "name": f"part-{index}", "hash": f"{index:064x}",
                    "size": size, "zeros": size})
+            # Charged as the upload route charges it: capture_bytes is the run's size.
+            await connection.execute(text("""
+                UPDATE runs SET capture_bytes = capture_bytes + :size WHERE id = :run
+            """), {"size": size, "run": run_id})
 
     duplicate = await api.post(f"/v1/runs/{run_id}/events:batch", params=scope,
                                headers=headers, json={"events": [event]})
@@ -798,3 +868,156 @@ async def test_nul_in_artifact_name_is_400_and_stores_nothing(engine, api):
         assert (await connection.execute(text(
             "SELECT count(*) FROM artifacts WHERE project_id = :project AND run_id = :run"),
             {"project": project, "run": run_id})).scalar_one() == 0
+
+
+@pytest.mark.asyncio
+async def test_the_open_bytes_check_is_served_by_an_index(engine):
+    from anvil_server.quota import OPEN_BYTES_SQL
+
+    async with project_connection(engine, PROJECT) as connection:
+        # With sequential scans priced out, the plan avoids one only if an index serves the query.
+        await connection.execute(text("SET LOCAL enable_seqscan = off"))
+        plan = "\n".join((await connection.execute(
+            text("EXPLAIN " + OPEN_BYTES_SQL), {"project": PROJECT})).scalars())
+    assert "Seq Scan on runs" not in plan, plan
+    assert "runs_unsealed_capture_bytes" in plan, plan
+
+
+def _same_bytes(name="shot.png", contents=b"identical artifact bytes"):
+    return {"name": name, "content_type": "image/png",
+            "content_base64": base64.b64encode(contents).decode()}
+
+
+@pytest.mark.asyncio
+async def test_the_same_artifact_bytes_attach_to_two_runs(engine, api):
+    project, headers = await _project(engine)
+    first_run, _ = await _open_run(api, project, headers)
+    second_run, _ = await _open_run(api, project, headers)
+    first = await api.post(f"/v1/projects/{project}/runs/{first_run}/artifacts",
+                           headers=headers, json=_same_bytes())
+    second = await api.post(f"/v1/projects/{project}/runs/{second_run}/artifacts",
+                            headers=headers, json=_same_bytes())
+    assert (first.status_code, second.status_code) == (201, 201), (first.text, second.text)
+    assert first.json()["id"] != second.json()["id"]
+    assert (first.json()["run_id"], second.json()["run_id"]) == (first_run, second_run)
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_identical_upload_to_one_run_is_idempotent(engine, api):
+    project, headers = await _project(engine)
+    run_id, _ = await _open_run(api, project, headers)
+    url = f"/v1/projects/{project}/runs/{run_id}/artifacts"
+    first = await api.post(url, headers=headers, json=_same_bytes())
+    again = await api.post(url, headers=headers, json=_same_bytes())
+    assert (first.status_code, again.status_code) == (201, 201), (first.text, again.text)
+    assert again.json()["id"] == first.json()["id"]
+    async with project_connection(engine, project) as connection:
+        assert (await connection.execute(text(
+            "SELECT count(*) FROM artifacts WHERE project_id = :project AND run_id = :run"),
+            {"project": project, "run": run_id})).scalar_one() == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_uploads_of_the_same_bytes_to_two_runs_both_succeed(engine, api):
+    project, headers = await _project(engine)
+    for trial in range(5):
+        runs = [(await _open_run(api, project, headers))[0] for _ in range(2)]
+        contents = f"concurrent bytes {trial}".encode()
+        responses = await asyncio.gather(*(
+            api.post(f"/v1/projects/{project}/runs/{run_id}/artifacts", headers=headers,
+                     json=_same_bytes(contents=contents)) for run_id in runs))
+        assert [response.status_code for response in responses] == [201, 201], \
+            [response.text for response in responses]
+
+
+def _batch(run_id, stream_id, sequences, content="x" * 1000):
+    return [Event(**_event(run_id, stream_id, sequence, {"content": f"{content}{sequence}"}))
+            for sequence in sequences]
+
+
+@contextlib.contextmanager
+def _statements(engine):
+    from sqlalchemy import event as sqlalchemy_event
+
+    seen = []
+
+    def count(conn, cursor, statement, parameters, context, executemany):
+        seen.append(statement)
+
+    sqlalchemy_event.listen(engine.sync_engine, "before_cursor_execute", count)
+    try:
+        yield seen
+    finally:
+        sqlalchemy_event.remove(engine.sync_engine, "before_cursor_execute", count)
+
+
+async def _stored_sequences(engine, project, run_id):
+    async with project_connection(engine, project) as connection:
+        return (await connection.execute(text("""
+            SELECT sequence FROM events WHERE project_id = :project AND run_id = :run ORDER BY sequence
+        """), {"project": project, "run": run_id})).scalars().all()
+
+
+@pytest.mark.asyncio
+async def test_a_500_event_batch_is_stored_with_a_constant_number_of_statements(engine):
+    project, _ = await _project(engine)
+    run_id, stream_id = await create_run(engine, project)
+
+    with _statements(engine) as seen:
+        result = await accept_batch(engine, project, run_id, stream_id, _batch(run_id, stream_id, range(500)),
+                                    CaptureLimits())
+
+    assert result == {"accepted": 500, "duplicates": 0}
+    assert len(seen) <= 20, seen
+    assert await _stored_sequences(engine, project, run_id) == list(range(500))
+
+
+@pytest.mark.asyncio
+async def test_a_batch_of_stored_and_new_events_counts_each(engine):
+    project, _ = await _project(engine)
+    run_id, stream_id = await create_run(engine, project)
+    first = _batch(run_id, stream_id, range(250))
+    assert await accept_batch(engine, project, run_id, stream_id, first) == {"accepted": 250, "duplicates": 0}
+
+    mixed = first + _batch(run_id, stream_id, range(250, 500))
+
+    assert await accept_batch(engine, project, run_id, stream_id, mixed) == {"accepted": 250, "duplicates": 250}
+    assert await _stored_sequences(engine, project, run_id) == list(range(500))
+
+
+@pytest.mark.asyncio
+async def test_a_changed_resend_stores_nothing_from_its_batch(engine):
+    from anvil_server.events import Conflict
+
+    project, _ = await _project(engine)
+    run_id, stream_id = await create_run(engine, project)
+    first = _batch(run_id, stream_id, range(3))
+    await accept_batch(engine, project, run_id, stream_id, first)
+    changed = first[2].model_copy(update={"payload": {"content": "changed"}})
+
+    with pytest.raises(Conflict):
+        await accept_batch(engine, project, run_id, stream_id,
+                           _batch(run_id, stream_id, range(3, 6)) + [changed])
+
+    assert await _stored_sequences(engine, project, run_id) == [0, 1, 2]
+
+
+@pytest.mark.asyncio
+async def test_at_the_run_cap_a_new_event_is_too_large_and_a_resend_is_a_duplicate(engine, api):
+    project, headers = await _project(engine)
+    run_id, stream_id = await _open_run(api, project, headers)
+    scope = {"project_id": str(project)}
+    stored = _event(run_id, stream_id, 0, {"content": "stored"})
+    accepted = await api.post(f"/v1/runs/{run_id}/events:batch", params=scope, headers=headers,
+                              json={"events": [stored]})
+    assert accepted.status_code == 200, accepted.text
+    async with project_connection(engine, project) as connection:
+        await connection.execute(text("UPDATE runs SET capture_bytes = :cap WHERE id = :run"),
+                                 {"cap": MAX_RUN_BYTES, "run": run_id})
+
+    _too_large(await api.post(f"/v1/runs/{run_id}/events:batch", params=scope, headers=headers,
+                              json={"events": [_event(run_id, stream_id, 1, {"content": "x"})]}))
+    resent = await api.post(f"/v1/runs/{run_id}/events:batch", params=scope, headers=headers,
+                            json={"events": [stored]})
+    assert resent.status_code == 200, resent.text
+    assert resent.json() == {"accepted": 0, "duplicates": 1}
