@@ -84,6 +84,11 @@ project in the path or in a required `project_id` query parameter:
 - `GET /v1/recordings/{recording_id}?project_id=...` returns manifest
   eligibility.
 
+Watching a run refreshes the first page of the run list at most once a second,
+however many frames arrive, and merges it into the runs already loaded. When the
+stream ends the Watch control returns to idle and a status says live updates
+ended.
+
 The run explorer (#74) and read-only event inspector (#75) are implemented.
 The inspector loads event pages explicitly and renders only a bounded window of
 rows (`web/src/timeline-window.ts`). It offers stream and model-chunk filters,

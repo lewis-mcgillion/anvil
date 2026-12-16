@@ -174,11 +174,17 @@ def _initial_state(run_id: str | None, version: str) -> dict[str, Any]:
     }
 
 
-def _apply(state: dict[str, Any], event: Mapping[str, Any]) -> None:
+def _apply(
+    state: dict[str, Any],
+    event: Mapping[str, Any],
+    invocations: dict[tuple[str, str], dict[str, Any]],
+) -> None:
     """Fold a single event into ``state`` in place.
 
-    Pure with respect to the outside world: it reads only ``event`` and mutates
-    only ``state``.
+    ``invocations`` maps ``(invocation_id, kind)`` to the latest invocation
+    record of that identity in ``state``, so a resolution finds its request in
+    constant time. Pure with respect to the outside world: it reads only
+    ``event`` and mutates only ``state`` and ``invocations``.
     """
     event_type = str(event["type"])
     event_id = str(event["event_id"])
@@ -241,23 +247,24 @@ def _apply(state: dict[str, Any], event: Mapping[str, Any]) -> None:
         state["faults"].append(fault)
         return
     if event_type in _REQUEST_TYPES:
-        state["invocations"].append(
-            {
-                "invocation_id": invocation_id,
-                "kind": _REQUEST_TYPES[event_type],
-                "name": payload.get("tool_name") or payload.get("model"),
-                "status": "pending",
-                "request_event_id": event_id,
-                "arguments": _either(payload, "arguments", "request", present=v2),
-                "result": None,
-                "error": None,
-                "chunks": [],
+        record = {
+            "invocation_id": invocation_id,
+            "kind": _REQUEST_TYPES[event_type],
+            "name": payload.get("tool_name") or payload.get("model"),
+            "status": "pending",
+            "request_event_id": event_id,
+            "arguments": _either(payload, "arguments", "request", present=v2),
+            "result": None,
+            "error": None,
+            "chunks": [],
             }
-        )
+        state["invocations"].append(record)
+        if invocation_id is not None:
+            invocations[(invocation_id, record["kind"])] = record
         return
     if event_type in _RESOLUTION_TYPES:
         kind, status = _RESOLUTION_TYPES[event_type]
-        record = _find_pending(state, invocation_id, kind)
+        record = invocations.get((invocation_id, kind))
         if record is None:
             state["replay_blockers"].append(
                 {"event_id": event_id, "reason": f"{event_type} without a matching request"}
@@ -268,7 +275,7 @@ def _apply(state: dict[str, Any], event: Mapping[str, Any]) -> None:
         record["error"] = payload.get("error")
         return
     if event_type == "model.chunk":
-        record = _find_pending(state, invocation_id, "model")
+        record = invocations.get((invocation_id, "model"))
         if record is None:
             state["replay_blockers"].append(
                 {"event_id": event_id, "reason": "model.chunk without a matching request"}
@@ -301,15 +308,6 @@ def _either(payload: Mapping[str, Any], first: str, second: str, *, present: boo
     return payload.get(first) or payload.get(second)
 
 
-def _find_pending(state: dict[str, Any], invocation_id: str | None, kind: str) -> dict[str, Any] | None:
-    if invocation_id is None:
-        return None
-    for record in reversed(state["invocations"]):
-        if record["invocation_id"] == invocation_id and record["kind"] == kind:
-            return record
-    return None
-
-
 def _finalize(state: dict[str, Any]) -> dict[str, Any]:
     pending = [record for record in state["invocations"] if record["status"] == "pending"]
     for record in pending:
@@ -337,8 +335,9 @@ def project(
     if version not in SUPPORTED_PROJECTION_VERSIONS:
         raise PlaybackError(f"Unsupported projection version {version!r}")
     state = _initial_state(run_id, version)
+    invocations: dict[tuple[str, str], dict[str, Any]] = {}
     for event in order_events(events):
-        _apply(state, event)
+        _apply(state, event, invocations)
     return _finalize(state)
 
 
@@ -397,8 +396,9 @@ class ProjectionIndex:
         if position < 0 or position > len(self.events):
             raise IndexError(f"Position {position} is outside the recording")
         state = _initial_state(self._run_id, self.version)
+        invocations: dict[tuple[str, str], dict[str, Any]] = {}
         for event in self.events[:position]:
-            _apply(state, event)
+            _apply(state, event, invocations)
         return _finalize(state)
 
     def seek(self, cursor: str | None) -> dict[str, Any]:
