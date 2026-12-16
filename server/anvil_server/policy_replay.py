@@ -23,12 +23,13 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
-from .canonical import canonical_hash
-from .playback import order_events, project, projection_hash
+from .canonical import NO_CANONICAL_FORM, CanonicalizationError, canonical_hash
+from .playback import PlaybackError, order_events, project, projection_hash
 from .policy_rules import ArgumentMatch, Match, Policy, compile_glob
 
 EVALUATOR_VERSION = "1"
 CHANGES = ("unchanged", "newly_blocked", "newly_allowed", "newly_needs_approval")
+SUMMARY_KEYS = (*CHANGES, "indeterminate", "unevaluated")
 REDACTION_MARKER = "[REDACTED]"
 # Replay blockers that cannot hide a tool call: the call they concern was recorded and
 # is decided, or they concern only a model. Every other blocker may hide one.
@@ -228,7 +229,10 @@ def ambiguous_resolutions(ordered: Iterable[Mapping[str, Any]]) -> list[dict[str
 
 
 def evaluate(events: Iterable[Mapping[str, Any]], baseline: Policy, proposed: Policy) -> dict[str, Any]:
-    """Decide every recorded tool invocation under both policies. Raises PlaybackError."""
+    """Decide every recorded tool invocation under both policies.
+
+    Raises PlaybackError, or CanonicalizationError when the recording has no canonical hash.
+    """
     events = list(events)
     projection = project(events)
     requests = {str(event["event_id"]): event.get("payload") or {}
@@ -273,3 +277,101 @@ def evaluate(events: Iterable[Mapping[str, Any]], baseline: Policy, proposed: Po
 
 def report_hash(report: Mapping[str, Any]) -> str:
     return canonical_hash(report)
+
+
+def run_item(run_id: str, execution_state: str | None, capture_state: str | None,
+             events: Iterable[Mapping[str, Any]], baseline: Policy, proposed: Policy) -> dict[str, Any]:
+    """Evaluate one run. An unprojectable recording becomes an item with an error.
+
+    So does one that projects but has no canonical hash (an integer outside
+    +/-(2^53 - 1), say): it ingests and seals, and must not fail the whole replay.
+    The error names the generic reason, not the recorded value.
+    """
+    item: dict[str, Any] = {"run_id": run_id, "execution_state": execution_state,
+                            "capture_state": capture_state, "blocks_successful_run": False,
+                            "report": None, "report_hash": None, "error": None}
+    try:
+        report = evaluate(events, baseline, proposed)
+        hashed = report_hash(report)
+    except PlaybackError as error:
+        item["error"] = f"recording cannot be projected: {error}"
+        return item
+    except CanonicalizationError:
+        item["error"] = "recording cannot be projected: " + NO_CANONICAL_FORM
+        return item
+    item["report"] = report
+    item["report_hash"] = hashed
+    item["blocks_successful_run"] = execution_state == "succeeded" and report["summary"]["newly_blocked"] > 0
+    return item
+
+
+def combine(items: list[dict[str, Any]], baseline: Policy, proposed: Policy) -> dict[str, Any]:
+    """One result over many runs, as the CLI prints it."""
+    summary = dict.fromkeys(SUMMARY_KEYS, 0)
+    for item in items:
+        for key, count in (item["report"] or {}).get("summary", {}).items():
+            summary[key] = summary.get(key, 0) + count
+    return {"evaluator_version": EVALUATOR_VERSION,
+            "baseline_policy_hash": policy_hash(baseline), "proposed_policy_hash": policy_hash(proposed),
+            "summary": summary,
+            "blocked_successful_runs": [item["run_id"] for item in items if item["blocks_successful_run"]],
+            "unprojectable_runs": [item["run_id"] for item in items if item["error"]],
+            "incomplete_runs": [item["run_id"] for item in items
+                                if item["report"] is not None and item["report"].get("complete") is not True],
+            "runs": items}
+
+
+def _cell(value: object) -> str:
+    text = "—" if value is None else str(value)
+    return text.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
+
+
+def _recorded_tool(entry: Mapping[str, Any]) -> str:
+    """The tool an ambiguous resolution names, for the entries that record one."""
+    return "" if entry.get("tool_name") is None else f" (recorded tool `{_cell(entry['tool_name'])}`)"
+
+
+def render_markdown(result: Mapping[str, Any]) -> str:
+    """A reviewer-facing summary of :func:`combine` output: totals, then every changed call."""
+    lines = ["# Policy replay", "",
+             f"Evaluator version {result['evaluator_version']}. "
+             f"Baseline `{result['baseline_policy_hash'][:12]}`, proposed `{result['proposed_policy_hash'][:12]}`.",
+             "", "| Change | Calls |", "|---|---|"]
+    lines += [f"| {change_kind} | {count} |" for change_kind, count in result["summary"].items()]
+    lines.append("")
+    if result["blocked_successful_runs"]:
+        lines.append("**Would block previously successful runs:** "
+                     + ", ".join(f"`{run}`" for run in result["blocked_successful_runs"]))
+        lines.append("")
+    if result.get("incomplete_runs"):
+        lines.append("**Incomplete recordings, decisions unknown:** "
+                     + ", ".join(f"`{run}`" for run in result["incomplete_runs"]))
+        lines.append("")
+    for item in result["runs"]:
+        lines.append(f"## Run `{item['run_id']}` ({_cell(item['execution_state'])})")
+        lines.append("")
+        if item["error"]:
+            lines += [f"Not evaluated: {_cell(item['error'])}", ""]
+            continue
+        missed = item["report"].get("unevaluated") or []
+        if missed:
+            noun = "event" if len(missed) == 1 else "events"
+            lines += [f"Incomplete: {len(missed)} tool {noun} could not be evaluated.", ""]
+            lines += [f"- `{_cell(entry['event_id'])}`: {_cell(entry['reason'])}{_recorded_tool(entry)}"
+                      for entry in missed]
+            lines.append("")
+        changed = [call for call in item["report"]["invocations"] if call["change"] != "unchanged"]
+        if not changed and missed:
+            continue
+        if not changed:
+            lines += ["No decision changes.", ""]
+            continue
+        lines += ["| Tool | MCP server | Baseline | Proposed | Change |", "|---|---|---|---|---|"]
+        for call in changed:
+            before, after = call["baseline"], call["proposed"]
+            lines.append(f"| {_cell(call['tool'])} | {_cell(call['mcp_server'])} "
+                         f"| {before['effect']} ({_cell(before['rule_id'] or 'default')}) "
+                         f"| {after['effect']} ({_cell(after['rule_id'] or 'default')})"
+                         f"{' indeterminate' if after['indeterminate'] else ''} | {call['change']} |")
+        lines.append("")
+    return "\n".join(lines)

@@ -16,6 +16,7 @@ from anvil_server.policy_replay import (CHANGES, EVALUATOR_VERSION, Call, Decisi
                                         call_identity, change, decide, evaluate, matches, report_hash,
                                         resolve)
 from anvil_server.policy_rules import Match, parse_policy
+from openapi_schema import published_validator
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFORMANCE = ROOT / "fixtures/conformance/v1"
@@ -64,6 +65,17 @@ class TestGoldenReports:
         report = evaluate(events, BASELINE, PROPOSED)
         assert report == json.loads((GOLDEN / entry["file"]).read_text())
         assert report_hash(report) == entry["sha256"]
+
+    @pytest.mark.parametrize("file", [entry["file"] for entry in INDEX["reports"] + INDEX["cases"] if "file" in entry])
+    def test_every_golden_report_matches_the_published_schema(self, file: str):
+        report = json.loads((GOLDEN / file).read_text())
+        assert [error.message for error in published_validator("PolicyReport").iter_errors(report)] == []
+
+    def test_an_unevaluated_entry_may_name_no_tool(self):
+        report = json.loads((GOLDEN / "reports/ambiguous-resolution.json").read_text())
+        report["unevaluated"][0]["tool_name"] = None
+        del report["unevaluated"][1]["tool_name"]
+        assert [error.message for error in published_validator("PolicyReport").iter_errors(report)] == []
 
     def test_the_fail_closed_cases_cover_every_fail_closed_path(self):
         reports = {entry["case"]: json.loads((GOLDEN / entry["file"]).read_text()) for entry in INDEX["cases"]}
@@ -244,6 +256,177 @@ class TestRecordedCalls:
                                     "/result/secret", "/argumentsx", {"reason": "no path"}, 7]) == ("/token", "")
         assert argument_redactions(None) == ()
         assert argument_redactions({"path": "/arguments"}) == ()
+
+
+class TestRunsAndRendering:
+    def test_run_item_reports_or_explains(self):
+        item = policy_replay.run_item("r", "succeeded", "sealed_complete", recording("errors"), BASELINE, PROPOSED)
+        report = evaluate(recording("errors"), BASELINE, PROPOSED)
+        assert item == {"run_id": "r", "execution_state": "succeeded", "capture_state": "sealed_complete",
+                        "blocks_successful_run": True, "report": report, "report_hash": report_hash(report),
+                        "error": None}
+        failed = policy_replay.run_item("r", "failed", None, recording("errors"), BASELINE, PROPOSED)
+        assert failed["blocks_successful_run"] is False
+        unchanged = policy_replay.run_item("r", "succeeded", None, recording("retries"), BASELINE, PROPOSED)
+        assert unchanged["blocks_successful_run"] is False
+        broken = policy_replay.run_item("r", "succeeded", None, recording("missing-events"), BASELINE, PROPOSED)
+        assert broken == {"run_id": "r", "execution_state": "succeeded", "capture_state": None,
+                          "blocks_successful_run": False, "report": None, "report_hash": None,
+                          "error": "recording cannot be projected: Stream 00000000-0000-7000-8000-000000000402 "
+                                   "has a sequence gap"}
+
+    def test_a_recording_with_no_canonical_form_is_unprojectable_not_fatal(self):
+        from anvil_server.canonical import NO_CANONICAL_FORM
+
+        events = recording("parallel-calls")
+        events[1]["payload"]["arguments"]["sku"] = 2**60  # past +/-(2^53 - 1): no canonical hash
+        item = policy_replay.run_item("huge", "succeeded", "sealed_complete", events, BASELINE, PROPOSED)
+        assert item == {"run_id": "huge", "execution_state": "succeeded", "capture_state": "sealed_complete",
+                        "blocks_successful_run": False, "report": None, "report_hash": None,
+                        "error": "recording cannot be projected: " + NO_CANONICAL_FORM}
+        assert str(2**60) not in item["error"]
+        fine = policy_replay.run_item("errors", "succeeded", None, recording("errors"), BASELINE, PROPOSED)
+        result = policy_replay.combine([item, fine], BASELINE, PROPOSED)
+        assert result["unprojectable_runs"] == ["huge"]
+        assert result["blocked_successful_runs"] == ["errors"]
+        assert result["incomplete_runs"] == []
+        assert "Not evaluated: recording cannot be projected: " + NO_CANONICAL_FORM in \
+            policy_replay.render_markdown(result)
+
+    def test_a_string_with_no_canonical_form_is_unprojectable_too(self):
+        events = recording("parallel-calls")
+        events[1]["payload"]["arguments"]["sku"] = "\ud800"  # an unpaired surrogate has no canonical form
+        item = policy_replay.run_item("surrogate", "succeeded", None, events, BASELINE, PROPOSED)
+        assert item["report"] is None and item["error"].startswith("recording cannot be projected: ")
+
+    def test_combine_totals_and_lists(self):
+        items = [policy_replay.run_item(name, "succeeded", None, recording(name), BASELINE, PROPOSED)
+                 for name in ("errors", "parallel-calls", "missing-events", "retries")]
+        result = policy_replay.combine(items, BASELINE, PROPOSED)
+        assert result == {"evaluator_version": "1",
+                          "baseline_policy_hash": policy_replay.policy_hash(BASELINE),
+                          "proposed_policy_hash": policy_replay.policy_hash(PROPOSED),
+                          "summary": {"unchanged": 1, "newly_blocked": 1, "newly_allowed": 2,
+                                      "newly_needs_approval": 1, "indeterminate": 0, "unevaluated": 0},
+                          "blocked_successful_runs": ["errors"], "unprojectable_runs": ["missing-events"],
+                          "incomplete_runs": [], "runs": items}
+
+    def test_combine_lists_incomplete_runs_and_totals_what_was_not_decided(self):
+        items = [policy_replay.run_item(entry["case"], "succeeded", None,
+                                        json.loads((GOLDEN / entry["recording"]).read_text())["events"],
+                                        BASELINE, PROPOSED) for entry in INDEX["cases"]]
+        result = policy_replay.combine(items, BASELINE, PROPOSED)
+        assert result["incomplete_runs"] == ["unmatched-completion", "capture-gap", "ambiguous-resolution"]
+        assert result["summary"]["unevaluated"] == 4
+        assert result["summary"]["indeterminate"] == 3
+
+    def test_markdown(self):
+        items = [policy_replay.run_item(name, state, None, recording(name), BASELINE, PROPOSED)
+                 for name, state in (("errors", "succeeded"), ("missing-events", None), ("streaming", "succeeded"))]
+        markdown = policy_replay.render_markdown(policy_replay.combine(items, BASELINE, PROPOSED))
+        baseline, proposed = policy_replay.policy_hash(BASELINE), policy_replay.policy_hash(PROPOSED)
+        assert markdown == "\n".join([
+            "# Policy replay", "",
+            f"Evaluator version 1. Baseline `{baseline[:12]}`, proposed `{proposed[:12]}`.", "",
+            "| Change | Calls |", "|---|---|",
+            "| unchanged | 0 |", "| newly_blocked | 1 |", "| newly_allowed | 0 |", "| newly_needs_approval | 0 |",
+            "| indeterminate | 0 |", "| unevaluated | 0 |", "",
+            "**Would block previously successful runs:** `errors`", "",
+            "## Run `errors` (succeeded)", "",
+            "| Tool | MCP server | Baseline | Proposed | Change |", "|---|---|---|---|---|",
+            "| payments.charge | — | allow (default) | deny (no-payments) | newly_blocked |", "",
+            "## Run `missing-events` (—)", "",
+            "Not evaluated: recording cannot be projected: Stream 00000000-0000-7000-8000-000000000402 has a "
+            "sequence gap", "",
+            "## Run `streaming` (succeeded)", "", "No decision changes.", ""])
+
+    def test_markdown_says_what_could_not_be_evaluated(self):
+        events = json.loads((GOLDEN / "recordings/unmatched-completion.json").read_text())["events"]
+        item = policy_replay.run_item("gap", "succeeded", None, events, BASELINE, PROPOSED)
+        lines = policy_replay.render_markdown(policy_replay.combine([item], BASELINE, PROPOSED)).splitlines()
+        assert "**Incomplete recordings, decisions unknown:** `gap`" in lines
+        assert "Incomplete: 1 tool event could not be evaluated." in lines
+        assert f"- `{events[1]['event_id']}`: tool.completed without a matching request" in lines
+        assert "No decision changes." not in lines
+
+    def test_markdown_names_the_tool_an_ambiguous_resolution_recorded(self):
+        events = json.loads((GOLDEN / "recordings/ambiguous-resolution.json").read_text())["events"]
+        item = policy_replay.run_item("twice", "succeeded", None, events, BASELINE, PROPOSED)
+        item["report"]["unevaluated"].append({"event_id": "e|1", "reason": "tool.failed for an already resolved "
+                                              "request", "tool_name": None})
+        lines = policy_replay.render_markdown(policy_replay.combine([item], BASELINE, PROPOSED)).splitlines()
+        assert ("- `00000000-0000-7000-8000-000000003604`: tool.completed for an already resolved request "
+                "(recorded tool `payments.refund`)") in lines
+        assert ("- `00000000-0000-7000-8000-000000003606`: tool.completed names a different tool from its "
+                "request (recorded tool `payments.refund`)") in lines
+        assert "- `e\\|1`: tool.failed for an already resolved request" in lines
+
+    def test_markdown_marks_indeterminate_decisions_and_escapes_cells(self):
+        report = {"invocations": [{"tool": "a|b\\c\nd", "mcp_server": "srv", "change": "newly_blocked",
+                                   "baseline": {"effect": "allow", "rule_id": None, "indeterminate": False},
+                                   "proposed": {"effect": "deny", "rule_id": "r", "indeterminate": True}}]}
+        result = {"evaluator_version": "1", "baseline_policy_hash": "a" * 64, "proposed_policy_hash": "b" * 64,
+                  "summary": {}, "blocked_successful_runs": [], "runs": [
+                      {"run_id": "x", "execution_state": "failed", "error": None, "report": report}]}
+        lines = policy_replay.render_markdown(result).splitlines()
+        assert "| a\\|b\\\\c d | srv | allow (default) | deny (r) indeterminate | newly_blocked |" in lines
+        assert not any(line.startswith("**Would block") for line in lines)
+
+
+class TestStrictBody:
+    def test_duplicate_keys_and_non_finite_numbers_are_refused(self):
+        from anvil_server.policy_replay_routes import _strict_json
+        from anvil_server.policy_rules import PolicyError
+
+        assert _strict_json(b'{"a": {"b": [1, {"c": 2}]}}') == {"a": {"b": [1, {"c": 2}]}}
+        with pytest.raises(PolicyError, match="^duplicate key 'c' in a JSON object$"):
+            _strict_json(b'{"a": {"c": 1, "b": 0, "c": 2}}')
+        with pytest.raises(PolicyError, match="^NaN is not valid JSON$"):
+            _strict_json(b'{"a": NaN}')
+
+    def test_the_duplicate_key_check_is_linear(self):
+        import time
+
+        from anvil_server.policy_replay_routes import _strict_json
+
+        wide = ("{" + ",".join(f'"k{index}":0' for index in range(100_000)) + "}").encode()
+        started = time.perf_counter()
+        assert len(_strict_json(wide)) == 100_000
+        assert time.perf_counter() - started < 5
+
+    def test_deep_nesting_is_a_policy_error_not_a_crash(self):
+        from anvil_server.policy_replay_routes import _strict_json
+        from anvil_server.policy_rules import PolicyError
+
+        with pytest.raises(PolicyError, match="^request nests JSON too deeply$"):
+            _strict_json(b'{"baseline": ' + b"[" * 200_000 + b"]" * 200_000 + b"}")
+
+    def test_an_integer_past_the_digit_limit_is_a_policy_error(self):
+        from anvil_server.policy_replay_routes import _strict_json
+        from anvil_server.policy_rules import PolicyError
+
+        with pytest.raises(PolicyError, match="^invalid JSON: "):
+            _strict_json(b'{"limit": ' + b"9" * 5000 + b"}")
+
+    def test_malformed_json_is_a_policy_error(self):
+        from anvil_server.policy_replay_routes import _strict_json
+        from anvil_server.policy_rules import PolicyError
+
+        for body in (b'{"a": ', b"\xff", b""):
+            with pytest.raises(PolicyError):
+                _strict_json(body)
+
+    def test_policy_problems_are_explained(self):
+        from types import SimpleNamespace
+
+        from anvil_server.policy_replay_routes import _explained
+
+        request = SimpleNamespace(state=SimpleNamespace(request_id="req"))
+        response = _explained(request, ValueError("x" * 2000))
+        body = json.loads(response.body)
+        assert response.status_code == 400
+        assert body["code"] == "invalid_request" and body["detail"] == "x" * 1000
+        assert body["request_id"] == "req"
 
 
 def _event(sequence: int, event_type: str, payload: dict, *, invocation_id: str | None = None,

@@ -39,6 +39,7 @@ from .security import AccessDenied, Unauthenticated, authorize, bearer_token
 from .routes import router
 from .fault_routes import router as fault_router
 from .suite_routes import router as suite_router
+from .policy_replay_routes import router as policy_replay_router
 from .streaming import StreamingError, reconstruct_streams
 
 #: Recorded playback is a pure read. These labels are returned on every
@@ -115,6 +116,7 @@ app = FastAPI(title="Anvil API", version="1.0.0", lifespan=lifespan)
 app.include_router(router)
 app.include_router(fault_router)
 app.include_router(suite_router)
+app.include_router(policy_replay_router)
 
 
 _IMPORT_ROUTE = re.compile(
