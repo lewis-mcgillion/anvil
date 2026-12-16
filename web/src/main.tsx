@@ -66,6 +66,8 @@ function EventInspector({ client, projectId, runId }: { client: ReturnType<typeo
   const [attempt, setAttempt] = useState(0);
   const seenCursors = useRef(new Set<string>());
   const viewport = useRef<HTMLDivElement>(null);
+  const inspector = useRef<HTMLElement>(null);
+  useEffect(() => { inspector.current?.focus(); }, []);
   const rowHeight = 56;
   const streams = [...new Set(events.map((event) => event.stream_id))];
   const branches = timelineBranches(events);
@@ -78,6 +80,37 @@ function EventInspector({ client, projectId, runId }: { client: ReturnType<typeo
     viewport.current?.scrollTo({ top: position * rowHeight });
     setScrollTop(position * rowHeight);
     setSelected(eventId);
+  };
+  // The timeline is one tab stop; arrow keys, Home, End, PageUp and PageDown
+  // move the selection and scroll only as far as needed to keep it visible.
+  const moveSelection = (key: string) => {
+    if (filtered.length === 0) return false;
+    const current = filtered.findIndex((event) => event.event_id === selected);
+    const page = Math.max(1, Math.floor((viewport.current?.clientHeight ?? 420) / rowHeight));
+    const last = filtered.length - 1;
+    const targets: Record<string, number> = {
+      ArrowDown: current < 0 ? 0 : Math.min(current + 1, last),
+      ArrowUp: current < 0 ? 0 : Math.max(current - 1, 0),
+      PageDown: current < 0 ? 0 : Math.min(current + page, last),
+      PageUp: current < 0 ? 0 : Math.max(current - page, 0),
+      Home: 0,
+      End: last,
+    };
+    if (!(key in targets)) return false;
+    const position = targets[key];
+    const view = viewport.current;
+    if (view) {
+      const top = position * rowHeight;
+      let target = view.scrollTop;
+      if (top < target) target = top;
+      else if (top + rowHeight > target + view.clientHeight) target = top + rowHeight - view.clientHeight;
+      if (target !== view.scrollTop) {
+        view.scrollTo({ top: target });
+        setScrollTop(target);
+      }
+    }
+    setSelected(filtered[position].event_id);
+    return true;
   };
   useEffect(() => {
     const controller = new AbortController();
@@ -101,7 +134,8 @@ function EventInspector({ client, projectId, runId }: { client: ReturnType<typeo
     return () => controller.abort();
   }, [client, projectId, runId, cursor, attempt]);
   const active = events.find((event) => event.event_id === selected);
-  return <section aria-label="Read-only event inspector">
+  const activePosition = filtered.findIndex((event) => event.event_id === selected);
+  return <section ref={inspector} tabIndex={-1} aria-label="Read-only event inspector">
     <p>Events are read-only. Playback and seeking never execute agents, models or tools.</p>
     <h3>Observed causal branches</h3>
     <p role="note">Only loaded events are analyzed. Missing parent references may be on unloaded pages;
@@ -127,14 +161,20 @@ function EventInspector({ client, projectId, runId }: { client: ReturnType<typeo
     {error && <p role="alert">{error}</p>}
     {error && !cursor && <button onClick={() => setAttempt((value) => value + 1)}>Retry loading events</button>}
     {loading && <p role="status">Loading events...</p>}
-    <div ref={viewport} className="event-viewport" onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}>
+    <div ref={viewport} className="event-viewport" tabIndex={0} role="group"
+      aria-label="Event timeline. Use the arrow keys, Home and End to select an event."
+      onKeyDown={(event) => { if (moveSelection(event.key)) event.preventDefault(); }}
+      onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}>
       <div style={{ height: windowed.paddingTop }} />
-      {filtered.slice(windowed.start, windowed.end).map((event) => <button key={event.event_id}
+      {filtered.slice(windowed.start, windowed.end).map((event) => <button key={event.event_id} tabIndex={-1}
+        aria-current={event.event_id === selected ? "true" : undefined}
         className="event-row" style={{ height: rowHeight }} onClick={() => setSelected(event.event_id)}>
         <span>{event.sequence}: {event.type}</span> <small>Stream {event.stream_id}</small>
       </button>)}
       <div style={{ height: windowed.paddingBottom }} />
     </div>
+    <p aria-live="polite">{active && activePosition >= 0
+      ? `Selected event ${activePosition + 1} of ${filtered.length}: ${active.type}.` : ""}</p>
     <p>{events.length} events loaded{nextCursor ? "; more available" : ""}.</p>
     {nextCursor && <button disabled={loading} onClick={() => {
       setCursor(nextCursor); setAttempt((value) => value + 1);

@@ -15,6 +15,8 @@ h1:focus, main:focus { outline: 2px solid #935500; outline-offset: 3px; }
 code { overflow-wrap: anywhere; }
 .event-viewport { height: 420px; overflow-y: auto; border: 1px solid #53667c; }
 .event-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; width: 100%; border-radius: 0; text-align: left; }
+.event-row[aria-current="true"] { background: #174e97; color: white; font-weight: 600; }
+.event-viewport:focus-visible { outline-offset: -3px; }
 .event-row small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 pre { overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .skip-link { position: absolute; left: 1rem; top: -5rem; padding: .5rem; background: white; z-index: 1; }

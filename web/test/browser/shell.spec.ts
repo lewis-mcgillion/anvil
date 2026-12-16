@@ -781,3 +781,70 @@ test("a watch frame keeps every loaded page of runs", async ({ page }) => {
   await page.waitForTimeout(500);
   await expect(inspectButtons).toHaveCount(116);
 });
+
+async function openTimeline(page: Page) {
+  const run = runRow(0);
+  await projects(page, [first]);
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [run], next_cursor: null } }));
+  await page.route("**/v1/runs/*/events?*", (route) => {
+    const cursor = new URL(route.request().url()).searchParams.get("cursor");
+    return route.fulfill({ json: cursor ? eventPage(run.id, 500, null) : eventPage(run.id, 0, "500") });
+  });
+  await page.goto("/");
+  await signIn(page);
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await page.getByRole("button", { name: "Inspect agent-0 events" }).click();
+  await expect(page.getByText("500 events loaded", { exact: false })).toBeVisible();
+}
+
+function eventId(index: number) {
+  return `0199b167-0000-7000-8000-${String(index).padStart(12, "0")}`;
+}
+
+test("opening the event inspector moves focus into it", async ({ page }) => {
+  await openTimeline(page);
+  expect(await page.evaluate(() =>
+    document.querySelector('[aria-label="Read-only event inspector"]')?.contains(document.activeElement) ?? false)).toBe(true);
+});
+
+test("the event timeline is a single tab stop", async ({ page }) => {
+  await openTimeline(page);
+  await page.getByLabel("Seek to event").focus();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("button", { name: "Load more events" })).toBeFocused();
+  await page.getByLabel("Seek to event").fill("100");
+  await page.getByLabel("Seek to event").focus();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("button", { name: "Load more events" })).toBeFocused();
+});
+
+test("arrow keys move the selected event in the timeline", async ({ page }) => {
+  await openTimeline(page);
+  await page.getByLabel("Seek to event").fill("10");
+  await page.getByLabel("Seek to event").focus();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("ArrowDown");
+  await expect(page.getByText("Event ID:", { exact: false })).toContainText(eventId(10));
+  await page.keyboard.press("ArrowDown");
+  await expect(page.getByText("Event ID:", { exact: false })).toContainText(eventId(11));
+  await page.keyboard.press("ArrowUp");
+  await expect(page.getByText("Event ID:", { exact: false })).toContainText(eventId(10));
+  await page.keyboard.press("End");
+  await expect(page.getByText("Event ID:", { exact: false })).toContainText(eventId(499));
+  await expect(page.locator('.event-row[aria-current="true"]')).toBeInViewport();
+  await page.keyboard.press("Home");
+  await expect(page.getByText("Event ID:", { exact: false })).toContainText(eventId(0));
+});
+
+test("the sought event is the only current row", async ({ page }) => {
+  await openTimeline(page);
+  await page.getByLabel("Seek to event").fill("100");
+  const current = page.locator('.event-row[aria-current="true"]');
+  await expect(current).toHaveCount(1);
+  await expect(current).toContainText("99: llm.token.chunk");
+  await expect(page.locator(".event-row[aria-current]")).toHaveCount(1);
+  const results = await new AxeBuilder({ page }).include('[aria-label="Read-only event inspector"]').analyze();
+  expect(results.violations).toEqual([]);
+});
