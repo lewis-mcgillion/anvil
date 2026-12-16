@@ -510,6 +510,27 @@ class TestDrainAfterAnOutage:
         assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in paths)
         assert spool.status.corrupt == 0
 
+    @pytest.mark.parametrize("failure", ["mkstemp", "utime"])
+    def test_a_record_that_cannot_be_renumbered_stops_the_drain_unchanged(
+            self, spool, monkeypatch, failure) -> None:
+        import anvil._spool as module
+        run, stream = uuid7(), uuid7()
+        for _ in range(2):
+            spool.store({**event(run), "stream_id": stream, "sequence": 1})
+        before = sorted(path.read_bytes() for path, _ in spool.recover())
+
+        def broken(*args, **kwargs):
+            raise OSError("disk unavailable")
+
+        owner = module.tempfile if failure == "mkstemp" else module.os
+        monkeypatch.setattr(owner, failure, broken)
+        transport = _Accepting()
+        assert spool.drain(transport) == 0
+        assert transport.calls == []
+        assert list(spool.config.directory.glob("*.partial")) == []
+        monkeypatch.undo()
+        assert sorted(path.read_bytes() for path, _ in spool.recover()) == before
+
     def test_streams_are_renumbered_independently(self, spool) -> None:
         run, first, second = uuid7(), uuid7(), uuid7()
         for stream, sequence in ((first, 3), (second, 7), (first, 3), (second, 8)):

@@ -205,7 +205,10 @@ class Spool:
         """Replace one record's event in place, keeping its name, order and age."""
         body = json.dumps(event, ensure_ascii=True, separators=(",", ":"),
                           allow_nan=False).encode()
-        handle, temporary = tempfile.mkstemp(dir=self.config.directory, suffix=_TEMP_SUFFIX)
+        try:
+            handle, temporary = tempfile.mkstemp(dir=self.config.directory, suffix=_TEMP_SUFFIX)
+        except OSError:
+            return False
         replacement = Path(temporary)
         try:
             info = path.lstat()
