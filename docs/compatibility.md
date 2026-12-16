@@ -353,6 +353,26 @@ has `event_id` and `reason`; an ambiguous resolution also carries the
 `tool_name` it recorded, which may be null); a client must read an incomplete
 report as unknown, not as "no change".
 
+## Server redaction of more credential forms
+
+The server's mandatory capture policy now removes credentials it used to store
+in cleartext: quoted values after a credential name (`DB_PASSWORD="…"`,
+`API_TOKEN='…'`), names with the credential word glued on (`PGPASSWORD=…`, and
+payload keys such as `PGPASSWORD`), `Authorization: Basic …`, and YAML block
+scalars under a credential name (`password: |`). This changes default
+redaction behavior, which this policy lists as breaking, and is made
+deliberately because a stored credential is a defect, not a contract. Values
+under 6 characters are still kept. Events captured from now on that hold these
+forms are stored with `[REDACTED]` and lose replay eligibility, as other
+redacted events already do. Stored events are not rewritten.
+
+Verified import applies the same policy and refuses with `400 invalid_request`
+any archive that it would redact (`import_verified_recording`). An archive
+exported before this change that holds one of these forms, such as
+`PGPASSWORD=…` or `TOKEN="…"` inside a string, can therefore no longer be
+imported. No published fixture or canonical hash changes. See
+[capture-policy.md](capture-policy.md#what-it-removes).
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one
