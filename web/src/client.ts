@@ -93,6 +93,44 @@ export async function readDivergences(client: ReturnType<typeof dashboardClient>
   return data;
 }
 
+export type JobStatus = components["schemas"]["JobStatus"];
+const jobStatuses: readonly string[] = ["queued", "running", "cancelling", "cancelled", "succeeded", "failed"];
+
+export async function startRecordingExport(client: ReturnType<typeof dashboardClient>, signal: AbortSignal,
+                                           projectId: string, recordingId: string) {
+  const { data } = await client.POST("/recordings/{recording_id}/exports", {
+    params: { path: { recording_id: recordingId }, query: { project_id: projectId },
+      header: { "Idempotency-Key": crypto.randomUUID() } },
+    body: { include_artifacts: true }, signal,
+  });
+  if (!data || typeof data.job_id !== "string" || !uuid.test(data.job_id) ||
+      !jobStatuses.includes(data.status)) {
+    throw new Error("The API returned an invalid export job.");
+  }
+  return data;
+}
+
+export async function readExportJob(client: ReturnType<typeof dashboardClient>, signal: AbortSignal,
+                                    projectId: string, jobId: string) {
+  const { data } = await client.GET("/projects/{project_id}/jobs/{job_id}", {
+    params: { path: { project_id: projectId, job_id: jobId } }, signal,
+  });
+  if (!data || !jobStatuses.includes(data.status) ||
+      !(data.error === undefined || data.error === null || typeof data.error === "string")) {
+    throw new Error("The API returned an invalid export job status.");
+  }
+  return data;
+}
+
+export async function downloadExportArchive(client: ReturnType<typeof dashboardClient>, signal: AbortSignal,
+                                            projectId: string, jobId: string): Promise<Blob> {
+  const { data } = await client.GET("/projects/{project_id}/exports/{job_id}/archive", {
+    params: { path: { project_id: projectId, job_id: jobId } }, parseAs: "blob", signal,
+  });
+  if (!(data instanceof Blob)) throw new Error("The API returned no export archive.");
+  return data;
+}
+
 export async function watchRunEvents(token: string, projectId: string, runId: string,
                                      signal: AbortSignal, onEvent: () => void): Promise<void> {
   const response = await fetch(`/v1/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/watch`, {

@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { HashRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
-import { ApiError, dashboardClient, listProjectRuns, listProjects, listRunEvents, readComparison, readDeletion, readDivergences, readRecording, watchRunEvents, type CaptureEvent, type CaptureState, type Comparison, type Deletion, type Divergence, type Project, type Run } from "./client";
+import { ApiError, dashboardClient, downloadExportArchive, listProjectRuns, readExportJob, startRecordingExport, listProjects, listRunEvents, readComparison, readDeletion, readDivergences, readRecording, watchRunEvents, type CaptureEvent, type CaptureState, type Comparison, type Deletion, type Divergence, type Project, type Run } from "./client";
 import { captureQualityLabel } from "./capture-quality";
 import { confirmProjectDeletion, type DeleteTarget } from "./destructive-confirm";
 import { timelineWindow } from "./timeline-window";
@@ -246,6 +246,67 @@ function ComparisonInspector({ client, projectId, comparisonId }: {
   </section>;
 }
 
+function pause(milliseconds: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(resolve, milliseconds);
+    signal.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+  });
+}
+
+function exportFailure(error: unknown) {
+  if (error instanceof ApiError) {
+    return `Export failed (HTTP ${error.status}).${error.requestId ? ` Request ID: ${error.requestId}` : ""}`;
+  }
+  return `Export failed: ${error instanceof Error ? error.message : "unknown error"}`;
+}
+
+function RecordingExport({ client, projectId, recordingId }: {
+  client: ReturnType<typeof dashboardClient>; projectId: string; recordingId: string;
+}) {
+  const [status, setStatus] = useState<string>();
+  const [error, setError] = useState<string>();
+  const running = useRef<AbortController | null>(null);
+  useEffect(() => () => running.current?.abort(), []);
+  const start = async () => {
+    const controller = new AbortController();
+    running.current = controller;
+    const { signal } = controller;
+    setError(undefined);
+    setStatus("starting");
+    try {
+      const accepted = await startRecordingExport(client, signal, projectId, recordingId);
+      let job: { status: string; error?: string | null } = accepted;
+      setStatus(job.status);
+      while (!["succeeded", "failed", "cancelled"].includes(job.status)) {
+        await pause(500, signal);
+        job = await readExportJob(client, signal, projectId, accepted.job_id);
+        setStatus(job.status);
+      }
+      if (job.status !== "succeeded") {
+        throw new Error(job.error || `the export job was ${job.status}.`);
+      }
+      const archive = await downloadExportArchive(client, signal, projectId, accepted.job_id);
+      const url = URL.createObjectURL(archive);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${recordingId}.anvil`;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (failure: unknown) {
+      if (!signal.aborted) setError(exportFailure(failure));
+    } finally {
+      if (!signal.aborted) setStatus(undefined);
+    }
+  };
+  return <span>
+    <button disabled={status !== undefined} onClick={() => { void start(); }}>Export recording</button>
+    {status && <span role="status"> Export {status}</span>}
+    {error && <span role="alert"> {error}</span>}
+  </span>;
+}
+
 type SessionProps = { projects: Project[]; client: ReturnType<typeof dashboardClient>; token: string;
   onSignOut: (message?: string) => void };
 
@@ -440,6 +501,7 @@ function ProjectOverviewContent({ projectId, projects, client, token, onSignOut 
         {eligibilityScope === `${project.id}:${run.recording_id}` && recordingEligibility &&
           <span> Manifest replay eligibility: {recordingEligibility}</span>}
         {verifiedRecording === run.recording_id && recordingError && <span role="alert">{recordingError}</span>}
+        <RecordingExport client={client} projectId={project.id} recordingId={run.recording_id} />
       </span>}
       <button onClick={() => setSelectedRun(selectedRun === run.id ? "" : run.id)}>
         {selectedRun === run.id ? "Close event inspector" : `Inspect ${run.agent_name} events`}

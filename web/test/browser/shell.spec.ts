@@ -953,6 +953,117 @@ for (const [name, setup] of [
   });
 }
 
+const exportRunId = "0199b167-0000-7000-8000-000000000031";
+const exportRecordingId = "0199b167-0000-7000-8000-000000000041";
+const exportJobId = "0199b167-0000-7000-8000-000000000051";
+const archiveBody = "PK\u0003\u0004mocked-anvil-archive";
+
+type SeenRequest = { method: string; path: string; search: URLSearchParams;
+  headers: Record<string, string>; body: string | null };
+type ExportMock = { post?: { status: number; json: unknown }; jobs?: object[] };
+
+async function exportDashboard(page: Page, mock: ExportMock = {}) {
+  const seen: SeenRequest[] = [];
+  const jobs = [...(mock.jobs ?? [])];
+  await page.route("**/v1/**", (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    seen.push({ method: request.method(), path: url.pathname, search: url.searchParams,
+      headers: request.headers(), body: request.postData() });
+    if (url.pathname === "/v1/projects") return route.fulfill({ json: { items: [first], next_cursor: null } });
+    if (url.pathname === "/v1/runs") return route.fulfill({ json: { items: [
+      { id: exportRunId, project_id: first.id, agent_name: "recorded-agent", capture_state: "sealed_complete",
+        execution_state: "succeeded", recording_id: exportRecordingId },
+      { id: "0199b167-0000-7000-8000-000000000032", project_id: first.id, agent_name: "unrecorded-agent",
+        capture_state: "open", execution_state: "running", recording_id: null },
+    ], next_cursor: null } });
+    if (url.pathname === `/v1/recordings/${exportRecordingId}/exports`) {
+      const post = mock.post ?? { status: 202, json: { job_id: exportJobId,
+        job_url: `/v1/projects/${first.id}/jobs/${exportJobId}`, status: "queued" } };
+      return route.fulfill({ status: post.status, json: post.json });
+    }
+    if (url.pathname === `/v1/projects/${first.id}/jobs/${exportJobId}`) {
+      const job = jobs.length > 1 ? jobs.shift() : jobs[0];
+      return route.fulfill({ json: job });
+    }
+    if (url.pathname === `/v1/projects/${first.id}/exports/${exportJobId}/archive`) {
+      return route.fulfill({ status: 200, contentType: "application/vnd.anvil.archive+zip",
+        headers: { "Content-Disposition": `attachment; filename="${exportRecordingId}.anvil"` }, body: archiveBody });
+    }
+    return route.fulfill({ status: 404, json: {} });
+  });
+  await page.goto("/");
+  await signIn(page);
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await expect(page.getByText("recorded-agent", { exact: true })).toBeVisible();
+  return seen;
+}
+
+function recordedRun(page: Page) {
+  return page.getByRole("listitem").filter({ has: page.getByText("recorded-agent", { exact: true }) });
+}
+
+test("export recording posts one job, polls it and downloads the redacted archive", async ({ page }) => {
+  const seen = await exportDashboard(page, { jobs: [
+    { status: "running" },
+    { status: "succeeded", outcome: "succeeded", kind: "export" },
+  ] });
+  await expect(page.getByRole("listitem").filter({ has: page.getByText("unrecorded-agent", { exact: true }) })
+    .getByRole("button", { name: "Export recording" })).toHaveCount(0);
+  const download = page.waitForEvent("download");
+  await recordedRun(page).getByRole("button", { name: "Export recording" }).click();
+  const file = await download;
+  expect(file.suggestedFilename()).toBe(`${exportRecordingId}.anvil`);
+  const fs = await import("node:fs/promises");
+  expect(await fs.readFile(await file.path(), "latin1")).toBe(archiveBody);
+  const writes = seen.filter((request) => request.method !== "GET");
+  expect(writes).toHaveLength(1);
+  expect(writes[0].method).toBe("POST");
+  expect(writes[0].path).toBe(`/v1/recordings/${exportRecordingId}/exports`);
+  expect(writes[0].search.get("project_id")).toBe(first.id);
+  expect(writes[0].headers["idempotency-key"]?.length).toBeGreaterThan(0);
+  expect(JSON.parse(writes[0].body ?? "null")).toEqual({ include_artifacts: true });
+  const polls = seen.filter((request) => request.path === `/v1/projects/${first.id}/jobs/${exportJobId}`);
+  expect(polls.length).toBeGreaterThanOrEqual(2);
+  expect(polls.every((request) => request.method === "GET")).toBe(true);
+  const archive = seen.filter((request) => request.path === `/v1/projects/${first.id}/exports/${exportJobId}/archive`);
+  expect(archive).toHaveLength(1);
+  expect(archive[0].method).toBe("GET");
+  expect(archive[0].headers.authorization).toBe("Bearer test-read-key");
+  await expect(recordedRun(page).getByRole("button", { name: "Export recording" })).toBeEnabled();
+});
+
+test("export recording disables the button and shows the job status while it runs", async ({ page }) => {
+  await exportDashboard(page, { jobs: [{ status: "running" }] });
+  await recordedRun(page).getByRole("button", { name: "Export recording" }).click();
+  await expect(recordedRun(page).getByRole("button", { name: "Export recording" })).toBeDisabled();
+  await expect(recordedRun(page).getByRole("status")).toContainText("running");
+});
+
+for (const [job, text] of [
+  [{ status: "failed", outcome: "failed", error: "archive too large" }, "archive too large"],
+  [{ status: "cancelled", outcome: "cancelled", error: null }, "cancelled"],
+] as const) {
+  test(`export recording shows the ${job.status} job error instead of downloading`, async ({ page }) => {
+    const seen = await exportDashboard(page, { jobs: [job] });
+    await recordedRun(page).getByRole("button", { name: "Export recording" }).click();
+    await expect(recordedRun(page).getByRole("alert")).toContainText(text);
+    await expect(recordedRun(page).getByRole("button", { name: "Export recording" })).toBeEnabled();
+    expect(seen.some((request) => request.path.endsWith("/archive"))).toBe(false);
+  });
+}
+
+test("export recording shows a rejected export request without polling", async ({ page }) => {
+  const seen = await exportDashboard(page, { post: { status: 403, json: {
+    type: "https://anvil.dev/problems/forbidden", title: "Forbidden", status: 403, code: "forbidden",
+    request_id: "request-403" } } });
+  await recordedRun(page).getByRole("button", { name: "Export recording" }).click();
+  await expect(recordedRun(page).getByRole("alert")).toContainText("HTTP 403");
+  await expect(recordedRun(page).getByRole("button", { name: "Export recording" })).toBeEnabled();
+  expect(seen.some((request) => request.path.includes("/jobs/"))).toBe(false);
+  expect(seen.some((request) => request.path.endsWith("/archive"))).toBe(false);
+});
+
 test("moving between projects and home keeps the loaded project list", async ({ page }) => {
   const finished: string[] = [];
   page.on("requestfinished", (request) => {
