@@ -207,7 +207,14 @@ Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
 `0005_agent_versions`, `0006_archive_jobs`, `0007_comparisons`,
 `0008_privacy_deletion`, `0008_attempt_evidence`, `0009_fault_reports`,
 `0010_background_jobs`, `0011_capture_quota`, `0012_scrub_key_secrets`,
-`0013_reexecutions`, then `0014_suites`.
+`0013_reexecutions`, `0014_suites`, then `0018_retention_index`.
+
+Migration `0018_retention_index` adds `runs_retention_finished` and
+`runs_retention_unfinished`, partial indexes over sealed, unheld runs by
+`finished_at` and (for unfinished runs) `created_at`, which serve the
+retention sweep. They build inside the migration's transaction, which blocks
+writes to `runs` while they build. The worker now sweeps retention when it starts and then at most
+once a minute, rather than before every job and on every idle tick.
 
 ## Re-execution routes
 

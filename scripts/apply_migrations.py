@@ -28,6 +28,7 @@ MIGRATIONS = (
     "0012_scrub_key_secrets",
     "0013_reexecutions",
     "0014_suites",
+    "0018_retention_index",
 )
 
 
