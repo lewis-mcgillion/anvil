@@ -490,8 +490,8 @@ def _invalid(response):
     assert response.json()["code"] == "invalid_request"
 
 
-async def _listed_sequences(engine, api, project, run_id):
-    # Capture keys may not also read runs, so list through a separate reader key.
+async def _reader_headers(engine, project):
+    # Capture keys may not also read runs, so reads go through a separate reader key.
     principal, key_id, token = new_uuid7(), new_uuid7(), issue_key()
     async with engine.begin() as connection:
         await connection.execute(text("""
@@ -507,8 +507,12 @@ async def _listed_sequences(engine, api, project, run_id):
         """), {"id": key_id, "organization": ORGANIZATION, "project": project,
                "principal": principal, "name": str(key_id), "prefix": token[:16],
                "hash": key_hash(token), "scopes": ["runs:read"]})
+    return {"Authorization": f"Bearer {token}"}
+
+
+async def _listed_sequences(engine, api, project, run_id):
     response = await api.get(f"/v1/projects/{project}/runs/{run_id}/events",
-                             headers={"Authorization": f"Bearer {token}"})
+                             headers=await _reader_headers(engine, project))
     assert response.status_code == 200, response.text
     return [item["sequence"] for item in response.json()["items"]]
 
@@ -587,24 +591,25 @@ async def _recording_for(engine, project, run_id):
             {"project": project, "run": UUID(str(run_id))})).scalar_one()
 
 
-async def _seal_and_fetch(engine, api, project, headers, run_id):
+async def _seal_and_fetch(engine, api, project, headers, reader, run_id):
     sealed = await api.post(f"/v1/projects/{project}/runs/{run_id}:seal", headers=headers)
     assert sealed.status_code == 202, sealed.text
     assert await process_seal(engine, project, UUID(sealed.json()["job_id"]))
     recording_id = await _recording_for(engine, project, run_id)
-    recording = await api.get(f"/v1/projects/{project}/recordings/{recording_id}", headers=headers)
+    recording = await api.get(f"/v1/projects/{project}/recordings/{recording_id}", headers=reader)
     assert recording.status_code == 200, recording.text
     return recording.json()
 
 
 async def _capture_and_seal(engine, api, started, completed, top=None):
-    project, headers = await _project(engine, ("capture:write", "runs:read"))
+    project, headers = await _project(engine)
+    reader = await _reader_headers(engine, project)
     run_id, stream_id = await _open_run(api, project, headers)
     response = await api.post(f"/v1/projects/{project}/runs/{run_id}/events:batch", headers=headers,
                               json={"events": _lifecycle(run_id, stream_id, started, completed, top)})
     assert response.status_code == 200, response.text
-    recording = await _seal_and_fetch(engine, api, project, headers, run_id)
-    return project, headers, run_id, recording
+    recording = await _seal_and_fetch(engine, api, project, headers, reader, run_id)
+    return project, reader, run_id, recording
 
 
 SAFE = {"replay_safe": True, "redactions": []}
@@ -634,10 +639,10 @@ async def test_payload_flag_takes_precedence_over_top_level(engine, api):
 
 @pytest.mark.asyncio
 async def test_server_redaction_makes_recording_ineligible(engine, api):
-    project, headers, run_id, recording = await _capture_and_seal(
+    project, reader, run_id, recording = await _capture_and_seal(
         engine, api, {**SAFE, "api_key": "sk-test"}, dict(SAFE), top=True)
     assert recording["replay_eligibility"] == "ineligible"
-    listed = await api.get(f"/v1/projects/{project}/runs/{run_id}/events", headers=headers)
+    listed = await api.get(f"/v1/projects/{project}/runs/{run_id}/events", headers=reader)
     assert listed.status_code == 200, listed.text
     started = next(item for item in listed.json()["items"] if item["type"] == "run.started")
     assert started["replay_safe"] is False
@@ -655,7 +660,8 @@ async def test_legacy_top_level_replay_safe_is_still_honoured(engine, api):
 
 @pytest.mark.asyncio
 async def test_sdk_capture_without_redactions_seals_eligible(engine, api, monkeypatch):
-    project, headers = await _project(engine, ("capture:write", "runs:read"))
+    project, headers = await _project(engine)
+    reader = await _reader_headers(engine, project)
     token = headers["Authorization"].removeprefix("Bearer ")
     monkeypatch.setenv("ANVIL_DATABASE_URL", os.environ["ANVIL_TEST_DATABASE_URL"])
     monkeypatch.setenv("ANVIL_CURSOR_SECRET", CURSOR_SECRET.decode())
@@ -672,12 +678,12 @@ async def test_sdk_capture_without_redactions_seals_eligible(engine, api, monkey
         run_id = await asyncio.to_thread(upload, endpoint)
     app.state.engine = engine
     app.state.cursor_secret = CURSOR_SECRET
-    listed = await api.get(f"/v1/projects/{project}/runs/{run_id}/events", headers=headers)
+    listed = await api.get(f"/v1/projects/{project}/runs/{run_id}/events", headers=reader)
     assert listed.status_code == 200, listed.text
     items = listed.json()["items"]
     assert [item["type"] for item in items] == ["run.started", "run.completed"]
     assert all(item["payload"].get("redactions") in (None, []) for item in items)
-    recording = await _seal_and_fetch(engine, api, project, headers, run_id)
+    recording = await _seal_and_fetch(engine, api, project, headers, reader, run_id)
     assert recording["capture_state"] == "sealed_complete"
     assert recording["replay_eligibility"] == "eligible"
 
