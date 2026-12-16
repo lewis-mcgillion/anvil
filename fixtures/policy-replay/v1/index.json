@@ -68,6 +68,12 @@
       "recording": "recordings/capture-gap.json",
       "file": "reports/capture-gap.json",
       "sha256": "48d462bb7790c76c3a8ca8eeaa0bdcc5d105d08e44c8d6c8a4d34a9ad366c998"
+    },
+    {
+      "case": "ambiguous-resolution",
+      "recording": "recordings/ambiguous-resolution.json",
+      "file": "reports/ambiguous-resolution.json",
+      "sha256": "8dd3585de7ba2c2f0e806671110067d505f5ef9361bdbb3ada8ab485388f5727"
     }
   ]
 }

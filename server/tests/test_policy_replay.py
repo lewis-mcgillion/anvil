@@ -72,7 +72,9 @@ class TestGoldenReports:
         assert any(call["proposed"]["indeterminate"] and call["proposed"]["rule_id"] for call in calls)
         assert any(call["mcp_server"] for call in calls)
         reasons = {item["reason"] for report in reports.values() for item in report["unevaluated"]}
-        assert reasons == {"capture gap", "tool.completed without a matching request"}
+        assert reasons == {"capture gap", "tool.completed without a matching request",
+                           "tool.completed for an already resolved request",
+                           "tool.completed names a different tool from its request"}
         assert all(report["complete"] is not bool(report["unevaluated"]) for report in reports.values())
 
     def test_the_goldens_cover_every_kind_of_change(self):
@@ -511,3 +513,99 @@ class TestUnevaluatedActivity:
         report = evaluate(recording("errors"), BASELINE, PROPOSED)
         assert report["complete"] is True
         assert report["unevaluated"] == []
+
+
+class TestAmbiguousResolutions:
+    """A resolution that cannot be tied to exactly one request of the same tool is reported, never folded in."""
+
+    def _report(self, *resolutions: tuple[str, dict]) -> tuple[list[dict], dict]:
+        events = [_event(1, "run.started", {}),
+                  _event(2, "tool.requested", {"tool_name": "Read", "arguments": {}}, invocation_id="i1")]
+        for offset, (event_type, payload) in enumerate(resolutions):
+            events.append(_event(3 + offset, event_type, payload, invocation_id="i1"))
+        events.append(_event(3 + len(resolutions), "run.completed", {}))
+        return events, evaluate(events, ALLOW_ALL, NO_REFUNDS)
+
+    def test_a_second_completion_naming_another_tool_makes_the_report_incomplete(self):
+        events, report = self._report(("tool.completed", {"tool_name": "Read", "result": {}}),
+                                      ("tool.completed", {"tool_name": "payments.refund",
+                                                          "arguments": {"amount": 100}, "result": {}}))
+        assert report["complete"] is False
+        assert report["unevaluated"] == [{"event_id": events[3]["event_id"],
+                                          "reason": "tool.completed for an already resolved request",
+                                          "tool_name": "payments.refund"}]
+        assert report["summary"]["unevaluated"] == 1
+        [item] = report["invocations"]
+        assert item["tool"] == "Read"
+
+    def test_a_second_completion_of_the_same_tool_makes_the_report_incomplete(self):
+        events, report = self._report(("tool.completed", {"tool_name": "Read", "result": {}}),
+                                      ("tool.completed", {"tool_name": "Read", "result": {}}))
+        assert report["complete"] is False
+        assert [entry["reason"] for entry in report["unevaluated"]] == [
+            "tool.completed for an already resolved request"]
+
+    def test_a_completion_naming_another_tool_makes_the_report_incomplete(self):
+        events, report = self._report(("tool.completed", {"tool_name": "payments.refund", "result": {}}))
+        assert report["complete"] is False
+        assert report["unevaluated"] == [{"event_id": events[2]["event_id"],
+                                          "reason": "tool.completed names a different tool from its request",
+                                          "tool_name": "payments.refund"}]
+
+    def test_a_failure_naming_another_tool_makes_the_report_incomplete(self):
+        events, report = self._report(("tool.failed", {"tool_name": "mcp__pay__refund", "error": {}}))
+        assert report["complete"] is False
+        assert [entry["reason"] for entry in report["unevaluated"]] == [
+            "tool.failed names a different tool from its request"]
+
+    def test_a_failure_after_a_completion_makes_the_report_incomplete(self):
+        events, report = self._report(("tool.completed", {"tool_name": "Read", "result": {}}),
+                                      ("tool.failed", {"tool_name": "Read", "error": {"code": "x"}}))
+        assert report["complete"] is False
+        assert report["unevaluated"] == [{"event_id": events[3]["event_id"],
+                                          "reason": "tool.failed for an already resolved request",
+                                          "tool_name": "Read"}]
+
+    def test_unevaluated_entries_keep_causal_order(self):
+        events = [_event(1, "run.started", {}),
+                  _event(2, "tool.requested", {"tool_name": "Read", "arguments": {}}, invocation_id="i1"),
+                  _event(3, "tool.completed", {"result": {}}, invocation_id="i1"),
+                  _event(4, "tool.completed", {"result": {}}, invocation_id="i1"),
+                  _event(5, "capture.gap", {"reason": "buffer_overflow", "dropped_events": 1}),
+                  _event(6, "run.completed", {})]
+        report = evaluate(events, ALLOW_ALL, NO_REFUNDS)
+        assert [entry["event_id"] for entry in report["unevaluated"]] == [events[3]["event_id"],
+                                                                          events[4]["event_id"]]
+
+    def test_a_retry_that_reuses_the_invocation_id_is_complete(self):
+        events = [_event(1, "run.started", {}),
+                  _event(2, "tool.requested", {"tool_name": "Read", "arguments": {}}, invocation_id="i1"),
+                  _event(3, "tool.failed", {"tool_name": "Read", "error": {}}, invocation_id="i1"),
+                  _event(4, "tool.requested", {"tool_name": "Read", "arguments": {}}, invocation_id="i1"),
+                  _event(5, "tool.completed", {"tool_name": "Read", "result": {}}, invocation_id="i1"),
+                  _event(6, "run.completed", {})]
+        report = evaluate(events, ALLOW_ALL, NO_REFUNDS)
+        assert report["complete"] is True
+        assert report["unevaluated"] == []
+        assert len(report["invocations"]) == 2
+
+    def test_the_conformance_retries_recording_is_complete(self):
+        report = evaluate(recording("retries"), BASELINE, PROPOSED)
+        assert report["complete"] is True
+        assert report["unevaluated"] == []
+
+    def test_a_resolution_that_omits_the_tool_name_is_not_a_mismatch(self):
+        _events, report = self._report(("tool.completed", {"result": {}}))
+        assert report["complete"] is True
+
+
+class TestToolIdentitySource:
+    def test_the_tool_name_comes_from_the_request_payload_not_the_projection_name(self):
+        events = [_event(1, "run.started", {}),
+                  _event(2, "tool.requested", {"model": "payments.refund", "arguments": {}}, invocation_id="i1"),
+                  _event(3, "tool.completed", {"result": {}}, invocation_id="i1"),
+                  _event(4, "run.completed", {})]
+        [item] = evaluate(events, ALLOW_ALL, NO_REFUNDS)["invocations"]
+        assert item["tool"] is None
+        assert item["proposed"] == {"effect": "deny", "rule_id": None, "indeterminate": True}
+        assert item["baseline"] == {"effect": "deny", "rule_id": None, "indeterminate": True}

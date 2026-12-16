@@ -114,6 +114,15 @@ Evaluation fails closed:
   `complete: false`. Blockers that cannot hide a tool call are not listed:
   an event marked replay unsafe, an invocation that never resolved (its
   request was recorded and is decided), and model activity.
+- The projection ties a `tool.completed` or `tool.failed` to the latest
+  request with the same `invocation_id`. A retry reuses the id, and each
+  attempt is a new request resolved once, which is decided normally. A
+  resolution of a request that was already resolved, or one whose `tool_name`
+  differs from its request's, is ambiguous: it may record a call no request
+  describes. It is listed under `unevaluated` with the reason
+  `<type> for an already resolved request` or
+  `<type> names a different tool from its request`, and the `tool_name` it
+  records, and the report has `complete: false`.
 
 The report records the evaluator version, the projection version and hash, and
 the canonical hash of each policy, `complete`, a summary, one entry per
