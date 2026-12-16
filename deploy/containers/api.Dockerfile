@@ -1,5 +1,6 @@
 FROM python:3.12-slim
 WORKDIR /app
+COPY schemas/v1 /app/schemas/v1
 COPY sdk/python /app/sdk/python
 COPY server /app/server
 RUN pip install --no-cache-dir /app/sdk/python /app/server
