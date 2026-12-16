@@ -490,14 +490,8 @@ async def upload_artifact(request: Request, project_id: UUID, run_id: UUID, payl
                 return failure(request, 404, "not_found")
             if status != "open":
                 return failure(request, 409, "conflict")
-            current_bytes = (await connection.execute(text("""
-                SELECT COALESCE((SELECT sum(octet_length(payload::text)) FROM events
-                         WHERE project_id = :project AND run_id = :run), 0)
-                     + COALESCE((SELECT sum(size_bytes) FROM artifacts
-                         WHERE project_id = :project AND run_id = :run), 0)
-            """), {"project": project_id, "run": run_id})).scalar_one()
-            if current_bytes + len(contents) > MAX_RUN_BYTES:
-                return failure(request, 413, "payload_too_large")
+            # A retry of a stored artifact adds no bytes, so it is answered
+            # before the run cap is applied (the same rule as event retries).
             existing = (await connection.execute(text("""
                 SELECT id, run_id, name, media_type, size_bytes, created_at
                 FROM artifacts WHERE project_id = :project AND run_id = :run AND sha256_hash = :digest
@@ -515,6 +509,14 @@ async def upload_artifact(request: Request, project_id: UUID, run_id: UUID, payl
                 """), {"project": project_id, "run": run_id, "name": payload.name})).first()
                 if taken is not None:
                     return failure(request, 409, "conflict")
+                current_bytes = (await connection.execute(text("""
+                    SELECT COALESCE((SELECT sum(octet_length(payload::text)) FROM events
+                             WHERE project_id = :project AND run_id = :run), 0)
+                         + COALESCE((SELECT sum(size_bytes) FROM artifacts
+                             WHERE project_id = :project AND run_id = :run), 0)
+                """), {"project": project_id, "run": run_id})).scalar_one()
+                if current_bytes + len(contents) > MAX_RUN_BYTES:
+                    return failure(request, 413, "payload_too_large")
                 row = (await connection.execute(text("""
                     INSERT INTO artifacts(id, project_id, run_id, name, media_type, sha256_hash, size_bytes, content)
                     VALUES (:id, :project, :run, :name, :media_type, :digest, :size, :content)
