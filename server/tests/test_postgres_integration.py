@@ -1327,3 +1327,17 @@ async def test_immutable_rows_can_only_be_deleted_by_a_declared_deletion(engine)
         assert (await connection.execute(text("""
             SELECT count(*) FROM events WHERE project_id = :project AND event_id = :event
         """), {"project": PROJECT, "event": event_id})).scalar_one() == 1
+
+
+@pytest.mark.asyncio
+async def test_readiness_against_a_healthy_database_answers_within_a_second(engine, monkeypatch):
+    import time
+
+    monkeypatch.setattr(app.state, "engine", engine, raising=False)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        started = time.monotonic()
+        response = await client.get("/health/ready")
+        elapsed = time.monotonic() - started
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "ok"}
+    assert elapsed < 1

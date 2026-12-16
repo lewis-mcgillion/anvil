@@ -1,3 +1,4 @@
+import pytest
 from fastapi.testclient import TestClient
 
 from anvil_server.app import app
@@ -224,3 +225,100 @@ def test_successful_responses_are_unchanged_without_a_database(monkeypatch):
     assert response.json() == {"status": "ok"}
     assert response.headers["X-Request-ID"]
     assert response.headers["Content-Security-Policy"] == CSP
+
+
+class TestUnresponsiveDatabase:
+    """A database that accepts connections and never answers must not stall probes."""
+
+    @staticmethod
+    def silent_listener():
+        import socket
+        import threading
+
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        held = []
+
+        def accept():
+            while True:
+                try:
+                    held.append(listener.accept()[0])
+                except OSError:
+                    return
+
+        threading.Thread(target=accept, daemon=True).start()
+        return listener, held
+
+    def test_readiness_is_not_ready_within_five_seconds(self, monkeypatch):
+        import time
+
+        listener, held = self.silent_listener()
+        port = listener.getsockname()[1]
+        monkeypatch.setenv("ANVIL_DATABASE_URL", f"postgresql+asyncpg://anvil:anvil@127.0.0.1:{port}/anvil")
+        try:
+            with TestClient(app) as test_client:
+                started = time.monotonic()
+                response = test_client.get("/health/ready")
+                elapsed = time.monotonic() - started
+        finally:
+            listener.close()
+            for connection in held:
+                connection.close()
+        assert held, "the probe never reached the listener"
+        assert_hardened_problem(response, 503, "not_ready")
+        assert elapsed < 5
+
+    def test_connections_are_opened_with_a_bounded_timeout(self):
+        from anvil_server.database import CONNECT_TIMEOUT_SECONDS, engine_for
+
+        engine = engine_for("postgresql+asyncpg://anvil:anvil@127.0.0.1:1/anvil")
+        captured = {}
+        engine.sync_engine.dialect.connect = lambda *args, **kwargs: captured.update(kwargs)
+        engine.sync_engine.pool._creator()
+        assert captured["timeout"] == CONNECT_TIMEOUT_SECONDS
+        assert 0 < CONNECT_TIMEOUT_SECONDS < 5
+        assert engine.sync_engine.pool._pre_ping is True
+
+    @pytest.mark.parametrize("url", ["postgresql://anvil@127.0.0.1/anvil", "sqlite+aiosqlite:///x.db", ""])
+    def test_only_asyncpg_urls_are_accepted(self, url):
+        from anvil_server.database import engine_for
+
+        with pytest.raises(ValueError, match="^Anvil requires an asyncpg PostgreSQL URL$"):
+            engine_for(url)
+
+    def test_a_probe_on_an_open_connection_that_stops_answering_is_bounded(self, monkeypatch):
+        import asyncio
+        import time
+        from contextlib import asynccontextmanager
+
+        import anvil_server.app as app_module
+
+        class Silent:
+            async def execute(self, _statement):
+                await asyncio.sleep(3600)
+
+        class Engine:
+            @asynccontextmanager
+            async def connect(self):
+                yield Silent()
+
+            async def dispose(self):
+                pass
+
+        monkeypatch.setattr(app_module, "READY_TIMEOUT_SECONDS", 0.2)
+        monkeypatch.delenv("ANVIL_DATABASE_URL", raising=False)
+        with TestClient(app) as test_client:
+            monkeypatch.setattr(app.state, "engine", Engine())
+            started = time.monotonic()
+            response = test_client.get("/health/ready")
+            elapsed = time.monotonic() - started
+        assert_hardened_problem(response, 503, "not_ready")
+        assert response.json()["detail"] == "Database unavailable"
+        assert elapsed < 2
+
+    def test_the_probe_bound_is_under_five_seconds(self):
+        from anvil_server.app import READY_TIMEOUT_SECONDS
+        from anvil_server.database import CONNECT_TIMEOUT_SECONDS
+
+        assert CONNECT_TIMEOUT_SECONDS <= READY_TIMEOUT_SECONDS < 5

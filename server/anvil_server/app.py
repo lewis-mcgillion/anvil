@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 import os
 import json
@@ -212,6 +213,11 @@ async def live():
     return {"status": "ok"}
 
 
+# Probes answer within 5 seconds even when an open connection stops
+# answering; new connections are bounded separately by engine_for.
+READY_TIMEOUT_SECONDS = 4.0
+
+
 @app.get("/health/ready")
 @app.get("/v1/health/ready")
 async def ready(request: Request):
@@ -219,8 +225,9 @@ async def ready(request: Request):
     if engine is None:
         return problem(request, 503, "not_ready", "Persistence and authorization are not configured")
     try:
-        async with engine.connect() as connection:
-            await connection.execute(text("SELECT 1"))
+        async with asyncio.timeout(READY_TIMEOUT_SECONDS):
+            async with engine.connect() as connection:
+                await connection.execute(text("SELECT 1"))
     except Exception:
         return problem(request, 503, "not_ready", "Database unavailable")
     return {"status": "ok"}
