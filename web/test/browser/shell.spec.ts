@@ -818,3 +818,171 @@ test("a watch frame keeps every loaded page of runs", async ({ page }) => {
   await page.waitForTimeout(500);
   await expect(inspectButtons).toHaveCount(116);
 });
+
+async function openTimeline(page: Page) {
+  const run = runRow(0);
+  await projects(page, [first]);
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [run], next_cursor: null } }));
+  await page.route("**/v1/runs/*/events?*", (route) => {
+    const cursor = new URL(route.request().url()).searchParams.get("cursor");
+    return route.fulfill({ json: cursor ? eventPage(run.id, 500, null) : eventPage(run.id, 0, "500") });
+  });
+  await page.goto("/");
+  await signIn(page);
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await page.getByRole("button", { name: "Inspect agent-0 events" }).click();
+  await expect(page.getByText("500 events loaded", { exact: false })).toBeVisible();
+}
+
+function eventId(index: number) {
+  return `0199b167-0000-7000-8000-${String(index).padStart(12, "0")}`;
+}
+
+test("opening the event inspector moves focus into it", async ({ page }) => {
+  await openTimeline(page);
+  expect(await page.evaluate(() =>
+    document.querySelector('[aria-label="Read-only event inspector"]')?.contains(document.activeElement) ?? false)).toBe(true);
+});
+
+test("the event timeline is a single tab stop", async ({ page }) => {
+  await openTimeline(page);
+  await page.getByLabel("Seek to event").focus();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("button", { name: "Load more events" })).toBeFocused();
+  await page.getByLabel("Seek to event").fill("100");
+  await page.getByLabel("Seek to event").focus();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("button", { name: "Load more events" })).toBeFocused();
+});
+
+test("arrow keys move the selected event in the timeline", async ({ page }) => {
+  await openTimeline(page);
+  await page.getByLabel("Seek to event").fill("10");
+  await page.getByLabel("Seek to event").focus();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("ArrowDown");
+  await expect(page.getByText("Event ID:", { exact: false })).toContainText(eventId(10));
+  await page.keyboard.press("ArrowDown");
+  await expect(page.getByText("Event ID:", { exact: false })).toContainText(eventId(11));
+  await page.keyboard.press("ArrowUp");
+  await expect(page.getByText("Event ID:", { exact: false })).toContainText(eventId(10));
+  await page.keyboard.press("End");
+  await expect(page.getByText("Event ID:", { exact: false })).toContainText(eventId(499));
+  await expect(page.locator('.event-row[aria-current="true"]')).toBeInViewport();
+  await page.keyboard.press("Home");
+  await expect(page.getByText("Event ID:", { exact: false })).toContainText(eventId(0));
+});
+
+test("the sought event is the only current row", async ({ page }) => {
+  await openTimeline(page);
+  await page.getByLabel("Seek to event").fill("100");
+  const current = page.locator('.event-row[aria-current="true"]');
+  await expect(current).toHaveCount(1);
+  await expect(current).toContainText("99: llm.token.chunk");
+  await expect(page.locator(".event-row[aria-current]")).toHaveCount(1);
+  const results = await new AxeBuilder({ page }).include('[aria-label="Read-only event inspector"]').analyze();
+  expect(results.violations).toEqual([]);
+});
+
+async function openProject(page: Page) {
+  await projects(page, [first]);
+  await page.goto("/");
+  await signIn(page);
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+}
+
+test("a missing run says it was not found, not that the project list is unavailable", async ({ page }) => {
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
+  await page.route("**/v1/runs/*/events?*", (route) => route.fulfill({ status: 404, json: {} }));
+  await openProject(page);
+  await page.getByLabel("Run ID").fill("0199b167-0000-7000-8000-000000000099");
+  await page.getByRole("button", { name: "Inspect run" }).click();
+  const alert = page.getByRole("alert");
+  await expect(alert).toContainText("not found");
+  await expect(alert).toContainText("run events");
+  await expect(alert).not.toContainText("project-list");
+});
+
+test("a forbidden deletion lookup names the admin scope", async ({ page }) => {
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
+  await page.route("**/v1/deletions/**", (route) => route.fulfill({ status: 403, json: {} }));
+  await openProject(page);
+  await page.getByLabel("Deletion ID").fill("0199b167-0000-7000-8000-000000000099");
+  await page.getByRole("button", { name: "Inspect deletion status" }).click();
+  const alert = page.getByRole("alert");
+  await expect(alert).toContainText("admin");
+  await expect(alert).not.toContainText("list projects");
+});
+
+test("a forbidden comparison names the comparison", async ({ page }) => {
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
+  await page.route("**/v1/comparisons/**", (route) => route.fulfill({ status: 403, json: {} }));
+  await openProject(page);
+  await page.getByLabel("Comparison ID").fill("0199b167-0000-7000-8000-000000000099");
+  await page.getByRole("button", { name: "Inspect comparison" }).click();
+  await expect(page.getByRole("alert").first()).toContainText("comparison");
+  await expect(page.getByRole("alert").first()).toContainText("runs:read");
+});
+
+for (const [name, setup] of [
+  ["run list", async (page: Page) => {
+    await page.route("**/v1/runs?*", (route) => route.fulfill({ status: 401, json: {} }));
+    await openProject(page);
+  }],
+  ["deletion lookup", async (page: Page) => {
+    await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
+    await page.route("**/v1/deletions/**", (route) => route.fulfill({ status: 401, json: {} }));
+    await openProject(page);
+    await page.getByLabel("Deletion ID").fill("0199b167-0000-7000-8000-000000000099");
+    await page.getByRole("button", { name: "Inspect deletion status" }).click();
+  }],
+  ["live updates", async (page: Page) => {
+    await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [runRow(0)], next_cursor: null } }));
+    await page.route("**/v1/projects/*/runs/*/watch", (route) => route.fulfill({ status: 401, json: {} }));
+    await openProject(page);
+    await page.getByRole("button", { name: "Watch agent-0" }).click();
+  }],
+] as const) {
+  test(`a 401 from the ${name} returns to the sign-in form`, async ({ page }) => {
+    await setup(page);
+    await expect(page.getByRole("heading", { name: "Sign in to Anvil" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
+    await expect(page.getByRole("alert")).toContainText("invalid or expired");
+  });
+}
+
+test("moving between projects and home keeps the loaded project list", async ({ page }) => {
+  const finished: string[] = [];
+  page.on("requestfinished", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path === "/v1/projects" || path === "/v1/runs") finished.push(path);
+  });
+  await projects(page);
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
+  await page.goto("/");
+  await signIn(page);
+  await expect(page.getByRole("link", { name: "Alpha", exact: true })).toBeVisible();
+  await page.evaluate(() => {
+    new MutationObserver(() => {
+      if (document.body.textContent?.includes("Loading projects...")) document.documentElement.dataset.flashed = "true";
+    }).observe(document.body, { childList: true, subtree: true, characterData: true });
+  });
+  const before = finished.filter((path) => path === "/v1/projects").length;
+  finished.length = 0;
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await expect(page.getByText("No recorded runs in this project.")).toBeVisible();
+  await page.waitForTimeout(300);
+  expect(before).toBeGreaterThan(0);
+  expect(finished.filter((path) => path === "/v1/projects")).toHaveLength(0);
+  expect(finished.filter((path) => path === "/v1/runs")).toHaveLength(1);
+  await page.goBack();
+  await expect(page.getByRole("heading", { name: "Projects", exact: true })).toBeVisible();
+  await page.goForward();
+  await expect(page.getByRole("heading", { name: "Alpha", exact: true })).toBeVisible();
+  await page.getByLabel("Project", { exact: true }).selectOption({ label: "Beta" });
+  await expect(page.getByRole("heading", { name: "Beta", exact: true })).toBeVisible();
+  await expect(page.locator("html[data-flashed]")).toHaveCount(0);
+  expect(finished.filter((path) => path === "/v1/projects")).toHaveLength(0);
+});

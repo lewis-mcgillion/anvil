@@ -51,13 +51,21 @@ Native links, forms, selects and buttons support keyboard use; a skip link focus
 the main landmark without changing the hash route. Data and errors are rendered
 as text, never raw HTML.
 
+Opening the event inspector moves focus into it. The event timeline is a single
+tab stop: arrow keys, Page Up, Page Down, Home and End move the selection, the
+selected row is marked `aria-current="true"` and highlighted, and a polite live
+region announces its position and type.
+
 ## Failure, cancellation and cleanup
 
 Loading, no visible projects, unavailable project, forbidden access, expired key,
 missing API, throttling and backend-not-ready states are distinct. HTTP errors
 display safe local descriptions and available request IDs / `Retry-After`
-metadata, not untrusted HTML response bodies. A 401 discards the session and
-returns to sign-in. Other failures allow manual retry; there is no automatic
+metadata, not untrusted HTML response bodies. A 403 or 404 names the resource
+that failed (run list, run events, comparison, deletion status, recording, live
+updates) and, for 403, the scope its route needs; deletion status needs `admin`.
+A 401 from any request, including the live-update stream, discards the session
+and returns to sign-in. Other failures allow manual retry; there is no automatic
 retry loop. Network and malformed-response errors remain explicit. Project
 responses receive shape checks before entering state.
 
