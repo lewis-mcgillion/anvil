@@ -489,6 +489,8 @@ def _posted_runs(transport) -> list[str]:
 
 
 class TestPermanentRejection:
+    PROJECT = "0192f2c4-0000-7000-8000-000000000001"
+
     @staticmethod
     def three_runs(spool) -> list[str]:
         runs = [uuid7(), uuid7(), uuid7()]
@@ -496,11 +498,11 @@ class TestPermanentRejection:
             assert spool.store(event(run))
         return runs
 
-    @pytest.mark.parametrize("status", [400, 404, 409, 422])
+    @pytest.mark.parametrize("status", [400, 409, 422])
     def test_a_rejected_run_is_skipped_and_the_others_are_delivered(self, spool, status) -> None:
         first, second, third = self.three_runs(spool)
         transport = _AnswersOneRunWith(first, status)
-        assert spool.drain(transport) == 2
+        assert spool.drain(transport, project_id=self.PROJECT) == 2
         assert _posted_runs(transport) == [first, second, third]
         assert spool.status.rejected == 1
         assert spool.status.records == 0
@@ -509,14 +511,26 @@ class TestPermanentRejection:
 
     def test_a_rejected_record_is_never_posted_again(self, spool) -> None:
         first, _, _ = self.three_runs(spool)
-        spool.drain(_AnswersOneRunWith(first, 409))
+        spool.drain(_AnswersOneRunWith(first, 409), project_id=self.PROJECT)
         again = _AnswersOneRunWith(first, 409)
-        assert spool.drain(again) == 0
+        assert spool.drain(again, project_id=self.PROJECT) == 0
         assert again.calls == []
         assert spool.status.rejected == 1
 
-    @pytest.mark.parametrize("status", [401, 403, 408, 413, 429, 500, 503])
+    @pytest.mark.parametrize("status", [401, 403, 404, 408, 413, 429, 500, 503])
     def test_a_transient_failure_stops_the_drain_and_keeps_every_record(self, spool, status) -> None:
+        first, _, _ = self.three_runs(spool)
+        transport = _AnswersOneRunWith(first, status)
+        assert spool.drain(transport, project_id=self.PROJECT) == 0
+        assert _posted_runs(transport) == [first]
+        assert spool.status.records == 3
+        assert spool.status.rejected == 0
+        assert spool.status.incomplete is False
+
+    @pytest.mark.parametrize("status", [400, 409, 422])
+    def test_a_drain_without_project_id_never_discards_records(self, spool, status) -> None:
+        # The server answers 400 to every batch that lacks project_id, so the
+        # answer says nothing about the records: keep them for a retry.
         first, _, _ = self.three_runs(spool)
         transport = _AnswersOneRunWith(first, status)
         assert spool.drain(transport) == 0
@@ -524,3 +538,17 @@ class TestPermanentRejection:
         assert spool.status.records == 3
         assert spool.status.rejected == 0
         assert spool.status.incomplete is False
+
+    def test_a_wrong_base_url_answering_404_keeps_every_record(self, spool) -> None:
+        self.three_runs(spool)
+
+        class NotFound(_Accepting):
+            def post(self, path, body, key, timeout):
+                self.calls.append((path, body, key, timeout))
+                return Response(404, {}, b"")
+
+        transport = NotFound()
+        assert spool.drain(transport, project_id=self.PROJECT) == 0
+        assert len(transport.calls) == 1
+        assert spool.status.records == 3
+        assert spool.status.rejected == 0

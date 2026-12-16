@@ -27,10 +27,13 @@ class CaptureRejected(CaptureError):
     """The server permanently rejected a batch: sending it again cannot succeed."""
 
 
-#: Statuses that reject the batch itself rather than the request's context.
+#: Statuses that can reject the batch itself rather than the request's context.
 #: Authentication, size and server failures are absent: a later attempt, with
-#: other credentials or smaller batches, can still succeed.
-REJECTIONS = frozenset({400, 404, 409, 422})
+#: other credentials or smaller batches, can still succeed. 404 is absent too:
+#: a wrong base URL or proxy answers it for every request, whatever the batch.
+#: The server also answers 400 to a request without ``project_id``, so a
+#: caller must only trust these for a request that carried one.
+REJECTIONS = frozenset({400, 409, 422})
 
 
 @dataclass(frozen=True)

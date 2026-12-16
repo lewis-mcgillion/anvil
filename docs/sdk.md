@@ -198,12 +198,16 @@ request body is at most 4 MiB, including the JSON envelope and separators.
 The drain deletes each record only after the server acknowledges it, so a crash mid-drain
 re-sends rather than loses — the idempotency key makes that safe.
 
-A batch the server permanently rejects (`400`, `404`, `409` or `422`) cannot
-succeed on any later attempt. The drain deletes it, counts its records in
-`SpoolStatus.rejected` (which makes `SpoolStatus.incomplete` true) and moves on,
-so one bad run cannot block the others. Any other failure, such as a network
-error, `401`, `403`, `413`, `429` or a `5xx`, stops the drain and leaves
-everything it has not confirmed.
+When the drain is given `project_id`, a batch the server rejects for its
+content (`400`, `409` or `422`) cannot succeed on any later attempt. The drain
+deletes it, counts its records in `SpoolStatus.rejected` (which makes
+`SpoolStatus.incomplete` true) and moves on, so one bad run cannot block the
+others. Any other failure, such as a network error, `401`, `403`, `404`, `413`,
+`429` or a `5xx`, stops the drain and leaves everything it has not confirmed.
+`404` is not a rejection because a wrong base URL or proxy answers it for every
+batch. A drain without `project_id` never deletes a record on a rejection: the
+server answers `400` to every such batch, whatever it holds, so the drain stops
+and keeps the records for a retry with the right `project_id`.
 
 A spool failure never becomes a capture failure: the exporter's hand-off is
 best effort, because the event is already lost from the server's point of

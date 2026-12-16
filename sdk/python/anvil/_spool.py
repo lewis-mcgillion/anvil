@@ -313,11 +313,13 @@ class Spool:
 
         Records are grouped per run, sent with an idempotency key and deleted
         only after the server acknowledges them, so a crash mid-drain
-        re-sends rather than loses. A batch the server permanently rejects
-        (400, 404, 409 or 422) is deleted, counted in ``status.rejected``
-        and skipped, so one bad run cannot block the others. Any other
-        failure stops the drain and leaves every unconfirmed record in
-        place; the caller can retry later.
+        re-sends rather than loses. When ``project_id`` is given, a batch the
+        server rejects for its content (400, 409 or 422) is deleted, counted
+        in ``status.rejected`` and skipped, so one bad run cannot block the
+        others. Any other failure, including 404 and every failure of a drain
+        without ``project_id`` (which the server answers with 400 whatever
+        the records hold), stops the drain and leaves every unconfirmed
+        record in place; the caller can retry later.
         """
         if max_batch < 1:
             raise ValueError("max_batch must be positive")
@@ -339,6 +341,8 @@ class Spool:
                                           uuid7(), timeout)
                 acknowledged(response, len(batch))
             except CaptureRejected:
+                if project_id is None:
+                    return False  # The answer may be about the missing project_id.
                 rejected = True
             except CaptureError:
                 return False
