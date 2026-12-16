@@ -31,6 +31,8 @@ MIGRATIONS = (
     "0014_suites",
     "0015_artifact_run_scope",
     "0016_project_rls",
+    "0017_open_capture_index",
+    "0018_retention_index",
 )
 
 

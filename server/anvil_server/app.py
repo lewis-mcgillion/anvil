@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from starlette.types import ASGIApp, Receive, Scope, Send
 from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
@@ -81,6 +82,8 @@ REQUIRED_MIGRATIONS = (
     "0014_suites",
     "0015_artifact_run_scope",
     "0016_project_rls",
+    "0017_open_capture_index",
+    "0018_retention_index",
 )
 
 
@@ -223,6 +226,21 @@ app.add_middleware(SecurityMiddleware)
 @app.exception_handler(RequestValidationError)
 async def invalid_request(request: Request, exc: RequestValidationError):
     return problem(request, 400, "invalid_request", "Request failed schema validation")
+
+
+@app.exception_handler(StarletteHTTPException)
+async def unrouted(request: Request, exc: StarletteHTTPException):
+    """Render routing failures as problems; routes return their own problems directly."""
+    if exc.status_code == 405:
+        response = problem(request, 405, "method_not_allowed",
+                           f"This path does not accept {request.method}")
+    elif exc.status_code == 404:
+        response = problem(request, 404, "not_found", "No route matches this path")
+    else:
+        response = problem(request, exc.status_code,
+                           "internal" if exc.status_code >= 500 else "invalid_request", str(exc.detail))
+    response.headers.update(exc.headers or {})
+    return response
 
 
 def problem(request: Request, status: int, code: str, detail: str) -> JSONResponse:

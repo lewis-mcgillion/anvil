@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -154,7 +155,10 @@ def test_python_capture_routes_are_published():
     assert "/v1/projects/{project_id}/recordings/{recording_id}/archive" in paths
 
 
-def test_capture_without_credentials_is_rejected():
+def test_capture_without_credentials_is_rejected(monkeypatch):
+    # Configured persistence, so the missing credentials are what is refused,
+    # not the missing database. The engine is never reached.
+    monkeypatch.setattr(app.state, "engine", object(), raising=False)
     response = client.post("/v1/projects/0199b167-0000-7000-8000-000000000011/runs",
                            json={"agent_name": "test", "adapter": "adk", "adapter_version": "1"})
     assert response.status_code == 401
@@ -267,6 +271,56 @@ def test_successful_responses_are_unchanged_without_a_database(monkeypatch):
     assert response.headers["Content-Security-Policy"] == CSP
 
 
+class TestUnroutedRequests:
+    """Unknown paths and methods answer with the same problem document as every other error."""
+
+    DELETIONS = "/v1/projects/0199b167-0000-7000-8000-000000000011/deletions"
+
+    def test_an_unknown_path_is_a_not_found_problem(self):
+        response = client.get("/v1/nope")
+        assert response.status_code == 404
+        assert response.headers["content-type"] == "application/problem+json"
+        body = response.json()
+        assert body == {"type": "https://anvil.dev/problems/not-found", "title": "Not found",
+                        "status": 404, "detail": "No route matches this path",
+                        "code": "not_found", "request_id": response.headers["X-Request-ID"]}
+
+    def test_a_wrong_method_is_a_method_not_allowed_problem(self):
+        response = client.get(self.DELETIONS)
+        assert response.status_code == 405
+        assert response.headers["content-type"] == "application/problem+json"
+        assert response.headers["Allow"] == "POST"
+        body = response.json()
+        assert body == {"type": "https://anvil.dev/problems/method-not-allowed",
+                        "title": "Method not allowed", "status": 405,
+                        "detail": "This path does not accept GET",
+                        "code": "method_not_allowed", "request_id": response.headers["X-Request-ID"]}
+
+    def test_every_emitted_code_is_published(self):
+        codes = yaml.safe_load((Path(__file__).parents[2] / "api/openapi.yaml").read_text())[
+            "components"]["schemas"]["Problem"]["properties"]["code"]["enum"]
+        emitted = {client.get("/v1/nope").json()["code"], client.get(self.DELETIONS).json()["code"]}
+        assert emitted <= set(codes)
+
+    @pytest.mark.parametrize(("status", "code"), [(400, "invalid_request"), (499, "invalid_request"),
+                                                  (500, "internal"), (503, "internal")])
+    def test_any_other_http_exception_is_a_problem(self, status, code):
+        import asyncio
+        from types import SimpleNamespace
+        from starlette.exceptions import HTTPException
+        from anvil_server.app import unrouted
+
+        request = SimpleNamespace(method="GET", state=SimpleNamespace(request_id="req"))
+        exc = HTTPException(status, detail="Something specific", headers={"Retry-After": "1"})
+        response = asyncio.run(unrouted(request, exc))
+        assert response.status_code == status
+        assert response.headers["Retry-After"] == "1"
+        assert json.loads(response.body) == {
+            "type": f"https://anvil.dev/problems/{code.replace('_', '-')}",
+            "title": code.replace("_", " ").capitalize(), "status": status,
+            "detail": "Something specific", "code": code, "request_id": "req"}
+
+
 class _Result:
     def __init__(self, versions):
         self.versions = versions
@@ -321,14 +375,14 @@ def test_ready_when_every_migration_is_applied_and_the_secret_is_set(monkeypatch
 def test_not_ready_when_a_migration_is_missing(monkeypatch, caplog):
     from anvil_server.app import REQUIRED_MIGRATIONS
 
-    assert REQUIRED_MIGRATIONS[-1] == "0016_project_rls"
+    assert REQUIRED_MIGRATIONS[-1] == "0018_retention_index"
     response, _ = _ready_with(monkeypatch, REQUIRED_MIGRATIONS[:-1])
 
     assert response.status_code == 503
     assert response.headers["content-type"] == "application/problem+json"
     assert response.json()["code"] == "not_ready"
     assert response.json()["detail"] == "Database schema is not fully migrated"
-    assert "Readiness: migrations not applied: 0016_project_rls" in caplog.text
+    assert "Readiness: migrations not applied: 0018_retention_index" in caplog.text
 
 
 def test_not_ready_names_every_missing_migration_in_order(monkeypatch, caplog):
