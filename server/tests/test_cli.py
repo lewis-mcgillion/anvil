@@ -699,6 +699,16 @@ def test_a_recording_with_an_uncanonical_integer_fails_closed(capsys, tmp_path):
         assert "integer" in err and "Traceback" not in err
 
 
+def test_hash_refuses_an_uncanonical_projection_with_the_generic_reason():
+    from anvil_server.canonical import NO_CANONICAL_FORM
+
+    with pytest.raises(cli.CliError) as raised:
+        cli._hash({"user_id": 1152921504606846976})
+    assert raised.value.code == EXIT_UNPROJECTABLE
+    assert str(raised.value) == "Recording cannot be projected: " + NO_CANONICAL_FORM
+    assert cli._hash({"user_id": 1}) == cli.projection_hash({"user_id": 1})
+
+
 def _long_stream_recording(tmp_path, chunks=10_000):
     recording = json.loads((CORPUS / "streaming.json").read_text())
     template = next(e for e in recording["events"] if e["type"] == "model.chunk")
