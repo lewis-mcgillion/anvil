@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { HashRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
-import { ApiError, dashboardClient, listProjectRuns, listProjects, listRunEvents, readComparison, readDeletion, readDivergences, readRecording, watchRunEvents, type CaptureEvent, type Comparison, type Deletion, type Divergence, type Project, type Run } from "./client";
+import { ApiError, dashboardClient, listProjectRuns, listProjects, listRunEvents, readComparison, readDeletion, readDivergences, readRecording, watchRunEvents, type CaptureEvent, type CaptureState, type Comparison, type Deletion, type Divergence, type Project, type Run } from "./client";
 import { captureQualityLabel } from "./capture-quality";
 import { confirmProjectDeletion, type DeleteTarget } from "./destructive-confirm";
 import { timelineWindow } from "./timeline-window";
@@ -295,7 +295,8 @@ function ProjectOverviewContent({ projectId, projects, client, token, onSignOut 
   const [loadingRuns, setLoadingRuns] = useState(true);
   const [runAttempt, setRunAttempt] = useState(0);
   const [runQuery, setRunQuery] = useState("");
-  const [captureFilter, setCaptureFilter] = useState("all");
+  const [captureFilter, setCaptureFilter] = useState<CaptureState | "all">("all");
+  const captureState = captureFilter === "all" ? undefined : captureFilter;
   const [watchedRun, setWatchedRun] = useState<string>();
   const [watchError, setWatchError] = useState<string>();
   const [watchStatus, setWatchStatus] = useState<string>();
@@ -351,15 +352,16 @@ function ProjectOverviewContent({ projectId, projects, client, token, onSignOut 
       window.clearTimeout(timer);
     };
   }, [token, project?.id, watchedRun, onSignOut]);
+  // The capture status is filtered by the server; the text filter only
+  // searches the pages loaded so far, and says so when it finds nothing.
   const visibleRuns = runs.filter((run) =>
-    (captureFilter === "all" || run.capture_state === captureFilter) &&
-    (`${run.agent_name} ${run.id}`.toLowerCase().includes(runQuery.toLowerCase())));
+    `${run.agent_name} ${run.id}`.toLowerCase().includes(runQuery.toLowerCase()));
   useEffect(() => {
     if (!project) return;
     const controller = new AbortController();
     setLoadingRuns(true);
     setRunError(undefined);
-    listProjectRuns(client, controller.signal, project.id, cursor).then((page) => {
+    listProjectRuns(client, controller.signal, project.id, cursor, captureState).then((page) => {
       if (controller.signal.aborted) return;
       setRuns((previous) => cursor ? [...previous, ...page.items.filter((run) =>
         !previous.some((item) => item.id === run.id))] : page.items);
@@ -368,13 +370,13 @@ function ProjectOverviewContent({ projectId, projects, client, token, onSignOut 
       if (!controller.signal.aborted) setRunError(failure instanceof Error ? failure.message : "Unable to load runs");
     }).finally(() => { if (!controller.signal.aborted) setLoadingRuns(false); });
     return () => controller.abort();
-  }, [client, project?.id, cursor, runAttempt]);
+  }, [client, project?.id, cursor, runAttempt, captureState]);
   useEffect(() => {
     // A watch frame refreshes the first page in place: runs already loaded
     // from later pages stay listed, and the pagination cursor is kept.
     if (!project || revision === 0) return;
     const controller = new AbortController();
-    listProjectRuns(client, controller.signal, project.id).then((page) => {
+    listProjectRuns(client, controller.signal, project.id, undefined, captureState).then((page) => {
       if (controller.signal.aborted) return;
       setRuns((previous) => {
         const fresh = new Map(page.items.map((run) => [run.id, run]));
@@ -385,6 +387,8 @@ function ProjectOverviewContent({ projectId, projects, client, token, onSignOut 
       if (!controller.signal.aborted) setWatchError(failure instanceof Error ? failure.message : "Unable to refresh runs");
     });
     return () => controller.abort();
+    // captureState is left out of the dependencies: changing the filter
+    // reloads the list through the effect above, not through a refresh.
   }, [client, project?.id, revision]);
   if (!project) {
     return <Page title="Project unavailable"><p>This project is not in the loaded authorized project list. Load additional projects or choose a visible project.</p><Link to="/">Choose a project</Link></Page>;
@@ -394,17 +398,26 @@ function ProjectOverviewContent({ projectId, projects, client, token, onSignOut 
     <p>Retention: {project.retention_days} days</p>
     <h2>Runs</h2>
     <label>Filter runs by agent or ID <input value={runQuery} onChange={(event) => setRunQuery(event.target.value)} /></label>
-    <label>Capture status <select value={captureFilter} onChange={(event) => setCaptureFilter(event.target.value)}>
+    <label>Capture status <select value={captureFilter} onChange={(event) => {
+      setCaptureFilter(event.target.value as CaptureState | "all");
+      setCursor(undefined);
+      setRuns([]);
+      setNextCursor(null);
+    }}>
       <option value="all">All captures</option>
       <option value="open">Open</option>
+      <option value="sealing">Sealing</option>
       <option value="sealed_complete">Sealed complete</option>
       <option value="sealed_incomplete">Sealed incomplete</option>
     </select></label>
     {loadingRuns && <p role="status">Loading runs...</p>}
     {runError && <p role="alert">{runError}</p>}
     {runError && <button onClick={() => setRunAttempt((value) => value + 1)}>Retry</button>}
-    {!loadingRuns && !runError && runs.length === 0 && <p>No recorded runs in this project.</p>}
-    {!loadingRuns && !runError && runs.length > 0 && visibleRuns.length === 0 && <p>No runs match these filters.</p>}
+    {!loadingRuns && !runError && runs.length === 0 && <p>{captureState
+      ? "No runs in this project have this capture status." : "No recorded runs in this project."}</p>}
+    {!loadingRuns && !runError && runs.length > 0 && visibleRuns.length === 0 && <p>{nextCursor
+      ? "No loaded runs match this filter. More runs exist: Load more runs to search them."
+      : "No runs match these filters."}</p>}
     {watchError && <p role="alert">Live updates stopped: {watchError}</p>}
     {watchStatus && <p role="status">{watchStatus}</p>}
     <ul>{visibleRuns.map((run) => <li key={run.id}><strong>{run.agent_name}</strong> <code>{run.id}</code>
