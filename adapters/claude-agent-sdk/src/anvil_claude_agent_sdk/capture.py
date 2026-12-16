@@ -113,6 +113,9 @@ class ClaudeCapture:
         self._model_ordinals: dict[str | None, int] = {}
         self._relayed: set[str] = set()
         self._active = False
+        # The status open invocations end with once ``instrument`` exits; a
+        # model call that begins after that opens with it and emits nothing.
+        self._closing: str | None = None
         self.relay_url: str | None = None
         self.errors: list[str] = []
         self.session: dict[str, Any] | None = None
@@ -142,8 +145,8 @@ class ClaudeCapture:
         if any(env.get(name) not in (None, "", "0", "false") for name in _PROVIDER_ROUTES):
             raise Ineligible("model calls routed to a cloud provider bypass the capture relay")
         upstream = env.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
-        relay = ModelRelay(upstream, self._begin_model).start()
-        self._active, self.relay_url = True, relay.url
+        relay = ModelRelay(upstream, self._begin_model, self._relay_failed).start()
+        self._active, self._closing, self.relay_url = True, None, relay.url
         cancelled = False
         try:
             yield dataclasses.replace(
@@ -240,6 +243,7 @@ class ClaudeCapture:
 
     def _close_open(self, status: str) -> None:
         with self._lock:
+            self._closing = status
             open_calls = [call for call in self._calls.values() if call.status == "requested"]
         for call in open_calls:
             error = {"type": status, "message": ""}
@@ -256,6 +260,12 @@ class ClaudeCapture:
         handle = _ModelCall(self)
         self._guard("model.requested", handle.begin, body, agent_id)
         return handle
+
+    def _relay_failed(self, stage: str, exc: Exception) -> None:
+        """The relay could not observe a model call: an unparsable request or
+        stream, or an observer failure. The call itself was forwarded."""
+        with self._lock:
+            self.errors.append(f"{stage}: {type(exc).__name__}")
 
     # -- hooks ---------------------------------------------------------------
 
@@ -385,46 +395,59 @@ class ClaudeCapture:
 class _ModelCall:
     """The relay's handle on one model invocation. Never raises into the relay.
 
-    A capture failure (an unrecordable payload, say) is recorded in
-    ``capture.errors`` and ends the invocation: with ``model.failed`` if its
-    ``model.requested`` was emitted, otherwise with no event at all, so the
-    request-first event order holds. The relay forwards the call regardless.
+    The invocation opens together with its ``model.requested``, under the
+    capture lock, so whatever ends it (the relay, a capture failure or
+    ``instrument`` exiting) comes after its request. A request that cannot be
+    recorded is recorded in ``capture.errors`` and its invocation gets no
+    events. A later capture failure ends it with ``model.failed``. The relay
+    forwards the call regardless.
     """
 
     def __init__(self, capture: ClaudeCapture) -> None:
-        self._capture, self._call, self._index, self._requested = capture, None, 0, False
+        self._capture: ClaudeCapture = capture
+        self._call: _Call | None = None
+        self._index = 0
 
     def begin(self, body: dict[str, Any], agent_id: str | None) -> None:
         capture = self._capture
+        model = body.get("model") if isinstance(body.get("model"), str) and body["model"] else "unknown"
+        # Built before the invocation opens: an unrecordable request, or one
+        # that is still being converted when instrument() exits, must not
+        # leave an open call whose ending would precede any model.requested.
+        failure: Exception | None = None
+        try:
+            payload = {"model": model, "provider": "anthropic", "request": json_value(body)}
+        except Exception as exc:  # noqa: BLE001 - raised below, once the call is accounted for
+            failure = exc
         with capture._lock:
             ordinal = capture._model_ordinals.get(agent_id, 0)
             capture._model_ordinals[agent_id] = ordinal + 1
-            model = body.get("model") if isinstance(body.get("model"), str) and body["model"] else "unknown"
-            self._call = _Call("model", capture._run.invocation(), agent_id, f"model.{ordinal}", name=model)
-            capture._open(self._call)
-        try:
-            payload = {"model": model, "provider": "anthropic", "request": json_value(body)}
-            with capture._lock:
-                if self._call.status == "requested":
-                    capture._emit("model.requested", payload, self._call.invocation)
-                    self._requested = True
-        except Exception:
-            self._abandon()
-            raise
+            call = _Call("model", capture._run.invocation(), agent_id, f"model.{ordinal}", name=model)
+            if capture._closing is not None:
+                call.status = capture._closing
+            elif failure is not None:
+                call.status = "failed"
+            capture._open(call)
+            if call.status == "requested":
+                try:
+                    capture._emit("model.requested", payload, call.invocation)
+                except Exception:
+                    call.status = "failed"
+                    raise
+                self._call = call
+        if failure is not None:
+            raise failure
 
     def _record(self, action: str, function, *args) -> None:
         if self._call is not None and not self._capture._guard(action, function, *args):
             self._abandon()
 
     def _abandon(self) -> None:
-        """End the invocation after a capture failure, keeping request first."""
+        """End the invocation after a capture failure. ``_call`` is set only
+        once its model.requested was emitted, so request first holds."""
         call, capture = self._call, self._capture
-        with capture._lock:
-            if call is None or call.status != "requested":
-                return
-            if not self._requested:
-                call.status = "failed"
-                return
+        if call is None or call.status != "requested":
+            return
         capture._guard("model.failed", capture._finish, call, "model.failed", {
             "model": call.name or "unknown", "error": {"type": "capture_error", "message": ""},
         }, "failed")

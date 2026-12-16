@@ -829,3 +829,305 @@ def test_relay_guards_its_url_forwards_chunked_bodies_and_aborts_pending_upstrea
     assert released.wait(10), "the upstream request kept running after the relay closed"
     upstream.shutdown()
     upstream.server_close()
+
+
+# --- the relay: forwarding never depends on the capture ------------------------
+
+REPLY_MESSAGE = {"id": "msg_r", "type": "message", "role": "assistant", "model": "m",
+                 "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn",
+                 "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
+
+
+def _sse(events: list[dict]) -> bytes:
+    return b"".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode() for e in events)
+
+
+def _upstream(responses: dict[str, tuple[str, bytes]]):
+    """A local upstream answering each path with a fixed content type and body.
+    Returns the server and the request bodies it received."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    received: list[bytes] = []
+
+    class Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            received.append(self.rfile.read(int(self.headers["content-length"])))
+            content_type, data = responses[self.path]
+            self.send_response(200)
+            self.send_header("content-type", content_type)
+            if content_type != "text/event-stream":
+                self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            self.close_connection = True
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, received
+
+
+def _post(url: str, body: bytes) -> bytes | str:
+    """The reply body, or the error that ended the call."""
+    import urllib.request
+
+    request = urllib.request.Request(url, data=body, headers={"x-api-key": "dummy",
+                                                              "content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.read()
+    except Exception as exc:  # noqa: BLE001 - compared with the expected bytes
+        return repr(exc)
+
+
+def _captured(upstream_port: int, inside) -> dict:
+    """Run ``inside(capture)`` in an instrumented block of a real capture whose
+    model endpoint is ``upstream_port``. Returns the capture, the exception the
+    block raised on exit and the events sent."""
+    sdk = _sdk()
+    from anvil import AsyncAnvilClient, RedactionPolicy
+    from anvil._types import uuid7
+
+    from anvil_claude_agent_sdk import ADAPTER_VERSION
+    from anvil_claude_agent_sdk.capture import ClaudeCapture
+
+    transport = RecordingTransport()
+    outcome: dict = {"exit": None}
+
+    async def main() -> None:
+        async with AsyncAnvilClient(transport=transport, redaction=RedactionPolicy(allow=ALLOW_ALL)) as client:
+            async with client.run("relay", run_id=uuid7(), stream_id=uuid7(), adapter="claude-agent-sdk",
+                                  adapter_version=ADAPTER_VERSION) as run:
+                capture = outcome["capture"] = ClaudeCapture(run)
+                options = sdk.ClaudeAgentOptions(env={"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{upstream_port}"})
+                try:
+                    async with capture.instrument(options):
+                        await inside(capture, True)
+                except Exception as exc:  # noqa: BLE001 - asserted by the caller
+                    outcome["exit"] = exc
+                await inside(capture, False)
+            await client.flush(10)
+
+    asyncio.run(main())
+    outcome["events"] = transport.events
+    return outcome
+
+
+def test_undecodable_upstream_stream_is_forwarded_whole_and_fails_the_capture(isolated_process_env):
+    """A stream line that is not UTF-8 (a misbehaving gateway) reaches the
+    client byte for byte; the capture records the failure instead."""
+    from anvil_claude_agent_sdk import Ineligible
+
+    events = _stream_events(REPLY_MESSAGE)
+    stream = _sse(events[:1]) + b'event: ping\ndata: {"type": "ping", "x": "caf\xe9"}\n\n' + _sse(events[1:])
+    upstream, received = _upstream({"/v1/messages": ("text/event-stream", stream)})
+    isolated_process_env({"NO_PROXY": "127.0.0.1"})
+    request = json.dumps({"model": "m", "stream": True, "messages": []}).encode()
+    replies: list = []
+
+    async def inside(capture, active):
+        if active:
+            replies.append(await asyncio.to_thread(_post, capture.relay_url + "/v1/messages", request))
+
+    try:
+        outcome = _captured(upstream.server_address[1], inside)
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+    assert received == [request] and replies == [stream]
+    capture = outcome["capture"]
+    assert capture.errors == ["model.stream: UnicodeDecodeError"]
+    assert isinstance(outcome["exit"], Ineligible)
+    assert_contract(outcome["events"])
+    [group] = by_invocation([e for e in outcome["events"] if e["type"].startswith("model.")]).values()
+    assert [e["type"] for e in group] == ["model.requested", "model.chunk", "model.failed"]
+    assert [i["status"] for i in capture.invocations()] == ["failed"]
+
+
+@pytest.mark.parametrize("request_body, error", [
+    (b'{"model": "m", "stream": true, "x": ' + b"9" * 5000 + b"}", "ValueError"),
+    (b'{"model": "m", "stream": true, "x": ' + b"[" * 100000 + b"]" * 100000 + b"}", "RecursionError"),
+    (b'[{"model": "m"}]', "ValueError"),
+], ids=["5000-digit-int", "past-recursion-limit", "not-an-object"])
+def test_request_the_capture_cannot_parse_is_forwarded_and_fails_the_capture(isolated_process_env,
+                                                                             request_body, error):
+    """A Messages request ``json.loads`` rejects is forwarded unchanged, and
+    the capture fails instead of silently missing the call."""
+    from anvil_claude_agent_sdk import Ineligible
+
+    stream = _sse(_stream_events(REPLY_MESSAGE))
+    upstream, received = _upstream({"/v1/messages": ("text/event-stream", stream)})
+    isolated_process_env({"NO_PROXY": "127.0.0.1"})
+    replies: list = []
+
+    async def inside(capture, active):
+        if active:
+            replies.append(await asyncio.to_thread(_post, capture.relay_url + "/v1/messages", request_body))
+
+    try:
+        outcome = _captured(upstream.server_address[1], inside)
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+    assert received == [request_body] and replies == [stream]
+    assert outcome["capture"].errors == [f"model.request: {error}"]
+    assert isinstance(outcome["exit"], Ineligible)
+    assert_contract(outcome["events"])
+    assert not [e for e in outcome["events"] if e["type"].startswith("model.")]
+
+
+def test_model_call_arriving_as_the_block_exits_keeps_request_first(isolated_process_env, monkeypatch):
+    """A request still being recorded when ``instrument`` exits must not end
+    up with a terminal event and no ``model.requested``."""
+    from anvil_claude_agent_sdk import capture as capture_module
+
+    upstream, _ = _upstream({"/v1/messages": ("text/event-stream", _sse(_stream_events(REPLY_MESSAGE)))})
+    isolated_process_env({"NO_PROXY": "127.0.0.1"})
+    converting, release = threading.Event(), threading.Event()
+    convert = capture_module.json_value
+
+    def slow_json_value(value):
+        # Hold the request body's conversion until the block has exited.
+        if isinstance(value, dict) and "messages" in value:
+            converting.set()
+            assert release.wait(30)
+        return convert(value)
+
+    monkeypatch.setattr(capture_module, "json_value", slow_json_value)
+    request = json.dumps({"model": "m", "stream": True, "messages": []}).encode()
+    client = threading.Thread(target=lambda: None)
+
+    async def inside(capture, active):
+        nonlocal client
+        if active:
+            client = threading.Thread(target=_post, args=(capture.relay_url + "/v1/messages", request),
+                                      daemon=True)
+            client.start()
+            assert await asyncio.to_thread(converting.wait, 30)
+        else:
+            # The block has exited; let the request's recording finish while
+            # the run is still open.
+            release.set()
+            await asyncio.to_thread(client.join, 30)
+
+    try:
+        outcome = _captured(upstream.server_address[1], inside)
+    finally:
+        release.set()
+        upstream.shutdown()
+        upstream.server_close()
+    assert not client.is_alive()
+    assert_contract(outcome["events"])
+    assert not [e for e in outcome["events"] if e["type"].startswith("model.")]
+    capture = outcome["capture"]
+    assert capture.errors == [] and outcome["exit"] is None
+    assert [(i["path"], i["status"]) for i in capture.invocations()] == [("root/model.0", "abandoned")]
+
+
+def test_relay_forwards_whatever_its_observer_does(isolated_process_env):
+    """``begin`` or a stream observer that raises is reported and dropped;
+    the client gets the upstream bytes either way."""
+    _sdk()
+    from anvil_claude_agent_sdk.relay import ModelRelay
+
+    stream = _sse(_stream_events(REPLY_MESSAGE))
+    reply = json.dumps(REPLY_MESSAGE).encode()
+    upstream, received = _upstream({"/stream/v1/messages": ("text/event-stream", stream),
+                                    "/json/v1/messages": ("application/json", reply)})
+    isolated_process_env({"NO_PROXY": "127.0.0.1"})
+    reports: list[tuple[str, str]] = []
+    endings: list[str] = []
+
+    class RaisingChunk:
+        chunks = 0
+
+        def chunk(self, event):
+            self.chunks += 1
+            raise RuntimeError("observer bug")
+
+        def completed(self, message):
+            endings.append("completed")
+
+        def failed(self, code):
+            endings.append(code)
+
+    observers: list[RaisingChunk] = []
+
+    def begin(body, agent_id):
+        if body.get("model") == "raise":
+            raise RuntimeError("begin bug")
+        observers.append(RaisingChunk())
+        return observers[-1]
+
+    relay = ModelRelay(f"http://127.0.0.1:{upstream.server_address[1]}", begin,
+                       lambda stage, exc: reports.append((stage, type(exc).__name__))).start()
+    try:
+        raising_begin = b'{"model": "raise", "stream": true}'
+        assert _post(relay.url + "/json/v1/messages", raising_begin) == reply
+        assert reports == [("model.request", "RuntimeError")]
+        assert _post(relay.url + "/stream/v1/messages", raising_begin) == stream
+        assert observers == []
+        reports.clear()
+
+        assert _post(relay.url + "/stream/v1/messages", b'{"model": "m", "stream": true}') == stream
+        # The observer is dropped at its first failure and told why once.
+        assert [o.chunks for o in observers] == [1]
+        assert reports == [("model.observer", "RuntimeError")] and endings == ["capture_error"]
+    finally:
+        relay.close()
+        upstream.shutdown()
+        upstream.server_close()
+    assert len(received) == 3
+
+
+def test_relay_refuses_an_upstream_connection_that_completes_after_close(isolated_process_env, monkeypatch):
+    """close() aborts sockets it knows; one still connecting when it runs is
+    closed as soon as it opens, before any request is sent on it."""
+    import socket as socket_module
+
+    _sdk()
+    from anvil_claude_agent_sdk.relay import ModelRelay
+
+    upstream, received = _upstream({"/v1/messages": ("application/json", json.dumps(REPLY_MESSAGE).encode())})
+    port = upstream.server_address[1]
+    isolated_process_env({"NO_PROXY": "127.0.0.1"})
+    connecting, closed = threading.Event(), threading.Event()
+    create_connection = socket_module.create_connection
+
+    def held_connection(address, *args, **kwargs):
+        sock = create_connection(address, *args, **kwargs)
+        if address[1] == port:
+            # Connected, but the relay has not seen the socket yet.
+            connecting.set()
+            assert closed.wait(30)
+        return sock
+
+    monkeypatch.setattr(socket_module, "create_connection", held_connection)
+    endings: list[str] = []
+
+    class Call:
+        def chunk(self, event):
+            pass
+
+        def completed(self, message):
+            endings.append("completed")
+
+        def failed(self, code):
+            endings.append(code)
+
+    relay = ModelRelay(f"http://127.0.0.1:{port}", lambda body, agent_id: Call()).start()
+    client = threading.Thread(target=_post, args=(relay.url + "/v1/messages", b'{"model": "m"}'), daemon=True)
+    try:
+        client.start()
+        assert connecting.wait(30)
+        relay.close()
+        closed.set()
+        client.join(30)
+        assert not client.is_alive()
+    finally:
+        closed.set()
+        upstream.shutdown()
+        upstream.server_close()
+    assert received == [] and endings == ["cancelled"]

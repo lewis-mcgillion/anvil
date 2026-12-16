@@ -5,11 +5,15 @@ observe each complete Messages request and its streamed response, which no
 hook or transcript exposes (docs/claude-agent-sdk.md). The relay forwards the
 request and response bodies unchanged; it only reads them.
 
+Forwarding and observing are kept apart. The handler moves the bytes; every
+step that reads them for the capture (decoding, parsing, assembling, calling
+the observer) runs in ``_Observer``, under a guard that reports a failure to
+the relay's ``report`` callback, ends the call with ``failed`` and stops
+observing it. Nothing the capture does changes what is forwarded.
+
 Request headers (credentials included) are forwarded upstream and never
 handed to the observer. The observer receives parsed bodies, stream events and
-the assembled message, and must redact them before retaining anything. An
-observer that raises is dropped for that call; the call itself is forwarded
-unchanged.
+the assembled message, and must redact them before retaining anything.
 
 The relay listens on 127.0.0.1 only, and its URL carries a random path token:
 a request without it is refused, so another local user cannot inject calls
@@ -51,6 +55,8 @@ class Call(Protocol):
 
 
 Begin = Callable[[dict[str, Any], "str | None"], Call]
+# Told of each capture-side failure: the stage and the exception.
+Report = Callable[[str, Exception], None]
 
 
 class _Assembler:
@@ -105,9 +111,10 @@ class _Assembler:
 class ModelRelay:
     """Forward ``/v1/messages`` traffic to ``upstream`` and report each call."""
 
-    def __init__(self, upstream: str, begin: Begin) -> None:
+    def __init__(self, upstream: str, begin: Begin, report: Report | None = None) -> None:
         self.upstream = upstream.rstrip("/")
         self._begin = begin
+        self._report = report
         self.token = secrets.token_urlsafe(24)
         self._lock = threading.Lock()
         # The upstream socket of each relay thread, so close() can abort it
@@ -195,16 +202,114 @@ class _TrackedHTTPS(urllib.request.HTTPSHandler):
         return self.do_open(self._connection, req, context=self._context)
 
 
-def _notify(call: Call | None, method: str, *args: Any) -> Call | None:
-    """Report to the observer. One that raises is dropped for the rest of the
-    call; the forwarded bytes never depend on it."""
-    if call is None:
-        return None
-    try:
-        getattr(call, method)(*args)
-    except Exception:  # noqa: BLE001 - observer failures never reach the client
-        return None
-    return call
+class _Observer:
+    """The capture side of one forwarded call.
+
+    Every method is safe to call from the forwarding path: a failure in
+    decoding, parsing or the observer is reported, ends the call with
+    ``failed`` once and stops observing it. With no call, nothing is read.
+    """
+
+    def __init__(self, relay: ModelRelay) -> None:
+        self._relay = relay
+        self.call: Call | None = None
+        self._assembler = _Assembler()
+        self._lines: list[str] = []
+
+    # -- guards --------------------------------------------------------------
+
+    def _report(self, stage: str, exc: Exception) -> None:
+        report = self._relay._report
+        if report is not None:
+            try:
+                report(stage, exc)
+            except Exception:  # noqa: BLE001 - reporting never reaches forwarding
+                pass
+
+    def _drop(self, stage: str, code: str, exc: Exception) -> None:
+        """Report ``exc`` and end the call with ``code``."""
+        call, self.call = self.call, None
+        self._report(stage, exc)
+        if call is not None:
+            try:
+                call.failed(code)
+            except Exception:  # noqa: BLE001 - the observer already failed once
+                pass
+
+    def _guarded(self, stage: str, code: str, function: Callable[..., None], *args: Any) -> None:
+        try:
+            function(*args)
+        except Exception as exc:  # noqa: BLE001 - capture failures never reach forwarding
+            self._drop(stage, code, exc)
+
+    def _notify(self, method: str, *args: Any) -> None:
+        """Report to the observer; a terminal report ends the call."""
+        call = self.call
+        if call is None:
+            return
+        if method != "chunk":
+            self.call = None
+        try:
+            getattr(call, method)(*args)
+        except Exception as exc:  # noqa: BLE001 - observer failures never reach forwarding
+            self.call = call
+            self._drop("model.observer", "capture_error", exc)
+
+    # -- reports from the forwarding path -------------------------------------
+
+    def begin(self, raw: bytes | None, agent_id: str | None) -> None:
+        self._guarded("model.request", "capture_error", self._begin, raw, agent_id)
+
+    def _begin(self, raw: bytes | None, agent_id: str | None) -> None:
+        body = json.loads(raw or b"")
+        if not isinstance(body, dict):
+            raise ValueError("the Messages request is not a JSON object")
+        self.call = self._relay._begin(body, agent_id)
+
+    def failed(self, code: str) -> None:
+        self._notify("failed", code)
+
+    def response(self, status: int, data: bytes) -> None:
+        """A whole (non-streamed or error) response."""
+        if self.call is None:
+            return
+        if status >= 400:
+            self._notify("failed", f"http_{status}")
+        else:
+            self._guarded("model.response", "unparsed_response", self._response, data)
+
+    def _response(self, data: bytes) -> None:
+        message = json.loads(data)
+        if not isinstance(message, dict):
+            raise ValueError("the Messages response is not a JSON object")
+        self._notify("completed", message)
+
+    def line(self, line: bytes) -> None:
+        """One forwarded line of an event stream."""
+        if self.call is not None:
+            self._guarded("model.stream", "unparsed_stream", self._line, line)
+
+    def _line(self, line: bytes) -> None:
+        if line.strip():
+            self._lines.append(line.decode("utf-8"))
+            return
+        data = "".join(l[5:].lstrip(" ").rstrip("\r\n") for l in self._lines if l.startswith("data:"))
+        self._lines = []
+        if data:
+            event = json.loads(data)
+            self._assembler.feed(event)
+            self._notify("chunk", event)
+
+    def stream_end(self) -> None:
+        if self.call is not None:
+            self._guarded("model.stream", "unparsed_stream", self._stream_end)
+
+    def _stream_end(self) -> None:
+        assembler = self._assembler
+        if assembler.done and not assembler.error and assembler.message is not None:
+            self._notify("completed", assembler.message)
+        else:
+            self._notify("failed", "stream_error" if assembler.error else "stream_truncated")
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -252,17 +357,9 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._reply(400, b'{"type":"error","error":{"type":"invalid_request_error","message":"bad body"}}')
             return
-        call: Call | None = None
+        observer = _Observer(relay)
         if method == "POST" and path.split("?", 1)[0].endswith("/v1/messages"):
-            try:
-                body = json.loads(raw or b"")
-            except Exception:  # noqa: BLE001 - not JSON, or too deep to parse
-                body = None
-            if isinstance(body, dict):
-                try:
-                    call = relay._begin(body, self.headers.get(AGENT_HEADER))
-                except Exception:  # noqa: BLE001 - observer failures never reach the client
-                    call = None
+            observer.begin(raw, self.headers.get(AGENT_HEADER))
         headers = {k: v for k, v in self.headers.items() if k.lower() not in _HOP}
         # The relay must parse the stream, so ask upstream not to compress it.
         headers["Accept-Encoding"] = "identity"
@@ -274,14 +371,14 @@ class _Handler(BaseHTTPRequestHandler):
             except urllib.error.HTTPError as error:
                 response = error
             except Exception:  # noqa: BLE001 - any upstream failure reaches the client as a 502
-                _notify(call, "failed", "cancelled" if relay._closed else "upstream_unreachable")
+                observer.failed("cancelled" if relay._closed else "upstream_unreachable")
                 self._reply(502, b'{"type":"error","error":{"type":"api_error","message":"upstream unreachable"}}')
                 return
             try:
                 if relay._closed:
-                    _notify(call, "failed", "cancelled")
+                    observer.failed("cancelled")
                     return
-                self._relay(response, call)
+                self._relay(response, observer)
             finally:
                 response.close()
         finally:
@@ -295,7 +392,9 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _relay(self, response: Any, call: Call | None) -> None:
+    def _relay(self, response: Any, observer: _Observer) -> None:
+        """Forward the response. Only upstream reads and client writes can
+        raise here; the observer never does."""
         status = response.status if hasattr(response, "status") else response.code
         try:
             self.send_response(status)
@@ -307,61 +406,24 @@ class _Handler(BaseHTTPRequestHandler):
             streaming = "text/event-stream" in (response.headers.get("content-type") or "")
             if status >= 400 or not streaming:
                 data = response.read()
-                if call is not None:
-                    # Report before the client can act on the response.
-                    if status >= 400:
-                        _notify(call, "failed", f"http_{status}")
-                    else:
-                        try:
-                            message = json.loads(data)
-                        except Exception:  # noqa: BLE001 - not JSON, or too deep to parse
-                            _notify(call, "failed", "unparsed_response")
-                        else:
-                            if isinstance(message, dict):
-                                _notify(call, "completed", message)
-                            else:
-                                _notify(call, "failed", "unparsed_response")
+                # Report before the client can act on the response.
+                observer.response(status, data)
                 self.wfile.write(data)
                 self.wfile.flush()
                 return
-            self._stream(response, call)
-        except (BrokenPipeError, ConnectionResetError):
-            _notify(call, "failed", "cancelled")
-        except Exception:  # noqa: BLE001 - an upstream read aborted by close, or bad upstream data
-            _notify(call, "failed", "cancelled" if self.relay._closed else "relay_error")
-            if not self.relay._closed:
-                raise
-
-    def _stream(self, response: Any, call: Call | None) -> None:
-        assembler, lines = _Assembler(), []
-        while True:
-            line = response.readline()
-            if not line:
-                break
-            self.wfile.write(line)
-            if line.strip():
-                lines.append(line.decode("utf-8"))
-                continue
+            while line := response.readline():
+                self.wfile.write(line)
+                if not line.strip():
+                    self.wfile.flush()
+                observer.line(line)
             self.wfile.flush()
-            data = "".join(l[5:].lstrip(" ").rstrip("\r\n") for l in lines if l.startswith("data:"))
-            lines = []
-            if not data or call is None:
-                continue
-            try:
-                event = json.loads(data)
-                assembler.feed(event)
-            except Exception:  # noqa: BLE001 - keep forwarding what the capture cannot parse
-                _notify(call, "failed", "unparsed_stream")
-                call = None
-                continue
-            call = _notify(call, "chunk", event)
-        self.wfile.flush()
-        if call is None:
-            return
-        if assembler.done and not assembler.error and assembler.message is not None:
-            _notify(call, "completed", assembler.message)
-        else:
-            _notify(call, "failed", "stream_error" if assembler.error else "stream_truncated")
+            observer.stream_end()
+        except (BrokenPipeError, ConnectionResetError):
+            observer.failed("cancelled")
+        except Exception:  # noqa: BLE001 - an upstream read aborted by close, or a broken upstream
+            # Headers are sent: the client sees the connection close, as it
+            # would see the upstream's.
+            observer.failed("cancelled" if self.relay._closed else "relay_error")
 
     def do_POST(self) -> None:
         self._forward("POST")

@@ -110,6 +110,10 @@ Sources, all passive:
 | SDK message stream | `message.created` for assistant and user or tool turns, `state.checkpoint` labelled `claude-agent-sdk.session` (from the `init` message) and `claude-agent-sdk.result` (from `ResultMessage`). `task_started` emits no event; it only maps a subagent to its `Agent` call |
 
 The relay forwards request and response bodies unchanged and only reads them.
+Forwarding never depends on the capture: the relay copies each upstream line
+to the client first, and every capture step (decoding, parsing, assembling,
+calling the capture) runs under a guard that records a failure in
+`capture.errors`.
 Request headers, credentials included, go upstream and are never recorded. It
 forwards other paths, such as `count_tokens`, without recording them. It is not
 a byte-identical proxy at the HTTP layer: it sends `Accept-Encoding: identity`
@@ -139,14 +143,19 @@ Claude Code 2.1.350 does not surface the messages of a subagent nested two deep
 in the SDK stream. Its model and tool calls are still captured by the relay and
 the hooks.
 
-Errors and cancellation. A hook or relay capture failure, such as a payload
-nested deeper than 64 levels, is recorded in `capture.errors` and raised as
-`Ineligible` when `instrument` exits normally. It never changes the bytes of the
-agent's model call or the hook's answer: the relay forwards the call whatever
-the capture does, and drops a capture callback that raises. A model invocation
-whose request could not be recorded gets no events at all. One that fails later
-ends with `model.failed` (`capture_error`), so `model.requested` always comes
-first. An exception from the SDK propagates unchanged.
+Errors and cancellation. A hook or relay capture failure is recorded in
+`capture.errors` and raised as `Ineligible` when `instrument` exits normally.
+Examples are a payload nested deeper than 64 levels, a Messages request that
+`json.loads` rejects (an integer over 4300 digits, nesting past the recursion
+limit, a body that is not a JSON object), and a stream line that is not UTF-8
+or not JSON. It never changes the bytes of the agent's model call or the hook's
+answer: the relay forwards the call whatever the capture does, and stops
+observing a call once its capture fails. A model invocation opens together with
+its `model.requested`, so a model invocation whose request could not be
+recorded gets no events at all, and so does one that begins after `instrument`
+has started to exit (its status is that exit's `cancelled` or `abandoned`). One
+that fails after its request ends with `model.failed`, so `model.requested`
+always comes first. An exception from the SDK propagates unchanged.
 When the block exits by cancellation or by closing the generator, every open
 invocation ends with `*.failed` and status `cancelled`. Otherwise an invocation
 still open at exit ends `abandoned`. The relay then stops and shuts down every
@@ -212,12 +221,18 @@ The conformance tests (`tests/test_capture.py`, sample agent in
 - the relay alone: response bytes reach the client unchanged, credentials go
   upstream untouched, and a stream the capture cannot parse fails only the
   captured call;
-- capture failures: a request nested 70 levels deep and a stream event nested
-  80 deep pass through the real relay byte for byte, and the capture records
-  both errors and raises at exit, keeping request-first event order;
+- capture failures: a request nested 70 levels deep, a stream event nested
+  80 deep, a stream line that is not UTF-8, and requests `json.loads` rejects
+  (a 5000-digit integer, nesting past the recursion limit, a JSON array) pass
+  through the real relay byte for byte, and the capture records each error and
+  raises at exit, keeping request-first event order;
+- request first at exit: a model request still being recorded when the block
+  exits gets no events, rather than an ending with no request;
 - relay hardening: a URL without the token is refused, a chunked request body
-  is forwarded whole, an observer that raises does not change the response,
-  and closing the relay aborts an upstream call still waiting for headers.
+  is forwarded whole, a `begin` or an observer that raises, on a whole or a
+  streamed response, does not change the response and is reported, closing the
+  relay aborts an upstream call still waiting for headers, and an upstream
+  connection that completes after close is closed before a request is sent.
 
 ## What is capturable
 
