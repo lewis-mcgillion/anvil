@@ -51,6 +51,12 @@ _ESCAPES = {
 _VERBATIM = re.compile('[^\\x00-\\x1f"\\\\\ud800-\udfff]*')
 
 
+#: Why a recording that holds such a value cannot be hashed. Deliberately
+#: generic: the offending value is recorded data and is not repeated.
+NO_CANONICAL_FORM = ("recording holds a value with no canonical JSON form, such as an "
+                     "integer outside \u00b1(2^53 - 1)")
+
+
 class CanonicalizationError(ValueError):
     """Raised when a value has no unambiguous canonical representation."""
 
