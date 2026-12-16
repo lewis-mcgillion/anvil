@@ -1,0 +1,32 @@
+{
+  "schema_version": "1",
+  "default": "ask",
+  "rules": [
+    {
+      "id": "no-force-push",
+      "effect": "deny",
+      "description": "Never rewrite shared history.",
+      "match": { "tool": "Bash", "arguments": [{ "pointer": "/command", "glob": "git push*--force*" }] }
+    },
+    {
+      "id": "read-only-shell",
+      "effect": "allow",
+      "match": { "tool": "Bash", "arguments": [{ "pointer": "/command", "glob": "git status" }] }
+    },
+    {
+      "id": "github-reads",
+      "effect": "allow",
+      "match": { "mcp_server": "github", "tool": "get_*" }
+    },
+    {
+      "id": "literal-star",
+      "effect": "deny",
+      "match": { "tool": "Write", "arguments": [{ "pointer": "/file_path", "glob": "*\\*.env" }, { "pointer": "/a~1b/~0c", "glob": "?" }] }
+    },
+    {
+      "id": "any-mcp-write",
+      "effect": "ask",
+      "match": { "mcp_server": "*", "tool": "*write*" }
+    }
+  ]
+}

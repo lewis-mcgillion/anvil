@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://anvil.dev/schemas/policy/v1/policy.json",
+  "title": "Anvil tool policy, version 1",
+  "description": "Ordered allow, ask and deny rules over recorded tool calls. The first rule whose match holds decides; a call no rule matches gets `default`. docs/policy-rules.md defines matching. The parser in anvil_server.policy_rules also rejects duplicate keys and ambiguous rule sets, which a schema cannot express.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "default", "rules"],
+  "properties": {
+    "schema_version": { "const": "1" },
+    "default": { "$ref": "#/$defs/effect" },
+    "rules": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": { "$ref": "#/$defs/rule" }
+    }
+  },
+  "$defs": {
+    "effect": { "enum": ["allow", "ask", "deny"] },
+    "glob": {
+      "description": "`*` matches any run of characters, `?` exactly one, and a backslash escapes `*`, `?` or itself. Every other character matches itself, case-sensitively.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^([^\\\\]|\\\\[*?\\\\])*$"
+    },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "effect", "match"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" },
+        "effect": { "$ref": "#/$defs/effect" },
+        "description": { "type": "string", "maxLength": 1024 },
+        "match": { "$ref": "#/$defs/match" }
+      }
+    },
+    "match": {
+      "description": "Every condition present must hold. At least one is required.",
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "tool": { "$ref": "#/$defs/glob" },
+        "mcp_server": { "$ref": "#/$defs/glob" },
+        "arguments": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": { "$ref": "#/$defs/argument" }
+        }
+      }
+    },
+    "argument": {
+      "description": "The string at `pointer` in the call's arguments matches `glob`. A missing or non-string value does not match.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pointer", "glob"],
+      "properties": {
+        "pointer": {
+          "description": "RFC 6901 JSON Pointer into the call's arguments.",
+          "type": "string",
+          "maxLength": 1024,
+          "pattern": "^(/([^~/]|(~[01]))*)*$"
+        },
+        "glob": { "$ref": "#/$defs/glob" }
+      }
+    }
+  }
+}

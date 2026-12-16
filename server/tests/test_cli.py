@@ -706,6 +706,104 @@ class TestApiPagination:
         assert f"limit={cli.PAGE_SIZE}" in calls[0]
 
 
+class TestMalformedInput:
+    """Bad input is one ``error:`` line and a documented exit code, never a traceback."""
+
+    @staticmethod
+    def recording(tmp_path, **changes):
+        document = json.loads((CORPUS / "retries.json").read_text())
+        event = document["events"][1]
+        for field, value in changes.items():
+            if value is ...:
+                del event[field]
+            else:
+                event[field] = value
+        path = tmp_path / "recording.json"
+        path.write_text(json.dumps(document))
+        return path, event.get("event_id")
+
+    @staticmethod
+    def single_error_line(err):
+        assert "Traceback" not in err
+        assert err.count("\n") == 1 and err.startswith("error: "), err
+
+    @pytest.mark.parametrize("command", ["projection", "streams", "verify", "play"])
+    @pytest.mark.parametrize(
+        ("field", "value", "problem"),
+        [
+            ("type", ..., "has no type"),
+            ("type", 7, "has no type"),
+            ("event_id", ..., "has no event_id"),
+            ("stream_id", ..., "has no stream_id"),
+            ("sequence", ..., "has no integer sequence"),
+            ("sequence", "1", "has no integer sequence"),
+            ("sequence", True, "has no integer sequence"),
+            ("payload", ["x"], "has a payload that is not an object"),
+            ("parent_event_ids", "e0", "has parent_event_ids that is not an array"),
+        ],
+    )
+    def test_a_malformed_event_is_unprojectable(self, capsys, tmp_path, command, field, value, problem):
+        path, event_id = self.recording(tmp_path, **{field: value})
+        code, _, err = run(capsys, "playback", command, "--recording", str(path))
+        assert code == EXIT_UNPROJECTABLE
+        self.single_error_line(err)
+        position = "event 2" if field == "event_id" else f"event {event_id}"
+        assert f"Recording cannot be projected: {position} {problem}" in err
+
+    def test_a_null_payload_and_absent_parents_are_accepted(self, capsys, tmp_path):
+        path, _ = self.recording(tmp_path, payload=None, parent_event_ids=...)
+        code, _, err = run(capsys, "playback", "projection", "--recording", str(path))
+        assert (code, err) == (0, "")
+
+    def test_a_file_that_is_not_utf8_is_a_usage_error(self, capsys, tmp_path):
+        path = tmp_path / "binary.json"
+        path.write_bytes(b"\xff\xfe\x00{")
+        code, _, err = run(capsys, "playback", "projection", "--recording", str(path))
+        assert code == EXIT_USAGE
+        self.single_error_line(err)
+        assert f"error: {path} is not UTF-8 text" in err
+
+    @pytest.mark.parametrize("speed", ["5000", "1000.5", "0.001"])
+    def test_an_out_of_range_speed_is_a_usage_error(self, capsys, speed):
+        code, out, err = run(capsys, "playback", "play", "--recording",
+                             str(CORPUS / "streaming.json"), "--speed", speed)
+        assert code == EXIT_USAGE
+        assert out == ""
+        self.single_error_line(err)
+        assert "--speed must be 0 or between 0.01 and 1000" in err
+
+    @pytest.mark.parametrize("speed", ["0", "0.01", "1000"])
+    def test_the_speed_bounds_are_accepted(self, capsys, speed):
+        code, out, err = run(capsys, "playback", "play", "--recording",
+                             str(CORPUS / "streaming.json"), "--speed", speed)
+        assert (code, out, err) == (0, "hello\n", "")
+
+    @pytest.mark.parametrize(("command", "exit_code"), [
+        (("playback", "projection", "--run", "r"), EXIT_USAGE),
+        (("test", "run", "suite.yaml"), cli.EXIT_INVALID),
+    ])
+    def test_an_unparseable_api_url_is_a_usage_error(self, capsys, command, exit_code):
+        code, _, err = run(capsys, *command, "--api", "http://[::1", "--project", "p")
+        assert code == exit_code
+        self.single_error_line(err)
+        assert "--api must be an http or https URL" in err
+
+    def test_verify_accepts_a_sha256_prefixed_hash(self, capsys):
+        expected = "sha256:" + golden_for("retries")["projection_hash"]
+        code, out, err = run(capsys, "playback", "verify", "--recording",
+                             str(CORPUS / "retries.json"), "--expect", expected)
+        assert (code, err) == (0, "")
+        payload = json.loads(out)
+        assert payload["matched"] is True
+        assert payload["expected_hash"] == expected
+
+    def test_a_prefixed_drifted_hash_still_fails(self, capsys):
+        code, out, _ = run(capsys, "playback", "verify", "--recording",
+                           str(CORPUS / "retries.json"), "--expect", "sha256:" + "0" * 64)
+        assert code == EXIT_UNPROJECTABLE
+        assert json.loads(out)["matched"] is False
+
+
 def test_a_recording_with_an_uncanonical_integer_fails_closed(capsys, tmp_path):
     recording = json.loads((CORPUS / "parallel-calls.json").read_text())
     requested = next(e for e in recording["events"] if e["type"] == "tool.requested")

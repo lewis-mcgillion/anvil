@@ -106,6 +106,44 @@ async def test_sdk_exporter_uploads_fixture_to_real_server(engine, monkeypatch):
     assert [item["sequence"] for item in stored] == list(range(len(stored)))
 
 
+@pytest.mark.asyncio
+async def test_sdk_attaches_to_a_run_created_through_the_api(engine, monkeypatch):
+    capture = await _key(engine, ["capture:write"])
+    reader = await _key(engine, ["runs:read"])
+    monkeypatch.setenv("ANVIL_DATABASE_URL", os.environ["ANVIL_TEST_DATABASE_URL"])
+    monkeypatch.setenv("ANVIL_CURSOR_SECRET", CURSOR_SECRET.decode())
+
+    def attach(endpoint):
+        created = HTTPTransport(endpoint, capture).post(
+            f"/projects/{PROJECT}/runs",
+            json.dumps({"agent_name": "a", "adapter": "manual", "adapter_version": "1"}).encode(),
+            str(new_uuid7()), 5.0)
+        assert created.status == 201, created.body
+        run = json.loads(created.body)
+        with AnvilClient(endpoint, capture, project_id=str(PROJECT),
+                         redaction=RedactionPolicy(allow=("/content",))) as sdk:
+            with sdk.run("a", run_id=run["id"], stream_id=run["stream_id"]) as capture_run:
+                capture_run.message("user", "hello")
+        assert not sdk.status.incomplete, sdk.status
+        return run
+
+    with LiveServer(app) as endpoint:
+        run = await asyncio.to_thread(attach, endpoint)
+    app.state.engine = engine
+    app.state.cursor_secret = CURSOR_SECRET
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/v1/runs/{run['id']}/events",
+                                    params={"project_id": str(PROJECT), "limit": 500},
+                                    headers={"Authorization": f"Bearer {reader}"})
+    assert response.status_code == 200, response.text
+    stored = response.json()["items"]
+    assert [(item["type"], item["sequence"], item["stream_id"]) for item in stored] == [
+        ("run.started", 0, run["stream_id"]),
+        ("message.created", 1, run["stream_id"]),
+        ("run.completed", 2, run["stream_id"]),
+    ]
+
+
 class OutageTransport:
     """Real HTTP transport that serves scripted refusals to armed event batches."""
 
