@@ -35,7 +35,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Reversible
 
 from .. import playback
 from ..canonical import canonical_hash
@@ -299,11 +299,16 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
     # parent is the nearest enclosing invocation in the causal chain.
     owner: dict[str, tuple[str, ...]] = {}
     invocations: list[Invocation] = []
+    # Position of each invocation by its request event id, which is unique.
+    position: dict[str, int] = {}
     by_invocation_id: dict[str, Invocation] = {}
     pending: dict[tuple[str, ...], str] = {}
+    # Pending invocations in request order, keyed by request event id.
+    unresolved: dict[str, Invocation] = {}
     counters: dict[tuple[tuple[str, ...], str, str | None], int] = defaultdict(int)
     group_streams: dict[tuple[tuple[str, ...], str, str | None], set[str]] = defaultdict(set)
     group_members: dict[tuple[tuple[str, ...], str, str | None], list[int]] = defaultdict(list)
+    group_identities: dict[tuple[tuple[str, ...], str, str | None], set[tuple[str, ...]]] = defaultdict(set)
     group_concurrent: set[tuple[tuple[str, ...], str, str | None]] = set()
     gaps: list[str] = []
 
@@ -326,10 +331,7 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
             key = (enclosing, kind, name)
             # A group is concurrent when a new member starts while an earlier member is
             # still pending — i.e. the invocations overlap rather than chain sequentially.
-            if any(
-                invocations[idx].identity in pending
-                for idx in group_members[key]
-            ):
+            if key not in group_concurrent and _overlaps(group_identities[key], pending):
                 group_concurrent.add(key)
             ordinal = counters[key]
             counters[key] += 1
@@ -354,7 +356,10 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
             )
             group_streams[key].add(str(event["stream_id"]))
             group_members[key].append(len(invocations))
+            group_identities[key].add(identity)
+            position[event_id] = len(invocations)
             invocations.append(invocation)
+            unresolved[event_id] = invocation
             owner[event_id] = identity
             if invocation.invocation_id is not None:
                 by_invocation_id[invocation.invocation_id] = invocation
@@ -365,12 +370,13 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
 
         if event_type in _RESOLUTION_TYPES:
             kind, status = _RESOLUTION_TYPES[event_type]
-            target = _resolve_target(invocations, by_invocation_id, event, enclosing, kind, owner)
+            target = _resolve_target(unresolved.values(), by_invocation_id, event, enclosing, kind, owner)
             if target is None:
                 gaps.append(f"{event_id}: {event_type} without a matching request")
                 owner[event_id] = enclosing
                 continue
-            index = invocations.index(target)
+            index = position[target.event_id]
+            del unresolved[target.event_id]
             invocations[index] = _resolved(target, status, payload)
             if target.invocation_id is not None:
                 by_invocation_id[target.invocation_id] = invocations[index]
@@ -426,15 +432,24 @@ def _resolved(invocation: Invocation, status: str, payload: Mapping[str, Any]) -
     )
 
 
+def _overlaps(identities: set[tuple[str, ...]], pending: Mapping[tuple[str, ...], str]) -> bool:
+    """Whether any of ``identities`` is pending, probing from the smaller side."""
+    smaller, larger = sorted((identities, pending.keys()), key=len)
+    return any(identity in larger for identity in smaller)
+
+
 def _resolve_target(
-    invocations: Sequence[Invocation],
+    unresolved: Reversible[Invocation],
     by_invocation_id: Mapping[str, Invocation],
     event: Mapping[str, Any],
     enclosing: tuple[str, ...],
     kind: str,
     owner: Mapping[str, tuple[str, ...]] | None = None,
 ) -> Invocation | None:
-    """Find the pending invocation a resolution event closes."""
+    """Find the pending invocation a resolution event closes.
+
+    ``unresolved`` holds the pending invocations in request order.
+    """
     invocation_id = event.get("invocation_id")
     parents = [str(p) for p in event.get("parent_event_ids") or []]
     if invocation_id is not None:
@@ -452,8 +467,8 @@ def _resolve_target(
             return None
     # Fall back to the innermost pending invocation of the right kind on this
     # causal path, which is what the enclosing identity points at.
-    for invocation in reversed(invocations):
-        if invocation.status != "pending" or invocation.kind != kind:
+    for invocation in reversed(unresolved):
+        if invocation.kind != kind:
             continue
         if invocation.identity == enclosing or invocation.parent == enclosing:
             if owner is not None and parents:
