@@ -1449,6 +1449,42 @@ async def test_immutable_rows_can_only_be_deleted_by_a_declared_deletion(engine)
 
 
 @pytest.mark.asyncio
+async def test_concurrent_comparison_retries_with_one_key_create_one_comparison(engine):
+    baseline_recording = await _sealed_baseline(engine, {"sku": "ABC"})
+    candidate_run, candidate_stream = await create_run(engine, PROJECT)
+    await ingest(engine, PROJECT, candidate_run, candidate_stream,
+                 _tool_events(candidate_run, candidate_stream, arguments={"sku": "ABC"}))
+    token = await _key(engine, ["replay:write"])
+    key = "same-key-" + new_uuid7().hex[:12]
+    body = {"baseline_recording_id": str(baseline_recording), "candidate_run_id": str(candidate_run)}
+    url = f"/v1/projects/{PROJECT}/comparisons"
+    headers = {"Authorization": f"Bearer {token}", "Idempotency-Key": key}
+    app.state.engine = engine
+
+    async def count():
+        async with project_connection(engine, PROJECT) as connection:
+            return (await connection.execute(text("""
+                SELECT count(*) FROM comparisons
+                WHERE project_id = :project AND candidate_run_id = :run
+            """), {"project": PROJECT, "run": candidate_run})).scalar_one()
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        responses = await asyncio.gather(*(client.post(url, json=body, headers=headers)
+                                           for _ in range(6)))
+        assert [response.status_code for response in responses] == [202] * 6, \
+            [response.text for response in responses]
+        assert len({response.json()["job_id"] for response in responses}) == 1
+        assert len({response.headers["Location"] for response in responses}) == 1
+        assert await count() == 1
+        seventh = await client.post(url, json=body, headers=headers)
+        assert seventh.status_code == 202, seventh.text
+        assert seventh.json()["job_id"] == responses[0].json()["job_id"]
+        changed = await client.post(url, json={**body, "judge": "strict"}, headers=headers)
+        assert changed.status_code == 409, changed.text
+    assert await count() == 1
+
+
+@pytest.mark.asyncio
 async def test_runtime_role_sees_and_changes_only_the_scoped_project(engine):
     other = UUID("0199b167-0000-7000-8000-000000000012")
     async with engine.begin() as connection:
