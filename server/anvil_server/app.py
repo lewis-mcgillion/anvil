@@ -32,7 +32,7 @@ from .playback import (
     projection_hash,
 )
 from .repositories import EventRepository, RunRepository
-from .security import AccessDenied, Unauthenticated, authorize
+from .security import AccessDenied, Unauthenticated, authorize, bearer_token
 from .routes import router
 from .fault_routes import router as fault_router
 from .suite_routes import router as suite_router
@@ -242,7 +242,16 @@ async def ready(request: Request):
 
 @app.post("/v1/projects")
 async def create_project(request: Request, payload: ProjectCreate):
-    return problem(request, 503, "not_ready", "Project creation requires configured persistence and authentication")
+    # Credentials are bound to a project, so none can be checked for a project
+    # that does not exist yet; the route still refuses anonymous callers first.
+    try:
+        bearer_token(request)
+    except Unauthenticated:
+        response = problem(request, 401, "unauthenticated", "Invalid credentials")
+        response.headers["WWW-Authenticate"] = "Bearer"
+        return response
+    return problem(request, 501, "not_implemented",
+                   "Project creation is not available over HTTP; projects are provisioned by an operator")
 
 
 @app.get("/v1/projects/{project_id}/runs/{run_id}")

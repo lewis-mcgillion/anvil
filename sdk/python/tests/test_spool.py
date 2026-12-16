@@ -441,6 +441,138 @@ class TestExporterIntegration:
         assert client.spool.status.records <= 1
 
 
+class TestDrainAfterAnOutage:
+    """Spooled events must fit the stream the server holds when they are drained."""
+
+    def _outage(self, tmp_path: Path) -> tuple[Path, str]:
+        directory = tmp_path / "spool"
+        transport = _UpThenDown()
+        client = AnvilClient(
+            project_id=uuid7(), transport=transport,
+            exporter=ExporterConfig(max_attempts=1, max_retry_delay=0.05),
+            spool=SpoolConfig(directory=directory),
+        )
+        run_id = uuid7()
+        with client.run("agent", run_id=run_id) as run:
+            client.flush(5)
+            for index in range(3):
+                run.message("user", f"message {index}")
+                _wait_for(lambda: client.spool.status.records == index + 1)
+        _wait_for(lambda: client.spool.status.records == 4)
+        with pytest.raises(CaptureError):
+            client.close(timeout=0.2)
+        return directory, run_id
+
+    def test_spooled_events_carry_the_sequence_the_server_refused(self, tmp_path) -> None:
+        directory, _ = self._outage(tmp_path)
+        recovered = [item for _, item in Spool(SpoolConfig(directory=directory)).recover()]
+        assert [(item["sequence"], item["type"]) for item in recovered] == [
+            (1, "message.created"), (1, "message.created"), (1, "message.created"),
+            (1, "run.completed"),
+        ]
+
+    def test_a_drain_renumbers_each_stream_contiguously(self, tmp_path) -> None:
+        directory, run_id = self._outage(tmp_path)
+        transport = _Accepting()
+        assert Spool(SpoolConfig(directory=directory)).drain(transport) == 4
+        sent = [e for _, body, _, _ in transport.calls for e in json.loads(body)["events"]]
+        assert [(e["sequence"], e["type"]) for e in sent] == [
+            (1, "message.created"), (2, "message.created"), (3, "message.created"),
+            (4, "run.completed"),
+        ]
+        assert [e["payload"]["content"] for e in sent[:3]] == [
+            "[REDACTED]", "[REDACTED]", "[REDACTED]"]
+        assert {e["run_id"] for e in sent} == {run_id}
+
+    def test_a_failed_drain_resends_the_same_bytes(self, tmp_path) -> None:
+        directory, _ = self._outage(tmp_path)
+        spool = Spool(SpoolConfig(directory=directory))
+        failing = _Recording503()
+        assert spool.drain(failing) == 0
+        accepting = _Accepting()
+        assert spool.drain(accepting) == 4
+        assert accepting.calls[0][1] == failing.calls[0][1]
+        assert spool.drain(_Accepting()) == 0
+
+    def test_renumbering_keeps_each_record_intact_and_its_age(self, spool) -> None:
+        run, stream = uuid7(), uuid7()
+        for sequence in (5, 5, 9):
+            spool.store({**event(run), "stream_id": stream, "sequence": sequence})
+        paths = [path for path, _ in spool.recover()]
+        old = time.time() - 3600
+        for path in paths:
+            os.utime(path, (old, old))
+        assert spool.drain(_Failing()) == 0
+        recovered = list(spool.recover())
+        assert [path for path, _ in recovered] == paths
+        assert [item["sequence"] for _, item in recovered] == [5, 6, 7]
+        assert all(abs(path.stat().st_mtime - old) < 1 for path in paths)
+        assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in paths)
+        assert spool.status.corrupt == 0
+
+    @pytest.mark.parametrize("failure", ["mkstemp", "utime"])
+    def test_a_record_that_cannot_be_renumbered_stops_the_drain_unchanged(
+            self, spool, monkeypatch, failure) -> None:
+        import anvil._spool as module
+        run, stream = uuid7(), uuid7()
+        for _ in range(2):
+            spool.store({**event(run), "stream_id": stream, "sequence": 1})
+        before = sorted(path.read_bytes() for path, _ in spool.recover())
+
+        def broken(*args, **kwargs):
+            raise OSError("disk unavailable")
+
+        owner = module.tempfile if failure == "mkstemp" else module.os
+        monkeypatch.setattr(owner, failure, broken)
+        transport = _Accepting()
+        assert spool.drain(transport) == 0
+        assert transport.calls == []
+        assert list(spool.config.directory.glob("*.partial")) == []
+        monkeypatch.undo()
+        assert sorted(path.read_bytes() for path, _ in spool.recover()) == before
+
+    def test_streams_are_renumbered_independently(self, spool) -> None:
+        run, first, second = uuid7(), uuid7(), uuid7()
+        for stream, sequence in ((first, 3), (second, 7), (first, 3), (second, 8)):
+            spool.store({**event(run), "stream_id": stream, "sequence": sequence})
+        transport = _Accepting()
+        assert spool.drain(transport) == 4
+        sent = [(e["stream_id"], e["sequence"]) for _, body, _, _ in transport.calls
+                for e in json.loads(body)["events"]]
+        assert sent == [(first, 3), (second, 7), (first, 4), (second, 8)]
+
+
+class _UpThenDown:
+    """Accepts the first event batch, then answers 503 to every later one."""
+
+    def __init__(self) -> None:
+        self.batches = 0
+
+    def post(self, path, body, key, timeout):
+        self.batches += 1
+        if self.batches > 1:
+            return Response(503, {}, b"")
+        count = len(json.loads(body)["events"])
+        return Response(200, {}, json.dumps({"accepted": count, "duplicates": 0}).encode())
+
+
+class _Recording503:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, bytes, str, float]] = []
+
+    def post(self, path, body, key, timeout):
+        self.calls.append((path, body, key, timeout))
+        return Response(503, {}, b"")
+
+
+def _wait_for(condition) -> None:
+    deadline = time.monotonic() + 5
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not reached")
+        time.sleep(0.005)
+
+
 class _Accepting:
     def __init__(self) -> None:
         self.calls: list[tuple[str, bytes, str, float]] = []
