@@ -1449,6 +1449,23 @@ async def test_immutable_rows_can_only_be_deleted_by_a_declared_deletion(engine)
 
 
 @pytest.mark.asyncio
+async def test_a_comparison_of_uncanonical_integers_reports_why_it_failed(engine):
+    arguments = {"user_id": 1152921504606846976}
+    baseline_recording = await _sealed_baseline(engine, arguments)
+    candidate_run, candidate_stream = await create_run(engine, PROJECT)
+    await ingest(engine, PROJECT, candidate_run, candidate_stream,
+                 _tool_events(candidate_run, candidate_stream, arguments=arguments))
+    queued = await create_comparison(engine, PROJECT,
+                                     baseline_recording_id=baseline_recording,
+                                     candidate_run_id=candidate_run)
+    assert not await process_comparison(engine, PROJECT, queued["job_id"])
+    report = await get_report(engine, PROJECT, queued["comparison_id"])
+    assert report["error"].startswith("comparison failed: CanonicalizationError")
+    assert "integer" in report["error"]
+    assert "1152921504606846976" not in report["error"]
+
+
+@pytest.mark.asyncio
 async def test_concurrent_comparison_retries_with_one_key_create_one_comparison(engine):
     baseline_recording = await _sealed_baseline(engine, {"sku": "ABC"})
     candidate_run, candidate_stream = await create_run(engine, PROJECT)
