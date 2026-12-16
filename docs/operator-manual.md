@@ -17,6 +17,10 @@ public contracts. Interface changes require schema and compatibility tests.
 - Validate and apply PostgreSQL migrations in version order in a disposable
   instance before upgrading production. Create and verify a backup before
   schema changes. Preserve immutable recording evidence and hashes.
+  `python scripts/apply_migrations.py` reads `schema_migrations` and applies
+  only the missing migrations, in order; on a current schema it prints
+  `nothing to apply`. It refuses, with one line and exit 1, a database that
+  records a version the checkout does not know or that skips a migration.
 - Use separate PostgreSQL roles. A migration-owner role owns the schema and
   applies migrations but is never used by the API or worker. Configure both
   services with a distinct `LOGIN NOSUPERUSER NOBYPASSRLS` runtime role that

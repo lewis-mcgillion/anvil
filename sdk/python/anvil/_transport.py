@@ -126,5 +126,5 @@ def acknowledged(response: Response, count: int) -> None:
             raise ValueError
         if accepted < 0 or duplicates < 0 or accepted + duplicates != count:
             raise ValueError
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, RecursionError):
         raise CaptureError("invalid event batch acknowledgement") from None

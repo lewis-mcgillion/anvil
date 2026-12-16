@@ -55,6 +55,14 @@ async def claim_in_flight_slot(connection: AsyncConnection, project_id: UUID,
     raise Throttled(IN_FLIGHT_RETRY_SECONDS)
 
 
+# Served by the partial index runs_unsealed_capture_bytes (0017_open_capture_index),
+# so the check under the project's lock does not grow with the sealed runs.
+OPEN_BYTES_SQL = """
+    SELECT COALESCE(sum(capture_bytes), 0) FROM runs
+    WHERE project_id = :project AND capture_status IN ('open', 'sealing')
+"""
+
+
 async def charge_open_bytes(connection: AsyncConnection, project_id: UUID, run_id: UUID,
                             size: int, limits: CaptureLimits | None) -> None:
     if size == 0:
@@ -62,10 +70,7 @@ async def charge_open_bytes(connection: AsyncConnection, project_id: UUID, run_i
     if limits is not None:
         await connection.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:lock, 0))"),
                                  {"lock": f"{project_id}:capture-bytes"})
-        used = (await connection.execute(text("""
-            SELECT COALESCE(sum(capture_bytes), 0) FROM runs
-            WHERE project_id = :project AND capture_status IN ('open', 'sealing')
-        """), {"project": project_id})).scalar_one()
+        used = (await connection.execute(text(OPEN_BYTES_SQL), {"project": project_id})).scalar_one()
         if used + size > limits.max_open_bytes:
             raise Throttled(OPEN_BYTES_RETRY_SECONDS)
     await connection.execute(text("""
