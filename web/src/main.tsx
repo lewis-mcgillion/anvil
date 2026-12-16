@@ -59,6 +59,7 @@ function EventInspector({ client, projectId, runId }: { client: ReturnType<typeo
   const [selected, setSelected] = useState<string>();
   const [streamFilter, setStreamFilter] = useState("");
   const [chunksOnly, setChunksOnly] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const seenCursors = useRef(new Set<string>());
   const viewport = useRef<HTMLDivElement>(null);
   const rowHeight = 56;
@@ -94,7 +95,7 @@ function EventInspector({ client, projectId, runId }: { client: ReturnType<typeo
       if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Events unavailable");
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [client, projectId, runId, cursor]);
+  }, [client, projectId, runId, cursor, attempt]);
   const active = events.find((event) => event.event_id === selected);
   return <section aria-label="Read-only event inspector">
     <p>Events are read-only. Playback and seeking never execute agents, models or tools.</p>
@@ -120,6 +121,7 @@ function EventInspector({ client, projectId, runId }: { client: ReturnType<typeo
         if (Number.isInteger(position) && position >= 0 && position < filtered.length) seekTo(filtered[position].event_id);
       }} /></label>
     {error && <p role="alert">{error}</p>}
+    {error && !cursor && <button onClick={() => setAttempt((value) => value + 1)}>Retry loading events</button>}
     {loading && <p role="status">Loading events...</p>}
     <div ref={viewport} className="event-viewport" onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}>
       <div style={{ height: windowed.paddingTop }} />
@@ -130,7 +132,9 @@ function EventInspector({ client, projectId, runId }: { client: ReturnType<typeo
       <div style={{ height: windowed.paddingBottom }} />
     </div>
     <p>{events.length} events loaded{nextCursor ? "; more available" : ""}.</p>
-    {nextCursor && <button disabled={loading} onClick={() => setCursor(nextCursor)}>Load more events</button>}
+    {nextCursor && <button disabled={loading} onClick={() => {
+      setCursor(nextCursor); setAttempt((value) => value + 1);
+    }}>Load more events</button>}
     {active && <section><h3>Event payload</h3><p>Event ID: <code>{active.event_id}</code></p>
       <p>Parent events: {active.parent_event_ids?.length ? active.parent_event_ids.map((parent) =>
         <button key={parent} disabled={!filtered.some((event) => event.event_id === parent)}
@@ -148,6 +152,7 @@ function ComparisonInspector({ client, projectId, comparisonId }: {
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(true);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
@@ -164,10 +169,11 @@ function ComparisonInspector({ client, projectId, comparisonId }: {
       if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Comparison unavailable");
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [client, projectId, comparisonId, cursor]);
+  }, [client, projectId, comparisonId, cursor, attempt]);
   return <section aria-label="Read-only comparison inspector">
     {loading && <p role="status">Loading comparison...</p>}
     {error && <p role="alert">{error}</p>}
+    {error && !cursor && <button onClick={() => setAttempt((value) => value + 1)}>Retry loading comparison</button>}
     {comparison && <><h3>Independent results</h3>
       <p>Deterministic: {comparison.deterministic}</p>
       <p>Judge: {comparison.judge}</p>
@@ -180,7 +186,9 @@ function ComparisonInspector({ client, projectId, comparisonId }: {
       <p>Evidence events: {finding.evidence_event_ids.join(", ") || "Missing"}</p>
       <p>Argument-level evidence requires loading the referenced capture events; it is not inferred from this summary.</p>
     </li>)}</ul>
-    {nextCursor && <button disabled={loading} onClick={() => setCursor(nextCursor)}>Load more findings</button>}
+    {nextCursor && <button disabled={loading} onClick={() => {
+      setCursor(nextCursor); setAttempt((value) => value + 1);
+    }}>Load more findings</button>}
     <p>This inspector never schedules replay or executes production tools.</p>
   </section>;
 }
@@ -198,6 +206,7 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
   const [selectedDeletion, setSelectedDeletion] = useState("");
   const [deletion, setDeletion] = useState<Deletion>();
   const [deletionError, setDeletionError] = useState<string>();
+  const [deletionRequest, setDeletionRequest] = useState(0);
   const [targetKind, setTargetKind] = useState<DeleteTarget["targetKind"]>("run");
   const [targetId, setTargetId] = useState("");
   const [confirmation, setConfirmation] = useState("");
@@ -219,11 +228,12 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
       if (!controller.signal.aborted) setDeletionError(error instanceof Error ? error.message : "Status unavailable");
     });
     return () => controller.abort();
-  }, [client, project?.id, selectedDeletion]);
+  }, [client, project?.id, selectedDeletion, deletionRequest]);
   const [runId, setRunId] = useState("");
   const [selectedRun, setSelectedRun] = useState("");
   const [comparisonId, setComparisonId] = useState("");
   const [selected, setSelected] = useState("");
+  const [lookup, setLookup] = useState(0);
   const [agentVersion, setAgentVersion] = useState("");
   const [mode, setMode] = useState<ReplayConfig["mode"]>("recorded");
   const [maxModelCalls, setMaxModelCalls] = useState(20);
@@ -238,6 +248,7 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [runError, setRunError] = useState<string>();
   const [loadingRuns, setLoadingRuns] = useState(true);
+  const [runAttempt, setRunAttempt] = useState(0);
   const [runQuery, setRunQuery] = useState("");
   const [captureFilter, setCaptureFilter] = useState("all");
   const [watchedRun, setWatchedRun] = useState<string>();
@@ -291,7 +302,7 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
       if (!controller.signal.aborted) setRunError(failure instanceof Error ? failure.message : "Unable to load runs");
     }).finally(() => { if (!controller.signal.aborted) setLoadingRuns(false); });
     return () => controller.abort();
-  }, [client, project?.id, cursor, revision]);
+  }, [client, project?.id, cursor, revision, runAttempt]);
   if (!project) {
     return <Page title="Project unavailable"><p>This project is not in the loaded authorized project list. Load additional projects or choose a visible project.</p><Link to="/">Choose a project</Link></Page>;
   }
@@ -308,6 +319,7 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
     </select></label>
     {loadingRuns && <p role="status">Loading runs...</p>}
     {runError && <p role="alert">{runError}</p>}
+    {runError && <button onClick={() => setRunAttempt((value) => value + 1)}>Retry</button>}
     {!loadingRuns && !runError && runs.length === 0 && <p>No recorded runs in this project.</p>}
     {!loadingRuns && !runError && runs.length > 0 && visibleRuns.length === 0 && <p>No runs match these filters.</p>}
     {watchError && <p role="alert">Live updates stopped: {watchError}</p>}
@@ -326,10 +338,12 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
       <button onClick={() => setWatchedRun(watchedRun === run.id ? undefined : run.id)}>
         {watchedRun === run.id ? "Stop live updates" : `Watch ${run.agent_name}`}
       </button></li>)}</ul>
-    {nextCursor && <button disabled={loadingRuns} onClick={() => setCursor(nextCursor)}>Load more runs</button>}
+    {nextCursor && <button disabled={loadingRuns} onClick={() => {
+      setCursor(nextCursor); setRunAttempt((value) => value + 1);
+    }}>Load more runs</button>}
     <h2>Investigation capabilities</h2>
     <h3>Deletion status (read only)</h3>
-    <form onSubmit={(event) => { event.preventDefault(); setSelectedDeletion(deletionId); }}>
+    <form onSubmit={(event) => { event.preventDefault(); setSelectedDeletion(deletionId); setDeletionRequest((value) => value + 1); }}>
       <label>Deletion ID <input required pattern={UUID_PATTERN} value={deletionId}
         onChange={(event) => setDeletionId(event.target.value)} /></label>
       <button type="submit">Inspect deletion status</button>
@@ -346,19 +360,19 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
     <p role="status" aria-label="Deletion confirmation">{confirmationStatus}</p>
     <button disabled>Deletion submission unavailable</button>
     <h3>Comparison evidence</h3>
-    <form onSubmit={(event) => { event.preventDefault(); setSelected(comparisonId); }}>
+    <form onSubmit={(event) => { event.preventDefault(); setSelected(comparisonId); setLookup((value) => value + 1); }}>
       <label>Comparison ID <input required pattern={UUID_PATTERN} value={comparisonId}
         onChange={(event) => setComparisonId(event.target.value)} /></label>
       <button type="submit">Inspect comparison</button>
     </form>
-    {selected && <ComparisonInspector key={selected} client={client} projectId={project.id} comparisonId={selected} />}
+    {selected && <ComparisonInspector key={`${selected}:${lookup}`} client={client} projectId={project.id} comparisonId={selected} />}
     <p role="note">Replay eligibility is not verified by run summaries. A sealed recording manifest is required before any run can be considered replay-eligible. This dashboard never executes agent code.</p>
-    <form onSubmit={(event) => { event.preventDefault(); setSelectedRun(runId); }}>
+    <form onSubmit={(event) => { event.preventDefault(); setSelectedRun(runId); setLookup((value) => value + 1); }}>
       <label>Run ID <input required pattern={UUID_PATTERN} value={runId}
         onChange={(event) => setRunId(event.target.value)} /></label>
       <button type="submit">Inspect run</button>
     </form>
-    {selectedRun && <EventInspector key={selectedRun} client={client} projectId={project.id} runId={selectedRun} />}
+    {selectedRun && <EventInspector key={`${selectedRun}:${lookup}`} client={client} projectId={project.id} runId={selectedRun} />}
     <p>No capture completeness, execution outcome or replay eligibility is inferred from missing evidence. This page never schedules execution.</p>
     <section aria-label="Re-execution configuration">
       <h3>Re-execution configuration (preview)</h3>
