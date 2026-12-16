@@ -61,6 +61,12 @@ def test_archive_import_has_its_own_bounded_request_limit():
 client = TestClient(app)
 
 
+@pytest.fixture(autouse=True)
+def restore_app_engine(monkeypatch):
+    """Undo any engine a test's lifespan leaves on the shared app, so no test inherits one."""
+    monkeypatch.setattr(app.state, "engine", getattr(app.state, "engine", None), raising=False)
+
+
 def test_live_health():
     response = client.get("/v1/health/live")
     assert response.status_code == 200
@@ -115,7 +121,10 @@ def test_python_capture_routes_are_published():
     assert "/v1/projects/{project_id}/recordings/{recording_id}/archive" in paths
 
 
-def test_capture_without_credentials_is_rejected():
+def test_capture_without_credentials_is_rejected(monkeypatch):
+    # A configured engine, so the 401 comes from the missing credential, not
+    # from a missing database; it is never used because authorization fails first.
+    monkeypatch.setattr(app.state, "engine", object(), raising=False)
     response = client.post("/v1/projects/0199b167-0000-7000-8000-000000000011/runs",
                            json={"agent_name": "test", "adapter": "adk", "adapter_version": "1"})
     assert response.status_code == 401
