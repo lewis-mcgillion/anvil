@@ -55,6 +55,13 @@ and `replay:write`. The runtime has always required `admin`, so the
 contract now records it; no scope was loosened. Cancel returns `id`,
 `status` and `outcome`, now published as `JobCancellation`.
 
+`JobCancellation` adds `kind`, `attempts` and `created_at` (RFC 3339), the
+same values `GET /jobs/{job_id}` reports, so a cancel response identifies the
+job it cancelled. This is additive: existing fields keep their meaning, and
+clients that read only `id`, `status` and `outcome` are unaffected. Clients
+that validate responses strictly against the older schema, which set
+`additionalProperties: false`, must update to the new contract.
+
 The short-form `events:batch`, `artifacts`, `:seal`, `exports` and
 `comparisons` operations now list the `project_id` query parameter that
 the runtime already required. `ingestEventBatch`, `uploadArtifact` and

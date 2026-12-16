@@ -27,7 +27,7 @@ from .identifiers import new_uuid7
 from .database import project_connection
 from .events import (Conflict, EVENT_TYPES, Event, MAX_RUN_BYTES, PayloadTooLarge, RunNotFound,
                      require_storable, stored_event)
-from .jobs import JobQueue, LeaseLost, job_resource
+from .jobs import JobQueue, LeaseLost, cancellation_resource, job_resource
 from .metric_labels import resource_gauge
 from .policy import enforce
 from .reexecutions import (RecordingNotReplayable, ReexecutionError, ReexecutionRequest,
@@ -999,7 +999,7 @@ async def cancel_job(request: Request, project_id: UUID, job_id: UUID):
         result = await JobQueue(engine, timedelta(seconds=30)).cancel(project_id, job_id)
     except LeaseLost:
         return failure(request, 409, "conflict")
-    return json.loads(json.dumps(result, default=str)) if result else failure(request, 404, "not_found")
+    return cancellation_resource(result) if result else failure(request, 404, "not_found")
 
 
 @router.post("/jobs/{job_id}:cancel")

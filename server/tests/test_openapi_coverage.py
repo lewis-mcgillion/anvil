@@ -40,3 +40,11 @@ def test_readiness_failure_is_a_not_ready_problem():
     assert problem["schema"] == {"$ref": "#/components/schemas/Problem"}
     assert problem["example"]["code"] == "not_ready"
     assert "not_ready" in published["components"]["schemas"]["Problem"]["properties"]["code"]["enum"]
+
+
+def test_job_cancellation_publishes_the_cancelled_job_identity():
+    schema = contract()["components"]["schemas"]["JobCancellation"]
+    assert schema["additionalProperties"] is False
+    assert set(schema["required"]) == {"id", "kind", "status", "outcome", "attempts", "created_at"}
+    assert set(schema["properties"]) == set(schema["required"])
+    assert schema["properties"]["created_at"]["format"] == "date-time"

@@ -100,6 +100,17 @@ def job_resource(row) -> dict:
     return resource
 
 
+CANCELLATION_FIELDS = ("id", "kind", "status", "outcome", "attempts", "created_at")
+
+
+def cancellation_resource(row) -> dict:
+    """A cancelled job row as the published JobCancellation, with an RFC 3339 created_at."""
+    resource = {field: row[field] for field in CANCELLATION_FIELDS}
+    resource["id"] = str(row["id"])
+    resource["created_at"] = row["created_at"].isoformat()
+    return resource
+
+
 class JobQueue:
     def __init__(self, engine: AsyncEngine, lease_duration: timedelta):
         if lease_duration.total_seconds() <= 0:
@@ -266,7 +277,7 @@ class JobQueue:
                   finished_at = CASE WHEN status = 'queued' THEN clock_timestamp() ELSE finished_at END
                 WHERE project_id = :project AND id = :job
                   AND status IN ('queued', 'running', 'cancelling', 'cancelled')
-                RETURNING id, status, outcome
+                RETURNING id, kind, status, outcome, attempts, created_at
             """), {"project": project_id, "job": job_id})).mappings().first()
             if row is not None and row["status"] == "cancelled":
                 await _reopen_seal_run(connection, project_id, job_id)
