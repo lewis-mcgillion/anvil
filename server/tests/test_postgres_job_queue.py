@@ -314,3 +314,39 @@ async def test_job_status_is_exactly_the_published_job_and_never_the_lease_token
         finished = (await http.get(f"/v1/projects/{project_id}/jobs/{job_id}", headers=capture)).json()
     assert finished["status"] == "succeeded"
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?\+00:00", finished["finished_at"])
+
+
+@pytest.mark.asyncio
+async def test_job_that_raises_a_database_error_fails_and_the_worker_keeps_serving(
+        engine, monkeypatch):
+    import anvil_server.worker as worker
+    project_id = await fresh_project(engine)
+    broken_run = await sealable_run(engine, project_id)
+    healthy_run = await sealable_run(engine, project_id)
+    broken_job = await queue_seal(engine, project_id, broken_run)
+    healthy_job = await queue_seal(engine, project_id, healthy_run)
+    real_seal_run = worker.seal_run
+
+    async def seal_run(engine, project_id, run_id, *args, **kwargs):
+        if run_id == broken_run:
+            async with project_connection(engine, project_id) as connection:
+                await connection.execute(text("SELECT 1 / 0"))
+        return await real_seal_run(engine, project_id, run_id, *args, **kwargs)
+
+    monkeypatch.setattr(worker, "seal_run", seal_run)
+    queue = JobQueue(engine, timedelta(seconds=30))
+
+    assert await worker.work_once(engine, project_id) is True
+    failed = await queue.get(project_id, broken_job)
+    assert (failed["status"], failed["outcome"]) == ("failed", "failed")
+    assert failed["error"] == "unexpected DataError"
+    assert failed["lease_token"] is None and failed["finished_at"] is not None
+    assert await scalar(engine, project_id,
+                        "SELECT capture_status FROM runs WHERE id = :run", run=broken_run) == "open"
+    assert (await queue.get(project_id, healthy_job))["status"] == "queued"
+
+    assert await worker.work_once(engine, project_id) is True
+    assert (await queue.get(project_id, healthy_job))["status"] == "succeeded"
+    assert await scalar(engine, project_id, "SELECT capture_status FROM runs WHERE id = :run",
+                        run=healthy_run) == "sealed_complete"
+    assert await worker.work_once(engine, project_id) is False

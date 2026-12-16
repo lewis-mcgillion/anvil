@@ -252,7 +252,10 @@ class Exporter:
                         event["payload"] = {**event["payload"], "after_sequence": event["sequence"] - 1}
                     sending.append(_Entry(event, encode(event), entry.sequence))
                 self._send(sending)
-            except CaptureError as error:
+            except Exception as error:
+                # Any failure, including one from a custom transport outside
+                # the CaptureError hierarchy, costs this batch only: the
+                # exporter thread must survive to deliver later events.
                 refused = isinstance(error, _Refused)
                 if refused:
                     # The server stored nothing, so its numbers go back to the
