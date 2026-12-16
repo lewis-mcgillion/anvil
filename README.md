@@ -13,7 +13,13 @@ Licensed under Apache-2.0.
 ## Development
 
 The Python service requires Python 3.12, PostgreSQL 18 and Node.js 20+ for the dashboard.
-Install `server/pyproject.toml` and run `python -m pytest server/tests` to test the new API foundation.
+The server imports the `anvil-schema` distribution from `sdk/python`, so install both:
+
+```bash
+pip install ./sdk/python './server[test]'
+```
+
+Then run `python -m pytest server/tests` to test the API foundation.
 The Python implementation is validated with `make test` and `make build`. Go is not required.
 The dependency lockfiles are `sdk/python/requirements.lock` and
 `web/package-lock.json`; dependency changes must update the corresponding lockfile.

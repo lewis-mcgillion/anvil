@@ -5,6 +5,9 @@ import hashlib
 import secrets
 
 SCOPES = frozenset({"capture:write", "runs:read", "replay:write", "suites:write", "suites:read", "admin", "metrics:read"})
+# A capture key cannot read, replay or administer, so the only scope it may be
+# combined with is one that does none of those. New scopes are refused by default.
+CAPTURE_COMPANIONS = frozenset({"metrics:read"})
 
 
 def issue_key() -> str:
@@ -28,8 +31,8 @@ def validate_scopes(scopes: list[str]) -> frozenset[str]:
     unique = frozenset(scopes)
     if not unique or len(unique) != len(scopes) or not unique <= SCOPES:
         raise ValueError("Invalid or duplicate scope")
-    if "capture:write" in unique and unique & {"runs:read", "replay:write"}:
-        raise ValueError("Capture keys cannot read or replay")
+    if "capture:write" in unique and unique - {"capture:write"} - CAPTURE_COMPANIONS:
+        raise ValueError("Capture keys may only add metrics:read")
     return unique
 
 
