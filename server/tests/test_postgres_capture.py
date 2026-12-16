@@ -106,6 +106,44 @@ async def test_sdk_exporter_uploads_fixture_to_real_server(engine, monkeypatch):
     assert [item["sequence"] for item in stored] == list(range(len(stored)))
 
 
+@pytest.mark.asyncio
+async def test_sdk_attaches_to_a_run_created_through_the_api(engine, monkeypatch):
+    capture = await _key(engine, ["capture:write"])
+    reader = await _key(engine, ["runs:read"])
+    monkeypatch.setenv("ANVIL_DATABASE_URL", os.environ["ANVIL_TEST_DATABASE_URL"])
+    monkeypatch.setenv("ANVIL_CURSOR_SECRET", CURSOR_SECRET.decode())
+
+    def attach(endpoint):
+        created = HTTPTransport(endpoint, capture).post(
+            f"/projects/{PROJECT}/runs",
+            json.dumps({"agent_name": "a", "adapter": "manual", "adapter_version": "1"}).encode(),
+            str(new_uuid7()), 5.0)
+        assert created.status == 201, created.body
+        run = json.loads(created.body)
+        with AnvilClient(endpoint, capture, project_id=str(PROJECT),
+                         redaction=RedactionPolicy(allow=("/content",))) as sdk:
+            with sdk.run("a", run_id=run["id"], stream_id=run["stream_id"]) as capture_run:
+                capture_run.message("user", "hello")
+        assert not sdk.status.incomplete, sdk.status
+        return run
+
+    with LiveServer(app) as endpoint:
+        run = await asyncio.to_thread(attach, endpoint)
+    app.state.engine = engine
+    app.state.cursor_secret = CURSOR_SECRET
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/v1/runs/{run['id']}/events",
+                                    params={"project_id": str(PROJECT), "limit": 500},
+                                    headers={"Authorization": f"Bearer {reader}"})
+    assert response.status_code == 200, response.text
+    stored = response.json()["items"]
+    assert [(item["type"], item["sequence"], item["stream_id"]) for item in stored] == [
+        ("run.started", 0, run["stream_id"]),
+        ("message.created", 1, run["stream_id"]),
+        ("run.completed", 2, run["stream_id"]),
+    ]
+
+
 class OutageTransport:
     """Real HTTP transport that serves scripted refusals to armed event batches."""
 
@@ -804,7 +842,14 @@ async def test_server_redaction_makes_recording_ineligible(engine, api):
     listed = await api.get(f"/v1/projects/{project}/runs/{run_id}/events", headers=reader)
     assert listed.status_code == 200, listed.text
     started = next(item for item in listed.json()["items"] if item["type"] == "run.started")
-    assert started["replay_safe"] is False
+    # The published Event schema carries the flag in the payload, not at the top level.
+    assert "replay_safe" not in started
+    assert started["payload"]["replay_safe"] is False
+    async with project_connection(engine, project) as connection:
+        stored = (await connection.execute(text(
+            "SELECT replay_safe FROM events WHERE project_id = :project AND event_id = :event"),
+            {"project": project, "event": UUID(started["event_id"])})).scalar_one()
+    assert stored is False
     assert "/api_key" in started["payload"]["redactions"]
     assert started["payload"]["api_key"] == "[REDACTED]"
 
@@ -953,6 +998,44 @@ async def test_importing_another_projects_identifier_is_a_conflict(engine, api, 
                            json=_importable_archive(project_b))
     assert fresh.status_code == 201, fresh.text
     await _a_is_unchanged(engine, api, project_a, run_a, event)
+
+
+@pytest.mark.asyncio
+async def test_run_started_ahead_of_the_server_clock_still_seals(engine, api):
+    from datetime import timedelta
+    from anvil_server.worker import work_once
+    project, headers = await _project(engine)
+    started_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+    opened = await api.post(f"/v1/projects/{project}/runs", headers={
+        **headers, "Idempotency-Key": str(new_uuid7())},
+        json={"agent_name": "agent", "adapter": "manual", "adapter_version": "1",
+              "started_at": started_at.isoformat()})
+    assert opened.status_code == 201, opened.text
+    run_id, stream_id = opened.json()["id"], opened.json()["stream_id"]
+    events = [
+        {**_event(run_id, stream_id, 0, {"agent_name": "agent", "adapter": "manual",
+                                         "adapter_version": "1"}), "type": "run.started"},
+        {**_event(run_id, stream_id, 1, {"outcome": "succeeded"}), "type": "run.completed"},
+    ]
+    stored = await api.post(f"/v1/projects/{project}/runs/{run_id}/events:batch",
+                            headers={**headers, "Idempotency-Key": str(new_uuid7())},
+                            json={"events": events})
+    assert stored.status_code == 200, stored.text
+    sealed = await api.post(f"/v1/runs/{run_id}:seal", params={"project_id": str(project)},
+                            headers=headers)
+    assert sealed.status_code == 202, sealed.text
+    assert await work_once(engine, project)
+    reader = await _reader_headers(engine, project)
+    run = await api.get(f"/v1/runs/{run_id}", params={"project_id": str(project)}, headers=reader)
+    assert run.status_code == 200, run.text
+    assert run.json()["capture_state"] == "sealed_complete"
+    assert datetime.fromisoformat(run.json()["started_at"]) == started_at
+    assert datetime.fromisoformat(run.json()["ended_at"]) >= started_at
+    async with project_connection(engine, project) as connection:
+        job = (await connection.execute(text(
+            "SELECT status FROM jobs WHERE project_id = :project AND id = :job"),
+            {"project": project, "job": UUID(sealed.json()["job_id"])})).scalar_one()
+    assert job == "succeeded"
 
 
 @pytest.mark.asyncio

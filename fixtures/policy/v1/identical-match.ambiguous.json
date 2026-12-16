@@ -1,0 +1,1 @@
+{ "schema_version": "1", "default": "deny", "rules": [{ "id": "a", "effect": "deny", "match": { "tool": "Bash", "arguments": [{ "pointer": "/x", "glob": "1" }, { "pointer": "/y", "glob": "2" }] } }, { "id": "b", "effect": "allow", "match": { "arguments": [{ "pointer": "/y", "glob": "2" }, { "pointer": "/x", "glob": "1" }], "tool": "Bash" } }] }

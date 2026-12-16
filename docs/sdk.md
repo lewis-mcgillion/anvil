@@ -36,9 +36,20 @@ with AnvilClient(
 Hooks themselves are synchronous local operations: they sanitize, validate
 and enqueue without network waits. A run the client creates records on the
 stream the server registered for it, and every event batch is sent with the
-client's `project_id`. `run_id=...` attaches a fresh capture stream to an
-existing run instead of creating one; the server accepts only streams it has
-registered, so use it with a run whose stream the caller already controls.
+client's `project_id`.
+
+To attach to a run created through the API instead, pass both identifiers
+that `POST /v1/projects/{project_id}/runs` returned. The server accepts events
+only on streams it registered, so `run_id` without `stream_id` (or the
+reverse) raises `ValueError` before any request is made. Attach only to a run
+that has no events yet; resuming a run that already has events is not
+supported.
+
+```python
+created = ...  # the JSON body of POST /v1/projects/{project_id}/runs
+with client.run("support-agent", run_id=created["id"], stream_id=created["stream_id"]) as run:
+    run.message("user", "hello")
+```
 
 Run contexts emit `run.started` and a successful or failed terminal event,
 but **do not seal a recording or claim complete capture**. Sealing remains
@@ -109,6 +120,11 @@ force `payload.replay_safe=false`; omissions are never claimed replayable.
 Error and chunk evidence is intentionally replay-ineligible.
 
 ## Bounds, retries, errors and cleanup
+
+A client survives `os.fork()`. The child gets its own exporter worker and an
+empty queue: anything queued before the fork is sent by the parent alone, so
+it is delivered once. `multiprocessing` spawn mode starts a fresh interpreter
+and needs its own client.
 
 `ExporterConfig` defaults to 2,000 events / 16 MiB including in-flight data,
 with at most 500 events / 4 MiB per same-run, same-stream batch. The server
@@ -228,9 +244,20 @@ deletes. `Spool.drain(transport, project_id=...)` re-sends recovered records
 in per-run batches of at most `max_batch` events (default 100). Each serialized
 request body is at most 4 MiB, including the JSON envelope and separators.
 The drain deletes each record only after the server acknowledges it, so a crash mid-drain
-re-sends rather than loses — the idempotency key makes that safe. A drain
-stops at the first transport failure and leaves everything it has not
-confirmed.
+re-sends rather than loses — the idempotency key makes that safe.
+
+When the drain is given `project_id`, a batch the server rejects for its
+content (`400`, `409` or `422`) cannot succeed on any later attempt. The drain
+deletes it, counts its records in `SpoolStatus.rejected` (which makes
+`SpoolStatus.incomplete` true) and moves on, so one bad run cannot block the
+others. Any other failure, such as a network error, `401`, `403`, `404`, `413`,
+`429` or a `5xx`, stops the drain and leaves everything it has not confirmed.
+`404` is not a rejection because a wrong base URL or proxy answers it for every
+batch. A drain without `project_id` never deletes a record on a rejection: the
+server answers `400` to every such batch, whatever it holds, so the drain stops
+and keeps the records for a retry with the right `project_id`. A `project_id`
+that is not a canonical UUIDv7 raises `ValueError` before any request, since the
+server answers `400` to it whatever the batch holds.
 
 The server stores a stream's events only at consecutive sequences. An event
 is spooled with the sequence the server refused it at, so after an outage
