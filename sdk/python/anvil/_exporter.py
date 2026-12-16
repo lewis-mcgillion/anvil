@@ -135,6 +135,9 @@ class Exporter:
         self._condition = threading.Condition()
         self._queue.clear()
         self._gaps.clear()
+        # The parent's worker may have had a batch on the wire; it is the
+        # parent's too, and the child's close() would otherwise spool it.
+        self._in_flight = []
         self._events = self._bytes = self._dropped = self._failed = 0
         self._active = False
         self._stop = threading.Event()

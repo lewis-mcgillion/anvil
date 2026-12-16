@@ -730,6 +730,30 @@ def test_a_forked_child_starts_an_empty_exporter_of_its_own() -> None:
     assert sent in {e["event_id"] for e in transport.events}
 
 
+def test_a_forked_child_never_spools_the_parents_in_flight_batch(tmp_path) -> None:
+    from anvil import SpoolConfig
+    from anvil._exporter import _after_fork_in_child
+
+    sdk = client(RecordingTransport(), redaction=RedactionPolicy(allow=("/content",)),
+                 spool=SpoolConfig(directory=tmp_path / "spool"))
+    exporter = sdk._exporter
+    _child_after_fork(exporter)
+    with sdk.run("parent", run_id=uuid7()) as run:
+        run.message("user", "in flight at the fork")
+    # The parent's worker had this batch out on the wire when the process forked.
+    with exporter._condition:
+        exporter._in_flight = list(exporter._queue)
+        exporter._queue.clear()
+    assert exporter._in_flight
+
+    _after_fork_in_child()
+
+    assert exporter._in_flight == []
+    sdk.close()
+    # Spooling it in the child as well would deliver the parent's evidence twice.
+    assert sdk.spool.status.records == 0
+
+
 def test_a_closed_exporter_stays_closed_in_a_forked_child() -> None:
     from anvil._exporter import _after_fork_in_child
 
