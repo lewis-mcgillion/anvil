@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -138,6 +139,9 @@ async def test_cancel_is_repeatable_and_rejects_finished_jobs(engine):
             assert first.status_code == 200, first.text
             assert first.json()["status"] == state
             assert set(first.json()) == published_properties("JobCancellation")
+            assert (first.json()["id"], first.json()["kind"], first.json()["attempts"]) == (
+                str(job), "export", 1 if job == running else 0)
+            assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?\+00:00", first.json()["created_at"])
             repeated = await cancel(job)
             assert repeated.status_code == 200, repeated.text
             assert repeated.json() == first.json()

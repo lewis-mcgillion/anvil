@@ -15,6 +15,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from .capture import CaptureConflict, create_run, ingest, seal_run, queue_seal
 from .comparisons import (ComparisonError, create_comparison, get_comparison,
@@ -26,9 +27,9 @@ from .bundles import (MAX_ARTIFACT, MAX_BUNDLE, export_bundle, validate_artifact
                       validate_recording_archive)
 from .identifiers import new_uuid7
 from .database import project_connection
-from .events import (Conflict, EVENT_TYPES, Event, MAX_RUN_BYTES, PayloadTooLarge, RunNotFound,
+from .events import (Conflict, is_unique_violation, EVENT_TYPES, Event, MAX_RUN_BYTES, PayloadTooLarge, RunNotFound,
                      require_storable, stored_event)
-from .jobs import JobQueue, LeaseLost
+from .jobs import JobQueue, LeaseLost, cancellation_resource, job_resource
 from .metric_labels import resource_gauge
 from .policy import enforce
 from .reexecutions import (RecordingNotReplayable, ReexecutionError, ReexecutionRequest,
@@ -790,86 +791,93 @@ async def import_verified_recording(request: Request, project_id: UUID, payload:
             recording["manifest"]["replay_eligibility"] != "eligible"):
         return failure(request, 409, "conflict")
     digest = hashlib.sha256(archive).hexdigest()
-    async with project_connection(engine, project_id) as connection:
-        if key is not None:
-            await connection.execute(text("""
-                SELECT pg_advisory_xact_lock(hashtextextended(:lock, 0))
-            """), {"lock": str(project_id) + ":" + key})
-            previous = (await connection.execute(text("""
-                SELECT request_hash, response FROM idempotency_keys
-                WHERE project_id = :project AND key = :key
-            """), {"project": project_id, "key": key})).mappings().first()
-            if previous is not None:
-                if previous["request_hash"] != digest:
-                    return failure(request, 409, "conflict")
-                return previous["response"]
-        existing = (await connection.execute(text("""
-            SELECT id FROM runs WHERE id = :run AND project_id = :project
-        """), {"run": run_id, "project": project_id})).scalar_one_or_none()
-        if existing is not None:
-            return failure(request, 409, "conflict")
-        for name, contents in artifacts.items():
-            existing_artifact = (await connection.execute(text("""
-                SELECT 1 FROM artifacts
-                WHERE project_id = :project AND run_id = :run AND sha256_hash = :hash
-            """), {"project": project_id, "run": run_id,
-                   "hash": hashlib.sha256(contents).hexdigest()})).first()
-            if existing_artifact is not None:
+    try:
+        async with project_connection(engine, project_id) as connection:
+            if key is not None:
+                await connection.execute(text("""
+                    SELECT pg_advisory_xact_lock(hashtextextended(:lock, 0))
+                """), {"lock": str(project_id) + ":" + key})
+                previous = (await connection.execute(text("""
+                    SELECT request_hash, response FROM idempotency_keys
+                    WHERE project_id = :project AND key = :key
+                """), {"project": project_id, "key": key})).mappings().first()
+                if previous is not None:
+                    if previous["request_hash"] != digest:
+                        return failure(request, 409, "conflict")
+                    return previous["response"]
+            existing = (await connection.execute(text("""
+                SELECT id FROM runs WHERE id = :run AND project_id = :project
+            """), {"run": run_id, "project": project_id})).scalar_one_or_none()
+            if existing is not None:
                 return failure(request, 409, "conflict")
-        await connection.execute(text("""
-            INSERT INTO runs (id, project_id, capture_status, execution_outcome, agent_name,
-                              adapter, adapter_version, trace_id, started_at, finished_at)
-            VALUES (:run, :project, :capture, :outcome, :agent_name,
-                    :adapter, :adapter_version, :trace_id, :started_at, :finished_at)
-        """), {"run": run_id, "project": project_id,
-               "capture": recording["manifest"]["capture_completeness"],
-               "outcome": recording["manifest"]["execution_outcome"],
-               **imported_run_metadata(events)})
-        streams = sorted({event.stream_id for event in events})
-        for stream_id in streams:
-            sequence = max(event.sequence for event in events if event.stream_id == stream_id) + 1
+            for name, contents in artifacts.items():
+                existing_artifact = (await connection.execute(text("""
+                    SELECT 1 FROM artifacts
+                    WHERE project_id = :project AND run_id = :run AND sha256_hash = :hash
+                """), {"project": project_id, "run": run_id,
+                       "hash": hashlib.sha256(contents).hexdigest()})).first()
+                if existing_artifact is not None:
+                    return failure(request, 409, "conflict")
             await connection.execute(text("""
-                INSERT INTO run_streams(id, run_id, project_id, name, next_sequence)
-                VALUES (:stream, :run, :project, :name, :sequence)
-            """), {"stream": stream_id, "run": run_id, "project": project_id,
-                   "name": str(stream_id), "sequence": sequence})
-        from .events import event_hash
-        for event in events:
+                INSERT INTO runs (id, project_id, capture_status, execution_outcome, agent_name,
+                                  adapter, adapter_version, trace_id, started_at, finished_at)
+                VALUES (:run, :project, :capture, :outcome, :agent_name,
+                        :adapter, :adapter_version, :trace_id, :started_at, :finished_at)
+            """), {"run": run_id, "project": project_id,
+                   "capture": recording["manifest"]["capture_completeness"],
+                   "outcome": recording["manifest"]["execution_outcome"],
+                   **imported_run_metadata(events)})
+            streams = sorted({event.stream_id for event in events})
+            for stream_id in streams:
+                sequence = max(event.sequence for event in events if event.stream_id == stream_id) + 1
+                await connection.execute(text("""
+                    INSERT INTO run_streams(id, run_id, project_id, name, next_sequence)
+                    VALUES (:stream, :run, :project, :name, :sequence)
+                """), {"stream": stream_id, "run": run_id, "project": project_id,
+                       "name": str(stream_id), "sequence": sequence})
+            from .events import event_hash
+            for event in events:
+                await connection.execute(text("""
+                    INSERT INTO events(event_id, project_id, run_id, stream_id, sequence,
+                        schema_version, event_type, occurred_at, trace_id, span_id,
+                        parent_event_ids, invocation_id, payload, content_hash, replay_safe)
+                    VALUES (:event, :project, :run, :stream, :sequence,
+                        '1', :type, :occurred_at, :trace_id, :span_id,
+                        CAST(:parents AS jsonb), :invocation, CAST(:payload AS jsonb), :hash, :safe)
+                """), {"event": event.event_id, "project": project_id, "run": run_id,
+                       "stream": event.stream_id, "sequence": event.sequence, "type": event.type,
+                       "occurred_at": event.occurred_at, "trace_id": event.trace_id,
+                       "span_id": event.span_id, "parents": json.dumps([str(p) for p in event.parent_event_ids]),
+                       "invocation": event.invocation_id, "payload": json.dumps(event.payload),
+                       "hash": event_hash(event), "safe": event.replay_safe})
+            for name, contents in artifacts.items():
+                await connection.execute(text("""
+                    INSERT INTO artifacts(id, project_id, run_id, name, media_type,
+                                          sha256_hash, size_bytes, content)
+                    VALUES (:id, :project, :run, :name, 'application/octet-stream',
+                            :hash, :size, :content)
+                """), {"id": new_uuid7(), "project": project_id, "run": run_id,
+                       "name": name, "hash": hashlib.sha256(contents).hexdigest(),
+                       "size": len(contents), "content": contents})
             await connection.execute(text("""
-                INSERT INTO events(event_id, project_id, run_id, stream_id, sequence,
-                    schema_version, event_type, occurred_at, trace_id, span_id,
-                    parent_event_ids, invocation_id, payload, content_hash, replay_safe)
-                VALUES (:event, :project, :run, :stream, :sequence,
-                    '1', :type, :occurred_at, :trace_id, :span_id,
-                    CAST(:parents AS jsonb), :invocation, CAST(:payload AS jsonb), :hash, :safe)
-            """), {"event": event.event_id, "project": project_id, "run": run_id,
-                   "stream": event.stream_id, "sequence": event.sequence, "type": event.type,
-                   "occurred_at": event.occurred_at, "trace_id": event.trace_id,
-                   "span_id": event.span_id, "parents": json.dumps([str(p) for p in event.parent_event_ids]),
-                   "invocation": event.invocation_id, "payload": json.dumps(event.payload),
-                   "hash": event_hash(event), "safe": event.replay_safe})
-        for name, contents in artifacts.items():
-            await connection.execute(text("""
-                INSERT INTO artifacts(id, project_id, run_id, name, media_type,
-                                      sha256_hash, size_bytes, content)
-                VALUES (:id, :project, :run, :name, 'application/octet-stream',
-                        :hash, :size, :content)
-            """), {"id": new_uuid7(), "project": project_id, "run": run_id,
-                   "name": name, "hash": hashlib.sha256(contents).hexdigest(),
-                   "size": len(contents), "content": contents})
-        await connection.execute(text("""
-            INSERT INTO recordings(id, project_id, run_id, schema_version, manifest, sha256_hash)
-            VALUES (:id, :project, :run, :schema, CAST(:manifest AS jsonb), :hash)
-        """), {"id": recording_id, "project": project_id, "run": run_id,
-               "schema": recording["manifest"]["schema_version"],
-               "manifest": json.dumps(recording["manifest"]), "hash": recording["manifest_sha256"]})
-        result = {"recording_id": str(recording_id), "run_id": str(run_id), "status": "imported"}
-        if key is not None:
-            await connection.execute(text("""
-                INSERT INTO idempotency_keys(project_id, key, request_hash, status_code, response)
-                VALUES (:project, :key, :hash, 201, CAST(:response AS jsonb))
-            """), {"project": project_id, "key": key, "hash": digest,
-                   "response": json.dumps(result)})
+                INSERT INTO recordings(id, project_id, run_id, schema_version, manifest, sha256_hash)
+                VALUES (:id, :project, :run, :schema, CAST(:manifest AS jsonb), :hash)
+            """), {"id": recording_id, "project": project_id, "run": run_id,
+                   "schema": recording["manifest"]["schema_version"],
+                   "manifest": json.dumps(recording["manifest"]), "hash": recording["manifest_sha256"]})
+            result = {"recording_id": str(recording_id), "run_id": str(run_id), "status": "imported"}
+            if key is not None:
+                await connection.execute(text("""
+                    INSERT INTO idempotency_keys(project_id, key, request_hash, status_code, response)
+                    VALUES (:project, :key, :hash, 201, CAST(:response AS jsonb))
+                """), {"project": project_id, "key": key, "hash": digest,
+                       "response": json.dumps(result)})
+    except IntegrityError as error:
+        # A run, stream or event identifier another project already uses is
+        # invisible to the lookups above, so it surfaces here, as a conflict.
+        if is_unique_violation(error):
+            return failure(request, 409, "conflict")
+        raise
     return result
 
 
@@ -1023,7 +1031,7 @@ async def get_job(request: Request, project_id: UUID, job_id: UUID):
         return response
     except AccessDenied:
         return failure(request, 403, "forbidden")
-    return json.loads(json.dumps(result, default=str)) if result else failure(request, 404, "not_found")
+    return job_resource(result) if result else failure(request, 404, "not_found")
 
 
 @router.get("/jobs/{job_id}")
@@ -1042,7 +1050,7 @@ async def cancel_job(request: Request, project_id: UUID, job_id: UUID):
         result = await JobQueue(engine, timedelta(seconds=30)).cancel(project_id, job_id)
     except LeaseLost:
         return failure(request, 409, "conflict")
-    return json.loads(json.dumps(result, default=str)) if result else failure(request, 404, "not_found")
+    return cancellation_resource(result) if result else failure(request, 404, "not_found")
 
 
 @router.post("/jobs/{job_id}:cancel")
