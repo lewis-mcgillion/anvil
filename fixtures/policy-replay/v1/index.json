@@ -6,22 +6,22 @@
     {
       "fixture": "streaming",
       "file": "reports/streaming.json",
-      "sha256": "5ea8fafa22516e33d3a2c9df12042457cec038b54e176bc4a496a6daf33a2b4f"
+      "sha256": "991c76327b0c7f27f1475dfeb229f286799dc7827b0ae7ed6b5244f9bd44feb2"
     },
     {
       "fixture": "parallel-calls",
       "file": "reports/parallel-calls.json",
-      "sha256": "32405145292304388463703e73108d1261a8de101aa2ee08fe7c5d87d82781ff"
+      "sha256": "de297196e4dcdc3a6fb1084a16428b8fc1c0eb088b50187a3501d1271e9cdccc"
     },
     {
       "fixture": "errors",
       "file": "reports/errors.json",
-      "sha256": "61770e8a546e0ffe7ed3bad2f2135a715885244d9699ad4e81fe6e53da344287"
+      "sha256": "304e9068217a7109a761aca3ffc85a85a96911c322e49f493b7953106be76f37"
     },
     {
       "fixture": "redaction",
       "file": "reports/redaction.json",
-      "sha256": "0c6c4168ce8d530ea854ef9dfadbce530717c0a14e0c367428fa8c59285de59b"
+      "sha256": "2dbf0e2fbc00759f0721cc010381a217eedea5e80babf1e66eb8b1cdd20a65c3"
     },
     {
       "fixture": "missing-events",
@@ -30,12 +30,44 @@
     {
       "fixture": "retries",
       "file": "reports/retries.json",
-      "sha256": "226abe7184a564db7ba54125372706cffb58f220fff98e0b1c36c2786972b2b9"
+      "sha256": "f5504e894a345e9763b9093a3003000b1391235069b9d257a50889abcc7f964d"
     },
     {
       "fixture": "cancellation",
       "file": "reports/cancellation.json",
-      "sha256": "fe8c3d063e77c9ebf2933bfed52909dae3e6f9c494931b113350d54ac73db71f"
+      "sha256": "a06adfafbc6d19e78d758e226f9baca28750c50e8e834b13acee8c100b74cf8d"
+    }
+  ],
+  "cases": [
+    {
+      "case": "redacted-tool-name",
+      "recording": "recordings/redacted-tool-name.json",
+      "file": "reports/redacted-tool-name.json",
+      "sha256": "0fe9445976eda9503e8a8c443d1438d195fed6452ea0d29298df7ad81467e902"
+    },
+    {
+      "case": "redacted-argument",
+      "recording": "recordings/redacted-argument.json",
+      "file": "reports/redacted-argument.json",
+      "sha256": "5e4f7bf3c8ddc41fc771e82eda9a4238aa2bb157b129662f2f35537e3dfef8cb"
+    },
+    {
+      "case": "mcp-tool",
+      "recording": "recordings/mcp-tool.json",
+      "file": "reports/mcp-tool.json",
+      "sha256": "3c21be8ead9a888d631482a2cd60c00cb709cfd890fa7c46404fe752102d5c23"
+    },
+    {
+      "case": "unmatched-completion",
+      "recording": "recordings/unmatched-completion.json",
+      "file": "reports/unmatched-completion.json",
+      "sha256": "0a3c2d7bb368c59a16f3aba92ab0474f8fbae290ef6d857134ef4c4cb5bc5d16"
+    },
+    {
+      "case": "capture-gap",
+      "recording": "recordings/capture-gap.json",
+      "file": "reports/capture-gap.json",
+      "sha256": "48d462bb7790c76c3a8ca8eeaa0bdcc5d105d08e44c8d6c8a4d34a9ad366c998"
     }
   ]
 }
