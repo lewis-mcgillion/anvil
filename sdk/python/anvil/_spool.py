@@ -68,6 +68,15 @@ _MAX_RECORD_BYTES = 256 * 1024
 _MAX_BATCH_BYTES = 4 * 1024 * 1024
 
 
+def _record(body: bytes) -> bytes:
+    """One spool line: the event bytes with their own SHA-256."""
+    return json.dumps({
+        "spool_version": SPOOL_VERSION,
+        "sha256": hashlib.sha256(body).hexdigest(),
+        "event": json.loads(body),
+    }, ensure_ascii=True, separators=(",", ":")).encode() + b"\n"
+
+
 class SpoolError(CaptureError):
     """The spool could not be used. Messages never include record contents."""
 
@@ -161,11 +170,7 @@ class Spool:
             self._refused += 1
             return False
 
-        record = json.dumps({
-            "spool_version": SPOOL_VERSION,
-            "sha256": hashlib.sha256(body).hexdigest(),
-            "event": json.loads(body),
-        }, ensure_ascii=True, separators=(",", ":")).encode() + b"\n"
+        record = _record(body)
 
         self.expire()
         held_records, held_bytes = self._usage()
@@ -194,6 +199,32 @@ class Spool:
         except OSError:
             path.unlink(missing_ok=True)
             self._refused += 1
+            return False
+
+    def _rewrite(self, path: Path, event: dict) -> bool:
+        """Replace one record's event in place, keeping its name, order and age."""
+        body = json.dumps(event, ensure_ascii=True, separators=(",", ":"),
+                          allow_nan=False).encode()
+        try:
+            handle, temporary = tempfile.mkstemp(dir=self.config.directory, suffix=_TEMP_SUFFIX)
+        except OSError:
+            return False
+        replacement = Path(temporary)
+        try:
+            info = path.lstat()
+            with os.fdopen(handle, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(_record(body))
+                stream.flush()
+                os.fsync(stream.fileno())
+            # Expiry reads the age from the mtime, so renumbering must not
+            # extend how long the evidence stays on disk.
+            os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
+            replacement.replace(path)
+            self._sync_directory()
+            return True
+        except OSError:
+            replacement.unlink(missing_ok=True)
             return False
 
     def _sync_directory(self) -> None:
@@ -342,7 +373,10 @@ class Spool:
             batch.clear()
             return True
 
-        for path, event in self.recover():
+        records = self._renumber(list(self.recover()))
+        if records is None:
+            return 0
+        for path, event in records:
             wire = json.dumps(event, ensure_ascii=True, separators=(",", ":")).encode()
             if batch and (event.get("run_id") != run_id or len(batch) >= max_batch
                           or batch_bytes + 1 + len(wire) > _MAX_BATCH_BYTES):
@@ -354,6 +388,35 @@ class Spool:
             batch.append((path, wire))
         flush()
         return accepted
+
+    def _renumber(self, records: list[tuple[Path, dict]]) -> list[tuple[Path, dict]] | None:
+        """Make each stream's spooled sequences contiguous, on disk, before sending.
+
+        The server stores a stream's events only at consecutive sequences. A
+        spooled event carries the sequence the server refused it at, so after
+        an outage several records share one number, and an exporter's gap
+        markers leave holes. Each stream's records are numbered on from the
+        lowest one, in the order they were spooled. The new numbers are
+        written back before anything is sent, so a drain that fails or
+        crashes re-sends byte-identical events, which the server
+        deduplicates. ``None`` means a record could not be rewritten.
+        """
+        following: dict[tuple[object, object], int] = {}
+        for _, event in records:
+            key, sequence = (event.get("run_id"), event.get("stream_id")), event.get("sequence")
+            if type(sequence) is int:
+                following[key] = min(following.get(key, sequence), sequence)
+        renumbered: list[tuple[Path, dict]] = []
+        for path, event in records:
+            key = (event.get("run_id"), event.get("stream_id"))
+            if type(event.get("sequence")) is int:
+                if event["sequence"] != following[key]:
+                    event = {**event, "sequence": following[key]}
+                    if not self._rewrite(path, event):
+                        return None
+                following[key] += 1
+            renumbered.append((path, event))
+        return renumbered
 
     # -- reporting ---------------------------------------------------------
 
