@@ -127,6 +127,10 @@ Supply credentials via the `ANVIL_TOKEN` environment variable in preference to
 `http`/`https` URLs, so a recording source cannot be redirected at a local
 file.
 
+Every failure is reported as one `error:` line on stderr with the exit code
+below, never as a traceback. `--speed` takes 0 (emit immediately) or a value
+from 0.01 to 1000. `--expect` takes the bare hex hash or `sha256:<hex>`.
+
 ### Exit codes
 
 CI pipelines branch on these, so they are stable:
@@ -134,8 +138,8 @@ CI pipelines branch on these, so they are stable:
 | Code | Meaning |
 | --- | --- |
 | 0 | Success |
-| 1 | Usage error — unreadable file, bad option, unknown cursor |
-| 2 | The recording could not be projected or reconstructed |
+| 1 | Usage error — unreadable or non-UTF-8 file, bad option, unknown cursor |
+| 2 | The recording could not be projected or reconstructed, including an event that lacks `event_id`, `stream_id`, an integer `sequence` or a string `type`, or whose `payload` or `parent_event_ids` has the wrong shape |
 | 3 | The API rejected the request or could not be reached |
 | 130 | Interrupted by the operator |
 

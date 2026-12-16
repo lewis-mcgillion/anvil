@@ -47,7 +47,14 @@ from .playback import (
     ProjectionIndex,
     projection_hash,
 )
-from .streaming import ManualClock, PlaybackSession, StreamingError, reconstruct_streams
+from .streaming import (
+    MAX_SPEED,
+    MIN_SPEED,
+    ManualClock,
+    PlaybackSession,
+    StreamingError,
+    reconstruct_streams,
+)
 
 #: Mirrors ``anvil_server.app.PLAYBACK_MODE`` so CLI and REST output agree.
 PLAYBACK_MODE = {
@@ -119,9 +126,13 @@ def _emit(payload: Mapping[str, Any]) -> None:
 
 def _read_file(path: pathlib.Path) -> dict[str, Any]:
     try:
-        raw = path.read_text()
+        data = path.read_bytes()
     except OSError as error:
         raise CliError(f"Cannot read {path}: {error.strerror or error}", EXIT_USAGE)
+    try:
+        raw = data.decode()
+    except UnicodeDecodeError:
+        raise CliError(f"{path} is not UTF-8 text", EXIT_USAGE)
     try:
         document = json.loads(raw)
     except json.JSONDecodeError as error:
@@ -146,6 +157,30 @@ def _events_from(document: Mapping[str, Any], source: str) -> list[Mapping[str, 
         if not isinstance(event, dict):
             raise CliError(f"{source} contains a non-object event", EXIT_USAGE)
     return events
+
+
+def _event_problem(event: Mapping[str, Any]) -> str | None:
+    """Name the first field that keeps ``event`` from being projected, if any."""
+    if event.get("event_id") is None:
+        return "has no event_id"
+    if event.get("stream_id") is None:
+        return "has no stream_id"
+    if type(event.get("sequence")) is not int:
+        return "has no integer sequence"
+    if not isinstance(event.get("type"), str):
+        return "has no type"
+    if not isinstance(event.get("payload") or {}, dict):
+        return "has a payload that is not an object"
+    if not isinstance(event.get("parent_event_ids") or [], list):
+        return "has parent_event_ids that is not an array"
+    return None
+
+
+def _http_url(value: str) -> bool:
+    try:
+        return urllib.parse.urlparse(value).scheme in {"http", "https"}
+    except ValueError:
+        return False
 
 
 def _run_id_from(document: Mapping[str, Any]) -> str | None:
@@ -201,7 +236,7 @@ def _load(
     if api is not None:
         if not project or not run:
             raise CliError("--api requires --project and --run", EXIT_USAGE)
-        if urllib.parse.urlparse(api).scheme not in {"http", "https"}:
+        if not _http_url(api):
             raise CliError("--api must be an http or https URL", EXIT_USAGE)
         base = (
             f"{api.rstrip('/')}/v1/projects/{urllib.parse.quote(project)}"
@@ -246,6 +281,12 @@ def _index(
             f"Projection version {version!r} is not supported (have: {supported})",
             EXIT_USAGE,
         )
+    for position, event in enumerate(events, start=1):
+        problem = _event_problem(event)
+        if problem is not None:
+            name = position if event.get("event_id") is None else event["event_id"]
+            raise CliError(f"Recording cannot be projected: event {name} {problem}",
+                           EXIT_UNPROJECTABLE)
     try:
         return ProjectionIndex(events, version=version, run_id=run_id)
     except PlaybackError as error:
@@ -369,6 +410,8 @@ def play_command(
     Timing is simulated, never slept in real time, so the command is safe in
     CI and cannot hang. Frame identity is independent of ``--speed``.
     """
+    if speed != 0 and not MIN_SPEED <= speed <= MAX_SPEED:
+        raise CliError(f"--speed must be 0 or between {MIN_SPEED:g} and {MAX_SPEED:g}", EXIT_USAGE)
     events, run_id = _load(recording, api, project, run, _token_or_env(token), timeout)
     index = _index(events, run_id, projection_version)
     try:
@@ -409,7 +452,8 @@ def verify_command(
     events, run_id = _load(recording, api, project, run, _token_or_env(token), timeout)
     index = _index(events, run_id, projection_version)
     actual = projection_hash(index.full())
-    matched = expect is None or actual == expect
+    # Hashes are often written with their algorithm, as ``sha256:<hex>``.
+    matched = expect is None or actual == expect.removeprefix("sha256:")
     _emit(
         {
             **PLAYBACK_MODE,
@@ -522,7 +566,7 @@ def test_run_command(
 
     if not api or not project:
         raise CliError("--api and --project are required", EXIT_INVALID)
-    if urllib.parse.urlparse(api).scheme not in {"http", "https"}:
+    if not _http_url(api):
         raise CliError("--api must be an http or https URL", EXIT_INVALID)
     if format not in {"json", "junit", "markdown"}:
         raise CliError("--format must be json, junit or markdown", EXIT_INVALID)
