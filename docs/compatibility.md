@@ -226,7 +226,8 @@ Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
 `0005_agent_versions`, `0006_archive_jobs`, `0007_comparisons`,
 `0008_privacy_deletion`, `0008_attempt_evidence`, `0009_fault_reports`,
 `0010_background_jobs`, `0011_capture_quota`, `0012_scrub_key_secrets`,
-`0013_reexecutions`, `0014_suites`, `0015_artifact_run_scope`, then `0016_project_rls`.
+`0013_reexecutions`, `0014_suites`, `0015_artifact_run_scope`, `0016_project_rls`,
+then `0017_open_capture_index`.
 
 ## Project row-level security
 
@@ -237,6 +238,14 @@ an unscoped query sees no projects. A plain `INSERT` of a project is still
 unscoped, but `INSERT … ON CONFLICT` must be scoped to the new project. This
 is a deliberate tightening: SQL that read or changed projects without a scope
 now finds no rows. Every API and worker path already scopes its transaction.
+
+## Open capture index
+
+Migration `0017_open_capture_index` replaces the partial index
+`runs_open_capture_bytes` (open runs only) with `runs_unsealed_capture_bytes`
+(open and sealing runs), which serves the per-project open-bytes quota check.
+It builds the index inside the migration's transaction, which blocks writes to
+`runs` while it builds.
 
 ## Capture key scopes
 
