@@ -75,11 +75,13 @@ class Frame:
     """One presentation step of a reconstructed stream.
 
     ``offset`` is the capture-relative presentation time in seconds at speed
-    1.0. ``text`` is the cumulative text after this chunk, and ``delta`` is the
-    chunk that produced it.
+    1.0, and ``delta`` is the chunk this step adds. ``text`` is the cumulative
+    text after this chunk; it is derived on demand from the stream's chunks
+    rather than stored or serialised with every frame, because a copy per
+    frame makes a stream's size quadratic in its length.
     """
 
-    __slots__ = ("invocation_id", "event_id", "index", "delta", "text", "offset", "final")
+    __slots__ = ("invocation_id", "event_id", "index", "delta", "offset", "final", "_deltas")
 
     def __init__(
         self,
@@ -87,17 +89,21 @@ class Frame:
         event_id: str,
         index: int,
         delta: str,
-        text: str,
         offset: float,
         final: bool,
+        deltas: Sequence[str],
     ) -> None:
         self.invocation_id = invocation_id
         self.event_id = event_id
         self.index = index
         self.delta = delta
-        self.text = text
         self.offset = offset
         self.final = final
+        self._deltas = deltas
+
+    @property
+    def text(self) -> str:
+        return "".join(self._deltas[: self.index + 1])
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -105,7 +111,6 @@ class Frame:
             "event_id": self.event_id,
             "index": self.index,
             "delta": self.delta,
-            "text": self.text,
             "offset": self.offset,
             "final": self.final,
         }
@@ -212,20 +217,19 @@ def reconstruct_streams(events: Iterable[Mapping[str, Any]]) -> list[dict[str, A
         record = records[invocation]
         chunks = record.pop("_chunks")
         base = next((moment for _, _, moment in chunks if moment is not None), None)
-        text = ""
+        deltas = tuple(delta for _, delta, _ in chunks)
         previous_offset = 0.0
         frames: list[Frame] = []
         for index, (event_id, delta, moment) in enumerate(chunks):
-            text += delta
             if base is None or moment is None:
                 offset = previous_offset
             else:
                 offset = max(moment - base, previous_offset)
             previous_offset = offset
             frames.append(
-                Frame(invocation, event_id, index, delta, text, offset, index == len(chunks) - 1)
+                Frame(invocation, event_id, index, delta, offset, index == len(chunks) - 1, deltas)
             )
-        record["text"] = text
+        record["text"] = "".join(deltas)
         record["frames"] = frames
         record["truncated"] = bool(chunks) and record["status"] == "pending"
         results.append(record)
@@ -335,6 +339,4 @@ class PlaybackSession:
 
     def transcript(self) -> str:
         """Return the text presented up to the current position."""
-        if self._position == 0:
-            return ""
-        return self._frames[self._position - 1].text
+        return "".join(frame.delta for frame in self._frames[: self._position])
