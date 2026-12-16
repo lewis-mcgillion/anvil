@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 import os
 import json
@@ -12,6 +13,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from starlette.types import ASGIApp, Receive, Scope, Send
 from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
@@ -78,6 +80,10 @@ REQUIRED_MIGRATIONS = (
     "0012_scrub_key_secrets",
     "0013_reexecutions",
     "0014_suites",
+    "0015_artifact_run_scope",
+    "0016_project_rls",
+    "0017_open_capture_index",
+    "0018_retention_index",
 )
 
 
@@ -222,6 +228,21 @@ async def invalid_request(request: Request, exc: RequestValidationError):
     return problem(request, 400, "invalid_request", "Request failed schema validation")
 
 
+@app.exception_handler(StarletteHTTPException)
+async def unrouted(request: Request, exc: StarletteHTTPException):
+    """Render routing failures as problems; routes return their own problems directly."""
+    if exc.status_code == 405:
+        response = problem(request, 405, "method_not_allowed",
+                           f"This path does not accept {request.method}")
+    elif exc.status_code == 404:
+        response = problem(request, 404, "not_found", "No route matches this path")
+    else:
+        response = problem(request, exc.status_code,
+                           "internal" if exc.status_code >= 500 else "invalid_request", str(exc.detail))
+    response.headers.update(exc.headers or {})
+    return response
+
+
 def problem(request: Request, status: int, code: str, detail: str) -> JSONResponse:
     content = Problem(type=f"https://anvil.dev/problems/{code.replace('_', '-')}",
                       title=code.replace("_", " ").capitalize(), status=status,
@@ -363,12 +384,18 @@ async def _playback_index(request: Request, project_id: uuid.UUID, run_id: uuid.
         return index
     events = await EventRepository(engine).list_for_run(project_id, run_id)
     try:
-        index = ProjectionIndex(events, version=version, run_id=str(run_id))
+        # Ordering a long recording is CPU-bound; a worker thread keeps the event loop serving.
+        index = await asyncio.to_thread(ProjectionIndex, events, version=version, run_id=str(run_id))
     except PlaybackError as error:
         return problem(request, 422, "unprojectable_recording", str(error))
     if sealed:
         sealed_indexes.put(key, index)
     return index
+
+
+def _fold(index: ProjectionIndex, position: int) -> tuple[dict, str]:
+    projection = index.at(position)
+    return projection, projection_hash(projection)
 
 
 @app.get("/v1/projects/{project_id}/runs/{run_id}/projection")
@@ -388,7 +415,7 @@ async def get_projection(request: Request, project_id: uuid.UUID, run_id: uuid.U
     except PlaybackError:
         return problem(request, 400, "invalid_cursor",
                        "Cursor does not identify an event in this recording")
-    projection = index.at(position)
+    projection, digest = await asyncio.to_thread(_fold, index, position)
     # The projection holds JSON values only, so it skips FastAPI's per-value
     # encoder walk, which costs more than the serialization itself.
     return JSONResponse({
@@ -399,7 +426,7 @@ async def get_projection(request: Request, project_id: uuid.UUID, run_id: uuid.U
         "event_count": len(index),
         "cursor": index.cursor(position),
         "next_cursor": index.cursor(position + 1) if position < len(index) else None,
-        "projection_hash": projection_hash(projection),
+        "projection_hash": digest,
         "projection": projection,
     })
 

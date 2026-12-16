@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import json
 import secrets
@@ -349,9 +350,10 @@ async def age(engine, project_id, run_id, days, hold=False):
 
 
 async def set_retention(engine, project_id, days):
-    async with engine.begin() as connection:
-        await connection.execute(text("UPDATE projects SET retention_days = :days WHERE id = :id"),
-                                 {"days": days, "id": project_id})
+    async with project_connection(engine, project_id) as connection:
+        changed = await connection.execute(text("UPDATE projects SET retention_days = :days WHERE id = :id"),
+                                           {"days": days, "id": project_id})
+        assert changed.rowcount == 1
 
 
 async def drain(engine, project_id):
@@ -388,6 +390,20 @@ async def test_retention_deletes_only_expired_sealed_unheld_runs(engine):
     await drain(engine, project_id)
     assert await sweep_retention(engine, project_id) == 0
     assert len(await delete_audits(engine, project_id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_one_sweep_queues_every_expired_run_beyond_its_batch_size(engine):
+    project_id = await fresh_project(engine)
+    await set_retention(engine, project_id, 1)
+    runs = [(await sealed_recording(engine, project_id))[0] for _ in range(5)]
+    for run_id in runs:
+        await age(engine, project_id, run_id, 3)
+
+    assert await sweep_retention(engine, project_id, limit=2) == 5
+    assert await sweep_retention(engine, project_id, limit=2) == 0
+    for run_id in runs:
+        assert await retention_job(engine, project_id, run_id) is not None
 
 
 @pytest.mark.asyncio
@@ -772,6 +788,50 @@ async def test_a_re_requested_retention_deletion_is_not_swept_again(engine):
         assert (await connection.execute(text("""
             SELECT count(*) FROM deletion_requests WHERE project_id = :project
         """), {"project": project_id})).scalar_one() == 1
+
+
+@pytest.mark.asyncio
+async def test_a_serving_worker_queues_retention_for_an_expired_run(engine):
+    import asyncio
+
+    from anvil_server.worker import serve
+
+    project_id = await fresh_project(engine)
+    await set_retention(engine, project_id, 7)
+    run_id, _ = await sealed_recording(engine, project_id)
+    await age(engine, project_id, run_id, 8)
+
+    async def retention_reason():
+        async with project_connection(engine, project_id) as connection:
+            return (await connection.execute(text("""
+                SELECT reason FROM deletion_requests WHERE project_id = :project AND target_id = :run
+            """), {"project": project_id, "run": run_id})).scalar_one_or_none()
+
+    worker = asyncio.create_task(serve(engine, project_id, interval=0.05))
+    try:
+        deadline = asyncio.get_running_loop().time() + 30
+        while await retention_reason() is None:
+            assert asyncio.get_running_loop().time() < deadline, "no retention deletion queued"
+            await asyncio.sleep(0.05)
+    finally:
+        worker.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await worker
+    assert await retention_reason() == "retention"
+
+
+@pytest.mark.asyncio
+async def test_the_retention_sweep_is_served_by_an_index(engine):
+    from anvil_server.retention import EXPIRED_RUNS_SQL
+
+    project_id = await fresh_project(engine)
+    async with project_connection(engine, project_id) as connection:
+        # With sequential scans priced out, the plan avoids one only if an index serves the query.
+        await connection.execute(text("SET LOCAL enable_seqscan = off"))
+        plan = "\n".join((await connection.execute(
+            text("EXPLAIN " + EXPIRED_RUNS_SQL), {"project": project_id, "limit": 100})).scalars())
+    assert "Seq Scan on runs" not in plan, plan
+    assert " on runs_retention_" in plan or " using runs_retention_" in plan, plan
 
 
 @pytest.mark.asyncio

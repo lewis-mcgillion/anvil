@@ -1587,6 +1587,7 @@ components:
             - cancelled
             - infrastructure_error
             - internal
+            - method_not_allowed
             - not_implemented
         request_id:
           type: string
@@ -2161,13 +2162,21 @@ components:
     JobCancellation:
       type: object
       additionalProperties: false
-      required: [id, status, outcome]
+      required: [id, kind, status, outcome, attempts, created_at]
       properties:
         id: { $ref: '#/components/schemas/Uuid' }
+        kind:
+          $ref: '#/components/schemas/JobKind'
         status:
           $ref: '#/components/schemas/JobStatus'
         outcome:
           $ref: '#/components/schemas/JobOutcome'
+        attempts:
+          type: integer
+          minimum: 0
+        created_at:
+          type: string
+          format: date-time
     Job:
       type: object
       additionalProperties: false
