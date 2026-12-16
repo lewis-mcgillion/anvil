@@ -1565,6 +1565,7 @@ components:
             - cancelled
             - infrastructure_error
             - internal
+            - method_not_allowed
         request_id:
           type: string
           description: Server-generated request correlation ID.
