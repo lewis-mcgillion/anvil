@@ -75,6 +75,14 @@ unaffected.
 
 Bodies are capped before they are buffered: 4 MiB by default, 12 MiB for
 artifact upload and a bound derived from `MAX_BUNDLE` for verified imports.
+The import bound applies only to the import route itself
+(`/v1/projects/{uuid}/imports:verified`, matched exactly) and only to a
+request that carries a `Bearer` credential; an anonymous request, or one to
+any other path ending in `imports:verified`, gets the default. The key is
+still verified by the handler after the body is read. An archive's central
+directory is bounded (at most `MAX_FILES` members and 256 bytes a member,
+no ZIP64) from its end record before `zipfile` parses it, so a directory
+declaring a million members is refused without being read.
 A declared `Content-Length` over the cap is refused immediately, and the
 streamed body is counted as it arrives so a lying or absent length cannot
 smuggle a larger one. The refusal is `413 payload_too_large` with the same

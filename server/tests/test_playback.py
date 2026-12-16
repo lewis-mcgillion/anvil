@@ -283,6 +283,43 @@ class TestProjection:
         assert canonical_hash(events) == snapshot
 
 
+    def test_a_resolution_settles_the_latest_request_of_its_identity(self):
+        projection = project([
+            event("e0", 0, "tool.requested", invocation="inv-1", payload={"tool_name": "t"}),
+            event("e1", 1, "tool.completed", invocation="inv-1", payload={"result": 1}),
+            event("e2", 2, "tool.requested", invocation="inv-1", payload={"tool_name": "t"}),
+            event("e3", 3, "tool.failed", invocation="inv-1", payload={"error": "boom"}),
+        ])
+        assert [(item["request_event_id"], item["status"], item["result"], item["error"])
+                for item in projection["invocations"]] == [
+            ("e0", "completed", 1, None),
+            ("e2", "failed", None, "boom"),
+        ]
+
+    def test_a_tool_and_a_model_call_sharing_an_id_resolve_separately(self):
+        projection = project([
+            event("e0", 0, "tool.requested", invocation="inv-1", payload={"tool_name": "t"}),
+            event("e1", 1, "model.requested", invocation="inv-1", payload={"model": "m"}),
+            event("e2", 2, "model.chunk", invocation="inv-1", payload={"chunk": "a", "chunk_index": 0}),
+            event("e3", 3, "tool.completed", invocation="inv-1", payload={"result": 1}),
+        ])
+        tool, model = projection["invocations"]
+        assert (tool["kind"], tool["status"], tool["result"], tool["chunks"]) == ("tool", "completed", 1, [])
+        assert (model["kind"], model["status"], [item["chunk"] for item in model["chunks"]]) == (
+            "model", "pending", ["a"])
+
+    def test_requests_without_an_invocation_id_are_never_resolved(self):
+        projection = project([
+            event("e0", 0, "tool.requested", payload={"tool_name": "t"}),
+            event("e1", 1, "tool.completed", payload={"result": 1}),
+        ])
+        assert projection["invocations"][0]["status"] == "pending"
+        assert [item["reason"] for item in projection["replay_blockers"]] == [
+            "tool.completed without a matching request",
+            "tool invocation never resolved",
+        ]
+
+
 class TestProjectionIndex:
     def build(self, count: int = 37) -> tuple[ProjectionIndex, list[dict]]:
         events = [event("e0", 0, "run.started")]
@@ -363,3 +400,143 @@ class TestProjectionIndex:
         shuffled = events[:]
         rng.shuffle(shuffled)
         assert ProjectionIndex(shuffled).full() == ProjectionIndex(events).full()
+
+
+# --- Projection version 2 reads the published field names (#279) ------------
+
+
+def _v2(events: list[dict]) -> dict:
+    return project(events, version="2")
+
+
+def _with_message(content: str) -> list[dict]:
+    return [
+        event("e0", 0, "run.started"),
+        event("e1", 1, "message.created", payload={"role": "user", "content": content}),
+        event("e2", 2, "run.completed", parents=("e1",)),
+    ]
+
+
+class TestProjectionVersion2:
+    def test_version_1_stays_the_default(self):
+        assert PROJECTION_VERSION == "1"
+
+    def test_message_content_is_projected(self):
+        projection = _v2(_with_message("hi"))
+        assert projection["projection_version"] == "2"
+        assert projection["messages"][0]["role"] == "user"
+        assert projection["messages"][0]["content"] == "hi"
+
+    def test_a_changed_message_changes_the_version_2_hash(self):
+        left = projection_hash(_v2(_with_message("transfer $99")))
+        right = projection_hash(_v2(_with_message("transfer $10")))
+        assert left != right
+
+    def test_version_1_output_is_unchanged(self):
+        # Version 1 reads `text`, so a `content` change stays invisible to it:
+        # its published hashes must not move.
+        left = project(_with_message("transfer $99"), version="1")
+        right = project(_with_message("transfer $10"), version="1")
+        assert projection_hash(left) == projection_hash(right)
+        assert left["messages"][0] == {"event_id": "e1", "role": "user", "text": None,
+                                       "invocation_id": None}
+
+    @pytest.mark.parametrize("value", [0, False, "", [], {}])
+    def test_falsy_results_are_kept(self, value):
+        events = [
+            event("e0", 0, "run.started"),
+            event("e1", 1, "tool.requested", invocation="inv-1",
+                  payload={"tool_name": "t", "arguments": value, "request": "not this"}),
+            event("e2", 2, "tool.completed", invocation="inv-1", parents=("e1",),
+                  payload={"tool_name": "t", "result": value, "response": "not this"}),
+            event("e3", 3, "run.completed", parents=("e2",)),
+        ]
+        invocation = _v2(events)["invocations"][0]
+        assert invocation["arguments"] == value and type(invocation["arguments"]) is type(value)
+        assert invocation["result"] == value and type(invocation["result"]) is type(value)
+
+    def test_zero_and_false_results_hash_differently(self):
+        def run_with(result):
+            return [
+                event("e0", 0, "run.started"),
+                event("e1", 1, "tool.requested", invocation="inv-1",
+                      payload={"tool_name": "t", "arguments": {}}),
+                event("e2", 2, "tool.completed", invocation="inv-1", parents=("e1",),
+                      payload={"tool_name": "t", "result": result}),
+            ]
+        assert projection_hash(_v2(run_with(0))) != projection_hash(_v2(run_with(False)))
+
+    def test_model_request_and_response_are_still_read(self):
+        events = [
+            event("e0", 0, "run.started"),
+            event("e1", 1, "model.requested", invocation="m-1",
+                  payload={"model": "m", "request": {"q": 1}}),
+            event("e2", 2, "model.completed", invocation="m-1", parents=("e1",),
+                  payload={"model": "m", "response": {"a": 2}}),
+        ]
+        invocation = _v2(events)["invocations"][0]
+        assert invocation["arguments"] == {"q": 1} and invocation["result"] == {"a": 2}
+
+    def test_capture_gap_fields_are_projected(self):
+        events = [
+            event("e0", 0, "run.started"),
+            event("e1", 1, "capture.gap", payload={
+                "after_sequence": 3, "expected_count": 2, "reason": "buffer_overflow",
+                "detail": "x", "redactions": [], "replay_safe": False}),
+        ]
+        gap = _v2(events)["capture_gaps"][0]
+        assert gap["expected_count"] == 2 and gap["after_sequence"] == 3
+        assert gap["detail"] == "x" and gap["reason"] == "buffer_overflow"
+
+    def test_fault_fields_are_projected(self):
+        events = [
+            event("e0", 0, "run.started"),
+            event("e1", 1, "fault.applied", payload={
+                "fault_id": "f-1", "fault_type": "tool.timeout",
+                "target_invocation_id": "inv-9", "parameters": {"ms": 5}}),
+        ]
+        fault = _v2(events)["faults"][0]
+        assert fault["fault_type"] == "tool.timeout"
+        assert fault["target_invocation_id"] == "inv-9" and fault["fault_id"] == "f-1"
+
+    def test_version_3_is_refused(self):
+        with pytest.raises(PlaybackError):
+            project(_with_message("hi"), version="3")
+
+    def test_version_1_gap_fault_and_falsy_shapes_are_frozen(self):
+        events = [
+            event("e0", 0, "run.started"),
+            event("e1", 1, "capture.gap", payload={"reason": "r", "dropped_events": 4,
+                                                   "expected_count": 2}),
+            event("e2", 2, "fault.applied", payload={"fault_id": "f", "kind": "k",
+                                                     "target": "t", "fault_type": "x"}),
+            event("e3", 3, "tool.requested", invocation="inv-1",
+                  payload={"tool_name": "t", "arguments": 0, "request": "req"}),
+            event("e4", 4, "tool.completed", invocation="inv-1", parents=("e3",),
+                  payload={"tool_name": "t", "result": False}),
+        ]
+        projection = project(events, version="1")
+        assert projection["capture_gaps"] == [{"event_id": "e1", "stream_id": STREAM_A,
+                                               "reason": "r", "dropped_events": 4}]
+        assert projection["faults"] == [{"event_id": "e2", "fault_id": "f", "kind": "k",
+                                         "target": "t"}]
+        invocation = projection["invocations"][0]
+        assert invocation["arguments"] == "req" and invocation["result"] is None
+
+    def test_version_2_record_shapes_are_exact(self):
+        events = [
+            event("e0", 0, "run.started"),
+            event("e1", 1, "capture.gap", payload={"reason": "r", "after_sequence": 0,
+                                                   "expected_count": 2, "detail": "d"}),
+            event("e2", 2, "fault.applied", payload={"fault_id": "f", "fault_type": "x",
+                                                     "target_invocation_id": "i"}),
+            event("e3", 3, "message.created", payload={"role": "user", "content": "c"}),
+        ]
+        projection = _v2(events)
+        assert projection["capture_gaps"] == [{
+            "event_id": "e1", "stream_id": STREAM_A, "reason": "r", "after_sequence": 0,
+            "expected_count": 2, "detail": "d"}]
+        assert projection["faults"] == [{"event_id": "e2", "fault_id": "f", "fault_type": "x",
+                                         "target_invocation_id": "i"}]
+        assert projection["messages"] == [{"event_id": "e3", "role": "user", "content": "c",
+                                           "invocation_id": None}]
