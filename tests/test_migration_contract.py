@@ -171,3 +171,21 @@ class OpenCaptureIndexMigrationContractTests(unittest.TestCase):
                       "    WHERE capture_status IN ('open', 'sealing');", self.sql)
         self.assertIn("DROP INDEX runs_open_capture_bytes;", self.sql)
         self.assertIn("INSERT INTO schema_migrations (version) VALUES ('0017_open_capture_index')", self.sql)
+
+
+class RetentionIndexMigrationContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.sql = (Path(__file__).parents[1] / "migrations" / "0018_retention_index.sql").read_text(
+            encoding="utf-8")
+
+    def test_the_retention_indexes_cover_sealed_unheld_runs_by_age(self):
+        self.assertTrue(self.sql.startswith("-- Copyright"))
+        self.assertIn("BEGIN;", self.sql)
+        self.assertIn("COMMIT;", self.sql)
+        sealed = "capture_status IN ('sealed_complete', 'sealed_incomplete') AND NOT retention_hold"
+        self.assertIn(f"CREATE INDEX runs_retention_finished ON runs (project_id, finished_at)\n    WHERE {sealed};",
+                      self.sql)
+        self.assertIn(f"CREATE INDEX runs_retention_unfinished ON runs (project_id, created_at)\n    WHERE {sealed}\n"
+                      "      AND finished_at IS NULL;", self.sql)
+        self.assertIn("INSERT INTO schema_migrations (version) VALUES ('0018_retention_index')", self.sql)
