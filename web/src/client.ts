@@ -23,7 +23,7 @@ export async function readComparison(client: ReturnType<typeof dashboardClient>,
   const { data } = await client.GET("/comparisons/{comparison_id}", {
     params: { path: { comparison_id: comparisonId }, query: { project_id: projectId } }, signal,
   });
-  if (!data || data.id !== comparisonId || typeof data.deterministic !== "string" ||
+  if (!data || data.id !== comparisonId || typeof data.status !== "string" || typeof data.deterministic !== "string" ||
       typeof data.judge !== "string" || typeof data.infrastructure !== "string") {
     throw new Error("Invalid comparison summary; no result was accepted.");
   }
@@ -90,6 +90,44 @@ export async function readDivergences(client: ReturnType<typeof dashboardClient>
         typeof item.category !== "string" || !Array.isArray(item.evidence_event_ids))) {
     throw new Error("Invalid divergence page; no findings were accepted.");
   }
+  return data;
+}
+
+export type JobStatus = components["schemas"]["JobStatus"];
+const jobStatuses: readonly string[] = ["queued", "running", "cancelling", "cancelled", "succeeded", "failed"];
+
+export async function startRecordingExport(client: ReturnType<typeof dashboardClient>, signal: AbortSignal,
+                                           projectId: string, recordingId: string) {
+  const { data } = await client.POST("/recordings/{recording_id}/exports", {
+    params: { path: { recording_id: recordingId }, query: { project_id: projectId },
+      header: { "Idempotency-Key": crypto.randomUUID() } },
+    body: { include_artifacts: true }, signal,
+  });
+  if (!data || typeof data.job_id !== "string" || !uuid.test(data.job_id) ||
+      !jobStatuses.includes(data.status)) {
+    throw new Error("The API returned an invalid export job.");
+  }
+  return data;
+}
+
+export async function readExportJob(client: ReturnType<typeof dashboardClient>, signal: AbortSignal,
+                                    projectId: string, jobId: string) {
+  const { data } = await client.GET("/projects/{project_id}/jobs/{job_id}", {
+    params: { path: { project_id: projectId, job_id: jobId } }, signal,
+  });
+  if (!data || !jobStatuses.includes(data.status) ||
+      !(data.error === undefined || data.error === null || typeof data.error === "string")) {
+    throw new Error("The API returned an invalid export job status.");
+  }
+  return data;
+}
+
+export async function downloadExportArchive(client: ReturnType<typeof dashboardClient>, signal: AbortSignal,
+                                            projectId: string, jobId: string): Promise<Blob> {
+  const { data } = await client.GET("/projects/{project_id}/exports/{job_id}/archive", {
+    params: { path: { project_id: projectId, job_id: jobId } }, parseAs: "blob", signal,
+  });
+  if (!(data instanceof Blob)) throw new Error("The API returned no export archive.");
   return data;
 }
 

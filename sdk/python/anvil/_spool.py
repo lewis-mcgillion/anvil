@@ -55,8 +55,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from ._transport import CaptureError, Transport, acknowledged, batch_path
-from ._types import uuid7
+from ._transport import CaptureError, CaptureRejected, Transport, acknowledged, batch_path
+from ._types import check_uuid7, uuid7
 
 __all__ = ["SPOOL_VERSION", "SpoolConfig", "SpoolStatus", "SpoolError", "Spool"]
 
@@ -110,11 +110,12 @@ class SpoolStatus:
     corrupt: int
     expired: int
     drained: int
+    rejected: int = 0
 
     @property
     def incomplete(self) -> bool:
         """Whether evidence was lost rather than merely delayed."""
-        return bool(self.refused or self.corrupt or self.expired)
+        return bool(self.refused or self.corrupt or self.expired or self.rejected)
 
 
 class Spool:
@@ -122,7 +123,7 @@ class Spool:
 
     def __init__(self, config: SpoolConfig) -> None:
         self.config = config
-        self._refused = self._corrupt = self._expired = self._drained = 0
+        self._refused = self._corrupt = self._expired = self._drained = self._rejected = 0
         self._prepare()
 
     # -- directory ---------------------------------------------------------
@@ -339,15 +340,24 @@ class Spool:
         """Re-send recovered records and return how many were accepted.
 
         ``project_id`` scopes the upload; the Anvil server rejects event
-        batches without it.
+        batches without it. It must be a canonical UUIDv7, checked before any
+        request (``ValueError`` otherwise), because the server answers 400 to
+        a malformed one whatever the batch holds.
 
         Records are grouped per run, sent with an idempotency key and deleted
         only after the server acknowledges them, so a crash mid-drain
-        re-sends rather than loses. Stops at the first failure and leaves
-        every unconfirmed record in place; the caller can retry later.
+        re-sends rather than loses. When ``project_id`` is given, a batch the
+        server rejects for its content (400, 409 or 422) is deleted, counted
+        in ``status.rejected`` and skipped, so one bad run cannot block the
+        others. Any other failure, including 404 and every failure of a drain
+        without ``project_id`` (which the server answers with 400 whatever
+        the records hold), stops the drain and leaves every unconfirmed
+        record in place; the caller can retry later.
         """
         if max_batch < 1:
             raise ValueError("max_batch must be positive")
+        if project_id is not None:
+            check_uuid7(project_id)
         batch: list[tuple[Path, bytes]] = []
         prefix, suffix = b'{"events":[', b"]}"
         envelope_bytes = len(prefix) + len(suffix)
@@ -360,16 +370,24 @@ class Spool:
             if not batch:
                 return True
             body = prefix + b",".join(wire for _, wire in batch) + suffix
+            rejected = False
             try:
                 response = transport.post(batch_path(run_id, project_id), body,
                                           uuid7(), timeout)
                 acknowledged(response, len(batch))
+            except CaptureRejected:
+                if project_id is None:
+                    return False  # The answer may be about the missing project_id.
+                rejected = True
             except CaptureError:
                 return False
             for path, _ in batch:
                 self.release(path)
-            accepted += len(batch)
-            self._drained += len(batch)
+            if rejected:
+                self._rejected += len(batch)
+            else:
+                accepted += len(batch)
+                self._drained += len(batch)
             batch.clear()
             return True
 
@@ -425,4 +443,4 @@ class Spool:
         records, held = self._usage()
         return SpoolStatus(records=records, bytes=held, refused=self._refused,
                            corrupt=self._corrupt, expired=self._expired,
-                           drained=self._drained)
+                           drained=self._drained, rejected=self._rejected)

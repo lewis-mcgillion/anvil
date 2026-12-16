@@ -677,11 +677,11 @@ def test_a_forked_child_delivers_its_events_and_the_parent_delivers_its_own_once
         sdk = AnvilClient(project_id=uuid7(), transport=HTTPTransport(server.endpoint, "key"),
                           exporter=ExporterConfig(request_timeout=5.0),
                           redaction=RedactionPolicy(allow=("/content",)))
-        with sdk.run("parent", run_id=uuid7()) as run:
+        with sdk.run("parent", run_id=uuid7(), stream_id=uuid7()) as run:
             parent_events = [run.message("user", f"parent {index}") for index in range(3)]
         # The first batch is held by the server, so this run is still queued at
         # the fork. That unsent evidence is the parent's alone.
-        with sdk.run("parent-again", run_id=uuid7()) as run:
+        with sdk.run("parent-again", run_id=uuid7(), stream_id=uuid7()) as run:
             parent_events += [run.message("user", f"parent again {index}") for index in range(3)]
         assert sdk.status.buffered_events > 0
         read, write = os.pipe()
@@ -691,7 +691,7 @@ def test_a_forked_child_delivers_its_events_and_the_parent_delivers_its_own_once
         if child == 0:  # pragma: no cover - runs in the forked child
             os.close(read)
             try:
-                with sdk.run("child", run_id=uuid7()) as run:
+                with sdk.run("child", run_id=uuid7(), stream_id=uuid7()) as run:
                     emitted = [run.message("user", f"child {index}") for index in range(3)]
                 sdk.flush(5)
                 os.write(write, json.dumps(emitted).encode())
@@ -731,7 +731,7 @@ def test_a_forked_child_starts_an_empty_exporter_of_its_own() -> None:
     sdk = client(transport, redaction=RedactionPolicy(allow=("/content",)))
     exporter = sdk._exporter
     _child_after_fork(exporter)
-    with sdk.run("parent", run_id=uuid7()) as run:
+    with sdk.run("parent", run_id=uuid7(), stream_id=uuid7()) as run:
         run.message("user", "queued before the fork")
     exporter._dropped, exporter._failed = 2, 3
     exporter._gaps[("run", "stream")] = exporter._queue[0]
@@ -747,7 +747,7 @@ def test_a_forked_child_starts_an_empty_exporter_of_its_own() -> None:
     assert [(thread.name, thread.daemon) for thread in (old_thread, exporter._thread)] == [
         ("anvil-exporter", True), ("anvil-exporter", True)]
     assert exporter._active is False
-    with sdk.run("child", run_id=uuid7()) as run:
+    with sdk.run("child", run_id=uuid7(), stream_id=uuid7()) as run:
         sent = run.message("user", "after the fork")
     sdk.flush(5)
     sdk.close()
@@ -764,7 +764,7 @@ def test_a_forked_child_never_spools_the_parents_in_flight_batch(tmp_path) -> No
                  spool=SpoolConfig(directory=tmp_path / "spool"))
     exporter = sdk._exporter
     _child_after_fork(exporter)
-    with sdk.run("parent", run_id=uuid7()) as run:
+    with sdk.run("parent", run_id=uuid7(), stream_id=uuid7()) as run:
         run.message("user", "in flight at the fork")
     # The parent's worker had this batch out on the wire when the process forked.
     with exporter._condition:
