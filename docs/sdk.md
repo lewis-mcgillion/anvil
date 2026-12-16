@@ -81,9 +81,14 @@ API keys and credentials) are recursively scrubbed even in allowed data.
 A key is credential-shaped when any of its words names a credential, the rule
 the server uses (`access_token`, `X-API-Key`, `client_secret_jwt`,
 `password_confirmation`, `private_key_pem`). Words split on case changes and
-digits, so `apiKey2` and `new_password1` count too. Plural `tokens` and words
-that merely contain a credential word are not credentials, so `max_tokens`,
-`input_tokens`, `tokenizer`, `secretary` and `passwordless` are kept. A key whose
+digits, so `apiKey2` and `new_password1` count too, and plurals count
+(`api_keys`, `refresh_tokens`, `secrets`, `cookies`). The exception is `tokens`
+as a usage count: it is kept when it is the first word or every word before it
+is a usage word such as `max`, `input`, `output`, `total`, `prompt`,
+`completion`, `reasoning` or `cached`, so `max_tokens`, `input_tokens` and
+`cache_read_input_tokens` are kept while `access_tokens` is scrubbed. Words that
+merely contain a credential word are not credentials, so `tokenizer`,
+`secretary` and `passwordless` are kept. A key whose
 last word says it describes a credential rather than holds one (`count(s)`,
 `limit(s)`, `budget`, `usage`, `length`, `size`, `total`, `enabled`, `disabled`,
 `required`, `shown`, `banner`, `policy` or `type`) is also kept, so

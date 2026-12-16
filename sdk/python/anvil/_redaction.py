@@ -34,17 +34,35 @@ _SENSITIVE = {
 # value the server would have to scrub. Words split on case changes and on
 # letter/digit boundaries, so `apiKey2`, `new_password1` and `token1` count.
 # Matching is word-aware rather than substring-based, so `tokenizer`,
-# `secretary`, `passwordless` and `max_tokens` (plural `tokens` is a count, not
-# a credential) are kept.
+# `secretary` and `passwordless` are kept.
 #
 # One narrowing, which the server does not need because it only removes and
 # never fails a schema: a key whose last word says it describes a credential
 # rather than holds one (`prompt_token_count`, `token_limit`, `auth_enabled`,
 # `cookie_banner_shown`) is kept. Its value is a count, flag or label, and
 # redacting it destroyed usage evidence and broke integer usage fields.
+#
+# Plurals name credentials too (`api_keys`, `refresh_tokens`, `secrets`). The
+# one plural that usually does not is `tokens` in a usage count (`max_tokens`,
+# `input_tokens`, `cache_read_input_tokens`): `tokens` is kept only when it is
+# the first word or every word before it is a usage word, so `access_tokens`
+# and `github_tokens` are still scrubbed.
 _CREDENTIAL_WORDS = frozenset({
     "authorization", "auth", "token", "secret", "password", "passwd",
     "passphrase", "credential", "credentials", "cookie", "apikey", "bearer",
+})
+# Plural spellings, mapped to the singular so pairs such as `api keys` match.
+_SINGULAR = {
+    "authorizations": "authorization", "auths": "auth", "secrets": "secret",
+    "passwords": "password", "passwds": "passwd", "passphrases": "passphrase",
+    "cookies": "cookie", "apikeys": "apikey", "bearers": "bearer", "keys": "key",
+}
+_USAGE_WORDS = frozenset({
+    "max", "min", "maximum", "minimum", "input", "output", "total", "cached", "cache",
+    "read", "creation", "prompt", "completion", "reasoning", "candidates", "audio",
+    "text", "image", "num", "n", "used", "remaining", "thoughts", "tool", "use",
+    "context", "response", "request", "generated", "accepted", "rejected",
+    "prediction", "billed",
 })
 _CREDENTIAL_PAIRS = frozenset({
     ("api", "key"), ("private", "key"), ("secret", "key"), ("session", "key"),
@@ -60,8 +78,18 @@ _WORD_BREAK = re.compile(
 _WORDS = re.compile(r"[A-Za-z0-9]+")
 
 
+def _singular(words: list[str], index: int) -> str:
+    word = words[index]
+    if word == "tokens":
+        if all(earlier in _USAGE_WORDS for earlier in words[:index] if not earlier.isdigit()):
+            return word
+        return "token"
+    return _SINGULAR.get(word, word)
+
+
 def _is_credential_key(key: str) -> bool:
     words = [word.lower() for word in _WORDS.findall(_WORD_BREAK.sub(" ", key))]
+    words = [_singular(words, index) for index in range(len(words))]
     named = any(word in _CREDENTIAL_WORDS for word in words) or any(
         pair in _CREDENTIAL_PAIRS for pair in zip(words, words[1:])
     )

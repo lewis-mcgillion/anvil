@@ -615,3 +615,30 @@ def test_redaction_keeps_token_counts_and_credential_metadata(key: str) -> None:
     )
     assert payload["request"] == {key: 7}
     assert payload["redactions"] == []
+
+
+@pytest.mark.parametrize("key", [
+    "api_keys", "apiKeys", "access_tokens", "refresh_tokens", "client_secrets", "secrets",
+    "passwords", "cookies", "auth_tokens", "accessTokens", "private_keys", "set_cookies",
+    "github_tokens2", "passphrases", "tokens_secret",
+])
+def test_redaction_scrubs_plural_credential_keys(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: ["hunter2"]}},
+    )
+    assert payload["request"] == {key: "[REDACTED]"}
+    assert payload["redactions"] == ["/request/" + key]
+
+
+@pytest.mark.parametrize("key", [
+    "tokens", "max_tokens", "input_tokens", "output_tokens", "total_tokens", "prompt_tokens",
+    "completion_tokens", "reasoning_tokens", "cached_tokens", "cache_read_input_tokens",
+    "cache_creation_input_tokens", "maxTokens", "max_output_tokens", "max_completion_tokens",
+    "output_tokens_details",
+])
+def test_redaction_keeps_plural_token_usage_keys(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: 7}},
+    )
+    assert payload["request"] == {key: 7}
+    assert payload["redactions"] == []
