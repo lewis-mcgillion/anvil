@@ -324,6 +324,28 @@ async def test_run_over_64_mib_is_413_for_events_and_artifacts(engine, api):
 
 
 @pytest.mark.asyncio
+async def test_artifact_retries_ignore_existing_bytes_at_run_cap(engine, api):
+    project, headers = await _project(engine)
+    run_id, _ = await _open_run(api, project, headers)
+    scope = {"project_id": str(project)}
+    sent, stored = {}, {}
+    for index in range(MAX_RUN_BYTES // MAX_ARTIFACT):
+        name = f"a{index}.bin"
+        sent[name] = _artifact(MAX_ARTIFACT, name)
+        response = await api.post(f"/v1/runs/{run_id}/artifacts", params=scope, headers=headers,
+                                  json=sent[name])
+        assert response.status_code == 201, response.text
+        stored[name] = response.json()
+    for name in ("a7.bin", "a0.bin"):
+        retried = await api.post(f"/v1/runs/{run_id}/artifacts", params=scope, headers=headers,
+                                 json=sent[name])
+        assert retried.status_code == 201, retried.text
+        assert retried.json() == stored[name]
+    _too_large(await api.post(f"/v1/runs/{run_id}/artifacts", params=scope, headers=headers,
+                              json=_artifact(1, "one-more.bin")))
+
+
+@pytest.mark.asyncio
 async def test_event_retries_ignore_existing_bytes_at_run_cap(engine, api):
     project, headers = await _project(engine)
     run_id, stream_id = await _open_run(api, project, headers)
