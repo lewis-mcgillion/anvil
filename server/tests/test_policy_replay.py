@@ -334,6 +334,38 @@ class TestStrictBody:
         with pytest.raises(PolicyError, match="^NaN is not valid JSON$"):
             _strict_json(b'{"a": NaN}')
 
+    def test_the_duplicate_key_check_is_linear(self):
+        import time
+
+        from anvil_server.policy_replay_routes import _strict_json
+
+        wide = ("{" + ",".join(f'"k{index}":0' for index in range(100_000)) + "}").encode()
+        started = time.perf_counter()
+        assert len(_strict_json(wide)) == 100_000
+        assert time.perf_counter() - started < 5
+
+    def test_deep_nesting_is_a_policy_error_not_a_crash(self):
+        from anvil_server.policy_replay_routes import _strict_json
+        from anvil_server.policy_rules import PolicyError
+
+        with pytest.raises(PolicyError, match="^request nests JSON too deeply$"):
+            _strict_json(b'{"baseline": ' + b"[" * 200_000 + b"]" * 200_000 + b"}")
+
+    def test_an_integer_past_the_digit_limit_is_a_policy_error(self):
+        from anvil_server.policy_replay_routes import _strict_json
+        from anvil_server.policy_rules import PolicyError
+
+        with pytest.raises(PolicyError, match="^invalid JSON: "):
+            _strict_json(b'{"limit": ' + b"9" * 5000 + b"}")
+
+    def test_malformed_json_is_a_policy_error(self):
+        from anvil_server.policy_replay_routes import _strict_json
+        from anvil_server.policy_rules import PolicyError
+
+        for body in (b'{"a": ', b"\xff", b""):
+            with pytest.raises(PolicyError):
+                _strict_json(body)
+
     def test_policy_problems_are_explained(self):
         from types import SimpleNamespace
 

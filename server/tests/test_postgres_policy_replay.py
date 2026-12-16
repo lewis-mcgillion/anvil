@@ -183,6 +183,44 @@ async def test_invalid_requests_say_what_is_wrong(engine, api):
 
 
 @pytest.mark.asyncio
+async def test_hostile_bodies_are_400_not_500(engine, api):
+    project, headers = await _project(engine, ("runs:read",))
+    url = f"/v1/projects/{project}/policy-replays"
+    headers = {**headers, "Content-Type": "application/json"}
+    policies = f'"baseline": {json.dumps(BASELINE)}, "proposed": {json.dumps(PROPOSED)}'
+    for body in ('{"baseline": ' + "[" * 200_000 + "]" * 200_000 + "}",
+                 "{" + policies + ', "limit": ' + "9" * 5000 + "}",
+                 '{"baseline": {"schema_version": "1", "default": "allow", "rules": [], "x": '
+                 + "9" * 5000 + "}}",
+                 '{"baseline": ',
+                 "{" + ",".join(f'"k{index}":0' for index in range(50_000)) + "}"):
+        response = await api.post(url, headers=headers, content=body)
+        assert response.status_code == 400, body[:80]
+        assert response.json()["code"] == "invalid_request"
+
+
+@pytest.mark.asyncio
+async def test_recordings_are_folded_off_the_event_loop(engine, api, monkeypatch):
+    import threading
+
+    import anvil_server.policy_replay_routes as routes
+
+    project, headers = await _project(engine, ("runs:read",))
+    await _sealed_run(engine, project, "Bash")
+    folded_on = []
+    original = routes.run_item
+
+    def recording_thread(*args, **kwargs):
+        folded_on.append(threading.get_ident())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(routes, "run_item", recording_thread)
+    response = await _replay(api, project, headers)
+    assert response.status_code == 200
+    assert folded_on and threading.get_ident() not in folded_on
+
+
+@pytest.mark.asyncio
 async def test_an_unprojectable_run_is_reported_not_fatal(engine, api):
     project, headers = await _project(engine, ("runs:read",))
     run_id, stream_id = await create_run(engine, project)

@@ -4,11 +4,13 @@ The request carries both policies and a run selector; the response evaluates one
 of the selected runs synchronously and offers a cursor for the next. Evaluation is
 recorded playback only (anvil_server.policy_replay): no job is created, the broker is
 never called, and nothing executes. Policies are parsed strictly from the raw body, so
-duplicate keys are refused rather than silently collapsed.
+duplicate keys are refused rather than silently collapsed. Recordings are folded in a
+worker thread, so a long one does not hold up the event loop.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from typing import Annotated, Any, Literal
@@ -22,7 +24,7 @@ from .database import project_connection
 from .events import stored_event
 from .pagination import CursorCodec
 from .policy_replay import EVALUATOR_VERSION, policy_hash, run_item
-from .policy_rules import MAX_POLICY_BYTES, PolicyError, parse_policy
+from .policy_rules import MAX_POLICY_BYTES, Policy, PolicyError, _non_finite, _unique_keys, parse_policy
 from .routes import failure, scoped
 
 router = APIRouter(prefix="/v1")
@@ -47,17 +49,28 @@ def _explained(request: Request, error: Exception):
 
 
 def _strict_json(body: bytes) -> Any:
-    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        keys = [key for key, _ in pairs]
-        duplicate = next((key for key in keys if keys.count(key) > 1), None)
-        if duplicate is not None:
-            raise PolicyError(f"duplicate key {duplicate!r} in a JSON object")
-        return dict(pairs)
+    """Parse a request body, refusing anything ambiguous; every refusal is a PolicyError.
 
-    def non_finite(constant: str) -> None:
-        raise PolicyError(f"{constant} is not valid JSON")
+    Duplicate keys are found in linear time (the policy parser's check), and the
+    failures json.loads reports other than as JSONDecodeError (nesting past the
+    recursion limit, integer literals past the digit limit, undecodable bytes) are
+    refused like malformed JSON rather than escaping as a server error.
+    """
+    try:
+        return json.loads(body, object_pairs_hook=_unique_keys, parse_constant=_non_finite)
+    except RecursionError as error:
+        raise PolicyError("request nests JSON too deeply") from error
+    except PolicyError:
+        raise
+    except UnicodeError as error:
+        raise PolicyError("request is not UTF-8") from error
+    except ValueError as error:
+        raise PolicyError(f"invalid JSON: {error}") from error
 
-    return json.loads(body, object_pairs_hook=unique, parse_constant=non_finite)
+
+def _evaluate_run(run: Any, rows: list[Any], baseline: Policy, proposed: Policy) -> dict[str, Any]:
+    return run_item(str(run["id"]), run["execution_outcome"], run["capture_status"],
+                    [stored_event(row) for row in rows], baseline, proposed)
 
 
 @router.post("/projects/{project_id}/policy-replays")
@@ -113,8 +126,7 @@ async def replay_policy(request: Request, project_id: UUID):
                        trace_id, span_id, parent_event_ids, invocation_id, payload, replay_safe
                 FROM events WHERE project_id = :project AND run_id = :run
             """), {"project": project_id, "run": run["id"]})).mappings().all()
-            items.append(run_item(str(run["id"]), run["execution_outcome"], run["capture_status"],
-                                  [stored_event(row) for row in rows], baseline, proposed))
+            items.append(await asyncio.to_thread(_evaluate_run, run, rows, baseline, proposed))
     next_cursor = codec.encode("policy-replays", str(project_id), str(runs[payload.limit - 1]["id"]),
                                filters) if len(runs) > payload.limit else None
     return {"evaluator_version": EVALUATOR_VERSION,
