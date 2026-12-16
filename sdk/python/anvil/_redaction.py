@@ -29,9 +29,30 @@ _SENSITIVE = {
     "input", "output", "content", "request", "response", "arguments", "result",
     "state", "parameters", "detail", "label",
 }
-_CREDENTIAL = re.compile(
-    r"(?i)(authorization|cookie|password|passwd|secret|token|api[_-]?key|credential)"
-)
+# A key names a credential when the thing it names is a credential: its last
+# word (or last two words) is one, optionally followed by `value` or `header`.
+# Matching substrings anywhere in the key redacted `max_tokens`, `tokenizer`,
+# `prompt_token_count` and `secretary`, which destroyed real evidence and broke
+# schema types such as integer usage counts.
+_CREDENTIAL_WORDS = frozenset({
+    "authorization", "auth", "token", "secret", "password", "passwd",
+    "passphrase", "credential", "credentials", "cookie", "apikey", "bearer",
+})
+_CREDENTIAL_PAIRS = frozenset({
+    ("api", "key"), ("private", "key"), ("secret", "key"), ("session", "key"),
+    ("access", "key"), ("signing", "key"), ("encryption", "key"), ("set", "cookie"),
+})
+_QUALIFIERS = frozenset({"value", "header"})
+_WORD_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_WORDS = re.compile(r"[A-Za-z0-9]+")
+
+
+def _is_credential_key(key: str) -> bool:
+    words = [word.lower() for word in _WORDS.findall(_WORD_BREAK.sub(" ", key))]
+    if words and words[-1] in _QUALIFIERS:
+        words.pop()
+    return bool(words) and (words[-1] in _CREDENTIAL_WORDS or tuple(words[-2:]) in _CREDENTIAL_PAIRS)
+
 _PATTERNS = (
     r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*",
     r"(?i)\b(?:api[_-]?key|password|secret|token)\s*[:=]\s*[^\s,;]+",
@@ -98,7 +119,7 @@ class RedactionPolicy:
                         redactions.add(path)
                         continue
                     child_path = f"{path}/{_pointer(key)}"
-                    if _CREDENTIAL.search(key):
+                    if _is_credential_key(key):
                         result_object[key] = _MARKER
                         redactions.add(child_path)
                     else:
