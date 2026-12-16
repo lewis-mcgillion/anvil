@@ -340,3 +340,16 @@ def test_json_safe_renders_naive_timestamps_as_utc():
     from datetime import datetime
 
     assert json_safe(datetime(2026, 1, 2, 3, 4, 5)) == "2026-01-02T03:04:05.000Z"
+
+
+def test_a_long_stream_response_grows_linearly(client):
+    events = [event("r0", 0, "model.requested", invocation="inv-1", payload={"model": "gpt"})]
+    for index in range(10_000):
+        events.append(event(f"k{index}", index + 1, "model.chunk", invocation="inv-1",
+                            payload={"chunk": "abcdef"}))
+    events.append(event("done", 10_001, "model.completed", invocation="inv-1", payload={}))
+    StubEventRepository.events = events
+    response = client.get(streams_url(), headers=AUTH)
+    assert response.status_code == 200, response.text[:500]
+    assert len(response.content) < 5_000_000
+    assert len(response.json()["streams"][0]["text"]) == 60_000
