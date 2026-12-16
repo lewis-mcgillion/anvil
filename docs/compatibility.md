@@ -376,15 +376,18 @@ imported. No published fixture or canonical hash changes. See
 ## Server redaction inside innocent assignments
 
 The server's mandatory capture policy used to read `NAME=value` and
-`NAME: value` assignments in one pass that skipped over every value it
+`NAME: value` assignments in passes that skipped over every value they
 matched, so an innocent name hid the credentials in its value:
 `https://h/p?access_token=…`, `env: DB_PASSWORD=…` and
-`see https://h/cb?client_secret=…` were stored in cleartext. Every name in a
-string is now judged, including names inside another assignment's value and
-query parameters, and those credentials are redacted. A bare value now also
-ends at an `&` that starts another query parameter, so
-`access_token=…&page=2` keeps `&page=2` where it used to be replaced along
-with the token. This changes default redaction behavior, which this policy
+`see https://h/cb?client_secret=…` were stored in cleartext. Those passes are
+unchanged, and a last scan over their output now judges every name, including
+names inside another assignment's value and query parameters, and redacts
+those credentials. The scan only adds redactions: nothing the policy removed
+before is kept now. A credential it finds in a query parameter ends at the
+`&` that starts the next parameter, so
+`https://h/cb?access_token=…&page=2` becomes
+`https://h/cb?access_token=[REDACTED]&page=2`, and one straight after `://`
+ends at `@`. This changes default redaction behavior, which this policy
 lists as breaking, and is made deliberately because a stored credential is a
 defect, not a contract. Events captured from now on that hold these forms are
 stored with `[REDACTED]` and lose replay eligibility. Stored events are not

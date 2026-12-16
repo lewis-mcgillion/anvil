@@ -63,18 +63,27 @@ name stays readable:
 - `NAME=value` and `NAME: value` assignments, wherever the credential word sits
   in the name: `client_secret=…` and `AWS_SECRET_ACCESS_KEY=…` become
   `client_secret=[REDACTED]`, while `tokenizer=bpe` and `sort_key=…` are kept.
-  Every name in the string is judged, including names inside another
-  assignment's value. An innocent name such as `https:` or `env:` never hides
-  what follows it, so `curl https://h/p?access_token=…&x=1` becomes
+  Every name in the string is judged, including names inside an innocent
+  assignment's value: after the rules in this list have run, a last scan
+  reads each name in what they left and replaces the value after every
+  credential name. An innocent name such as `https:` or `env:` therefore never
+  hides what follows it, so `curl https://h/p?access_token=…&x=1` becomes
   `curl https://h/p?access_token=[REDACTED]&x=1`, `env: DB_PASSWORD=…` becomes
-  `env: DB_PASSWORD=[REDACTED]`, and `x=y=DB_PASSWORD=…` is caught too.
-- Query strings: a bare value also ends at an `&` that starts another
-  parameter (`&name=`), so only the credential parameters are replaced and
-  `?code=…&refresh_token=…&page=2` keeps `code` and `page`. An `&` followed by
-  anything else is part of the value, so `password=abc&defghij` is replaced
-  whole. A name straight after `://` is URL userinfo or a host and is left to
-  the userinfo rule below, so `https://oauth2accesstoken:…@gcr.io/x` keeps its
-  host.
+  `env: DB_PASSWORD=[REDACTED]`, and `x=y=DB_PASSWORD=…` and
+  `redis://token: …` are caught too. A name inside a credential's own value
+  is replaced along with that value. The last scan only replaces more text, so
+  it never keeps anything the earlier rules removed.
+- A credential's bare value runs to the next space, `,`, `;` or quote, `&`
+  included, so `password=abc&defghij` and `access_token=…&page=2` are replaced
+  whole: `&page=2` may be part of the password. Only for a credential found
+  inside an innocent value does the last scan stop earlier. A query parameter
+  (its name follows `?`, `&` or `#`) ends at an `&` that starts another
+  parameter, so `https://h/cb?code=…&refresh_token=…&page=2` keeps `code` and
+  `page`. A name straight after `://` is URL userinfo and its value ends at
+  `@`, so the host is kept. If fewer than 6 characters come before that stop,
+  the whole bare value is replaced instead, so
+  `https://h/login?password=12345&user=bob` becomes
+  `https://h/login?password=[REDACTED]`.
 - Quoted values after `=` or `:`, as in shell exports and YAML:
   `export DB_PASSWORD="correct horse battery staple"` becomes
   `export DB_PASSWORD="[REDACTED]"`, and `API_TOKEN='…'` likewise. The quotes
@@ -134,7 +143,7 @@ regex, and each scan resumes after the lines it walked. The tests in
 `server/tests/test_capture_policy.py` time each pattern on adversarial input
 such as long runs of `a="`, unterminated quotes, repeated block headers,
 deep indentation, long query strings, many `a=b&` pairs and nested `x=y=z`
-chains. Named assignments are scanned name first: each name is read once, an
+chains. The last scan for names inside innocent values reads each name once: an
 innocent one resumes the scan after its `=` or `:`, and a value is read only
 after a credential name.
 

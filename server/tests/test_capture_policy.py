@@ -649,14 +649,21 @@ class TestShieldedCredentials:
         assert result["log"] == expected
 
     @pytest.mark.parametrize("text, expected", [
-        # `&` ends a value only where a parameter follows it, so a password
-        # holding `&` loses all of it.
-        ("password=abcdefgh&x=1", f"password={MARKER}&x=1"),
+        # A credential that the plain assignment rule finds keeps its whole
+        # value, `&` and all: `&x=1` may be part of the password.
+        ("password=abcdefgh&x=1", f"password={MARKER}"),
         ("password=abc&defghij", f"password={MARKER}"),
         ("password=abcdefgh&&x", f"password={MARKER}"),
         ("password=abcdefgh& x=1", f"password={MARKER} x=1"),
+        # Inside an innocent value, a query parameter's value ends at the
+        # `&` that starts the next parameter, unless too little is left.
+        ("see https://h/p?password=abcdefgh&x=1", f"see https://h/p?password={MARKER}&x=1"),
+        ("see https://h/p?password=abc&defghij", f"see https://h/p?password={MARKER}"),
+        ("see https://h/login?password=12345&user=bob", f"see https://h/login?password={MARKER}"),
+        # Outside a query string, `&name=` stays in the value.
+        ("env: DB_PASSWORD=pA5xyz&w0rd=Zx9q7", f"env: DB_PASSWORD={MARKER}"),
     ])
-    def test_an_ampersand_ends_a_value_only_before_another_parameter(self, text, expected):
+    def test_an_ampersand_ends_a_value_only_between_hidden_query_parameters(self, text, expected):
         result, _ = enforce("tool.requested", {"log": text})
         assert result["log"] == expected
 
@@ -690,6 +697,9 @@ class TestShieldedCredentials:
         "x=" + "&" + "a" * 200_000 + "=",
         "a=" + "/b=" * 70_000,
         "a=b " * 50_000,
+        "e:?token=ab&" * 50_000,
+        "://token:ab@" * 50_000,
+        "x:#password=" * 50_000,
     ])
     def test_query_strings_and_chains_are_scanned_in_linear_time(self, value):
         import time
@@ -717,3 +727,59 @@ class TestShieldedCredentials:
         # Eight times the input; quadratic work would take about 64 times as
         # long. The slack absorbs timer noise on a busy machine.
         assert large < small * 24 + 0.05
+
+
+class TestRedactionKeepsEverythingMainRedacted:
+    """#449 review: finding hidden credentials must not lose any that the
+    plain assignment rules already removed."""
+
+    @pytest.mark.parametrize("text, secret", [
+        ('credentials: DB_PASSWORD="correct horse battery staple"', "correct horse battery staple"),
+        ("secret: API_TOKEN='abc def ghi jkl'", "abc def ghi jkl"),
+        ('auth: password="hunter2 hunter2"', "hunter2 hunter2"),
+        ('Authorization: password="quoted secret"', "quoted secret"),
+    ])
+    def test_a_quoted_value_after_a_bare_credential_value_is_redacted(self, text, secret):
+        result, redacted = enforce("tool.requested", {"log": text})
+        assert secret not in result["log"] and redacted == ["/log"]
+
+    @pytest.mark.parametrize("text, expected", [
+        ("redis://password='correct horse battery'", f"redis://password='{MARKER}'"),
+        ("postgres://token: SECRETVALUE123", f"postgres://token: {MARKER}"),
+        (" ://api_key: SECRETVALUE123", f" ://api_key: {MARKER}"),
+        ("\u00e9://DB_PASSWORD:SECRETVALUE123", f"\u00e9://DB_PASSWORD:{MARKER}"),
+        ("url= ://api_key=SECRETVALUE123", f"url= ://api_key={MARKER}"),
+        ("redis://token=SECRETVALUE123/0", f"redis://token={MARKER}"),
+    ])
+    def test_a_credential_name_straight_after_a_scheme_is_judged(self, text, expected):
+        result, _ = enforce("tool.requested", {"log": text})
+        assert result["log"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("export DB_PASSWORD=pA5&w0rd=Zx9q7", f"export DB_PASSWORD={MARKER}"),
+        ("?password=12345&user=bob", f"?password={MARKER}"),
+        ("'token:abc12&page=2", f"'token:{MARKER}"),
+        ("access_token=SECRETVALUE123&page=2", f"access_token={MARKER}"),
+    ])
+    def test_a_password_holding_an_ampersand_parameter_is_redacted_whole(self, text, expected):
+        result, _ = enforce("tool.requested", {"log": text})
+        assert result["log"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("env: password=abc:token=defghijk", f"env: password={MARKER}"),
+        ("env: password=abcdef&token=ghijklmn", f"env: password={MARKER}"),
+        ("env: DB_PASSWORD=x=api_key=abcdefgh", f"env: DB_PASSWORD={MARKER}"),
+    ])
+    def test_a_name_inside_a_credential_value_is_replaced_with_it(self, text, expected):
+        result, _ = enforce("tool.requested", {"log": text})
+        assert result["log"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("https://bob:token=abcdefgh@host/x", f"https://bob:{MARKER}@host/x"),
+        ("env: https://oauth2accesstoken:ya29secretvalue@gcr.io/v2/x",
+         f"env: https://oauth2accesstoken:{MARKER}@gcr.io/v2/x"),
+        ("redis://token:abcdefgh@cache:6379/0", f"redis://token:{MARKER}@cache:6379/0"),
+    ])
+    def test_url_userinfo_keeps_its_host(self, text, expected):
+        result, _ = enforce("tool.requested", {"log": text})
+        assert result["log"] == expected
