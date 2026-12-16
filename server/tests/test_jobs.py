@@ -88,3 +88,84 @@ async def test_rejected_heartbeat_aborts_export_without_publishing(monkeypatch):
     assert not await asyncio.wait_for(process_export(None, None, None), 1)
     assert started.is_set() and cancelled.is_set()
     assert published == []
+
+
+class _Result:
+    def __init__(self, value):
+        self.value = value
+
+    def scalar_one_or_none(self):
+        return self.value
+
+
+def _abandon_harness(monkeypatch, returned_status):
+    """Run JobQueue.abandon against a recording connection instead of PostgreSQL."""
+    from contextlib import asynccontextmanager
+
+    calls = {"connections": [], "statements": [], "reopened": []}
+    connection = object.__new__(type("Connection", (), {}))
+
+    async def execute(statement, parameters):
+        calls["statements"].append((" ".join(str(statement).split()), parameters))
+        return _Result(returned_status)
+
+    connection.execute = execute
+
+    @asynccontextmanager
+    async def project_connection(engine, project_id):
+        calls["connections"].append((engine, project_id))
+        yield connection
+
+    async def reopen_seal_run(*args):
+        calls["reopened"].append(args)
+
+    monkeypatch.setattr("anvil_server.jobs.project_connection", project_connection)
+    monkeypatch.setattr("anvil_server.jobs._reopen_seal_run", reopen_seal_run)
+    return calls, connection
+
+
+ABANDON_SQL = (
+    "UPDATE jobs SET "
+    "status = CASE WHEN status = 'cancelling' THEN 'cancelled' ELSE 'failed' END, "
+    "outcome = CASE WHEN status = 'cancelling' THEN 'cancelled' ELSE 'failed' END, "
+    "error = :error, finished_at = clock_timestamp(), "
+    "lease_token = NULL, lease_expires_at = NULL, heartbeat_at = NULL "
+    "WHERE project_id = :project AND id = :id "
+    "AND status IN ('running', 'cancelling') "
+    "AND lease_expires_at > clock_timestamp() "
+    "RETURNING status"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+async def test_abandon_fails_a_live_leased_job_and_reopens_its_seal_run(monkeypatch, status):
+    from uuid import uuid4
+
+    calls, connection = _abandon_harness(monkeypatch, status)
+    engine, project_id, job_id = object(), uuid4(), uuid4()
+
+    result = await JobQueue(engine, timedelta(seconds=30)).abandon(
+        project_id, job_id, "unexpected RuntimeError")
+
+    assert result == status
+    assert calls["connections"] == [(engine, project_id)]
+    assert calls["statements"] == [(ABANDON_SQL, {
+        "project": project_id, "id": job_id, "error": "unexpected RuntimeError"})]
+    assert len(calls["reopened"]) == 1
+    reopened_connection, reopened_project, reopened_job = calls["reopened"][0]
+    assert reopened_connection is connection
+    assert (reopened_project, reopened_job) == (project_id, job_id)
+
+
+@pytest.mark.asyncio
+async def test_abandon_leaves_a_job_without_a_live_lease_and_its_run_alone(monkeypatch):
+    from uuid import uuid4
+
+    calls, _ = _abandon_harness(monkeypatch, None)
+    project_id, job_id = uuid4(), uuid4()
+
+    assert await JobQueue(object(), timedelta(seconds=30)).abandon(
+        project_id, job_id, "unexpected KeyError") is None
+    assert len(calls["statements"]) == 1
+    assert calls["reopened"] == []
