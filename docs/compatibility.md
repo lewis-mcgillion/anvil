@@ -248,6 +248,16 @@ defines as invalid, raises `ValueError` instead of mapping. Records stay
 `opentelemetry-sdk` is a test-only dependency, and the SDK runtime does not
 import it.
 
+## Project creation over HTTP
+
+`POST /v1/projects` (`createProject`) used to answer `503 not_ready` to
+every caller, credentials or not, although the server was ready. It now
+answers `401` with `WWW-Authenticate: Bearer` when the request carries no
+bearer credential, and `501` with the new error code `not_implemented`
+otherwise, because projects are provisioned by an operator. Both statuses
+are documented on the operation. A new error code is an additive change;
+no response that used to succeed changes.
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one
