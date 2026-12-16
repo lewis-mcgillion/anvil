@@ -287,6 +287,14 @@ defines as invalid, raises `ValueError` instead of mapping. Records stay
 `opentelemetry-sdk` is a test-only dependency, and the SDK runtime does not
 import it.
 
+## Problem documents for unrouted requests
+
+An unknown path used to return FastAPI's default `404 application/json`
+body `{"detail": "Not Found"}`, and a wrong method `405 {"detail": "Method
+Not Allowed"}`. Both now return `application/problem+json`: `404
+not_found`, and `405` with the new code `method_not_allowed` and an `Allow`
+header. Statuses are unchanged; the body now matches every other error.
+
 ## Project creation over HTTP
 
 `POST /v1/projects` (`createProject`) used to answer `503 not_ready` to
