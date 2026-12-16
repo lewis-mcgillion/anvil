@@ -13,13 +13,16 @@ empty database, PostgreSQL initializes `anvil` as the migration owner. The API
 and worker use `anvil_runtime`, a separate non-owner, non-superuser role with no
 RLS bypass. Start PostgreSQL with `docker compose up -d postgres`, apply the SQL
 migrations as `anvil`, then provision the runtime role and grants, stopping on
-any failure:
+any failure. `python scripts/apply_migrations.py --check` fails if this list
+drifts from the authoritative order in `docs/compatibility.md`:
 
 ```sh
-for migration in 0001_core 0002_jobs 0002_authorization 0002_administration \
+for migration in 0001_core 0002_authorization 0002_jobs 0002_administration \
   0003_run_metadata 0004_seal_jobs 0005_agent_versions 0006_archive_jobs \
   0007_comparisons 0008_privacy_deletion 0008_attempt_evidence 0009_fault_reports \
-  0010_background_jobs 0011_capture_quota 0012_scrub_key_secrets 0013_reexecutions; do
+  0010_background_jobs 0011_capture_quota 0012_scrub_key_secrets 0013_reexecutions \
+  0014_suites 0015_artifact_run_scope 0016_project_rls \
+  0017_open_capture_index 0018_retention_index; do
   docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U anvil -d anvil \
     -f "/anvil-migrations/${migration}.sql" || exit 1
 done
@@ -33,7 +36,8 @@ the dashboard does not embed API credentials. Both exposed ports bind only to
 loopback. This is a local development deployment, not a public TLS endpoint.
 
 The provisioning script is safe to rerun after every migration. It grants the
-runtime role schema usage and table CRUD, excluding `schema_migrations`; the
+runtime role schema usage and table CRUD, except `schema_migrations`, which it
+may only read so readiness can check the applied migrations; the
 role receives no ownership, role memberships or DDL privileges. Provisioning
 fails if the runtime role has been granted membership in another role. Do not
 rerun migrations against an existing database without inspecting

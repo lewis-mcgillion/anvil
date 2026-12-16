@@ -9,6 +9,36 @@ class IncompleteCapture(ValueError):
     pass
 
 
+_REQUESTS = {"tool.requested": "tool", "model.requested": "model"}
+_RESOLUTIONS = {"tool.completed": "tool", "tool.failed": "tool",
+                "model.completed": "model", "model.failed": "model"}
+
+
+def _invocations_resolved(events: list[dict]) -> bool:
+    """Whether every request is resolved by a later event of its own kind.
+
+    Counting requests against resolutions of any kind let a tool call that
+    only a model completion answered, or a completion stored before its
+    request, seal as complete. Events are walked in stream order, so a
+    resolution must follow the request it answers.
+    """
+    pending: Counter = Counter()
+    for event in sorted(events, key=lambda item: (str(item["stream_id"]), item["sequence"])):
+        kind = _REQUESTS.get(event["type"]) or _RESOLUTIONS.get(event["type"])
+        if kind is None:
+            continue
+        key = (event.get("invocation_id"), kind)
+        if key[0] is None:
+            return False
+        if event["type"] in _REQUESTS:
+            pending[key] += 1
+        elif pending[key] == 0:
+            return False
+        else:
+            pending[key] -= 1
+    return not +pending
+
+
 def seal(run_id: str, project_id: str, events: list[dict], streams: list[dict],
          gaps: list[dict], acknowledge_incomplete: bool = False,
          schema_version: str = "1") -> dict:
@@ -52,9 +82,7 @@ def seal(run_id: str, project_id: str, events: list[dict], streams: list[dict],
 
     if any(visit(event_id) for event_id in by_id):
         issues.append("causal cycle")
-    requested = Counter(event.get("invocation_id") for event in events if event["type"] in {"tool.requested", "model.requested"})
-    completed = Counter(event.get("invocation_id") for event in events if event["type"] in {"tool.completed", "tool.failed", "model.completed", "model.failed"})
-    if any(invocation is None or requested[invocation] != completed[invocation] for invocation in requested | completed):
+    if not _invocations_resolved(events):
         issues.append("unmatched or ambiguous invocation")
     if gaps:
         issues.append("capture gap")
