@@ -36,9 +36,20 @@ with AnvilClient(
 Hooks themselves are synchronous local operations: they sanitize, validate
 and enqueue without network waits. A run the client creates records on the
 stream the server registered for it, and every event batch is sent with the
-client's `project_id`. `run_id=...` attaches a fresh capture stream to an
-existing run instead of creating one; the server accepts only streams it has
-registered, so use it with a run whose stream the caller already controls.
+client's `project_id`.
+
+To attach to a run created through the API instead, pass both identifiers
+that `POST /v1/projects/{project_id}/runs` returned. The server accepts events
+only on streams it registered, so `run_id` without `stream_id` (or the
+reverse) raises `ValueError` before any request is made. Attach only to a run
+that has no events yet; resuming a run that already has events is not
+supported.
+
+```python
+created = ...  # the JSON body of POST /v1/projects/{project_id}/runs
+with client.run("support-agent", run_id=created["id"], stream_id=created["stream_id"]) as run:
+    run.message("user", "hello")
+```
 
 Run contexts emit `run.started` and a successful or failed terminal event,
 but **do not seal a recording or claim complete capture**. Sealing remains

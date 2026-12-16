@@ -66,7 +66,7 @@ def test_nested_runs_spans_and_copy_on_capture() -> None:
     transport = RecordingTransport()
     policy = RedactionPolicy(allow=("/content", "/arguments", "/result"))
     with client(transport, redaction=policy) as sdk:
-        with sdk.run("outer", run_id=uuid7()) as outer:
+        with sdk.run("outer", run_id=uuid7(), stream_id=uuid7()) as outer:
             assert current_run() is outer
             root = outer.message("user", "hello")
             value = {"items": [1]}
@@ -76,7 +76,7 @@ def test_nested_runs_spans_and_copy_on_capture() -> None:
                 outer.tool_completed("lookup", {"items": [1]}, "ok")
                 with outer.span():
                     outer.message("assistant", "nested")
-            with sdk.run("inner", run_id=uuid7()) as inner:
+            with sdk.run("inner", run_id=uuid7(), stream_id=uuid7()) as inner:
                 assert current_run() is inner
             assert current_run() is outer
             outer.message("assistant", "done")
@@ -94,7 +94,7 @@ def test_nested_runs_spans_and_copy_on_capture() -> None:
 def test_explicit_invocation_handles_are_stable_and_distinct() -> None:
     transport = RecordingTransport()
     with client(transport) as sdk:
-        with sdk.run("agent", run_id=uuid7()) as run:
+        with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
             parent = run.message("user", "hello")
             first = run.invocation(parent_event_ids=(parent,))
             second = run.invocation()
@@ -135,7 +135,7 @@ def test_original_exception_and_context_restored() -> None:
     original = RuntimeError(CANARY)
     with client(transport) as sdk:
         with pytest.raises(RuntimeError) as caught:
-            with sdk.run("failure", run_id=uuid7()):
+            with sdk.run("failure", run_id=uuid7(), stream_id=uuid7()):
                 raise original
         assert caught.value is original
         with pytest.raises(CaptureError):
@@ -149,7 +149,7 @@ def test_capture_cleanup_error_does_not_replace_agent_exception() -> None:
     with client(transport) as sdk:
         with pytest.warns(CaptureWarning, match="terminal capture failed"):
             with pytest.raises(KeyError, match="original"):
-                with sdk.run("agent", run_id=uuid7()):
+                with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()):
                     sdk.close()
                     raise KeyError("original")
     with pytest.raises(CaptureError):
@@ -163,7 +163,7 @@ def test_async_context_cancellation_and_task_isolation() -> None:
             started = asyncio.Event()
 
             async def cancelled() -> None:
-                async with sdk.run("cancelled", run_id=uuid7()) as run:
+                async with sdk.run("cancelled", run_id=uuid7(), stream_id=uuid7()) as run:
                     started.set()
                     assert current_run() is run
                     await asyncio.Event().wait()
@@ -175,7 +175,7 @@ def test_async_context_cancellation_and_task_isolation() -> None:
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            async with sdk.run("survivor", run_id=uuid7()) as survivor:
+            async with sdk.run("survivor", run_id=uuid7(), stream_id=uuid7()) as survivor:
                 survivor.message("assistant", "still running")
         assert sum(e["type"] == "run.failed" for e in transport.events) == 1
         assert_contract(transport.events)
@@ -191,7 +191,7 @@ def test_redaction_allows_only_selected_fields_and_scrubs_nested_secrets() -> No
         patterns=(CANARY,),
     )
     with client(transport, redaction=policy) as sdk:
-        with sdk.run("agent", run_id=uuid7()) as run:
+        with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
             run.model_requested("model", {
                 "messages": [{"text": CANARY, "private": "do-not-export", "api_key": "key"}],
                 "headers": {"arbitrary": CANARY},
@@ -215,7 +215,7 @@ def test_stream_fragments_and_errors_never_enter_buffers() -> None:
     transport = RecordingTransport()
     transport.release.clear()
     sdk = client(transport, redaction=RedactionPolicy(allow=("/chunk",)))
-    with sdk.run("stream", run_id=uuid7()) as run:
+    with sdk.run("stream", run_id=uuid7(), stream_id=uuid7()) as run:
         for i, fragment in enumerate((CANARY[:8], CANARY[8:])):
             run.model_chunk(i, fragment)
         run.emit("tool.failed", {"tool_name": "tool", "arguments": CANARY, "error": {"type": "Error", "message": CANARY}})
@@ -238,7 +238,7 @@ def test_stream_fragments_and_errors_never_enter_buffers() -> None:
 def test_rejected_events_never_export(event_type, payload) -> None:
     transport = RecordingTransport()
     with client(transport, redaction=RedactionPolicy(allow=("/content",))) as sdk:
-        with sdk.run("agent", run_id=uuid7()) as run:
+        with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
             with pytest.raises((CaptureError, ValueError)):
                 run.emit(event_type, payload)
     assert [e["type"] for e in transport.events] == ["run.started", "run.completed"]
@@ -256,8 +256,8 @@ def test_invalid_context_lifetimes_and_identifiers() -> None:
     transport = RecordingTransport()
     with client(transport) as sdk:
         with pytest.raises(ValueError):
-            sdk.run("agent", run_id=uuid7(), trace_id="bad")
-        run = sdk.run("agent", run_id=uuid7())
+            sdk.run("agent", run_id=uuid7(), stream_id=uuid7(), trace_id="bad")
+        run = sdk.run("agent", run_id=uuid7(), stream_id=uuid7())
         with pytest.raises(CaptureError):
             run.message("user", "outside")
         with run:
@@ -271,7 +271,7 @@ def test_invalid_context_lifetimes_and_identifiers() -> None:
         with pytest.raises(CaptureError):
             run.__enter__()
     with pytest.raises(CaptureError):
-        sdk.run("agent", run_id=uuid7()).__enter__()
+        sdk.run("agent", run_id=uuid7(), stream_id=uuid7()).__enter__()
 
 
 def test_overflow_is_nonblocking_bounded_and_emits_gap() -> None:
@@ -279,7 +279,7 @@ def test_overflow_is_nonblocking_bounded_and_emits_gap() -> None:
     transport.release.clear()
     sdk = client(transport, exporter=ExporterConfig(max_events=2, request_timeout=2))
     with pytest.warns(CaptureWarning):
-        with sdk.run("overflow", run_id=uuid7()) as run:
+        with sdk.run("overflow", run_id=uuid7(), stream_id=uuid7()) as run:
             assert transport.entered.wait(1)
             start = time.monotonic()
             for _ in range(10):
@@ -304,12 +304,38 @@ def test_size_limit_gap_and_byte_limit() -> None:
     ]:
         transport = RecordingTransport()
         sdk = client(transport, exporter=config, redaction=RedactionPolicy(allow=("/content",)))
-        with sdk.run("agent", run_id=uuid7()) as run:
+        with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
             with pytest.warns(CaptureWarning):
                 run.message("user", "x" * (300 * 1024 if reason == "size_limit" else 10 * 1024))
         with pytest.raises(CaptureIncomplete):
             sdk.close()
         assert any(e["type"] == "capture.gap" and e["payload"]["reason"] == reason for e in transport.events)
+
+
+def test_attaching_to_a_run_records_on_its_stream_without_creating_one() -> None:
+    transport = RecordingTransport()
+    run_id, stream_id = uuid7(), uuid7()
+    with client(transport) as sdk:
+        with sdk.run("agent", run_id=run_id, stream_id=stream_id) as run:
+            assert (run.run_id, run.stream_id) == (run_id, stream_id)
+    assert not [path for path, _, _, _ in transport.calls if path.endswith("/runs")]
+    assert {(e["run_id"], e["stream_id"]) for e in transport.events} == {(run_id, stream_id)}
+    assert [e["sequence"] for e in transport.events] == [0, 1]
+
+
+@pytest.mark.parametrize(("arguments", "message"), [
+    ({"run_id": "RUN"}, "run_id requires the run's stream_id"),
+    ({"stream_id": "STREAM"}, "stream_id requires run_id"),
+    ({"run_id": "RUN", "stream_id": "not-a-uuid"}, "expected UUIDv7"),
+])
+def test_attaching_needs_both_identifiers_and_fails_before_any_request(arguments, message) -> None:
+    transport = RecordingTransport()
+    identifiers = {"RUN": uuid7(), "STREAM": uuid7()}
+    arguments = {key: identifiers.get(value, value) for key, value in arguments.items()}
+    with client(transport) as sdk:
+        with pytest.raises(ValueError, match=message):
+            sdk.run("agent", **arguments)
+    assert transport.calls == []
 
 
 @pytest.mark.parametrize("first", [
@@ -321,7 +347,7 @@ def test_retries_preserve_identity_and_request_bytes(first) -> None:
     transport = RecordingTransport()
     transport.responses = [first]
     with client(transport) as sdk:
-        with sdk.run("agent", run_id=uuid7()):
+        with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()):
             pass
     assert transport.calls[0][1:3] == transport.calls[1][1:3]
     assert transport.calls[0][3] == 1.0
@@ -343,7 +369,7 @@ def test_terminal_export_failure_is_explicit_and_not_retried(response) -> None:
     transport = RecordingTransport()
     transport.responses = [response]
     sdk = client(transport)
-    with sdk.run("agent", run_id=uuid7()):
+    with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()):
         pass
     with pytest.raises(CaptureIncomplete):
         sdk.close()
@@ -357,7 +383,7 @@ def test_flush_deadline_close_interrupts_retry_backoff() -> None:
     transport = RecordingTransport()
     transport.responses = [Response(429, {"Retry-After": "5"}, b"")]
     sdk = client(transport)
-    with sdk.run("agent", run_id=uuid7()):
+    with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()):
         pass
     assert transport.entered.wait(1)
     before = time.monotonic()
@@ -373,7 +399,7 @@ def test_async_flush_cancellation_does_not_block_loop_or_lose_worker() -> None:
         transport = RecordingTransport()
         transport.release.clear()
         sdk = AsyncAnvilClient(transport=transport)
-        async with sdk.run("agent", run_id=uuid7()):
+        async with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()):
             pass
         task = asyncio.create_task(sdk.flush())
         await asyncio.sleep(0.01)
@@ -444,7 +470,7 @@ class ContiguousServer(RecordingTransport):
 def test_refused_batch_reuses_sequences_so_later_events_are_stored(refusals) -> None:
     transport = ContiguousServer()
     sdk = client(transport)
-    with sdk.run("agent", run_id=uuid7()) as run:
+    with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
         sdk.flush()
         transport.responses = list(refusals)
         run.message("user", "lost")
@@ -480,7 +506,7 @@ def test_refused_batch_reuses_sequences_so_later_events_are_stored(refusals) -> 
 def test_ambiguous_or_terminal_failure_never_reuses_sequences(failures) -> None:
     transport = RecordingTransport()
     sdk = client(transport)
-    with sdk.run("agent", run_id=uuid7()) as run:
+    with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
         sdk.flush()
         transport.responses = list(failures)
         run.message("user", "lost")
@@ -507,7 +533,7 @@ def test_refused_gap_marker_is_sent_later_so_the_loss_stays_visible() -> None:
     # contiguously with nothing recording the loss (ADR 0003).
     transport = ContiguousServer()
     sdk = client(transport)
-    with sdk.run("agent", run_id=uuid7()) as run:
+    with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
         sdk.flush()
         transport.responses = [Response(503, {}, b"")] * 6
         run.message("user", "lost")

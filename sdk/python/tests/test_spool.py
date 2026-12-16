@@ -392,7 +392,7 @@ class TestExporterIntegration:
             exporter=ExporterConfig(max_attempts=1, request_timeout=0.1),
             spool=SpoolConfig(directory=directory),
         )
-        with client.run("agent", run_id=uuid7()) as run:
+        with client.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
             run.message("user", "hello")
             for _ in range(200):
                 if client.spool.status.records:
@@ -413,7 +413,7 @@ class TestExporterIntegration:
             exporter=ExporterConfig(max_attempts=1, request_timeout=0.1),
             spool=SpoolConfig(directory=directory),
         )
-        with client.run("agent", run_id=uuid7()) as run:
+        with client.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
             run.message("user", f"my key is {SECRET}")
             for _ in range(200):
                 if client.spool.status.records:
@@ -431,7 +431,7 @@ class TestExporterIntegration:
             exporter=ExporterConfig(max_attempts=1, request_timeout=0.1),
             spool=SpoolConfig(directory=directory, max_records=1),
         )
-        with client.run("agent", run_id=uuid7()) as run:
+        with client.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
             for index in range(5):
                 run.message("user", f"message {index}")
             time.sleep(0.2)
