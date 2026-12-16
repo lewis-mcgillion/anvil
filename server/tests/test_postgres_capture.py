@@ -184,21 +184,23 @@ async def test_sdk_reuses_sequences_after_long_retry_after_429(engine, monkeypat
         engine, monkeypatch, [Response(429, {"Retry-After": "30"}, b"")], later_messages=1)
 
 
-class SlowFirstBatchTransport:
-    """Real HTTP transport that holds the first event batch so a backlog builds up."""
+class HeldFirstBatchTransport:
+    """Real HTTP transport that holds the first event batch until released, so a backlog builds up."""
 
-    def __init__(self, inner, delay):
+    def __init__(self, inner):
         self.inner = inner
-        self.delay = delay
+        self.release = threading.Event()
         self.statuses: list[int] = []
+        self.sizes: list[int] = []
 
     def post(self, path, body, idempotency_key, timeout):
         batch = path.split("?")[0].endswith("events:batch")
         if batch and not self.statuses:
-            time.sleep(self.delay)
+            assert self.release.wait(60)
         response = self.inner.post(path, body, idempotency_key, timeout)
         if batch:
             self.statuses.append(response.status)
+            self.sizes.append(len(json.loads(body)["events"]))
         return response
 
 
@@ -210,21 +212,23 @@ async def test_sdk_batches_of_large_events_fit_the_servers_batch_limit(engine, m
     monkeypatch.setenv("ANVIL_CURSOR_SECRET", CURSOR_SECRET.decode())
 
     def upload(endpoint):
-        transport = SlowFirstBatchTransport(HTTPTransport(endpoint, capture), delay=0.8)
+        transport = HeldFirstBatchTransport(HTTPTransport(endpoint, capture))
         sdk = AnvilClient(project_id=str(PROJECT), transport=transport,
                           redaction=RedactionPolicy(allow=("/content",)))
         with sdk.run("backlog-agent") as run:
             for index in range(900):
                 run.message("user", f"{index:06d}" + "x" * 10_000)
+            transport.release.set()
         try:
             sdk.close(timeout=60)
         except CaptureIncomplete:
             pass  # Reported through the status assertions below, which name the cause.
-        return run.run_id, transport.statuses, sdk.status
+        return run.run_id, transport.statuses, transport.sizes, sdk.status
 
     with LiveServer(app) as endpoint:
-        run_id, statuses, status = await asyncio.to_thread(upload, endpoint)
+        run_id, statuses, sizes, status = await asyncio.to_thread(upload, endpoint)
     assert 413 not in statuses, statuses
+    assert max(sizes) > 300, sizes  # A batch near the 4 MiB boundary was formed.
     assert status.dropped_events == 0, status
     assert status.failed_batches == 0, status
 

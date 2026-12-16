@@ -357,15 +357,18 @@ def test_the_event_size_limit_leaves_room_for_the_servers_measure(spare, reason)
 
 def test_a_backlog_of_large_events_is_sent_in_batches_the_server_accepts() -> None:
     transport = RecordingTransport()
-    sdk = client(transport, exporter=ExporterConfig(request_timeout=10.0),
+    sdk = client(transport, exporter=ExporterConfig(request_timeout=120.0),
                  redaction=RedactionPolicy(allow=("/content",)))
     transport.release.clear()
-    # Hold the first batch while the backlog builds, as a slow server would.
-    threading.Timer(0.5, transport.release.set).start()
+    # Hold the first request until the whole backlog is queued, as a slow
+    # server would. Releasing on emission finishing, not on a timer, keeps
+    # the test independent of how fast this machine emits.
     with sdk.run("agent", run_id=uuid7()) as run:
         for index in range(900):
             run.message("user", f"{index:06d}" + "x" * 10_000)
-    sdk.close(timeout=30)
+        assert transport.entered.wait(30)
+        transport.release.set()
+    sdk.close(timeout=60)
     batches = [json.loads(body)["events"] for path, body, _, _ in transport.calls
                if path.split("?")[0].endswith("events:batch")]
     assert sdk.status.dropped_events == 0
