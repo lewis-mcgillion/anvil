@@ -40,7 +40,7 @@ uv pip install --python .venv-casdk/bin/python --no-deps -e ./sdk/python -e adap
 
 The capture tests also need the Python capture SDK (`anvil`, the `sdk` extra),
 installed beside the lock as above. Without `claude-agent-sdk` the four SDK
-spike tests and the eleven capture tests skip. Without a `claude` binary the
+spike tests and the 22 capture tests skip. Without a `claude` binary the
 seven CLI tests skip. A missing or unpinned CLI or SDK is the only reason a test
 skips. Neither needs provider credentials or network beyond `127.0.0.1`. Every
 CLI run and every SDK query is bounded at 180 seconds, so a stalled `claude`
@@ -110,10 +110,15 @@ Sources, all passive:
 | SDK message stream | `message.created` for assistant and user or tool turns, `state.checkpoint` labelled `claude-agent-sdk.session` (from the `init` message) and `claude-agent-sdk.result` (from `ResultMessage`). `task_started` emits no event; it only maps a subagent to its `Agent` call |
 
 The relay forwards request and response bodies unchanged and only reads them.
-Forwarding never depends on the capture: the relay copies each upstream line
-to the client first, and every capture step (decoding, parsing, assembling,
-calling the capture) runs under a guard that records a failure in
-`capture.errors`.
+Forwarding never depends on the capture's result: every capture step
+(decoding, parsing, assembling, calling the capture) runs under a guard that
+records a failure in `capture.errors`. For a stream, the relay copies each
+upstream line to the client before the capture reads it. For a whole
+(non-streamed or error) response, it reads the body, records it, then writes
+it to the client, so the capture is complete before the client can act. The
+capture can delay that write by its own processing time (redaction and schema
+validation, done under a lock shared with other calls), but it never changes
+the bytes.
 Request headers, credentials included, go upstream and are never recorded. It
 forwards other paths, such as `count_tokens`, without recording them. It is not
 a byte-identical proxy at the HTTP layer: it sends `Accept-Encoding: identity`
@@ -222,15 +227,17 @@ The conformance tests (`tests/test_capture.py`, sample agent in
   upstream untouched, and a stream the capture cannot parse fails only the
   captured call;
 - capture failures: a request nested 70 levels deep, a stream event nested
-  80 deep, a stream line that is not UTF-8, and requests `json.loads` rejects
-  (a 5000-digit integer, nesting past the recursion limit, a JSON array) pass
+  80 deep, a stream line that is not UTF-8, a 2xx whole response that is not
+  JSON or not a JSON object, and requests `json.loads` rejects (a 5000-digit
+  integer, nesting past the recursion limit, a JSON array) pass
   through the real relay byte for byte, and the capture records each error and
   raises at exit, keeping request-first event order;
 - request first at exit: a model request still being recorded when the block
   exits gets no events, rather than an ending with no request;
 - relay hardening: a URL without the token is refused, a chunked request body
-  is forwarded whole, a `begin` or an observer that raises, on a whole or a
-  streamed response, does not change the response and is reported, closing the
+  is forwarded whole, a `begin` that raises (on a whole or a streamed
+  response) or a stream observer that raises does not change the response and
+  is reported, closing the
   relay aborts an upstream call still waiting for headers, and an upstream
   connection that completes after close is closed before a request is sent.
 

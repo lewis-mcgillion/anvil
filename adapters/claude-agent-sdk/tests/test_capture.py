@@ -918,6 +918,7 @@ def _captured(upstream_port: int, inside) -> dict:
 def test_undecodable_upstream_stream_is_forwarded_whole_and_fails_the_capture(isolated_process_env):
     """A stream line that is not UTF-8 (a misbehaving gateway) reaches the
     client byte for byte; the capture records the failure instead."""
+    _sdk()
     from anvil_claude_agent_sdk import Ineligible
 
     events = _stream_events(REPLY_MESSAGE)
@@ -955,6 +956,7 @@ def test_request_the_capture_cannot_parse_is_forwarded_and_fails_the_capture(iso
                                                                              request_body, error):
     """A Messages request ``json.loads`` rejects is forwarded unchanged, and
     the capture fails instead of silently missing the call."""
+    _sdk()
     from anvil_claude_agent_sdk import Ineligible
 
     stream = _sse(_stream_events(REPLY_MESSAGE))
@@ -978,9 +980,46 @@ def test_request_the_capture_cannot_parse_is_forwarded_and_fails_the_capture(iso
     assert not [e for e in outcome["events"] if e["type"].startswith("model.")]
 
 
+@pytest.mark.parametrize("reply, error", [
+    (b"<html>gateway</html>", "JSONDecodeError"),
+    (b"[1, 2]", "ValueError"),
+], ids=["not-json", "not-an-object"])
+def test_whole_response_the_capture_cannot_parse_is_forwarded_and_fails_the_capture(isolated_process_env,
+                                                                                   reply, error):
+    """A 2xx non-streamed response the capture cannot parse (a misbehaving
+    gateway) reaches the client byte for byte; the capture records the
+    failure and ends the call with ``model.failed``."""
+    _sdk()
+    from anvil_claude_agent_sdk import Ineligible
+
+    upstream, received = _upstream({"/v1/messages": ("application/json", reply)})
+    isolated_process_env({"NO_PROXY": "127.0.0.1"})
+    request = json.dumps({"model": "m", "messages": []}).encode()
+    replies: list = []
+
+    async def inside(capture, active):
+        if active:
+            replies.append(await asyncio.to_thread(_post, capture.relay_url + "/v1/messages", request))
+
+    try:
+        outcome = _captured(upstream.server_address[1], inside)
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+    assert received == [request] and replies == [reply]
+    capture = outcome["capture"]
+    assert capture.errors == [f"model.response: {error}"]
+    assert isinstance(outcome["exit"], Ineligible)
+    assert_contract(outcome["events"])
+    [group] = by_invocation([e for e in outcome["events"] if e["type"].startswith("model.")]).values()
+    assert [e["type"] for e in group] == ["model.requested", "model.failed"]
+    assert [i["status"] for i in capture.invocations()] == ["failed"]
+
+
 def test_model_call_arriving_as_the_block_exits_keeps_request_first(isolated_process_env, monkeypatch):
     """A request still being recorded when ``instrument`` exits must not end
     up with a terminal event and no ``model.requested``."""
+    _sdk()
     from anvil_claude_agent_sdk import capture as capture_module
 
     upstream, _ = _upstream({"/v1/messages": ("text/event-stream", _sse(_stream_events(REPLY_MESSAGE)))})
