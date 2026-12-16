@@ -375,14 +375,14 @@ def test_ready_when_every_migration_is_applied_and_the_secret_is_set(monkeypatch
 def test_not_ready_when_a_migration_is_missing(monkeypatch, caplog):
     from anvil_server.app import REQUIRED_MIGRATIONS
 
-    assert REQUIRED_MIGRATIONS[-1] == "0017_open_capture_index"
+    assert REQUIRED_MIGRATIONS[-1] == "0018_retention_index"
     response, _ = _ready_with(monkeypatch, REQUIRED_MIGRATIONS[:-1])
 
     assert response.status_code == 503
     assert response.headers["content-type"] == "application/problem+json"
     assert response.json()["code"] == "not_ready"
     assert response.json()["detail"] == "Database schema is not fully migrated"
-    assert "Readiness: migrations not applied: 0017_open_capture_index" in caplog.text
+    assert "Readiness: migrations not applied: 0018_retention_index" in caplog.text
 
 
 def test_not_ready_names_every_missing_migration_in_order(monkeypatch, caplog):

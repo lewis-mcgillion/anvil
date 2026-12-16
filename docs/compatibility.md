@@ -234,7 +234,7 @@ Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
 `0008_privacy_deletion`, `0008_attempt_evidence`, `0009_fault_reports`,
 `0010_background_jobs`, `0011_capture_quota`, `0012_scrub_key_secrets`,
 `0013_reexecutions`, `0014_suites`, `0015_artifact_run_scope`, `0016_project_rls`,
-then `0017_open_capture_index`.
+`0017_open_capture_index`, then `0018_retention_index`.
 
 ## Project row-level security
 
@@ -253,6 +253,15 @@ Migration `0017_open_capture_index` replaces the partial index
 (open and sealing runs), which serves the per-project open-bytes quota check.
 It builds the index inside the migration's transaction, which blocks writes to
 `runs` while it builds.
+
+## Retention index
+
+Migration `0018_retention_index` adds `runs_retention_finished` and
+`runs_retention_unfinished`, partial indexes over sealed, unheld runs by
+`finished_at` and (for unfinished runs) `created_at`, which serve the
+retention sweep. They build inside the migration's transaction, which blocks
+writes to `runs` while they build. The worker now sweeps retention when it starts and then at most
+once a minute, rather than before every job and on every idle tick.
 
 ## Capture key scopes
 
