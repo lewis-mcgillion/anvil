@@ -532,6 +532,118 @@ def test_refused_gap_marker_is_sent_later_so_the_loss_stays_visible() -> None:
     assert_contract(stored)
 
 
+def test_redaction_keeps_token_counts_in_model_usage() -> None:
+    transport = RecordingTransport()
+    with client(transport, redaction=RedactionPolicy(allow=("/response", "/usage"))) as sdk:
+        with sdk.run("agent", run_id=uuid7()) as run:
+            run.emit("model.completed", {
+                "model": "m", "response": {}, "usage": {"input_tokens": 12, "output_tokens": 34},
+            })
+    completed = next(e["payload"] for e in transport.events if e["type"] == "model.completed")
+    assert completed["usage"] == {"input_tokens": 12, "output_tokens": 34}
+    assert completed["redactions"] == []
+    assert completed["replay_safe"] is True
+    assert_contract(transport.events)
+
+
+def test_redaction_scrubs_credential_keys_but_not_token_limits() -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply("model.requested", {
+        "model": "m",
+        "request": {"max_tokens": 256, "tokenizer": "x", "access_token": "s", "api_key": "k"},
+    })
+    assert payload["request"] == {
+        "max_tokens": 256, "tokenizer": "x", "access_token": "[REDACTED]", "api_key": "[REDACTED]",
+    }
+    assert payload["redactions"] == ["/request/access_token", "/request/api_key"]
+    assert payload["replay_safe"] is False
+
+
+@pytest.mark.parametrize("key", [
+    "secretary", "cookie_banner_shown", "passwordless", "max_output_tokens", "prompt_token_count",
+    "candidates_token_count", "tokens", "token_count", "keyboard", "sort_key", "monkey",
+    "authorizations_count", "secret_santa_enabled", "password_policy", "", "value", "_-",
+])
+def test_redaction_keeps_keys_that_only_contain_credential_words(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: "visible"}},
+    )
+    assert payload["request"] == {key: "visible"}
+    assert payload["redactions"] == []
+
+
+@pytest.mark.parametrize("key", [
+    "authorization", "Authorization", "cookie", "set-cookie", "Set-Cookie", "session_cookie",
+    "password", "db_password", "passwd", "passphrase", "secret", "client_secret", "token",
+    "access_token", "refresh_token", "id_token", "accessToken", "bearer", "auth", "x-auth",
+    "api_key", "api-key", "apiKey", "apikey", "x_api_key", "X-API-Key", "credential",
+    "credentials", "aws_credentials", "private_key", "secret_key", "session_key", "access_key",
+    "signing_key", "encryption_key", "password_value", "token_value", "secret_header",
+])
+def test_redaction_scrubs_credential_keys(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: "visible"}},
+    )
+    assert payload["request"] == {key: "[REDACTED]"}
+    assert payload["redactions"] == ["/request/" + key]
+
+
+@pytest.mark.parametrize("key", [
+    # A credential word followed by another word: the server redacts these and so did the old SDK rule.
+    "password_confirmation", "client_secret_jwt", "GITHUB_TOKEN_ENTERPRISE", "private_key_pem",
+    "secret_b64", "token_secret_value", "auth_header_raw", "api_key_id", "cookie_jar",
+    "passwordConfirmation", "accessTokenEncrypted",
+    # Numbered suffixes: the credential word is glued to a digit.
+    "apiKey2", "new_password1", "token1", "secret2", "API_KEY_2", "client_secret_v2", "Token3Value",
+])
+def test_redaction_scrubs_keys_with_a_credential_word_anywhere(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: "hunter2"}},
+    )
+    assert payload["request"] == {key: "[REDACTED]"}
+    assert payload["redactions"] == ["/request/" + key]
+
+
+@pytest.mark.parametrize("key", [
+    "input_tokens", "output_tokens", "max_tokens", "total_tokens", "cached_tokens",
+    "max_output_tokens", "prompt_token_count", "candidates_token_count", "total_token_count",
+    "token_count", "token_limit", "tokenCount", "promptTokenCount", "token_budget",
+    "auth_enabled", "password_required", "cookie_banner_shown", "token_count2",
+])
+def test_redaction_keeps_token_counts_and_credential_metadata(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: 7}},
+    )
+    assert payload["request"] == {key: 7}
+    assert payload["redactions"] == []
+
+
+@pytest.mark.parametrize("key", [
+    "api_keys", "apiKeys", "access_tokens", "refresh_tokens", "client_secrets", "secrets",
+    "passwords", "cookies", "auth_tokens", "accessTokens", "private_keys", "set_cookies",
+    "github_tokens2", "passphrases", "tokens_secret",
+])
+def test_redaction_scrubs_plural_credential_keys(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: ["hunter2"]}},
+    )
+    assert payload["request"] == {key: "[REDACTED]"}
+    assert payload["redactions"] == ["/request/" + key]
+
+
+@pytest.mark.parametrize("key", [
+    "tokens", "max_tokens", "input_tokens", "output_tokens", "total_tokens", "prompt_tokens",
+    "completion_tokens", "reasoning_tokens", "cached_tokens", "cache_read_input_tokens",
+    "cache_creation_input_tokens", "maxTokens", "max_output_tokens", "max_completion_tokens",
+    "output_tokens_details",
+])
+def test_redaction_keeps_plural_token_usage_keys(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: 7}},
+    )
+    assert payload["request"] == {key: 7}
+    assert payload["redactions"] == []
+
+
 class FailingOnceTransport(RecordingTransport):
     """Raises an error outside the CaptureError hierarchy on the first batch."""
 
