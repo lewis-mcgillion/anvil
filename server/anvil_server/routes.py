@@ -22,7 +22,8 @@ from .comparisons import (ComparisonError, get_comparison, queue_comparison,
 from .divergence import CATEGORIES as DIVERGENCE_CATEGORIES
 from .auth import bearer_token, issue_key, key_hash, validate_scopes
 from . import audit
-from .bundles import MAX_ARTIFACT, MAX_BUNDLE, export_bundle, validate_recording_archive
+from .bundles import (MAX_ARTIFACT, MAX_BUNDLE, export_bundle, validate_artifact_name,
+                      validate_recording_archive)
 from .identifiers import new_uuid7
 from .database import project_connection
 from .events import (Conflict, EVENT_TYPES, Event, MAX_RUN_BYTES, PayloadTooLarge, RunNotFound,
@@ -120,6 +121,14 @@ class ArtifactCreate(BaseModel):
     @classmethod
     def require_storable_text(cls, value):
         require_storable(value)
+        return value
+
+    @field_validator("name")
+    @classmethod
+    def require_exportable_name(cls, value):
+        # A name the archive format cannot hold would make the sealed
+        # recording unexportable, so it is refused here rather than at export.
+        validate_artifact_name(value)
         return value
 
 
@@ -490,13 +499,21 @@ async def upload_artifact(request: Request, project_id: UUID, run_id: UUID, payl
                 return failure(request, 413, "payload_too_large")
             existing = (await connection.execute(text("""
                 SELECT id, run_id, name, media_type, size_bytes, created_at
-                FROM artifacts WHERE project_id = :project AND sha256_hash = :digest
-            """), {"project": project_id, "digest": digest})).mappings().first()
+                FROM artifacts WHERE project_id = :project AND run_id = :run AND sha256_hash = :digest
+            """), {"project": project_id, "run": run_id, "digest": digest})).mappings().first()
             if existing:
-                if existing["run_id"] != run_id or existing["name"] != payload.name or existing["media_type"] != payload.content_type:
+                if existing["name"] != payload.name or existing["media_type"] != payload.content_type:
                     return failure(request, 409, "conflict")
                 row = existing
             else:
+                # Names identify artifacts within a recording's archive, so a
+                # second artifact cannot take a name the run already uses.
+                taken = (await connection.execute(text("""
+                    SELECT 1 FROM artifacts
+                    WHERE project_id = :project AND run_id = :run AND name = :name
+                """), {"project": project_id, "run": run_id, "name": payload.name})).first()
+                if taken is not None:
+                    return failure(request, 409, "conflict")
                 row = (await connection.execute(text("""
                     INSERT INTO artifacts(id, project_id, run_id, name, media_type, sha256_hash, size_bytes, content)
                     VALUES (:id, :project, :run, :name, :media_type, :digest, :size, :content)
@@ -725,6 +742,28 @@ async def download_recording_archive(request: Request, project_id: UUID, recordi
                     headers={"Content-Disposition": f'attachment; filename="{recording_id}.anvil"'})
 
 
+def imported_run_metadata(events) -> dict:
+    """Run columns an archive carries in its events, so an import keeps them.
+
+    The earliest run.started event names the agent, adapter and trace and
+    gives the start time; the latest event gives the end time. A payload value
+    that is not a non-empty string is left out rather than stored.
+    """
+    first = min((event for event in events if event.type == "run.started"),
+                key=lambda event: event.occurred_at, default=None)
+    payload = first.payload if first is not None else {}
+
+    def text_field(name):
+        value = payload.get(name)
+        return value if isinstance(value, str) and value else None
+
+    return {"agent_name": text_field("agent_name"), "adapter": text_field("adapter"),
+            "adapter_version": text_field("adapter_version"),
+            "trace_id": first.trace_id if first is not None else None,
+            "started_at": first.occurred_at if first is not None else None,
+            "finished_at": max((event.occurred_at for event in events), default=None)}
+
+
 @router.post("/projects/{project_id}/imports:verified", status_code=201)
 async def import_verified_recording(request: Request, project_id: UUID, payload: ArchiveImport):
     engine, error = await scoped(request, project_id, "replay:write")
@@ -771,17 +810,21 @@ async def import_verified_recording(request: Request, project_id: UUID, payload:
             return failure(request, 409, "conflict")
         for name, contents in artifacts.items():
             existing_artifact = (await connection.execute(text("""
-                SELECT 1 FROM artifacts WHERE project_id = :project AND sha256_hash = :hash
-            """), {"project": project_id,
+                SELECT 1 FROM artifacts
+                WHERE project_id = :project AND run_id = :run AND sha256_hash = :hash
+            """), {"project": project_id, "run": run_id,
                    "hash": hashlib.sha256(contents).hexdigest()})).first()
             if existing_artifact is not None:
                 return failure(request, 409, "conflict")
         await connection.execute(text("""
-            INSERT INTO runs (id, project_id, capture_status, execution_outcome)
-            VALUES (:run, :project, :capture, :outcome)
+            INSERT INTO runs (id, project_id, capture_status, execution_outcome, agent_name,
+                              adapter, adapter_version, trace_id, started_at, finished_at)
+            VALUES (:run, :project, :capture, :outcome, :agent_name,
+                    :adapter, :adapter_version, :trace_id, :started_at, :finished_at)
         """), {"run": run_id, "project": project_id,
                "capture": recording["manifest"]["capture_completeness"],
-               "outcome": recording["manifest"]["execution_outcome"]})
+               "outcome": recording["manifest"]["execution_outcome"],
+               **imported_run_metadata(events)})
         streams = sorted({event.stream_id for event in events})
         for stream_id in streams:
             sequence = max(event.sequence for event in events if event.stream_id == stream_id) + 1

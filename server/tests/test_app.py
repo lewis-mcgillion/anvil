@@ -1,3 +1,8 @@
+import json
+from pathlib import Path
+
+import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 from anvil_server.app import app
@@ -57,6 +62,7 @@ def test_archive_import_has_its_own_bounded_request_limit():
 
 
 client = TestClient(app)
+PUBLISHED = Path(__file__).parents[2] / "api/openapi.yaml"
 
 
 def test_live_health():
@@ -97,8 +103,44 @@ def test_shutdown_disposes_database_engine(monkeypatch):
 
 
 def test_mutation_does_not_fake_success():
-    response = client.post("/v1/projects", json={"name": "example"})
-    assert response.status_code == 503
+    response = client.post("/v1/projects", json={"name": "example"},
+                           headers={"Authorization": "Bearer anv_example"})
+    assert response.status_code == 501
+    assert response.json()["code"] == "not_implemented"
+
+
+class TestCreateProject:
+    """Project creation over HTTP is not offered; the route must say so, behind authentication."""
+
+    @pytest.mark.parametrize("headers", [{}, {"Authorization": "anv_example"},
+                                         {"Authorization": "Basic dXNlcjpwYXNz"},
+                                         {"Authorization": "Bearer"}])
+    def test_a_request_without_a_bearer_credential_is_unauthenticated(self, headers):
+        response = client.post("/v1/projects", json={"name": "p"}, headers=headers)
+        assert response.status_code == 401
+        assert response.headers["WWW-Authenticate"] == "Bearer"
+        assert response.json()["code"] == "unauthenticated"
+
+    @pytest.mark.parametrize("token", ["anv_example", "eyJhbGciOiJSUzI1NiJ9.e30.sig"])
+    def test_a_bearer_credential_is_told_creation_is_not_available(self, token):
+        response = client.post("/v1/projects", json={"name": "p"},
+                               headers={"Authorization": f"bearer {token}"})
+        assert response.status_code == 501
+        assert response.headers["content-type"] == "application/problem+json"
+        body = response.json()
+        assert body["code"] == "not_implemented"
+        assert body["code"] != "not_ready"
+        assert "not available over HTTP" in body["detail"]
+
+    def test_the_returned_statuses_are_published(self):
+        operation = yaml.safe_load(PUBLISHED.read_text())["paths"]["/projects"]["post"]
+        assert {"401", "501"} <= set(operation["responses"])
+
+    def test_the_not_implemented_problem_is_published(self):
+        published = yaml.safe_load(PUBLISHED.read_text())
+        response = published["components"]["responses"]["NotImplemented"]
+        assert response["content"]["application/problem+json"]["example"]["code"] == "not_implemented"
+        assert "not_implemented" in published["components"]["schemas"]["Problem"]["properties"]["code"]["enum"]
 
 
 def test_invalid_project_rejected():
@@ -224,3 +266,164 @@ def test_successful_responses_are_unchanged_without_a_database(monkeypatch):
     assert response.json() == {"status": "ok"}
     assert response.headers["X-Request-ID"]
     assert response.headers["Content-Security-Policy"] == CSP
+
+
+class TestUnroutedRequests:
+    """Unknown paths and methods answer with the same problem document as every other error."""
+
+    DELETIONS = "/v1/projects/0199b167-0000-7000-8000-000000000011/deletions"
+
+    def test_an_unknown_path_is_a_not_found_problem(self):
+        response = client.get("/v1/nope")
+        assert response.status_code == 404
+        assert response.headers["content-type"] == "application/problem+json"
+        body = response.json()
+        assert body == {"type": "https://anvil.dev/problems/not-found", "title": "Not found",
+                        "status": 404, "detail": "No route matches this path",
+                        "code": "not_found", "request_id": response.headers["X-Request-ID"]}
+
+    def test_a_wrong_method_is_a_method_not_allowed_problem(self):
+        response = client.get(self.DELETIONS)
+        assert response.status_code == 405
+        assert response.headers["content-type"] == "application/problem+json"
+        assert response.headers["Allow"] == "POST"
+        body = response.json()
+        assert body == {"type": "https://anvil.dev/problems/method-not-allowed",
+                        "title": "Method not allowed", "status": 405,
+                        "detail": "This path does not accept GET",
+                        "code": "method_not_allowed", "request_id": response.headers["X-Request-ID"]}
+
+    def test_every_emitted_code_is_published(self):
+        codes = yaml.safe_load((Path(__file__).parents[2] / "api/openapi.yaml").read_text())[
+            "components"]["schemas"]["Problem"]["properties"]["code"]["enum"]
+        emitted = {client.get("/v1/nope").json()["code"], client.get(self.DELETIONS).json()["code"]}
+        assert emitted <= set(codes)
+
+    @pytest.mark.parametrize(("status", "code"), [(400, "invalid_request"), (499, "invalid_request"),
+                                                  (500, "internal"), (503, "internal")])
+    def test_any_other_http_exception_is_a_problem(self, status, code):
+        import asyncio
+        from types import SimpleNamespace
+        from starlette.exceptions import HTTPException
+        from anvil_server.app import unrouted
+
+        request = SimpleNamespace(method="GET", state=SimpleNamespace(request_id="req"))
+        exc = HTTPException(status, detail="Something specific", headers={"Retry-After": "1"})
+        response = asyncio.run(unrouted(request, exc))
+        assert response.status_code == status
+        assert response.headers["Retry-After"] == "1"
+        assert json.loads(response.body) == {
+            "type": f"https://anvil.dev/problems/{code.replace('_', '-')}",
+            "title": code.replace("_", " ").capitalize(), "status": status,
+            "detail": "Something specific", "code": code, "request_id": "req"}
+
+
+class _Result:
+    def __init__(self, versions):
+        self.versions = versions
+
+    def scalars(self):
+        return iter(self.versions)
+
+
+class _Connection:
+    def __init__(self, engine):
+        self.engine = engine
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def execute(self, statement):
+        self.engine.statements.append(str(statement))
+        if isinstance(self.engine.versions, Exception):
+            raise self.engine.versions
+        return _Result(self.engine.versions)
+
+
+class _Engine:
+    def __init__(self, versions):
+        self.versions = versions
+        self.statements = []
+
+    def connect(self):
+        return _Connection(self)
+
+
+def _ready_with(monkeypatch, versions, secret=b"0123456789abcdef0123456789abcdef"):
+    engine = _Engine(versions)
+    monkeypatch.setattr(app.state, "engine", engine, raising=False)
+    monkeypatch.setattr(app.state, "cursor_secret", secret, raising=False)
+    return client.get("/health/ready"), engine
+
+
+def test_ready_when_every_migration_is_applied_and_the_secret_is_set(monkeypatch):
+    from anvil_server.app import REQUIRED_MIGRATIONS
+
+    response, engine = _ready_with(monkeypatch, ["unrelated", *REQUIRED_MIGRATIONS])
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+    assert engine.statements == ["SELECT version FROM schema_migrations"]
+
+
+def test_not_ready_when_a_migration_is_missing(monkeypatch, caplog):
+    from anvil_server.app import REQUIRED_MIGRATIONS
+
+    assert REQUIRED_MIGRATIONS[-1] == "0017_open_capture_index"
+    response, _ = _ready_with(monkeypatch, REQUIRED_MIGRATIONS[:-1])
+
+    assert response.status_code == 503
+    assert response.headers["content-type"] == "application/problem+json"
+    assert response.json()["code"] == "not_ready"
+    assert response.json()["detail"] == "Database schema is not fully migrated"
+    assert "Readiness: migrations not applied: 0017_open_capture_index" in caplog.text
+
+
+def test_not_ready_names_every_missing_migration_in_order(monkeypatch, caplog):
+    from anvil_server.app import REQUIRED_MIGRATIONS
+
+    response, _ = _ready_with(monkeypatch, REQUIRED_MIGRATIONS[1:-1])
+
+    assert response.status_code == 503
+    assert f"migrations not applied: {REQUIRED_MIGRATIONS[0]}, {REQUIRED_MIGRATIONS[-1]}" in caplog.text
+
+
+def test_not_ready_when_the_migration_table_cannot_be_read(monkeypatch, caplog):
+    response, _ = _ready_with(monkeypatch, RuntimeError("relation schema_migrations does not exist"))
+
+    assert response.status_code == 503
+    assert response.json()["code"] == "not_ready"
+    assert response.json()["detail"] == "Database unavailable"
+    assert "Readiness: cannot read schema_migrations" in caplog.text
+
+
+def test_not_ready_without_a_cursor_secret(monkeypatch, caplog):
+    from anvil_server.app import REQUIRED_MIGRATIONS
+
+    response, engine = _ready_with(monkeypatch, list(REQUIRED_MIGRATIONS), secret=None)
+
+    assert response.status_code == 503
+    assert response.headers["content-type"] == "application/problem+json"
+    assert response.json()["code"] == "not_ready"
+    assert response.json()["detail"] == "Cursor secret is not configured"
+    assert "ANVIL_CURSOR_SECRET is unset or shorter than 16 characters" in caplog.text
+    assert engine.statements == []
+
+
+def test_lifespan_rejects_a_cursor_secret_shorter_than_sixteen_characters(monkeypatch):
+    import asyncio
+
+    monkeypatch.delenv("ANVIL_DATABASE_URL", raising=False)
+    seen = {}
+
+    async def check(secret):
+        monkeypatch.setenv("ANVIL_CURSOR_SECRET", secret)
+        async with __import__("anvil_server.app", fromlist=["lifespan"]).lifespan(app):
+            seen[len(secret)] = app.state.cursor_secret
+
+    asyncio.run(check("x" * 15))
+    asyncio.run(check("y" * 16))
+    assert seen == {15: None, 16: b"y" * 16}
