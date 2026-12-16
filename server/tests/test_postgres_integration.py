@@ -910,6 +910,51 @@ async def test_an_identical_candidate_passes_and_has_no_findings(engine):
     assert page == [] and cursor is None
 
 
+def _chained_tool_events(run_id, stream_id, calls):
+    """A run of ``calls`` sequential tool calls, each caused by the previous result."""
+    common = {"schema_version": "1", "run_id": run_id, "stream_id": stream_id,
+              "occurred_at": datetime.now(timezone.utc), "replay_safe": True}
+    events = [Event(**common, event_id=new_uuid7(), sequence=0, type="run.started",
+                    payload={"agent": {"name": "demo"}})]
+    for number in range(calls):
+        invocation, request_id = new_uuid7(), new_uuid7()
+        events.append(Event(**common, event_id=request_id, sequence=len(events),
+                            type="tool.requested", invocation_id=invocation,
+                            parent_event_ids=[events[-1].event_id],
+                            payload={"tool_name": "step", "arguments": {"n": number}}))
+        events.append(Event(**common, event_id=new_uuid7(), sequence=len(events),
+                            type="tool.completed", invocation_id=invocation,
+                            parent_event_ids=[request_id],
+                            payload={"tool_name": "step", "result": {"n": number}}))
+    events.append(Event(**common, event_id=new_uuid7(), sequence=len(events), type="run.completed",
+                        parent_event_ids=[events[-1].event_id], payload={"outcome": "succeeded"}))
+    return events
+
+
+async def _sealed_chained_run(engine, calls):
+    run_id, stream_id = await create_run(engine, PROJECT)
+    events = _chained_tool_events(run_id, stream_id, calls)
+    for start in range(0, len(events), 500):
+        await ingest(engine, PROJECT, run_id, stream_id, events[start:start + 500])
+    return run_id, await seal_run(engine, PROJECT, run_id)
+
+
+@pytest.mark.asyncio
+async def test_a_comparison_of_two_10k_event_runs_finishes_within_five_seconds(engine):
+    _, baseline = await _sealed_chained_run(engine, 4999)
+    candidate_run, _ = await _sealed_chained_run(engine, 4999)
+    queued = await create_comparison(engine, PROJECT,
+                                     baseline_recording_id=UUID(baseline["recording_id"]),
+                                     candidate_run_id=candidate_run)
+    started = time.perf_counter()
+    assert await process_comparison(engine, PROJECT, queued["job_id"])
+    elapsed = time.perf_counter() - started
+    resolved = await get_comparison(engine, PROJECT, queued["comparison_id"])
+    assert resolved["status"] == "succeeded"
+    assert resolved["deterministic"] == "pass"
+    assert elapsed < 5, elapsed
+
+
 @pytest.mark.asyncio
 async def test_comparison_inputs_are_validated_before_a_job_exists(engine):
     baseline_recording = await _sealed_baseline(engine, {"sku": "ABC"})

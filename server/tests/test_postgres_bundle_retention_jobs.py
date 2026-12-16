@@ -772,3 +772,86 @@ async def test_a_re_requested_retention_deletion_is_not_swept_again(engine):
         assert (await connection.execute(text("""
             SELECT count(*) FROM deletion_requests WHERE project_id = :project
         """), {"project": project_id})).scalar_one() == 1
+
+
+async def open_run_with_terminal(engine, project_id):
+    run_id, stream_id = await create_run(engine, project_id)
+    await ingest(engine, project_id, run_id, stream_id, [Event(
+        schema_version="1", event_id=new_uuid7(), run_id=run_id, stream_id=stream_id,
+        sequence=0, type="run.completed", occurred_at=datetime.now(timezone.utc),
+        payload={"outcome": "succeeded"}, replay_safe=True)])
+    return run_id
+
+
+async def upload(engine, token, project_id, run_id, name, contents: bytes):
+    return await api(engine, token, "POST", f"/v1/projects/{project_id}/runs/{run_id}/artifacts",
+                     {"name": name, "content_type": "text/plain",
+                      "content_base64": __import__("base64").b64encode(contents).decode()})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["a/b.png", "a\\b.png", "screenshots/step-1.png", ".", ".."])
+async def test_an_artifact_name_that_cannot_be_exported_is_refused_at_upload(engine, name):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["capture:write"])
+    run_id = await open_run_with_terminal(engine, project_id)
+    response = await upload(engine, token, project_id, run_id, name, b"pixels")
+    assert response.status_code == 400, response.text
+    assert response.json()["code"] == "invalid_request"
+    async with project_connection(engine, project_id) as connection:
+        assert (await connection.execute(text(
+            "SELECT count(*) FROM artifacts WHERE project_id = :project"),
+            {"project": project_id})).scalar_one() == 0
+
+
+@pytest.mark.asyncio
+async def test_a_second_artifact_with_the_same_name_and_other_bytes_is_a_conflict(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["capture:write"])
+    run_id = await open_run_with_terminal(engine, project_id)
+    first = await upload(engine, token, project_id, run_id, "log.txt", b"first log")
+    assert first.status_code == 201, first.text
+    clash = await upload(engine, token, project_id, run_id, "log.txt", b"second log")
+    assert clash.status_code == 409, clash.text
+    assert clash.json()["code"] == "conflict"
+    again = await upload(engine, token, project_id, run_id, "log.txt", b"first log")
+    assert again.status_code == 201, again.text
+    assert again.json()["id"] == first.json()["id"]
+    other_run = await open_run_with_terminal(engine, project_id)
+    elsewhere = await upload(engine, token, project_id, other_run, "log.txt", b"second log")
+    assert elsewhere.status_code == 201, elsewhere.text
+
+
+@pytest.mark.asyncio
+async def test_a_recording_with_two_artifacts_downloads_and_reimports(engine):
+    import base64
+    import io
+    import zipfile
+    project_id = await fresh_project(engine)
+    capture = await project_key(engine, project_id, ["capture:write"])
+    reader = await project_key(engine, project_id, ["runs:read"])
+    run_id = await open_run_with_terminal(engine, project_id)
+    for name, contents in (("a.txt", b"alpha"), ("b.txt", b"bravo")):
+        response = await upload(engine, capture, project_id, run_id, name, contents)
+        assert response.status_code == 201, response.text
+    recording = await seal_run(engine, project_id, run_id)
+    archive = await api(engine, reader, "GET",
+                        f"/v1/projects/{project_id}/recordings/{recording['recording_id']}/archive")
+    assert archive.status_code == 200, archive.text
+    with zipfile.ZipFile(io.BytesIO(archive.content)) as bundle:
+        members = [name for name in bundle.namelist() if name.startswith("artifacts/")]
+    assert len(members) == 2
+    # An archive imports only into its own project, so empty that project first.
+    admin = await project_key(engine, project_id, ["admin"])
+    await request_deletion(engine, project_id, admin, "run", run_id)
+    assert await work_once(engine, project_id)
+    assert await surviving(engine, project_id, run_id) == {
+        "runs": 0, "events": 0, "recordings": 0, "artifacts": 0, "archive_exports": 0}
+    importer = await project_key(engine, project_id, ["replay:write"])
+    imported = await api(engine, importer, "POST", f"/v1/projects/{project_id}/imports:verified",
+                         {"archive_base64": base64.b64encode(archive.content).decode()})
+    assert imported.status_code == 201, imported.text
+    async with project_connection(engine, project_id) as connection:
+        assert sorted((await connection.execute(text(
+            "SELECT name FROM artifacts WHERE project_id = :project"),
+            {"project": project_id})).scalars().all()) == ["a.txt", "b.txt"]

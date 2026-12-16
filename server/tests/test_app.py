@@ -1,4 +1,7 @@
+from pathlib import Path
+
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 from anvil_server.app import app
@@ -58,6 +61,7 @@ def test_archive_import_has_its_own_bounded_request_limit():
 
 
 client = TestClient(app)
+PUBLISHED = Path(__file__).parents[2] / "api/openapi.yaml"
 
 
 def test_live_health():
@@ -98,8 +102,44 @@ def test_shutdown_disposes_database_engine(monkeypatch):
 
 
 def test_mutation_does_not_fake_success():
-    response = client.post("/v1/projects", json={"name": "example"})
-    assert response.status_code == 503
+    response = client.post("/v1/projects", json={"name": "example"},
+                           headers={"Authorization": "Bearer anv_example"})
+    assert response.status_code == 501
+    assert response.json()["code"] == "not_implemented"
+
+
+class TestCreateProject:
+    """Project creation over HTTP is not offered; the route must say so, behind authentication."""
+
+    @pytest.mark.parametrize("headers", [{}, {"Authorization": "anv_example"},
+                                         {"Authorization": "Basic dXNlcjpwYXNz"},
+                                         {"Authorization": "Bearer"}])
+    def test_a_request_without_a_bearer_credential_is_unauthenticated(self, headers):
+        response = client.post("/v1/projects", json={"name": "p"}, headers=headers)
+        assert response.status_code == 401
+        assert response.headers["WWW-Authenticate"] == "Bearer"
+        assert response.json()["code"] == "unauthenticated"
+
+    @pytest.mark.parametrize("token", ["anv_example", "eyJhbGciOiJSUzI1NiJ9.e30.sig"])
+    def test_a_bearer_credential_is_told_creation_is_not_available(self, token):
+        response = client.post("/v1/projects", json={"name": "p"},
+                               headers={"Authorization": f"bearer {token}"})
+        assert response.status_code == 501
+        assert response.headers["content-type"] == "application/problem+json"
+        body = response.json()
+        assert body["code"] == "not_implemented"
+        assert body["code"] != "not_ready"
+        assert "not available over HTTP" in body["detail"]
+
+    def test_the_returned_statuses_are_published(self):
+        operation = yaml.safe_load(PUBLISHED.read_text())["paths"]["/projects"]["post"]
+        assert {"401", "501"} <= set(operation["responses"])
+
+    def test_the_not_implemented_problem_is_published(self):
+        published = yaml.safe_load(PUBLISHED.read_text())
+        response = published["components"]["responses"]["NotImplemented"]
+        assert response["content"]["application/problem+json"]["example"]["code"] == "not_implemented"
+        assert "not_implemented" in published["components"]["schemas"]["Problem"]["properties"]["code"]["enum"]
 
 
 def test_invalid_project_rejected():
