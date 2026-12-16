@@ -233,6 +233,27 @@ class TestStreams:
         assert code == 0
         assert out == "hello\n"
 
+    def test_a_missing_chunk_index_is_reported_not_presented_as_complete(self, capsys, tmp_path):
+        stream, invocation = "00000000-0000-7000-8000-000000000002", "00000000-0000-7000-8000-000000000020"
+
+        def chunk(number, index, text, parents=()):
+            return {"event_id": f"00000000-0000-7000-8000-00000000001{number}", "stream_id": stream,
+                    "sequence": number, "type": "model.chunk", "parent_event_ids": list(parents),
+                    "invocation_id": invocation, "payload": {"chunk_index": index, "chunk": text}}
+
+        first, second = chunk(0, 0, "Hel"), chunk(1, 2, "world", ("00000000-0000-7000-8000-000000000010",))
+        done = {"event_id": "00000000-0000-7000-8000-000000000012", "stream_id": stream, "sequence": 2,
+                "type": "model.completed", "parent_event_ids": [second["event_id"]],
+                "invocation_id": invocation, "payload": {}}
+        recording = tmp_path / "gap.json"
+        recording.write_text(json.dumps({"run": {"run_id": "00000000-0000-7000-8000-000000000001"},
+                                         "events": [first, second, done]}))
+        code, out, _ = run(capsys, "playback", "streams", "--recording", str(recording))
+        assert code == 0
+        [record] = json.loads(out)["streams"]
+        assert record["truncated"] is True
+        assert record["chunk_gaps"] == [{"chunk_index": 1, "problem": "missing"}]
+
     def test_a_non_string_chunk_fails_closed(self, capsys, tmp_path):
         bad = tmp_path / "chunk.json"
         bad.write_text(
@@ -683,3 +704,36 @@ class TestApiPagination:
         )
         assert "cursor=" not in calls[0]
         assert f"limit={cli.PAGE_SIZE}" in calls[0]
+
+
+def _long_stream_recording(tmp_path, chunks=10_000):
+    recording = json.loads((CORPUS / "streaming.json").read_text())
+    template = next(e for e in recording["events"] if e["type"] == "model.chunk")
+    others = [e for e in recording["events"] if e["type"] != "model.chunk"]
+    started = next(e for e in others if e["type"] == "run.started")
+    rest = [e for e in others if e is not started]
+    events, previous = [started], started["event_id"]
+    for index in range(chunks):
+        identifier = f"00000000-0000-7000-8001-{index:012d}"
+        events.append({**template, "event_id": identifier, "parent_event_ids": [previous],
+                       "payload": {"chunk": "abcdef", "chunk_index": index}})
+        previous = identifier
+    for extra in rest:
+        events.append({**extra, "parent_event_ids": [previous]})
+        previous = extra["event_id"]
+    for sequence, item in enumerate(events, start=1):
+        item["sequence"] = sequence
+    recording["events"] = events
+    path = tmp_path / "long.json"
+    path.write_text(json.dumps(recording))
+    return path
+
+
+def test_streams_output_for_a_long_stream_stays_linear(capsys, tmp_path):
+    path = _long_stream_recording(tmp_path)
+    code, out, err = run(capsys, "playback", "streams", "--recording", str(path))
+    assert code == 0, err
+    assert len(out) < 5_000_000
+    code, out, _ = run(capsys, "playback", "streams", "--recording", str(path), "--transcript")
+    assert code == 0
+    assert out.startswith("abcdef" * 10_000)

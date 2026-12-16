@@ -45,7 +45,9 @@ correlates with server logs and audit events.
 
 `/v1/health/live` reports process liveness. `/v1/health/ready` returns an
 `application/problem+json` response with code `not_ready` when persistence is
-unavailable. Requests receive an `X-Request-ID` header, including validation
+unavailable, when any migration the API requires is missing from
+`schema_migrations`, or when `ANVIL_CURSOR_SECRET` is unset or shorter than 16
+characters. The server log names the cause. Requests receive an `X-Request-ID` header, including validation
 and size-limit failures. On graceful shutdown, the API disposes its database
 engine; a cancelled or failed request does not skip that lifecycle cleanup.
 
@@ -55,7 +57,8 @@ engine; a cancelled or failed request does not skip that lifecycle cleanup.
 | 400 | `invalid_cursor` | Malformed, tampered or filter-mismatched run-event cursor; any cursor on the single-page projects list. |
 | 401 | `unauthenticated` | Missing or invalid API key, or a key not bound to the requested project. `WWW-Authenticate` header set. |
 | 403 | `forbidden` | Key bound to the project but missing the required scope, or an import archive whose manifest names another project. |
-| 404 | `not_found` | Resource absent or outside the caller's project scope. |
+| 404 | `not_found` | Resource absent or outside the caller's project scope, or no route matches the path. |
+| 405 | `method_not_allowed` | The path exists but does not accept the method. `Allow` header set. |
 | 409 | `conflict` | Duplicate idempotency key with a different payload; conflicting event identity/sequence (no partial insertion); invalid state transition (sealed run, finished job); an import whose run or artifact content already exists. |
 | 409 | `resume_unavailable` | `Last-Event-ID` is a UUIDv7 that is not a stored event of the watched run. |
 | 413 | `payload_too_large` | A documented size bound was exceeded. |
@@ -97,7 +100,7 @@ creates another.
 
 | Scope | Permits |
 |---|---|
-| `capture:write` | Create runs, ingest event batches, upload artifacts, seal runs. Cannot read or replay. |
+| `capture:write` | Create runs, ingest event batches, upload artifacts, seal runs. Cannot read or replay. A key with it may add only `metrics:read`. |
 | `runs:read` | Read projects, runs, events, recordings, projections, comparisons; export and download recordings. |
 | `replay:write` | Register agent versions, request re-executions, imports, comparisons. |
 | `suites:write` | Create suites, compile versions, start suite runs. |
