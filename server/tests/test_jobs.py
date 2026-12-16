@@ -88,3 +88,28 @@ async def test_rejected_heartbeat_aborts_export_without_publishing(monkeypatch):
     assert not await asyncio.wait_for(process_export(None, None, None), 1)
     assert started.is_set() and cancelled.is_set()
     assert published == []
+
+
+def test_job_resource_publishes_only_job_fields_with_rfc3339_times():
+    from datetime import datetime, timezone
+    from uuid import UUID
+
+    from anvil_server.jobs import job_resource
+
+    job_id = UUID("0199b167-0000-7000-8000-0000000000aa")
+    created = datetime(2026, 12, 15, 11, 45, 30, 316913, tzinfo=timezone.utc)
+    row = {
+        "id": job_id, "project_id": UUID(int=1), "kind": "seal", "status": "running", "outcome": "none",
+        "attempts": 1, "max_attempts": 3, "lease_token": UUID(int=2), "lease_expires_at": created,
+        "result_url": None, "error": None, "created_at": created, "finished_at": None,
+    }
+
+    assert job_resource(row) == {
+        "id": "0199b167-0000-7000-8000-0000000000aa", "kind": "seal", "status": "running", "outcome": "none",
+        "attempts": 1, "error": None, "result_url": None,
+        "created_at": "2026-12-15T11:45:30.316913+00:00", "finished_at": None,
+    }
+    finished = job_resource({**row, "status": "failed", "error": "boom", "result_url": "/x",
+                             "finished_at": datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)})
+    assert (finished["error"], finished["result_url"], finished["finished_at"]) == (
+        "boom", "/x", "2026-12-15T12:00:00+00:00")

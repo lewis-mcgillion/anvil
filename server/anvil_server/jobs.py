@@ -85,6 +85,21 @@ async def claim_failure(connection, project_id: UUID, job_id: UUID, lease_token:
         raise LeaseLost("Lease expired, was cancelled or does not belong to this worker")
 
 
+# The published Job resource (api/openapi.yaml). Lease and scheduling columns
+# stay inside the worker: a lease token lets its holder complete the job.
+JOB_FIELDS = ("id", "kind", "status", "outcome", "attempts", "error", "result_url", "created_at", "finished_at")
+
+
+def job_resource(row) -> dict:
+    """A job row as the published Job: only its fields, with RFC 3339 timestamps."""
+    resource = {field: row[field] for field in JOB_FIELDS}
+    resource["id"] = str(row["id"])
+    for field in ("created_at", "finished_at"):
+        if resource[field] is not None:
+            resource[field] = resource[field].isoformat()
+    return resource
+
+
 class JobQueue:
     def __init__(self, engine: AsyncEngine, lease_duration: timedelta):
         if lease_duration.total_seconds() <= 0:

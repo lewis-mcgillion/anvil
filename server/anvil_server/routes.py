@@ -27,7 +27,7 @@ from .identifiers import new_uuid7
 from .database import project_connection
 from .events import (Conflict, EVENT_TYPES, Event, MAX_RUN_BYTES, PayloadTooLarge, RunNotFound,
                      require_storable, stored_event)
-from .jobs import JobQueue, LeaseLost
+from .jobs import JobQueue, LeaseLost, job_resource
 from .metric_labels import resource_gauge
 from .policy import enforce
 from .reexecutions import (RecordingNotReplayable, ReexecutionError, ReexecutionRequest,
@@ -980,7 +980,7 @@ async def get_job(request: Request, project_id: UUID, job_id: UUID):
         return response
     except AccessDenied:
         return failure(request, 403, "forbidden")
-    return json.loads(json.dumps(result, default=str)) if result else failure(request, 404, "not_found")
+    return job_resource(result) if result else failure(request, 404, "not_found")
 
 
 @router.get("/jobs/{job_id}")
