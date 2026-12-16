@@ -17,7 +17,8 @@ import uvicorn
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
-from anvil import AnvilClient, CaptureIncomplete, RedactionPolicy, Response
+from anvil import (AnvilClient, CaptureIncomplete, ExporterConfig, RedactionPolicy, Response,
+                   Spool, SpoolConfig)
 from anvil._transport import HTTPTransport, batch_path
 from anvil_server.app import app
 from anvil_server.auth import issue_key, key_hash
@@ -182,6 +183,67 @@ async def test_sdk_reuses_sequences_after_three_503s_so_the_run_is_stored(engine
 async def test_sdk_reuses_sequences_after_long_retry_after_429(engine, monkeypatch):
     await _capture_through_outage(
         engine, monkeypatch, [Response(429, {"Retry-After": "30"}, b"")], later_messages=1)
+
+
+@pytest.mark.asyncio
+async def test_spool_drains_an_outage_of_several_batches_into_a_real_server(
+        engine, monkeypatch, tmp_path):
+    capture = await _key(engine, ["capture:write"])
+    reader = await _key(engine, ["runs:read"])
+    monkeypatch.setenv("ANVIL_DATABASE_URL", os.environ["ANVIL_TEST_DATABASE_URL"])
+    monkeypatch.setenv("ANVIL_CURSOR_SECRET", CURSOR_SECRET.decode())
+    directory = tmp_path / "spool"
+
+    def wait_for(condition):
+        deadline = time.monotonic() + 10
+        while not condition():
+            assert time.monotonic() < deadline, "condition not reached"
+            time.sleep(0.005)
+
+    def capture_through_outage(endpoint):
+        transport = OutageTransport(HTTPTransport(endpoint, capture))
+        sdk = AnvilClient(project_id=str(PROJECT), transport=transport,
+                          redaction=RedactionPolicy(allow=("/content",)),
+                          exporter=ExporterConfig(max_attempts=1, max_retry_delay=0.05),
+                          spool=SpoolConfig(directory=directory))
+        with sdk.run("spool-agent") as run:
+            sdk.flush(timeout=10)
+            transport.refusals = [Response(503, {}, b"")] * 1000
+            for index in range(3):
+                run.message("user", f"during outage {index}")
+                wait_for(lambda: sdk.spool.status.records == index + 1)
+        wait_for(lambda: sdk.spool.status.records == 4)
+        with pytest.raises(CaptureIncomplete):
+            sdk.close(timeout=0.2)
+        return run.run_id
+
+    def drain(endpoint):
+        # A new process: nothing but the spool directory survives.
+        spool = Spool(SpoolConfig(directory=directory))
+        first = spool.drain(HTTPTransport(endpoint, capture), project_id=str(PROJECT))
+        records = spool.status.records
+        second = Spool(SpoolConfig(directory=directory)).drain(
+            HTTPTransport(endpoint, capture), project_id=str(PROJECT))
+        return first, records, second
+
+    with LiveServer(app) as endpoint:
+        run_id = await asyncio.to_thread(capture_through_outage, endpoint)
+        first, records, second = await asyncio.to_thread(drain, endpoint)
+    assert (first, records, second) == (4, 0, 0)
+    app.state.engine = engine
+    app.state.cursor_secret = CURSOR_SECRET
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/v1/runs/{run_id}/events",
+                                    params={"project_id": str(PROJECT), "limit": 500},
+                                    headers={"Authorization": f"Bearer {reader}"})
+    assert response.status_code == 200, response.text
+    stored = response.json()["items"]
+    assert [item["sequence"] for item in stored] == [0, 1, 2, 3, 4]
+    assert [item["type"] for item in stored] == [
+        "run.started", "message.created", "message.created", "message.created", "run.completed"]
+    assert [item["payload"]["content"] for item in stored[1:4]] == [
+        "during outage 0", "during outage 1", "during outage 2"]
+    assert len({item["event_id"] for item in stored}) == 5
 
 
 async def _project(engine, scopes=("capture:write",)):
