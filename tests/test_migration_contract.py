@@ -138,3 +138,20 @@ class PrivacyDeletionMigrationTests(unittest.TestCase):
                             / "apply_migrations.py").read_text(encoding="utf-8")
         self.assertIn("python scripts/apply_migrations.py", workflow)
         self.assertIn('"0008_privacy_deletion"', migration_runner)
+
+
+class ProjectRowSecurityMigrationContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.sql = (Path(__file__).parents[1] / "migrations" / "0016_project_rls.sql").read_text(encoding="utf-8")
+
+    def test_projects_are_isolated_by_the_transaction_project_scope(self):
+        self.assertTrue(self.sql.startswith("-- Copyright"))
+        self.assertIn("BEGIN;", self.sql)
+        self.assertIn("COMMIT;", self.sql)
+        self.assertIn("ALTER TABLE projects ENABLE ROW LEVEL SECURITY;", self.sql)
+        self.assertIn("ALTER TABLE projects FORCE ROW LEVEL SECURITY;", self.sql)
+        scope = "id = nullif(current_setting('anvil.project_id', true), '')::uuid"
+        self.assertIn(f"USING ({scope})", self.sql)
+        self.assertIn(f"WITH CHECK ({scope})", self.sql)
+        self.assertIn("INSERT INTO schema_migrations (version) VALUES ('0016_project_rls')", self.sql)

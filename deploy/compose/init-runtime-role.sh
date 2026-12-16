@@ -35,4 +35,6 @@ SELECT format(
 FROM pg_tables
 WHERE schemaname = 'public' AND tablename <> 'schema_migrations'
 \gexec
+-- Readiness reads the applied migrations; the runtime role never writes them.
+GRANT SELECT ON TABLE schema_migrations TO anvil_runtime;
 SQL
