@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
 import threading
 import time
+import weakref
 from collections import deque
 from dataclasses import dataclass
 
@@ -79,6 +81,32 @@ class _Entry:
     numbered: bool = False
 
 
+#: Every live exporter, so a fork can give each a working copy in the child.
+_EXPORTERS: weakref.WeakSet[Exporter] = weakref.WeakSet()
+
+
+def _before_fork() -> None:
+    # Hold every exporter's lock across the fork, so the child never inherits
+    # a queue or counter halfway through an update.
+    for exporter in list(_EXPORTERS):
+        exporter._condition.acquire()
+
+
+def _after_fork_in_parent() -> None:
+    for exporter in list(_EXPORTERS):
+        exporter._condition.release()
+
+
+def _after_fork_in_child() -> None:
+    for exporter in list(_EXPORTERS):
+        exporter._restart_after_fork()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(before=_before_fork, after_in_parent=_after_fork_in_parent,
+                        after_in_child=_after_fork_in_child)
+
+
 class Exporter:
     def __init__(self, transport: Transport, config: ExporterConfig = ExporterConfig(),
                  spool: Spool | None = None, project_id: str | None = None) -> None:
@@ -95,6 +123,27 @@ class Exporter:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._work, name="anvil-exporter", daemon=True)
         self._thread.start()
+        _EXPORTERS.add(self)
+
+    def _restart_after_fork(self) -> None:
+        """Give a forked child its own empty exporter with a running worker.
+
+        A fork copies only the calling thread, so the child has no worker.
+        Everything queued before the fork is the parent's to send: sending it
+        from the child too would deliver it twice.
+        """
+        self._condition = threading.Condition()
+        self._queue.clear()
+        self._gaps.clear()
+        # The parent's worker may have had a batch on the wire; it is the
+        # parent's too, and the child's close() would otherwise spool it.
+        self._in_flight = []
+        self._events = self._bytes = self._dropped = self._failed = 0
+        self._active = False
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._work, name="anvil-exporter", daemon=True)
+        if not self._closed:
+            self._thread.start()
 
     @property
     def status(self) -> ExportStatus:
