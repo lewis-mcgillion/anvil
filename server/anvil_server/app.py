@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 import os
 import json
@@ -78,6 +79,7 @@ REQUIRED_MIGRATIONS = (
     "0012_scrub_key_secrets",
     "0013_reexecutions",
     "0014_suites",
+    "0015_artifact_run_scope",
     "0016_project_rls",
 )
 
@@ -364,12 +366,18 @@ async def _playback_index(request: Request, project_id: uuid.UUID, run_id: uuid.
         return index
     events = await EventRepository(engine).list_for_run(project_id, run_id)
     try:
-        index = ProjectionIndex(events, version=version, run_id=str(run_id))
+        # Ordering a long recording is CPU-bound; a worker thread keeps the event loop serving.
+        index = await asyncio.to_thread(ProjectionIndex, events, version=version, run_id=str(run_id))
     except PlaybackError as error:
         return problem(request, 422, "unprojectable_recording", str(error))
     if sealed:
         sealed_indexes.put(key, index)
     return index
+
+
+def _fold(index: ProjectionIndex, position: int) -> tuple[dict, str]:
+    projection = index.at(position)
+    return projection, projection_hash(projection)
 
 
 @app.get("/v1/projects/{project_id}/runs/{run_id}/projection")
@@ -389,7 +397,7 @@ async def get_projection(request: Request, project_id: uuid.UUID, run_id: uuid.U
     except PlaybackError:
         return problem(request, 400, "invalid_cursor",
                        "Cursor does not identify an event in this recording")
-    projection = index.at(position)
+    projection, digest = await asyncio.to_thread(_fold, index, position)
     # The projection holds JSON values only, so it skips FastAPI's per-value
     # encoder walk, which costs more than the serialization itself.
     return JSONResponse({
@@ -400,7 +408,7 @@ async def get_projection(request: Request, project_id: uuid.UUID, run_id: uuid.U
         "event_count": len(index),
         "cursor": index.cursor(position),
         "next_cursor": index.cursor(position + 1) if position < len(index) else None,
-        "projection_hash": projection_hash(projection),
+        "projection_hash": digest,
         "projection": projection,
     })
 
