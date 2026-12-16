@@ -9,6 +9,8 @@ import { timelineBranches } from "./timeline-branches";
 import { validateReplayConfig, type ReplayConfig } from "./reexecution-config";
 import "./style.css";
 
+const UUID_PATTERN = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
+
 class ErrorBoundary extends React.Component<React.PropsWithChildren, { failed: boolean }> {
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
@@ -328,7 +330,7 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
     <h2>Investigation capabilities</h2>
     <h3>Deletion status (read only)</h3>
     <form onSubmit={(event) => { event.preventDefault(); setSelectedDeletion(deletionId); }}>
-      <label>Deletion ID <input required pattern="[0-9a-fA-F-]{36}" value={deletionId}
+      <label>Deletion ID <input required pattern={UUID_PATTERN} value={deletionId}
         onChange={(event) => setDeletionId(event.target.value)} /></label>
       <button type="submit">Inspect deletion status</button>
     </form>
@@ -345,14 +347,14 @@ function ProjectOverviewContent({ projectId, projects, client, token }: {
     <button disabled>Deletion submission unavailable</button>
     <h3>Comparison evidence</h3>
     <form onSubmit={(event) => { event.preventDefault(); setSelected(comparisonId); }}>
-      <label>Comparison ID <input required pattern="[0-9a-fA-F-]{36}" value={comparisonId}
+      <label>Comparison ID <input required pattern={UUID_PATTERN} value={comparisonId}
         onChange={(event) => setComparisonId(event.target.value)} /></label>
       <button type="submit">Inspect comparison</button>
     </form>
     {selected && <ComparisonInspector key={selected} client={client} projectId={project.id} comparisonId={selected} />}
     <p role="note">Replay eligibility is not verified by run summaries. A sealed recording manifest is required before any run can be considered replay-eligible. This dashboard never executes agent code.</p>
     <form onSubmit={(event) => { event.preventDefault(); setSelectedRun(runId); }}>
-      <label>Run ID <input required pattern="[0-9a-fA-F-]{36}" value={runId}
+      <label>Run ID <input required pattern={UUID_PATTERN} value={runId}
         onChange={(event) => setRunId(event.target.value)} /></label>
       <button type="submit">Inspect run</button>
     </form>
@@ -433,12 +435,12 @@ function Workspace({ token, projectId, onSignOut }: { token: string; projectId: 
     </nav>
     <main id="main" tabIndex={-1}>
       {loading && <p role="status">Loading projects...</p>}
-      {error && <section role="alert">
-        <h2>Projects could not be loaded</h2><p>{error.message}</p>
+      {error && <section role="alert"><Page title="Projects could not be loaded">
+        <p>{error.message}</p>
         {error instanceof ApiError && error.requestId && <p>Request ID: <code>{error.requestId}</code></p>}
         {error instanceof ApiError && error.retryAfter && <p>Retry-After: {error.retryAfter}</p>}
         <button onClick={() => setAttempt((value) => value + 1)}>Retry project request</button>
-      </section>}
+      </Page></section>}
       {!loading && !error && <Routes>
         <Route path="/" element={<Page title="Projects">
           {projects.length === 0 ? <p>No projects are visible to this key. Ask an administrator for a project grant.</p> : <ul>{projects.map((project) => <li key={project.id}><Link to={`/projects/${project.id}`}>{project.name}</Link></li>)}</ul>}
@@ -483,7 +485,7 @@ function App() {
       <label htmlFor="key">API key</label>
       <input id="key" name="key" type="password" autoComplete="off" required pattern={String.raw`\S+`} title="Enter an API key without whitespace." />
       <label htmlFor="project_id">Project ID</label>
-      <input id="project_id" name="project_id" required pattern="[0-9a-fA-F-]{36}" title="Enter a project UUID." />
+      <input id="project_id" name="project_id" required pattern={UUID_PATTERN} title="Enter a project UUID." />
       <button type="submit">Sign in</button>
     </form>
   </Page></main>;

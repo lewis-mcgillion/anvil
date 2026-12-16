@@ -515,3 +515,63 @@ test("a later load does not steal focus from the reader", async ({ page }) => {
   await expect(selector).toBeFocused();
   await expect(page.getByRole("heading", { name: "Alpha", exact: true })).not.toBeFocused();
 });
+
+function regexWarnings(page: Page): string[] {
+  const warnings: string[] = [];
+  page.on("console", (message) => {
+    if (message.text().includes("not a valid regular expression")) warnings.push(message.text());
+  });
+  return warnings;
+}
+
+async function patternMismatch(page: Page, label: string, value: string): Promise<boolean> {
+  const input = page.getByLabel(label, { exact: true });
+  await input.fill(value);
+  return input.evaluate((element) => (element as HTMLInputElement).validity.patternMismatch);
+}
+
+test("a malformed project ID is refused by the form before any request", async ({ page }) => {
+  const warnings = regexWarnings(page);
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname.startsWith("/v1")) requests.push(request.url());
+  });
+  await page.goto("/");
+  await page.getByLabel("API key", { exact: true }).fill("test-read-key");
+  expect(await patternMismatch(page, "Project ID", "not-a-uuid")).toBe(true);
+  expect(await patternMismatch(page, "Project ID", "0199b167-0000-7000-8000-0000000000111")).toBe(true);
+  expect(await patternMismatch(page, "Project ID", "------------------------------------")).toBe(true);
+  expect(await patternMismatch(page, "Project ID", "not-a-uuid")).toBe(true);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Sign in to Anvil" })).toBeVisible();
+  expect(requests).toEqual([]);
+  expect(await patternMismatch(page, "Project ID", "0199B167-0000-7000-8000-00000000001A")).toBe(false);
+  expect(warnings).toEqual([]);
+});
+
+test("investigation ID inputs validate UUIDs without console errors", async ({ page }) => {
+  const warnings = regexWarnings(page);
+  await page.route("**/v1/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/projects")) return route.fulfill({ json: { items: [first], next_cursor: null } });
+    return route.fulfill({ json: { items: [], next_cursor: null } });
+  });
+  await page.goto("/");
+  await signIn(page);
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Alpha", exact: true })).toBeVisible();
+  for (const label of ["Deletion ID", "Comparison ID", "Run ID"]) {
+    expect(await patternMismatch(page, label, "not-a-uuid"), label).toBe(true);
+    expect(await patternMismatch(page, label, first.id), label).toBe(false);
+  }
+  expect(warnings).toEqual([]);
+});
+
+test("the project load failure screen has its own heading and title", async ({ page }) => {
+  await page.route("**/v1/projects?*", (route) => route.fulfill({ status: 400, json: {} }));
+  await page.goto("/");
+  await signIn(page);
+  await expect(page.getByRole("heading", { level: 1, name: "Projects could not be loaded" })).toBeVisible();
+  await expect(page).toHaveTitle("Projects could not be loaded | Anvil");
+  await expect(page.getByRole("alert")).toContainText("HTTP 400");
+});
