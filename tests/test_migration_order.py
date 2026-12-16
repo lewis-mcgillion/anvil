@@ -213,6 +213,23 @@ def test_applied_versions_are_read_unaligned_and_tuples_only(tmp_path):
     ]
 
 
+def test_artifact_run_scope_comes_right_before_project_rls():
+    position = MIGRATIONS.index("0015_artifact_run_scope")
+    assert MIGRATIONS[position - 1:position + 2] == (
+        "0014_suites", "0015_artifact_run_scope", "0016_project_rls")
+    sql = (ROOT / "migrations" / "0015_artifact_run_scope.sql").read_text(encoding="utf-8")
+    assert "DROP CONSTRAINT artifacts_project_id_sha256_hash_key" in sql
+    assert "UNIQUE (project_id, run_id, sha256_hash)" in sql
+
+
+@pytest.mark.parametrize("migration", MIGRATIONS)
+def test_every_migration_records_itself_before_commit(migration):
+    sql = (ROOT / "migrations" / f"{migration}.sql").read_text(encoding="utf-8")
+    record = f"INSERT INTO schema_migrations (version) VALUES ('{migration}');"
+    assert sql.count(record) == 1, f"{migration} does not record itself in schema_migrations"
+    assert sql.index(record) < sql.rindex("COMMIT;")
+
+
 def test_the_server_requires_every_migration_in_order():
     from anvil_server.app import REQUIRED_MIGRATIONS
 

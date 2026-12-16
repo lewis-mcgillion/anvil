@@ -273,3 +273,80 @@ async def test_interrupted_attempt_preserves_charged_evidence(engine):
     retry = await JobQueue(engine, timedelta(seconds=30)).acquire_job(project_id, job_id, new_uuid7())
     assert retry["attempts"] == 2
     assert [dict(row) for row in await evidence_rows()] == [dict(row) for row in before]
+
+
+@pytest.mark.asyncio
+async def test_job_status_is_exactly_the_published_job_and_never_the_lease_token(engine, monkeypatch):
+    import re
+
+    import yaml
+    from httpx import ASGITransport, AsyncClient
+
+    from anvil_server.app import app
+    from test_postgres_admin_contract import project_key
+
+    contract = yaml.safe_load((SERVER_ROOT.parent / "api/openapi.yaml").read_text())
+    published = set(contract["components"]["schemas"]["Job"]["properties"])
+    project_id = await fresh_project(engine)
+    capture = await project_key(engine, project_id, ["capture:write"])
+    queue = JobQueue(engine, timedelta(seconds=30))
+    job_id, lease = new_uuid7(), new_uuid7()
+    await queue.create(project_id, job_id, "seal")
+    assert (await queue.acquire_job(project_id, job_id, lease))["id"] == job_id
+    monkeypatch.setattr(app.state, "engine", engine, raising=False)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        response = await http.get(f"/v1/projects/{project_id}/jobs/{job_id}", headers=capture)
+        by_id = await http.get(f"/v1/jobs/{job_id}", params={"project_id": str(project_id)}, headers=capture)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body) == published
+    assert str(lease) not in response.text
+    assert (body["id"], body["kind"], body["status"], body["outcome"], body["attempts"]) == (
+        str(job_id), "seal", "running", "none", 1)
+    assert (body["error"], body["result_url"], body["finished_at"]) == (None, None, None)
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?\+00:00", body["created_at"])
+    assert by_id.json() == body
+
+    await queue.complete(project_id, job_id, lease, "succeeded")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        finished = (await http.get(f"/v1/projects/{project_id}/jobs/{job_id}", headers=capture)).json()
+    assert finished["status"] == "succeeded"
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?\+00:00", finished["finished_at"])
+
+
+@pytest.mark.asyncio
+async def test_job_that_raises_a_database_error_fails_and_the_worker_keeps_serving(
+        engine, monkeypatch):
+    import anvil_server.worker as worker
+    project_id = await fresh_project(engine)
+    broken_run = await sealable_run(engine, project_id)
+    healthy_run = await sealable_run(engine, project_id)
+    broken_job = await queue_seal(engine, project_id, broken_run)
+    healthy_job = await queue_seal(engine, project_id, healthy_run)
+    real_seal_run = worker.seal_run
+
+    async def seal_run(engine, project_id, run_id, *args, **kwargs):
+        if run_id == broken_run:
+            async with project_connection(engine, project_id) as connection:
+                await connection.execute(text("SELECT 1 / 0"))
+        return await real_seal_run(engine, project_id, run_id, *args, **kwargs)
+
+    monkeypatch.setattr(worker, "seal_run", seal_run)
+    queue = JobQueue(engine, timedelta(seconds=30))
+
+    assert await worker.work_once(engine, project_id) is True
+    failed = await queue.get(project_id, broken_job)
+    assert (failed["status"], failed["outcome"]) == ("failed", "failed")
+    assert failed["error"] == "unexpected DataError"
+    assert failed["lease_token"] is None and failed["finished_at"] is not None
+    assert await scalar(engine, project_id,
+                        "SELECT capture_status FROM runs WHERE id = :run", run=broken_run) == "open"
+    assert (await queue.get(project_id, healthy_job))["status"] == "queued"
+
+    assert await worker.work_once(engine, project_id) is True
+    assert (await queue.get(project_id, healthy_job))["status"] == "succeeded"
+    assert await scalar(engine, project_id, "SELECT capture_status FROM runs WHERE id = :run",
+                        run=healthy_run) == "sealed_complete"
+    assert await worker.work_once(engine, project_id) is False
