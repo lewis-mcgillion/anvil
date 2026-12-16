@@ -14,7 +14,7 @@ import json
 import re
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 MAX_POLICY_BYTES = 1024 * 1024
 
@@ -40,6 +40,14 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
 
+def _not_null(value: object) -> object:
+    # Optional fields default to None, but the schema allows no null: omit the field instead.
+    # Defaults are not validated, so this sees only a null written in the document.
+    if value is None:
+        raise ValueError("must not be null; omit the field instead")
+    return value
+
+
 class ArgumentMatch(_Strict):
     pointer: Pointer
     glob: Glob
@@ -49,6 +57,8 @@ class Match(_Strict):
     tool: Glob | None = None
     mcp_server: Glob | None = None
     arguments: tuple[ArgumentMatch, ...] | None = Field(default=None, min_length=1, max_length=32)
+
+    _no_null = field_validator("tool", "mcp_server", "arguments")(_not_null)
 
     @model_validator(mode="after")
     def _constrains_something(self) -> Match:
@@ -62,6 +72,8 @@ class Rule(_Strict):
     effect: Effect
     description: Annotated[str, Field(max_length=1024)] | None = None
     match: Match
+
+    _no_null = field_validator("description")(_not_null)
 
 
 class Policy(_Strict):
@@ -98,11 +110,12 @@ def _location(loc: tuple) -> str:
 
 
 def _unique_keys(pairs: list[tuple[str, object]]) -> dict:
-    keys = [key for key, _ in pairs]
-    for key in keys:
-        if keys.count(key) > 1:
+    result: dict = {}
+    for key, value in pairs:
+        if key in result:
             raise PolicyError(f"duplicate key {key!r} in a JSON object")
-    return dict(pairs)
+        result[key] = value
+    return result
 
 
 def _non_finite(constant: str) -> None:
@@ -144,17 +157,20 @@ def _check_unambiguous(policy: Policy) -> None:
 
 def parse_policy(source: str | bytes) -> Policy:
     """Parse and check a JSON policy document, or raise :class:`PolicyError`."""
-    if isinstance(source, str):
-        source = source.encode()
-    if len(source) > MAX_POLICY_BYTES:
-        raise PolicyError(f"policy exceeds {MAX_POLICY_BYTES} bytes")
     try:
+        if isinstance(source, str):
+            source = source.encode()
+        if len(source) > MAX_POLICY_BYTES:
+            raise PolicyError(f"policy exceeds {MAX_POLICY_BYTES} bytes")
         text = source.decode()
         json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_non_finite)
-    except UnicodeDecodeError as exc:
+    except UnicodeError as exc:
+        # Undecodable bytes, or a str holding a lone surrogate that no UTF-8 can carry.
         raise PolicyError("policy is not UTF-8") from exc
     except json.JSONDecodeError as exc:
         raise PolicyError(f"invalid JSON: {exc}") from exc
+    except RecursionError as exc:
+        raise PolicyError("policy nests JSON too deeply") from exc
     try:
         policy = Policy.model_validate_json(text)
     except ValidationError as exc:
