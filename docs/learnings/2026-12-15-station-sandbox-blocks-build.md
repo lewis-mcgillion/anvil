@@ -4,5 +4,6 @@ lesson: "Before a build station starts, check that its sandbox can do what every
 evidence:
   - https://github.com/lewis-mcgillion/anvil/issues/257
   - https://github.com/lewis-mcgillion/anvil/issues/263
-occurrences: 2
+  - https://github.com/lewis-mcgillion/anvil/issues/275
+occurrences: 3
 ---
