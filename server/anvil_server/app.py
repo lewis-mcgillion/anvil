@@ -271,6 +271,11 @@ async def live():
     return {"status": "ok"}
 
 
+# Probes answer within 5 seconds even when an open connection stops
+# answering; new connections are bounded separately by engine_for.
+READY_TIMEOUT_SECONDS = 4.0
+
+
 @app.get("/health/ready")
 @app.get("/v1/health/ready")
 async def ready(request: Request):
@@ -281,8 +286,9 @@ async def ready(request: Request):
         logger.error("Readiness: ANVIL_CURSOR_SECRET is unset or shorter than 16 characters")
         return problem(request, 503, "not_ready", "Cursor secret is not configured")
     try:
-        async with engine.connect() as connection:
-            applied = set((await connection.execute(text("SELECT version FROM schema_migrations"))).scalars())
+        async with asyncio.timeout(READY_TIMEOUT_SECONDS):
+            async with engine.connect() as connection:
+                applied = set((await connection.execute(text("SELECT version FROM schema_migrations"))).scalars())
     except Exception as error:
         logger.error("Readiness: cannot read schema_migrations", exc_info=error)
         return problem(request, 503, "not_ready", "Database unavailable")
