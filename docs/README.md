@@ -15,6 +15,9 @@
 - [Hardening the HTTP surface](http-security.md) — the headers on every
   response, deny-by-default cross-origin access, and why CSRF is removed
   rather than mitigated.
+- [Claude Code session recorder plugin](claude-code-plugin.md) — install the
+  `anvil-recorder` plugin from a local marketplace, what it records (tool calls
+  and file restore data), redaction, and capture gaps when Anvil is unreachable.
 - [Threat model](threat-model.md) — assets, adversaries, trust boundaries,
   threat scenarios (untrusted code, malicious recordings, secret leakage,
   tenant isolation) and operational rules for errors, cancellation and

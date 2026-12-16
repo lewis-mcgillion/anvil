@@ -1,0 +1,345 @@
+"""Black-box tests of the recorder plugin inside the real, pinned ``claude`` CLI.
+
+Each test installs the plugin from a local marketplace copied into a fresh
+``CLAUDE_CONFIG_DIR``, then runs a scripted session: the model endpoint is a
+scripted Messages server on 127.0.0.1 that asks for the built-in Write, Edit
+and Bash tools in turn, and Anvil is a local capture endpoint on 127.0.0.1
+(``local_anvil.LocalAnvil``) built on the server's own policy and sealing.
+
+Isolation: no inherited environment, a fresh HOME and CLAUDE_CONFIG_DIR, a
+dummy model key, ``CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`` and an HTTP(S)
+proxy that records and refuses every request. Any recorded attempt to reach a
+non-local host fails the test. Tests skip only when the pinned CLI is absent.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from anvil_claude_code import SUPPORTED_CLAUDE_CODE
+from local_anvil import PROJECT, LocalAnvil
+from scripted_model import FINAL_TEXT, RefusingProxy, ScriptedModel
+
+PACKAGE = Path(__file__).resolve().parents[1]
+REPO = PACKAGE.parents[1]
+PLUGIN = "anvil-recorder@anvil"
+MODEL = "claude-sonnet-4-5"
+RUN_TIMEOUT = 180
+UPLOAD_TIMEOUT = 60
+TOOLS = "Write,Edit,Bash"
+
+
+def canaries(api_key: str) -> dict[str, str]:
+    """Credential-shaped values, assembled here so no literal sits in the repository."""
+    return {
+        "github": "gh" + "p_" + "C4n4ry" * 6,
+        "aws": "AK" + "IA" + "CANARYCANARY0346",
+        "password": "hunter2-" + "canary-346",
+        "url_password": "url-" + "canary-0346",
+        "bare_github": "gh" + "o_" + "B4reC4n4ry" * 3,
+        "anvil_key": api_key,
+    }
+
+
+def secrets_file(values: dict[str, str]) -> str:
+    return (f"GITHUB_TOKEN={values['github']}\n"
+            f"aws_access_key_id = {values['aws']}\n"
+            f"db_password={values['password']}\n"
+            f"mirror = https://deploy:{values['url_password']}@git.example.invalid/repo.git\n"
+            f"{values['bare_github']}\n")
+
+
+def steps(work: Path) -> list[tuple[str, dict]]:
+    notes = str(work / "notes.txt")
+    return [
+        ("Write", {"file_path": notes, "content": "hello\n"}),
+        ("Edit", {"file_path": notes, "old_string": "hello", "new_string": "hello world"}),
+        ("Bash", {"command": "cat secrets.env; printenv ANVIL_API_KEY; printf 'generated\\n' > build.txt",
+                  "description": "read secrets and build"}),
+    ]
+
+
+def _proxy_target(request_line: str) -> str:
+    parts = request_line.split()
+    target = parts[1] if len(parts) > 1 else request_line
+    match = re.match(r"(?:[a-z]+://)?([^/]+)", target)
+    return match.group(1) if match else target
+
+
+def _closed_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+class Sandbox:
+    """Fresh directories, a scripted model, a refusing proxy and Anvil config."""
+
+    def __init__(self, root: Path, binary: str, anvil_url: str, api_key: str) -> None:
+        self.root, self.binary = root, binary
+        self.home, self.config, self.work = root / "home", root / "config", root / "work"
+        for path in (self.home, self.config, self.work):
+            path.mkdir(parents=True)
+        self.anvil_url, self.api_key = anvil_url, api_key
+        self.secrets = canaries(api_key)
+        (self.work / "secrets.env").write_text(secrets_file(self.secrets))
+        (self.work / "README.md").write_text("scratch project\n")
+        self.model, self.proxy = ScriptedModel(steps(self.work)), RefusingProxy()
+
+    def __enter__(self) -> "Sandbox":
+        self.model.__enter__()
+        self.proxy.__enter__()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.proxy.__exit__(*exc)
+        self.model.__exit__(*exc)
+
+    def env(self) -> dict[str, str]:
+        return {
+            "PATH": os.pathsep.join(p for p in ("/usr/local/bin", "/usr/bin", "/bin") if Path(p).is_dir()),
+            "HOME": str(self.home),
+            "CLAUDE_CONFIG_DIR": str(self.config),
+            "TMPDIR": str(self.root),
+            "LANG": "C.UTF-8",
+            "ANTHROPIC_BASE_URL": self.model.url,
+            "ANTHROPIC_API_KEY": "scripted-dummy-key",
+            "HTTPS_PROXY": self.proxy.url,
+            "HTTP_PROXY": self.proxy.url,
+            "NO_PROXY": "127.0.0.1",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "DISABLE_AUTOUPDATER": "1",
+            # The recorder's configuration and the interpreter its hooks use.
+            "ANVIL_URL": self.anvil_url,
+            "ANVIL_API_KEY": self.api_key,
+            "ANVIL_PROJECT_ID": PROJECT,
+            "ANVIL_RECORDER_PYTHON": sys.executable,
+            "PYTHONPATH": str(REPO / "sdk" / "python"),
+        }
+
+    def claude(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run([self.binary, *args], cwd=cwd or self.root, env=self.env(),
+                              capture_output=True, text=True, timeout=RUN_TIMEOUT,
+                              stdin=subprocess.DEVNULL)
+
+    def install(self) -> None:
+        """Add a local marketplace inside the config dir and install from it."""
+        marketplace = self.config / "anvil-marketplace"
+        shutil.copytree(PACKAGE / ".claude-plugin", marketplace / ".claude-plugin")
+        shutil.copytree(PACKAGE / "plugin", marketplace / "plugin",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        for args in (("plugin", "validate", str(marketplace)),
+                     ("plugin", "marketplace", "add", str(marketplace)), ("plugin", "install", PLUGIN)):
+            done = self.claude(*args)
+            assert done.returncode == 0, done.stdout + done.stderr
+
+    def session(self) -> tuple[subprocess.CompletedProcess, list[dict]]:
+        done = self.claude("-p", "--output-format", "stream-json", "--verbose", "--model", MODEL,
+                           "--allowedTools", TOOLS, "--", "go", cwd=self.work)
+        events = [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
+        return done, events
+
+    def data(self) -> Path:
+        return self.config / "plugins" / "data" / "anvil-recorder-anvil" / "recorder"
+
+    def wait_result(self) -> dict:
+        deadline = time.monotonic() + UPLOAD_TIMEOUT
+        while time.monotonic() < deadline:
+            found = list((self.data() / "results").glob("*.json"))
+            if found:
+                [path] = found
+                return json.loads(path.read_text())
+            time.sleep(0.1)
+        pytest.fail(f"the recorder wrote no result within {UPLOAD_TIMEOUT} s")
+
+    def behavior(self, done: subprocess.CompletedProcess, events: list[dict]) -> dict:
+        """What Claude Code did, with this sandbox's paths and ids normalized away."""
+        def clean(value):
+            text = json.dumps(value).replace(str(self.root), "<root>")
+            return json.loads(text)
+        return {
+            "exit": done.returncode,
+            "result": events[-1].get("result") if events else None,
+            "subtype": events[-1].get("subtype") if events else None,
+            "messages": [clean(request["messages"]) for request in self.model.tool_requests()],
+            "tools": [sorted(tool["name"] for tool in request["tools"])
+                      for request in self.model.tool_requests()],
+            "tree": {path.name: path.read_text() for path in sorted(self.work.iterdir())},
+        }
+
+    def assert_local_only(self) -> None:
+        hosts = sorted({_proxy_target(line) for line in self.proxy.attempts})
+        assert not hosts, f"isolation failure: claude tried to reach non-local hosts {hosts}"
+
+
+@pytest.fixture(scope="module")
+def claude_cli(tmp_path_factory) -> str:
+    binary = os.environ.get("ANVIL_CLAUDE_CLI") or shutil.which("claude")
+    if not binary:
+        pytest.skip("claude CLI not found (set ANVIL_CLAUDE_CLI or put claude on PATH)")
+    home = tmp_path_factory.mktemp("version-home")
+    out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=60,
+                         env={"PATH": "/usr/bin:/bin", "HOME": str(home), "CLAUDE_CONFIG_DIR": str(home)},
+                         stdin=subprocess.DEVNULL).stdout
+    match = re.match(r"(\d+\.\d+\.\d+)", out.strip())
+    installed = match.group(1) if match else out.strip()
+    if installed != SUPPORTED_CLAUDE_CODE:
+        pytest.skip(f"unsupported Claude Code version {installed}; plugin verified {SUPPORTED_CLAUDE_CODE}")
+    return binary
+
+
+def baseline(binary: str, root: Path, key: str) -> dict:
+    """The same scripted session, with the same configuration, without the plugin."""
+    with Sandbox(root, binary, f"http://127.0.0.1:{_closed_port()}/v1", key) as box:
+        done, events = box.session()
+    box.assert_local_only()
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert not box.data().exists()
+    return box.behavior(done, events)
+
+
+def payloads(events: list[dict], kind: str) -> list[dict]:
+    return [event["payload"] for event in events if event["type"] == kind]
+
+
+def checkpoint(events: list[dict], label: str) -> list[dict]:
+    return [p["state"] for p in payloads(events, "state.checkpoint") if p.get("label") == label]
+
+
+def test_recording_a_scripted_session_produces_a_sealed_run_with_restore_data(claude_cli, tmp_path):
+    key = "anvil-test-capture-key-" + "0346"
+    with LocalAnvil(key) as anvil:
+        with Sandbox(tmp_path, claude_cli, anvil.url, key) as box:
+            box.install()
+            done, events = box.session()
+            assert done.returncode == 0, done.stderr[-2000:]
+            result = box.wait_result()
+
+    assert events[-1]["result"] == FINAL_TEXT
+    assert result["state"] == "seal_requested" and not result["acknowledged_incomplete"]
+    [run_id] = anvil.runs
+    assert result["run_id"] == run_id
+    run = anvil.runs[run_id]
+    assert run["status"] == "sealed_complete", run.get("seal_error")
+    assert run["created"]["adapter"] == "claude-code"
+    manifest = run["manifest"]
+    assert manifest["execution_outcome"] == "succeeded"
+    assert manifest["capture_gaps"] == [] and manifest["replay_eligibility"] == "ineligible"
+    stored = anvil.events(run_id)
+    assert manifest["event_count"] == len(stored) == result["events"]
+    # Every recorded event disclaims replay safety; only the SDK's run lifecycle events do not.
+    assert all(event["payload"]["replay_safe"] is False for event in stored
+               if event["type"] not in ("run.started", "run.completed"))
+
+    # Conversation order: prompt, then each scripted step's text and tool call.
+    kinds = [event["type"] for event in stored]
+    assert kinds[0] == "run.started" and kinds[-1] == "run.completed"
+    started = stored[0]["payload"]
+    assert started["adapter"] == "claude-code"
+    assert started["input"]["claude_code_version"] == SUPPORTED_CLAUDE_CODE
+    assert started["input"]["session_id"] == events[-1]["session_id"]
+    assert "capture.gap" not in kinds
+    [prompt] = [p for p in payloads(stored, "message.created") if p["role"] == "user"]
+    assert prompt["content"] == "go"
+    texts = [block["text"] for p in payloads(stored, "message.created") if p["role"] == "assistant"
+             for block in p["content"]["content"] if block.get("type") == "text"]
+    assert texts == ["step 1", "step 2", "step 3", FINAL_TEXT]
+
+    # Built-in tool calls: each request is resolved by a completion on its invocation.
+    requested = [e for e in stored if e["type"] == "tool.requested"]
+    completed = [e for e in stored if e["type"] == "tool.completed"]
+    assert [e["payload"]["tool_name"] for e in requested] == ["Write", "Edit", "Bash"]
+    assert [e["payload"]["tool_name"] for e in completed] == ["Write", "Edit", "Bash"]
+    assert [e["invocation_id"] for e in requested] == [e["invocation_id"] for e in completed]
+    assert len({e["invocation_id"] for e in requested}) == 3
+    assert requested[0]["payload"]["arguments"]["content"] == "hello\n"
+    assert completed[2]["payload"]["result"]["stdout"].count("[REDACTED]") == 6
+
+    # Restore data: the file before and after each edit, on the edit's invocation.
+    changes = [e for e in stored if e["type"] == "state.checkpoint"
+               and e["payload"]["label"] == "claude_code.file_change"]
+    assert [e["invocation_id"] for e in changes] == [e["invocation_id"] for e in requested[:2]]
+    write, edit = (e["payload"]["state"] for e in changes)
+    assert write["path"] == edit["path"] == "notes.txt"
+    assert write["before"] == {"path": "notes.txt", "exists": False}
+    assert write["after"]["content"] == "hello\n" == edit["before"]["content"]
+    assert edit["after"]["content"] == "hello world\n"
+    assert edit["after"]["sha256"] != edit["before"]["sha256"]
+    [start] = checkpoint(stored, "claude_code.working_tree.start")
+    assert [f["path"] for f in start["files"]] == ["README.md", "secrets.env"] and start["complete"]
+    assert all(len(f["sha256"]) == 64 for f in start["files"])
+    [end] = checkpoint(stored, "claude_code.working_tree.end")
+    assert [f["path"] for f in end["files"]] == ["README.md", "build.txt", "notes.txt", "secrets.env"]
+    # Bash wrote build.txt; no edit tool explains it, so its end state is kept.
+    [bash_change] = end["unattributed_changes"]
+    assert bash_change["path"] == "build.txt" and bash_change["before"] is None
+    assert bash_change["after"]["content"] == "generated\n"
+
+    # Secrets in tool output never reached Anvil, and the SDK said where it scrubbed.
+    serialized = json.dumps(stored)
+    for name, value in box.secrets.items():
+        assert value not in serialized, f"{name} canary reached Anvil"
+    assert any(p.startswith("/result/stdout") for p in completed[2]["payload"]["redactions"])
+
+    # The buffer is gone, nothing was left behind as a gap, and nothing left the host.
+    data = box.data()
+    assert not list((data / "sessions").glob("*")) and not list((data / "uploading").glob("*"))
+    assert not (data / "capture-gaps.jsonl").exists()
+    assert {path for _, path in anvil.requests} <= {
+        f"/v1/projects/{anvil.project_id}/runs",
+        f"/v1/runs/{run_id}/events:batch?project_id={anvil.project_id}",
+        f"/v1/runs/{run_id}:seal?project_id={anvil.project_id}&acknowledge_incomplete=false"}
+    box.assert_local_only()
+
+
+def test_unreachable_anvil_leaves_claude_code_unchanged_and_records_a_capture_gap(claude_cli, tmp_path):
+    key = "anvil-unreachable-key-0346"
+    expected = baseline(claude_cli, tmp_path / "baseline", key)
+    with Sandbox(tmp_path / "recorded", claude_cli, f"http://127.0.0.1:{_closed_port()}/v1", key) as box:
+        box.install()
+        done, events = box.session()
+        result = box.wait_result()
+
+    assert box.behavior(done, events) == expected
+    assert result["state"] == "capture_gap" and result["run_id"] is None
+    assert result["session_id"] == events[-1]["session_id"]
+    gaps = [json.loads(line) for line in (box.data() / "capture-gaps.jsonl").read_text().splitlines()]
+    assert [(gap["session_id"], gap["reason"]) for gap in gaps] == [
+        (events[-1]["session_id"], "exporter_failure")]
+    # The gap names what was lost, never what the session contained.
+    data_files = "".join(path.read_text() for path in box.data().rglob("*") if path.is_file())
+    for value in box.secrets.values():
+        assert value not in data_files
+    assert not list((box.data() / "sessions").glob("*"))
+    box.assert_local_only()
+
+
+def test_disabled_plugin_records_nothing_and_leaves_claude_code_unchanged(claude_cli, tmp_path):
+    key = "anvil-disabled-key-0346"
+    expected = baseline(claude_cli, tmp_path / "baseline", key)
+    with LocalAnvil(key) as anvil:
+        with Sandbox(tmp_path / "disabled", claude_cli, anvil.url, key) as box:
+            box.install()
+            disabled = box.claude("plugin", "disable", PLUGIN)
+            assert disabled.returncode == 0, disabled.stdout + disabled.stderr
+            done, events = box.session()
+            # A recorder that ran would have handed off by now; give it time anyway.
+            time.sleep(2)
+
+    settings = json.loads((box.config / "settings.json").read_text())
+    assert settings["enabledPlugins"][PLUGIN] is False
+    assert "hooks" not in settings
+    assert box.behavior(done, events) == expected
+    assert anvil.requests == [] and anvil.runs == {}
+    assert not (box.data() / "sessions").exists() and not (box.data() / "results").exists()
+    box.assert_local_only()

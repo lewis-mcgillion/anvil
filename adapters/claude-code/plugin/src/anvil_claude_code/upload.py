@@ -1,0 +1,343 @@
+"""Turn one session buffer and its transcript into a sealed Anvil run.
+
+The uploader runs detached, after Claude Code has moved on. It reads the
+buffer the hooks wrote, deletes it, and builds the run in two steps:
+
+1. ``plan`` is a pure function from hook records and transcript entries to
+   event payloads, in conversation order. It never invents evidence: a tool
+   call without hook evidence, or without a recorded outcome, becomes a
+   ``capture.gap`` rather than a guessed event.
+2. ``upload`` sends the plan through the Anvil capture SDK, whose redaction
+   policy scrubs every payload before it is buffered or sent, then asks the
+   server to seal the run.
+
+When Anvil cannot be reached, or the session cannot be recorded faithfully,
+a capture gap is appended to ``capture-gaps.jsonl`` in the plugin data
+directory, and ``results/`` says what happened to the session. Neither file
+holds payload content.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import re
+import secrets
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Mapping
+from urllib.parse import urlencode, urlsplit
+
+from . import ADAPTER, PLUGIN_VERSION, SUPPORTED_CLAUDE_CODE, files
+from .hooks import FILE_TOOLS, append, data_dir, private_dir
+
+#: Payload fields opted into capture. The SDK scrubs credentials in all of them.
+ALLOW = ("/input", "/content", "/arguments", "/result", "/state", "/label", "/detail")
+#: Credential shapes beyond the SDK's built-in bearer, assignment and ``sk-``
+#: patterns, matching the server's mandatory policy so the SDK redacts first.
+PATTERNS = (
+    r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+    r"\bgh[pousr]_[A-Za-z0-9]{16,}\b",
+    r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",
+    r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b",
+    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
+    r"(?<=://)[^/\s:@]{1,256}:[^/\s@]{1,256}(?=@)",
+)
+SEAL_TIMEOUT = 5.0
+FLUSH_TIMEOUT = 30.0
+
+
+class Unrecordable(Exception):
+    """The session cannot be recorded faithfully. ``reason`` is a capture gap reason."""
+
+    def __init__(self, reason: str, detail: str, run_id: str | None = None) -> None:
+        super().__init__(detail)
+        self.reason = reason
+        self.detail = detail
+        self.run_id = run_id
+
+
+def read_jsonl(path: Path) -> list[dict[str, Any]]:
+    entries = []
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(item, dict):
+                entries.append(item)
+    return entries
+
+
+def _gap(detail: str, reason: str = "unknown") -> dict[str, Any]:
+    return {"type": "capture.gap", "payload": {"reason": reason, "detail": detail}}
+
+
+def _tool_steps(call: str, name: str, arguments: Any, hooks: Mapping[str, dict],
+                result: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Events for one tool call, from its hook records and transcript result."""
+    pre, post, failure = (hooks.get(kind) for kind in ("PreToolUse", "PostToolUse",
+                                                       "PostToolUseFailure"))
+    if pre is None and post is None and failure is None:
+        return [_gap(f"{name} call has no hook evidence")]
+    if pre is not None:
+        arguments = pre["payload"].get("tool_input", arguments)
+    steps = [{"type": "tool.requested", "call": call,
+              "payload": {"tool_name": name, "arguments": arguments}}]
+    if post is not None:
+        completed = {"tool_name": name, "arguments": arguments,
+                     "result": post["payload"].get("tool_response")}
+        duration = post["payload"].get("duration_ms")
+        if type(duration) is int and duration >= 0:
+            completed["duration_ms"] = duration
+        steps.append({"type": "tool.completed", "call": call, "payload": completed})
+    elif failure is not None or (result is not None and result.get("is_error") is True):
+        # The SDK replaces the error with a fixed marker; the message is never kept.
+        steps.append({"type": "tool.failed", "call": call, "payload": {
+            "tool_name": name, "arguments": arguments,
+            "error": {"type": "tool_error", "message": "tool call failed"}}})
+    else:
+        steps.append(_gap(f"{name} call has no recorded outcome"))
+    if name in FILE_TOOLS:
+        before = pre.get("file") if pre else None
+        after = (post or failure or {}).get("file")
+        if before is None or after is None:
+            steps.append(_gap(f"{name} call is missing file restore data"))
+        else:
+            steps.append({"type": "state.checkpoint", "call": call, "payload": {
+                "label": "claude_code.file_change",
+                "state": {"tool_use_id": call, "tool_name": name, "path": after["path"],
+                          "before": before, "after": after}}})
+    return steps
+
+
+def _conversation(entries: Iterable[dict[str, Any]]) -> Iterable[dict[str, Any]]:
+    """Main-thread user and assistant transcript entries, in order."""
+    for entry in entries:
+        message = entry.get("message")
+        if (entry.get("type") in ("user", "assistant") and not entry.get("isSidechain")
+                and not entry.get("isMeta") and isinstance(message, dict)):
+            yield entry
+
+
+def plan(records: list[dict[str, Any]], entries: list[dict[str, Any]],
+         end_tree: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Event payloads for one session, in conversation order. Pure."""
+    calls: dict[str, dict[str, dict]] = {}
+    order: list[str] = []
+    for item in records:
+        call = item["payload"].get("tool_use_id")
+        if item["hook"] in ("PreToolUse", "PostToolUse", "PostToolUseFailure") and isinstance(call, str):
+            if call not in calls:
+                order.append(call)
+            calls.setdefault(call, {})[item["hook"]] = item
+    results: dict[str, dict] = {}
+    for entry in _conversation(entries):
+        content = entry["message"].get("content")
+        for block in content if isinstance(content, list) else ():
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                results[block.get("tool_use_id")] = block
+
+    start = next((item for item in records if item["hook"] == "SessionStart"), None)
+    steps: list[dict[str, Any]] = []
+    if start is not None and "tree" in start:
+        steps.append({"type": "state.checkpoint", "payload": {
+            "label": "claude_code.working_tree.start", "state": start["tree"]}})
+    else:
+        steps.append(_gap("session start was not recorded"))
+    seen: set[str] = set()
+    for entry in _conversation(entries):
+        message = entry["message"]
+        content = message.get("content")
+        if entry["type"] == "user":
+            if isinstance(content, list):
+                content = [block for block in content
+                           if not (isinstance(block, dict) and block.get("type") == "tool_result")]
+            if content:
+                steps.append({"type": "message.created",
+                              "payload": {"role": "user", "content": content}})
+            continue
+        for block in content if isinstance(content, list) else ():
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                call = block.get("id")
+                seen.add(call)
+                steps += _tool_steps(call, block.get("name") or "unknown", block.get("input"),
+                                     calls.get(call, {}), results.get(call))
+            elif isinstance(block, dict):
+                steps.append({"type": "message.created", "payload": {"role": "assistant", "content": {
+                    "message_id": message.get("id"), "model": message.get("model"),
+                    "content": [block]}}})
+    for call in order:
+        if call not in seen:
+            hooks = calls[call]
+            first = next(iter(hooks.values()))["payload"]
+            steps += _tool_steps(call, first.get("tool_name") or "unknown",
+                                 first.get("tool_input"), hooks, results.get(call))
+
+    if start is not None and "tree" in start and end_tree is not None:
+        steps.append({"type": "state.checkpoint", "payload": {
+            "label": "claude_code.working_tree.end",
+            "state": end_state(start["tree"], end_tree, steps,
+                               start["payload"].get("cwd") or ".")}})
+    return steps
+
+
+def end_state(start: Mapping[str, Any], end: Mapping[str, Any], steps: list[dict[str, Any]],
+              root: str) -> dict[str, Any]:
+    """The end manifest, and the files no recorded edit explains.
+
+    A Bash command that writes a file leaves no per-call restore data, so
+    each such change carries its start digest and its end snapshot.
+    """
+    edited = {step["payload"]["state"]["path"] for step in steps
+              if step["type"] == "state.checkpoint"
+              and step["payload"]["label"] == "claude_code.file_change"}
+    before, after = files.by_path(start), files.by_path(end)
+    unattributed = []
+    for path in sorted(set(before) | set(after)):
+        if path in edited or before.get(path) == after.get(path):
+            continue
+        change = {"path": path, "before": before.get(path),
+                  "after": files.snapshot(path, root) if path in after else {"path": path, "exists": False}}
+        unattributed.append(change)
+    return {"files": end.get("files", []), "complete": end.get("complete", False) and start.get("complete", False),
+            "unattributed_changes": unattributed}
+
+
+def _policy(api_key: str):
+    from anvil import RedactionPolicy
+
+    # The capture key is in Claude Code's environment, so a tool can print it.
+    return RedactionPolicy(allow=ALLOW, patterns=(*PATTERNS, re.escape(api_key)))
+
+
+def _seal(base_url: str, api_key: str, project_id: str, run_id: str, incomplete: bool) -> bool:
+    from anvil import HTTPTransport
+
+    HTTPTransport(base_url, api_key)  # The same endpoint rules as capture: HTTPS except loopback.
+    parsed = urlsplit(base_url)
+    connection_type = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    connection = connection_type(parsed.hostname, parsed.port, timeout=SEAL_TIMEOUT)
+    query = urlencode({"project_id": project_id,
+                       "acknowledge_incomplete": "true" if incomplete else "false"})
+    try:
+        connection.request("POST", f"/v1/runs/{run_id}:seal?{query}", headers={
+            "Authorization": "Bearer " + api_key, "Idempotency-Key": secrets.token_hex(16)})
+        return connection.getresponse().status == 202
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def upload(records: list[dict[str, Any]], env: Mapping[str, str]) -> dict[str, Any]:
+    """Record one session as an Anvil run and request its seal."""
+    from anvil import AnvilClient, CaptureError
+
+    payloads = [item["payload"] for item in records]
+    transcript = next((p["transcript_path"] for p in payloads
+                       if isinstance(p.get("transcript_path"), str)), None)
+    try:
+        entries = read_jsonl(Path(transcript)) if transcript else []
+    except OSError:
+        entries = []
+    if not entries:
+        raise Unrecordable("unknown", "session transcript is unavailable")
+    version = next((e["version"] for e in entries if isinstance(e.get("version"), str)), None)
+    if version != SUPPORTED_CLAUDE_CODE:
+        raise Unrecordable("unknown", "unsupported Claude Code version")
+    start = next((item for item in records if item["hook"] == "SessionStart"), None)
+    cwd = start["payload"].get("cwd") if start else None
+    steps = plan(records, entries, files.manifest(cwd) if isinstance(cwd, str) else None)
+    gaps = sum(step["type"] == "capture.gap" for step in steps)
+    session = payloads[0].get("session_id")
+    end = next((p for p in reversed(payloads) if p.get("hook_event_name") == "SessionEnd"), {})
+    model = next((p["model"] for p in payloads if isinstance(p.get("model"), str)), None)
+
+    url, key, project = env["ANVIL_URL"], env["ANVIL_API_KEY"], env["ANVIL_PROJECT_ID"]
+    run_id = None
+    client = AnvilClient(url, key, project_id=project, redaction=_policy(key))
+    try:
+        run = client.run("claude-code", adapter=ADAPTER, adapter_version=PLUGIN_VERSION, input={
+            "session_id": session, "claude_code_version": version, "model": model,
+            "source": start["payload"].get("source") if start else None,
+            "end_reason": end.get("reason")})
+        with run:
+            run_id = run.run_id
+            emitted = 1  # run.started
+            invocations: dict[str, Any] = {}
+            for step in steps:
+                payload = dict(step["payload"])
+                if step["type"] == "capture.gap":
+                    payload["after_sequence"] = emitted - 1
+                invocation = None
+                if step.get("call") is not None:
+                    invocation = invocations.get(step["call"]) or run.invocation()
+                    invocations[step["call"]] = invocation
+                # Hook capture cannot prove a built-in tool had no other effect,
+                # so nothing it records claims replay eligibility.
+                run.emit(step["type"], payload | {"replay_safe": False}, invocation=invocation)
+                emitted += 1
+    except CaptureError:
+        raise Unrecordable("exporter_failure", "Anvil did not accept the session", run_id) from None
+    finally:
+        try:
+            client.close(FLUSH_TIMEOUT)
+        except CaptureError:
+            pass  # Loss is read from the status below.
+    lost = client.status.incomplete
+    incomplete = bool(gaps) or lost
+    if not _seal(url, key, project, run_id, incomplete):
+        raise Unrecordable("exporter_failure", "Anvil did not accept the seal request", run_id)
+    return {"run_id": run_id, "state": "seal_requested", "events": emitted + 1,
+            "acknowledged_incomplete": incomplete, "gaps": gaps, "lost_events": lost}
+
+
+def local_gap(data: Path, session: str | None, reason: str, detail: str,
+              run_id: str | None = None) -> dict[str, Any]:
+    """Record evidence Anvil never received, where the user can find it."""
+    gap = {"schema_version": "1", "session_id": session, "run_id": run_id, "reason": reason,
+           "detail": detail, "detected_by": "sdk",
+           "detected_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+           .replace("+00:00", "Z")}
+    append(data / "capture-gaps.jsonl", gap)
+    return gap
+
+
+def upload_buffer(buffer: Path, env: Mapping[str, str]) -> dict[str, Any]:
+    """Upload one claimed buffer, delete it, and write the session's result."""
+    data = data_dir(env)
+    uploading = private_dir(data / "uploading")
+    if buffer.parent.resolve() != uploading.resolve() or buffer.is_symlink():
+        raise ValueError("buffer is not a claimed session buffer")
+    try:
+        records = [item for item in read_jsonl(buffer)
+                   if isinstance(item.get("payload"), dict) and isinstance(item.get("hook"), str)]
+    finally:
+        buffer.unlink(missing_ok=True)
+    session = records[0]["payload"].get("session_id") if records else None
+    try:
+        if not records:
+            raise Unrecordable("unknown", "session buffer is empty")
+        result = upload(records, env)
+        if result["lost_events"]:
+            result["capture_gap"] = local_gap(data, session, "exporter_failure",
+                                              "some events did not reach Anvil", result["run_id"])
+    except Unrecordable as failure:
+        result = {"run_id": failure.run_id, "state": "capture_gap", "capture_gap": local_gap(
+            data, session, failure.reason, failure.detail, failure.run_id)}
+    except Exception:
+        result = {"run_id": None, "state": "capture_gap",
+                  "capture_gap": local_gap(data, session, "sdk_crash", "the uploader failed")}
+    result["session_id"] = session
+    results = private_dir(data / "results")
+    temporary = results / f".{buffer.stem}.tmp"
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        json.dump(result, handle)
+    os.rename(temporary, results / f"{buffer.stem}.json")
+    return result
