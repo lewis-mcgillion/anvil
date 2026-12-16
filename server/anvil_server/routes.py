@@ -499,10 +499,10 @@ async def upload_artifact(request: Request, project_id: UUID, run_id: UUID, payl
                 return failure(request, 413, "payload_too_large")
             existing = (await connection.execute(text("""
                 SELECT id, run_id, name, media_type, size_bytes, created_at
-                FROM artifacts WHERE project_id = :project AND sha256_hash = :digest
-            """), {"project": project_id, "digest": digest})).mappings().first()
+                FROM artifacts WHERE project_id = :project AND run_id = :run AND sha256_hash = :digest
+            """), {"project": project_id, "run": run_id, "digest": digest})).mappings().first()
             if existing:
-                if existing["run_id"] != run_id or existing["name"] != payload.name or existing["media_type"] != payload.content_type:
+                if existing["name"] != payload.name or existing["media_type"] != payload.content_type:
                     return failure(request, 409, "conflict")
                 row = existing
             else:
@@ -810,8 +810,9 @@ async def import_verified_recording(request: Request, project_id: UUID, payload:
             return failure(request, 409, "conflict")
         for name, contents in artifacts.items():
             existing_artifact = (await connection.execute(text("""
-                SELECT 1 FROM artifacts WHERE project_id = :project AND sha256_hash = :hash
-            """), {"project": project_id,
+                SELECT 1 FROM artifacts
+                WHERE project_id = :project AND run_id = :run AND sha256_hash = :hash
+            """), {"project": project_id, "run": run_id,
                    "hash": hashlib.sha256(contents).hexdigest()})).first()
             if existing_artifact is not None:
                 return failure(request, 409, "conflict")

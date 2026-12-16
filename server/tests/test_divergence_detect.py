@@ -213,6 +213,7 @@ class TestSingleMutations:
             start = run.event("e0", "run.started", payload={"input": {}})
             for name in names:
                 run.tool(name, parents=(start,))
+            run.event("end", "run.completed", payload={})
             return run.events
 
         result = detect.compare(run_with(("a", "b")), run_with(("c", "d")))
@@ -343,6 +344,7 @@ class TestFailsClosed:
             start = run.event("e0", "run.started", payload={"input": {}})
             run.tool("search", stream=STREAM_A, parents=(start,), result=first)
             run.tool("search", stream=STREAM_B, parents=(start,), result=second)
+            run.event("end", "run.completed", payload={})
             return run.events
 
         result = detect.compare(fan_out({"n": 1}, {"n": 2}), fan_out({"n": 2}, {"n": 1}))
@@ -386,3 +388,58 @@ class TestReportContract:
         assert all(finding in result.findings for finding in result.differences)
         assert all(finding in result.findings for finding in result.evidence_findings)
         assert not any(finding in result.evidence_findings for finding in result.differences)
+
+
+# --- Incomplete evidence never passes (#277) ---------------------------------
+
+
+def _started_only() -> list[dict]:
+    return [event for event in make_run() if event["type"] == "run.started"]
+
+
+def _gap_summaries(comparison: detect.Comparison) -> list[str]:
+    return [finding.detail for finding in comparison.findings if finding.category == "capture_gap"]
+
+
+def test_runs_without_a_terminal_event_are_inconclusive_with_a_gap_per_side():
+    comparison = detect.compare(_started_only(), _started_only())
+    assert comparison.deterministic == "inconclusive"
+    gaps = _gap_summaries(comparison)
+    assert any(gap.startswith("baseline:") for gap in gaps)
+    assert any(gap.startswith("candidate:") for gap in gaps)
+
+
+@pytest.mark.parametrize("terminal", ["run.completed", "run.failed", "run.cancelled"])
+def test_any_terminal_event_counts_as_an_ending(terminal):
+    def ended() -> list[dict]:
+        events = _started_only()
+        last = dict(events[-1], event_id="end", sequence=events[-1]["sequence"] + 1,
+                    type=terminal, parent_event_ids=[], payload={})
+        return [*events, last]
+
+    assert _gap_summaries(detect.compare(ended(), ended())) == []
+
+
+def test_a_side_not_sealed_complete_is_a_capture_gap_for_that_side_only():
+    comparison = detect.compare(make_run(), make_run(), candidate_complete=False)
+    assert comparison.deterministic == "inconclusive"
+    gaps = _gap_summaries(comparison)
+    assert [gap.split(":")[0] for gap in gaps] == ["candidate"]
+
+    comparison = detect.compare(make_run(), make_run(), baseline_complete=False)
+    assert [gap.split(":")[0] for gap in _gap_summaries(comparison)] == ["baseline"]
+
+
+def test_complete_identical_runs_still_pass():
+    comparison = detect.compare(make_run(), make_run(),
+                                baseline_complete=True, candidate_complete=True)
+    assert comparison.deterministic == "pass"
+    assert _gap_summaries(comparison) == []
+
+
+def test_an_observed_difference_outranks_missing_evidence():
+    comparison = detect.compare(make_run(), make_run(output={"answer": "a scarf"}),
+                                baseline_complete=False)
+    assert comparison.deterministic == "fail"
+    assert "changed_output" in comparison.categories
+    assert "capture_gap" in comparison.categories

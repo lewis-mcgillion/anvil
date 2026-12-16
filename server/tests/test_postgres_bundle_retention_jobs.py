@@ -349,9 +349,10 @@ async def age(engine, project_id, run_id, days, hold=False):
 
 
 async def set_retention(engine, project_id, days):
-    async with engine.begin() as connection:
-        await connection.execute(text("UPDATE projects SET retention_days = :days WHERE id = :id"),
-                                 {"days": days, "id": project_id})
+    async with project_connection(engine, project_id) as connection:
+        changed = await connection.execute(text("UPDATE projects SET retention_days = :days WHERE id = :id"),
+                                           {"days": days, "id": project_id})
+        assert changed.rowcount == 1
 
 
 async def drain(engine, project_id):

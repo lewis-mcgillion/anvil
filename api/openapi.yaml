@@ -1587,6 +1587,7 @@ components:
             - cancelled
             - infrastructure_error
             - internal
+            - method_not_allowed
             - not_implemented
         request_id:
           type: string

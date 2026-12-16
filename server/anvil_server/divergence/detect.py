@@ -212,8 +212,15 @@ def compare(
     candidate_events: Iterable[Mapping[str, Any]],
     *,
     policy: NormalizationPolicy | None = None,
+    baseline_complete: bool = True,
+    candidate_complete: bool = True,
 ) -> Comparison:
     """Compare two recorded runs and return categorized, evidenced findings.
+
+    ``baseline_complete`` and ``candidate_complete`` say whether each run was
+    sealed complete. A side that was not, or that has no terminal event, gets a
+    ``capture_gap``: its evidence may be partial, so the comparison can be
+    inconclusive but never a pass.
 
     Ordering failures in either recording propagate as
     :class:`~anvil_server.playback.PlaybackError`: a run that cannot be ordered
@@ -234,6 +241,8 @@ def compare(
         *_run_level_findings(policy, baseline, candidate),
         *invocation_result.findings,
         *_capture_gap_findings(baseline, candidate),
+        *_completeness_findings(baseline, baseline_complete, "baseline"),
+        *_completeness_findings(candidate, candidate_complete, "candidate"),
     ]
     return Comparison(_ordered(findings), invocation_result.alignment, policy)
 
@@ -553,6 +562,22 @@ def _capture_gap_findings(
                     f" ({gap['reason']})",
                 )
             )
+    return findings
+
+
+#: Events that end a run. A run without one may still be producing evidence.
+_TERMINAL_EVENTS = frozenset({"run.completed", "run.failed", "run.cancelled"})
+
+
+def _completeness_findings(
+    events: list[Mapping[str, Any]], sealed_complete: bool, side: str
+) -> list[Finding]:
+    """Evidence gaps for one side: not sealed complete, or never ended."""
+    findings: list[Finding] = []
+    if not sealed_complete:
+        findings.append(Finding("capture_gap", (), f"{side}: run was not sealed complete"))
+    if not any(str(event["type"]) in _TERMINAL_EVENTS for event in events):
+        findings.append(Finding("capture_gap", (), f"{side}: run has no terminal event"))
     return findings
 
 
