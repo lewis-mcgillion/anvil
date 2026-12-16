@@ -579,3 +579,16 @@ async def test_nul_in_artifact_name_is_400_and_stores_nothing(engine, api):
         assert (await connection.execute(text(
             "SELECT count(*) FROM artifacts WHERE project_id = :project AND run_id = :run"),
             {"project": project, "run": run_id})).scalar_one() == 0
+
+
+@pytest.mark.asyncio
+async def test_the_open_bytes_check_is_served_by_an_index(engine):
+    from anvil_server.quota import OPEN_BYTES_SQL
+
+    async with project_connection(engine, PROJECT) as connection:
+        # With sequential scans priced out, the plan avoids one only if an index serves the query.
+        await connection.execute(text("SET LOCAL enable_seqscan = off"))
+        plan = "\n".join((await connection.execute(
+            text("EXPLAIN " + OPEN_BYTES_SQL), {"project": PROJECT})).scalars())
+    assert "Seq Scan on runs" not in plan, plan
+    assert "runs_unsealed_capture_bytes" in plan, plan
