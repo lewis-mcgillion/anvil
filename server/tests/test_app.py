@@ -265,3 +265,114 @@ def test_successful_responses_are_unchanged_without_a_database(monkeypatch):
     assert response.json() == {"status": "ok"}
     assert response.headers["X-Request-ID"]
     assert response.headers["Content-Security-Policy"] == CSP
+
+
+class _Result:
+    def __init__(self, versions):
+        self.versions = versions
+
+    def scalars(self):
+        return iter(self.versions)
+
+
+class _Connection:
+    def __init__(self, engine):
+        self.engine = engine
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def execute(self, statement):
+        self.engine.statements.append(str(statement))
+        if isinstance(self.engine.versions, Exception):
+            raise self.engine.versions
+        return _Result(self.engine.versions)
+
+
+class _Engine:
+    def __init__(self, versions):
+        self.versions = versions
+        self.statements = []
+
+    def connect(self):
+        return _Connection(self)
+
+
+def _ready_with(monkeypatch, versions, secret=b"0123456789abcdef0123456789abcdef"):
+    engine = _Engine(versions)
+    monkeypatch.setattr(app.state, "engine", engine, raising=False)
+    monkeypatch.setattr(app.state, "cursor_secret", secret, raising=False)
+    return client.get("/health/ready"), engine
+
+
+def test_ready_when_every_migration_is_applied_and_the_secret_is_set(monkeypatch):
+    from anvil_server.app import REQUIRED_MIGRATIONS
+
+    response, engine = _ready_with(monkeypatch, ["unrelated", *REQUIRED_MIGRATIONS])
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+    assert engine.statements == ["SELECT version FROM schema_migrations"]
+
+
+def test_not_ready_when_a_migration_is_missing(monkeypatch, caplog):
+    from anvil_server.app import REQUIRED_MIGRATIONS
+
+    assert REQUIRED_MIGRATIONS[-1] == "0016_project_rls"
+    response, _ = _ready_with(monkeypatch, REQUIRED_MIGRATIONS[:-1])
+
+    assert response.status_code == 503
+    assert response.headers["content-type"] == "application/problem+json"
+    assert response.json()["code"] == "not_ready"
+    assert response.json()["detail"] == "Database schema is not fully migrated"
+    assert "Readiness: migrations not applied: 0016_project_rls" in caplog.text
+
+
+def test_not_ready_names_every_missing_migration_in_order(monkeypatch, caplog):
+    from anvil_server.app import REQUIRED_MIGRATIONS
+
+    response, _ = _ready_with(monkeypatch, REQUIRED_MIGRATIONS[1:-1])
+
+    assert response.status_code == 503
+    assert f"migrations not applied: {REQUIRED_MIGRATIONS[0]}, {REQUIRED_MIGRATIONS[-1]}" in caplog.text
+
+
+def test_not_ready_when_the_migration_table_cannot_be_read(monkeypatch, caplog):
+    response, _ = _ready_with(monkeypatch, RuntimeError("relation schema_migrations does not exist"))
+
+    assert response.status_code == 503
+    assert response.json()["code"] == "not_ready"
+    assert response.json()["detail"] == "Database unavailable"
+    assert "Readiness: cannot read schema_migrations" in caplog.text
+
+
+def test_not_ready_without_a_cursor_secret(monkeypatch, caplog):
+    from anvil_server.app import REQUIRED_MIGRATIONS
+
+    response, engine = _ready_with(monkeypatch, list(REQUIRED_MIGRATIONS), secret=None)
+
+    assert response.status_code == 503
+    assert response.headers["content-type"] == "application/problem+json"
+    assert response.json()["code"] == "not_ready"
+    assert response.json()["detail"] == "Cursor secret is not configured"
+    assert "ANVIL_CURSOR_SECRET is unset or shorter than 16 characters" in caplog.text
+    assert engine.statements == []
+
+
+def test_lifespan_rejects_a_cursor_secret_shorter_than_sixteen_characters(monkeypatch):
+    import asyncio
+
+    monkeypatch.delenv("ANVIL_DATABASE_URL", raising=False)
+    seen = {}
+
+    async def check(secret):
+        monkeypatch.setenv("ANVIL_CURSOR_SECRET", secret)
+        async with __import__("anvil_server.app", fromlist=["lifespan"]).lifespan(app):
+            seen[len(secret)] = app.state.cursor_secret
+
+    asyncio.run(check("x" * 15))
+    asyncio.run(check("y" * 16))
+    assert seen == {15: None, 16: b"y" * 16}

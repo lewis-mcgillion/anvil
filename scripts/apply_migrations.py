@@ -30,6 +30,7 @@ MIGRATIONS = (
     "0013_reexecutions",
     "0014_suites",
     "0015_artifact_run_scope",
+    "0016_project_rls",
 )
 
 

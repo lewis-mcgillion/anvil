@@ -742,6 +742,28 @@ async def download_recording_archive(request: Request, project_id: UUID, recordi
                     headers={"Content-Disposition": f'attachment; filename="{recording_id}.anvil"'})
 
 
+def imported_run_metadata(events) -> dict:
+    """Run columns an archive carries in its events, so an import keeps them.
+
+    The earliest run.started event names the agent, adapter and trace and
+    gives the start time; the latest event gives the end time. A payload value
+    that is not a non-empty string is left out rather than stored.
+    """
+    first = min((event for event in events if event.type == "run.started"),
+                key=lambda event: event.occurred_at, default=None)
+    payload = first.payload if first is not None else {}
+
+    def text_field(name):
+        value = payload.get(name)
+        return value if isinstance(value, str) and value else None
+
+    return {"agent_name": text_field("agent_name"), "adapter": text_field("adapter"),
+            "adapter_version": text_field("adapter_version"),
+            "trace_id": first.trace_id if first is not None else None,
+            "started_at": first.occurred_at if first is not None else None,
+            "finished_at": max((event.occurred_at for event in events), default=None)}
+
+
 @router.post("/projects/{project_id}/imports:verified", status_code=201)
 async def import_verified_recording(request: Request, project_id: UUID, payload: ArchiveImport):
     engine, error = await scoped(request, project_id, "replay:write")
@@ -795,11 +817,14 @@ async def import_verified_recording(request: Request, project_id: UUID, payload:
             if existing_artifact is not None:
                 return failure(request, 409, "conflict")
         await connection.execute(text("""
-            INSERT INTO runs (id, project_id, capture_status, execution_outcome)
-            VALUES (:run, :project, :capture, :outcome)
+            INSERT INTO runs (id, project_id, capture_status, execution_outcome, agent_name,
+                              adapter, adapter_version, trace_id, started_at, finished_at)
+            VALUES (:run, :project, :capture, :outcome, :agent_name,
+                    :adapter, :adapter_version, :trace_id, :started_at, :finished_at)
         """), {"run": run_id, "project": project_id,
                "capture": recording["manifest"]["capture_completeness"],
-               "outcome": recording["manifest"]["execution_outcome"]})
+               "outcome": recording["manifest"]["execution_outcome"],
+               **imported_run_metadata(events)})
         streams = sorted({event.stream_id for event in events})
         for stream_id in streams:
             sequence = max(event.sequence for event in events if event.stream_id == stream_id) + 1
