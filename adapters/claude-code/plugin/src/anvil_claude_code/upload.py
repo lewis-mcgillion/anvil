@@ -8,8 +8,13 @@ buffer the hooks wrote, deletes it, and builds the run in two steps:
    call without hook evidence, or without a recorded outcome, becomes a
    ``capture.gap`` rather than a guessed event.
 2. ``upload`` sends the plan through the Anvil capture SDK, whose redaction
-   policy scrubs every payload before it is buffered or sent, then asks the
-   server to seal the run.
+   policy, extended with the plugin's credential patterns and named-credential
+   rule (``redact``), scrubs every payload before it is buffered or sent, then
+   asks the server to seal the run.
+
+A resumed session keeps its session ID and appends to the same transcript,
+so only transcript entries written after this session's ``SessionStart``
+(from the byte offset that hook recorded) belong to the run.
 
 When Anvil cannot be reached, or the session cannot be recorded faithfully,
 a capture gap is appended to ``capture-gaps.jsonl`` in the plugin data
@@ -30,7 +35,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 from urllib.parse import urlencode, urlsplit
 
-from . import ADAPTER, PLUGIN_VERSION, SUPPORTED_CLAUDE_CODE, files
+from . import ADAPTER, PLUGIN_VERSION, SUPPORTED_CLAUDE_CODE, files, redact
 from .hooks import FILE_TOOLS, append, data_dir, private_dir
 
 #: Payload fields opted into capture. The SDK scrubs credentials in all of them.
@@ -46,6 +51,15 @@ PATTERNS = (
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
     r"(?<=://)[^/\s:@]{1,256}:[^/\s@]{1,256}(?=@)",
 )
+#: Whether the configured capture key is itself a redaction pattern. Only a
+#: test turns this off, to show that the key would otherwise leak.
+KEY_REDACTION = True
+#: Fields of a file tool's result that hold a whole file, unbounded. The
+#: call's before snapshot holds the same text, bounded.
+UNBOUNDED_RESULT_FIELDS = ("originalFile",)
+#: Local capture-gap records are the plugin's own format, not v1 capture gaps:
+#: they have no run stream or sequence to point into.
+LOCAL_GAP_FORMAT = "anvil-claude-code.local-gap.v1"
 SEAL_TIMEOUT = 5.0
 FLUSH_TIMEOUT = 30.0
 
@@ -60,9 +74,17 @@ class Unrecordable(Exception):
         self.run_id = run_id
 
 
-def read_jsonl(path: Path) -> list[dict[str, Any]]:
+def read_jsonl(path: Path, offset: int = 0) -> list[dict[str, Any]]:
+    """JSON objects, one per line, from byte ``offset`` on.
+
+    An offset past the end of the file means it was replaced or truncated
+    since the offset was taken, so it is read as unavailable.
+    """
     entries = []
-    with open(path, encoding="utf-8") as handle:
+    with open(path, "rb") as handle:
+        if offset > os.fstat(handle.fileno()).st_size:
+            raise OSError("transcript is shorter than its recorded offset")
+        handle.seek(offset)
         for line in handle:
             try:
                 item = json.loads(line)
@@ -89,8 +111,11 @@ def _tool_steps(call: str, name: str, arguments: Any, hooks: Mapping[str, dict],
     steps = [{"type": "tool.requested", "call": call,
               "payload": {"tool_name": name, "arguments": arguments}}]
     if post is not None:
-        completed = {"tool_name": name, "arguments": arguments,
-                     "result": post["payload"].get("tool_response")}
+        result_value = post["payload"].get("tool_response")
+        if name in FILE_TOOLS and isinstance(result_value, dict):
+            result_value = {key: value for key, value in result_value.items()
+                            if key not in UNBOUNDED_RESULT_FIELDS}
+        completed = {"tool_name": name, "arguments": arguments, "result": result_value}
         duration = post["payload"].get("duration_ms")
         if type(duration) is int and duration >= 0:
             completed["duration_ms"] = duration
@@ -129,9 +154,15 @@ def plan(records: list[dict[str, Any]], entries: list[dict[str, Any]],
     """Event payloads for one session, in conversation order. Pure."""
     calls: dict[str, dict[str, dict]] = {}
     order: list[str] = []
+    subagent = False
     for item in records:
         call = item["payload"].get("tool_use_id")
         if item["hook"] in ("PreToolUse", "PostToolUse", "PostToolUseFailure") and isinstance(call, str):
+            if item["payload"].get("agent_id") is not None:
+                # A subagent's call: its conversation is a sidechain, which is not
+                # recorded, so the call has no place on the main thread.
+                subagent = True
+                continue
             if call not in calls:
                 order.append(call)
             calls.setdefault(call, {})[item["hook"]] = item
@@ -177,6 +208,8 @@ def plan(records: list[dict[str, Any]], entries: list[dict[str, Any]],
             first = next(iter(hooks.values()))["payload"]
             steps += _tool_steps(call, first.get("tool_name") or "unknown",
                                  first.get("tool_input"), hooks, results.get(call))
+    if subagent:
+        steps.append(_gap("subagent tool calls are not recorded"))
 
     if start is not None and "tree" in start and end_tree is not None:
         steps.append({"type": "state.checkpoint", "payload": {
@@ -191,28 +224,61 @@ def end_state(start: Mapping[str, Any], end: Mapping[str, Any], steps: list[dict
     """The end manifest, and the files no recorded edit explains.
 
     A Bash command that writes a file leaves no per-call restore data, so
-    each such change carries its start digest and its end snapshot.
+    each such change carries its expected digest and its end snapshot. A
+    file an edit tool touched is expected in the state its last edit left;
+    anything else changed it afterwards. ``complete`` is false when the
+    manifests are partial or an end snapshot cannot restore the end
+    manifest's file (its text is omitted, or it changed again since).
     """
-    edited = {step["payload"]["state"]["path"] for step in steps
-              if step["type"] == "state.checkpoint"
-              and step["payload"]["label"] == "claude_code.file_change"}
-    before, after = files.by_path(start), files.by_path(end)
+    expected: dict[str, dict[str, Any] | None] = dict(files.by_path(start))
+    for step in steps:
+        if (step["type"] == "state.checkpoint"
+                and step["payload"]["label"] == "claude_code.file_change"):
+            state = step["payload"]["state"]
+            expected[state["path"]] = _manifest_entry(state["after"])
+    after = files.by_path(end)
+    complete = bool(end.get("complete", False) and start.get("complete", False))
     unattributed = []
-    for path in sorted(set(before) | set(after)):
-        if path in edited or before.get(path) == after.get(path):
+    for path in sorted(set(expected) | set(after)):
+        if expected.get(path) == after.get(path):
             continue
-        change = {"path": path, "before": before.get(path),
-                  "after": files.snapshot(path, root) if path in after else {"path": path, "exists": False}}
-        unattributed.append(change)
-    return {"files": end.get("files", []), "complete": end.get("complete", False) and start.get("complete", False),
+        if path in after:
+            snapshot = files.snapshot(path, root)
+            if "content" not in snapshot or snapshot.get("sha256") != after[path]["sha256"]:
+                complete = False
+        else:
+            snapshot = {"path": path, "exists": False}
+        unattributed.append({"path": path, "before": expected.get(path), "after": snapshot})
+    return {"files": end.get("files", []), "complete": complete,
             "unattributed_changes": unattributed}
 
 
+def _manifest_entry(snapshot: Mapping[str, Any]) -> dict[str, Any] | None:
+    """A snapshot as a manifest lists it: regular files in the workspace only."""
+    if (snapshot.get("exists") and snapshot.get("kind") == "file"
+            and not snapshot.get("outside_workspace")):
+        return {"sha256": snapshot["sha256"], "size": snapshot["size"]}
+    return None
+
+
 def _policy(api_key: str):
+    """The SDK policy plus the plugin's patterns, the capture key and named credentials."""
     from anvil import RedactionPolicy
 
+    class Policy(RedactionPolicy):
+        def apply(self, event_type, payload):
+            result = super().apply(event_type, payload)
+            found = set(result["redactions"])
+            for field in [f for f in result if f not in ("redactions", "replay_safe")]:
+                result[field] = redact.scrub(result[field], "/" + field, found)
+            if found != set(result["redactions"]):
+                result["redactions"] = sorted(found)
+                result["replay_safe"] = False
+            return result
+
     # The capture key is in Claude Code's environment, so a tool can print it.
-    return RedactionPolicy(allow=ALLOW, patterns=(*PATTERNS, re.escape(api_key)))
+    key = (re.escape(api_key),) if KEY_REDACTION else ()
+    return Policy(allow=ALLOW, patterns=(*PATTERNS, *key))
 
 
 def _seal(base_url: str, api_key: str, project_id: str, run_id: str, incomplete: bool) -> bool:
@@ -241,8 +307,13 @@ def upload(records: list[dict[str, Any]], env: Mapping[str, str]) -> dict[str, A
     payloads = [item["payload"] for item in records]
     transcript = next((p["transcript_path"] for p in payloads
                        if isinstance(p.get("transcript_path"), str)), None)
+    start = next((item for item in records if item["hook"] == "SessionStart"), None)
+    # A resumed session appends to the transcript it resumed: only what was
+    # written after this session's start belongs to this run.
+    offset = start.get("transcript_offset") if start else None
     try:
-        entries = read_jsonl(Path(transcript)) if transcript else []
+        entries = read_jsonl(Path(transcript), offset if type(offset) is int and offset > 0 else 0) \
+            if transcript else []
     except OSError:
         entries = []
     if not entries:
@@ -250,7 +321,6 @@ def upload(records: list[dict[str, Any]], env: Mapping[str, str]) -> dict[str, A
     version = next((e["version"] for e in entries if isinstance(e.get("version"), str)), None)
     if version != SUPPORTED_CLAUDE_CODE:
         raise Unrecordable("unknown", "unsupported Claude Code version")
-    start = next((item for item in records if item["hook"] == "SessionStart"), None)
     cwd = start["payload"].get("cwd") if start else None
     steps = plan(records, entries, files.manifest(cwd) if isinstance(cwd, str) else None)
     gaps = sum(step["type"] == "capture.gap" for step in steps)
@@ -280,7 +350,16 @@ def upload(records: list[dict[str, Any]], env: Mapping[str, str]) -> dict[str, A
                     invocations[step["call"]] = invocation
                 # Hook capture cannot prove a built-in tool had no other effect,
                 # so nothing it records claims replay eligibility.
-                run.emit(step["type"], payload | {"replay_safe": False}, invocation=invocation)
+                try:
+                    run.emit(step["type"], payload | {"replay_safe": False}, invocation=invocation)
+                except (CaptureError, ValueError):
+                    # The event schema or the redaction policy refused this payload
+                    # (a non-finite number, say). Record the loss in place, so the run
+                    # still ends and seals, as incomplete.
+                    run.emit("capture.gap", {
+                        "reason": "unknown", "after_sequence": emitted - 1, "replay_safe": False,
+                        "detail": f"a {step['type']} event could not be recorded"})
+                    gaps += 1
                 emitted += 1
     except CaptureError:
         raise Unrecordable("exporter_failure", "Anvil did not accept the session", run_id) from None
@@ -300,7 +379,7 @@ def upload(records: list[dict[str, Any]], env: Mapping[str, str]) -> dict[str, A
 def local_gap(data: Path, session: str | None, reason: str, detail: str,
               run_id: str | None = None) -> dict[str, Any]:
     """Record evidence Anvil never received, where the user can find it."""
-    gap = {"schema_version": "1", "session_id": session, "run_id": run_id, "reason": reason,
+    gap = {"format": LOCAL_GAP_FORMAT, "session_id": session, "run_id": run_id, "reason": reason,
            "detail": detail, "detected_by": "sdk",
            "detected_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds")
            .replace("+00:00", "Z")}

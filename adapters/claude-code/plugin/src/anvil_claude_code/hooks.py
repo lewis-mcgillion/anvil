@@ -92,6 +92,21 @@ def _file_target(payload: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _transcript_size(path: Any) -> int:
+    """Where this session's transcript entries start.
+
+    A resumed session keeps its session ID and appends to the transcript of
+    the session it resumes, so everything before this offset belongs to an
+    earlier run. A new session's transcript does not exist yet.
+    """
+    if not isinstance(path, str):
+        return 0
+    try:
+        return os.stat(path).st_size
+    except FileNotFoundError:
+        return 0
+
+
 def record(payload: Mapping[str, Any], env: Mapping[str, str], entry: str) -> None:
     event = payload.get("hook_event_name")
     session = payload.get("session_id")
@@ -102,6 +117,7 @@ def record(payload: Mapping[str, Any], env: Mapping[str, str], entry: str) -> No
     item: dict[str, Any] = {"hook": event, "recorded_at": time.time(), "payload": dict(payload)}
     if event == "SessionStart":
         item["tree"] = files.manifest(cwd)
+        item["transcript_offset"] = _transcript_size(payload.get("transcript_path"))
     target = _file_target(payload)
     if target is not None:
         item["file"] = files.snapshot(target, cwd)

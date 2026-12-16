@@ -7,6 +7,10 @@ server's: events are parsed by ``anvil_server.events.Event``, size-checked by
 (``apply_policy``) and sealed by ``anvil_server.sealing.seal`` over the same
 per-event summary ``seal_run`` builds. The seal runs synchronously, where
 the real server queues a job, so a test can read the manifest at once.
+
+Because the stored events have already been scrubbed by the server's policy,
+tests that check what the plugin redacts read ``bodies``: the raw request
+bodies as they arrived, before any server-side policy.
 """
 
 from __future__ import annotations
@@ -34,6 +38,9 @@ class LocalAnvil:
         self.project_id = project_id
         self.runs: dict[str, dict] = {}
         self.requests: list[tuple[str, str]] = []
+        # Every request body exactly as the client sent it, before the server's
+        # policy runs: what a wire capture would show.
+        self.bodies: list[bytes] = []
         self.lock = threading.Lock()
         handler = type("Handler", (_Handler,), {"anvil": self})
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -148,6 +155,7 @@ class _Handler(BaseHTTPRequestHandler):
         query = parse_qs(url.query)
         with anvil.lock:
             anvil.requests.append(("POST", self.path))
+            anvil.bodies.append(raw)
             if self.headers.get("authorization") != "Bearer " + anvil.api_key:
                 return self._reply(401, {"code": "unauthorized"})
             if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", self.headers.get("idempotency-key") or ""):

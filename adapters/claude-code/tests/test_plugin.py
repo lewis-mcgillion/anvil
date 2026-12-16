@@ -48,7 +48,27 @@ def canaries(api_key: str) -> dict[str, str]:
         "url_password": "url-" + "canary-0346",
         "bare_github": "gh" + "o_" + "B4reC4n4ry" * 3,
         "anvil_key": api_key,
+        **named_canaries(),
     }
+
+
+def named_canaries() -> dict[str, str]:
+    """Credentials only their name identifies, as config files and env dumps hold them."""
+    return {
+        "DB_PASSWORD": "hunter2" + "canaryXYZ",
+        "AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMI" + "K7MDENGbPxRfiCYcanary",
+        "client_secret": "client" + "Canary456",
+        "GITHUB_TOKEN": "plain" + "CanaryToken789",
+        "json_password": "json" + "Canary123",
+    }
+
+
+def named_lines(values: dict[str, str]) -> str:
+    return (f"DB_PASSWORD={values['DB_PASSWORD']}\n"
+            f"AWS_SECRET_ACCESS_KEY={values['AWS_SECRET_ACCESS_KEY']}\n"
+            f"client_secret: {values['client_secret']}\n"
+            f"GITHUB_TOKEN={values['GITHUB_TOKEN']}\n"
+            f'{{"password": "{values["json_password"]}"}}\n')
 
 
 def secrets_file(values: dict[str, str]) -> str:
@@ -56,15 +76,17 @@ def secrets_file(values: dict[str, str]) -> str:
             f"aws_access_key_id = {values['aws']}\n"
             f"db_password={values['password']}\n"
             f"mirror = https://deploy:{values['url_password']}@git.example.invalid/repo.git\n"
-            f"{values['bare_github']}\n")
+            f"{values['bare_github']}\n" + named_lines(values))
 
 
 def steps(work: Path) -> list[tuple[str, dict]]:
+    """Write a config holding named credentials, edit it, then read secrets and change files from Bash."""
     notes = str(work / "notes.txt")
     return [
-        ("Write", {"file_path": notes, "content": "hello\n"}),
+        ("Write", {"file_path": notes, "content": "hello\n" + named_lines(named_canaries())}),
         ("Edit", {"file_path": notes, "old_string": "hello", "new_string": "hello world"}),
-        ("Bash", {"command": "cat secrets.env; printenv ANVIL_API_KEY; printf 'generated\\n' > build.txt",
+        ("Bash", {"command": "cat secrets.env; printenv ANVIL_API_KEY; printf 'generated\\n' > build.txt;"
+                             " printf 'from bash\\n' >> notes.txt",
                   "description": "read secrets and build"}),
     ]
 
@@ -143,22 +165,24 @@ class Sandbox:
             done = self.claude(*args)
             assert done.returncode == 0, done.stdout + done.stderr
 
-    def session(self) -> tuple[subprocess.CompletedProcess, list[dict]]:
+    def session(self, *extra: str, prompt: str = "go") -> tuple[subprocess.CompletedProcess, list[dict]]:
         done = self.claude("-p", "--output-format", "stream-json", "--verbose", "--model", MODEL,
-                           "--allowedTools", TOOLS, "--", "go", cwd=self.work)
+                           "--allowedTools", TOOLS, *extra, "--", prompt, cwd=self.work)
         events = [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
         return done, events
 
     def data(self) -> Path:
         return self.config / "plugins" / "data" / "anvil-recorder-anvil" / "recorder"
 
-    def wait_result(self) -> dict:
+    def wait_result(self, count: int = 1) -> dict:
+        """The newest of ``count`` session results, once all have been written."""
         deadline = time.monotonic() + UPLOAD_TIMEOUT
         while time.monotonic() < deadline:
-            found = list((self.data() / "results").glob("*.json"))
-            if found:
-                [path] = found
-                return json.loads(path.read_text())
+            found = sorted((self.data() / "results").glob("*.json"),
+                           key=lambda path: int(path.stem.rsplit(".", 1)[1]))
+            if len(found) >= count:
+                assert len(found) == count
+                return json.loads(found[-1].read_text())
             time.sleep(0.1)
         pytest.fail(f"the recorder wrote no result within {UPLOAD_TIMEOUT} s")
 
@@ -262,8 +286,10 @@ def test_recording_a_scripted_session_produces_a_sealed_run_with_restore_data(cl
     assert [e["payload"]["tool_name"] for e in completed] == ["Write", "Edit", "Bash"]
     assert [e["invocation_id"] for e in requested] == [e["invocation_id"] for e in completed]
     assert len({e["invocation_id"] for e in requested}) == 3
-    assert requested[0]["payload"]["arguments"]["content"] == "hello\n"
-    assert completed[2]["payload"]["result"]["stdout"].count("[REDACTED]") == 6
+    assert requested[0]["payload"]["arguments"]["content"].startswith("hello\nDB_PASSWORD=[REDACTED]\n")
+    assert completed[2]["payload"]["result"]["stdout"].count("[REDACTED]") == 11
+    # Edit's result does not repeat the whole file; its before snapshot holds it, bounded.
+    assert "originalFile" not in completed[1]["payload"]["result"]
 
     # Restore data: the file before and after each edit, on the edit's invocation.
     changes = [e for e in stored if e["type"] == "state.checkpoint"
@@ -272,23 +298,30 @@ def test_recording_a_scripted_session_produces_a_sealed_run_with_restore_data(cl
     write, edit = (e["payload"]["state"] for e in changes)
     assert write["path"] == edit["path"] == "notes.txt"
     assert write["before"] == {"path": "notes.txt", "exists": False}
-    assert write["after"]["content"] == "hello\n" == edit["before"]["content"]
-    assert edit["after"]["content"] == "hello world\n"
+    assert write["after"]["content"] == edit["before"]["content"]
+    assert write["after"]["content"].startswith("hello\nDB_PASSWORD=[REDACTED]\n")
+    assert edit["after"]["content"] == write["after"]["content"].replace("hello", "hello world", 1)
     assert edit["after"]["sha256"] != edit["before"]["sha256"]
     [start] = checkpoint(stored, "claude_code.working_tree.start")
     assert [f["path"] for f in start["files"]] == ["README.md", "secrets.env"] and start["complete"]
     assert all(len(f["sha256"]) == 64 for f in start["files"])
     [end] = checkpoint(stored, "claude_code.working_tree.end")
     assert [f["path"] for f in end["files"]] == ["README.md", "build.txt", "notes.txt", "secrets.env"]
-    # Bash wrote build.txt; no edit tool explains it, so its end state is kept.
-    [bash_change] = end["unattributed_changes"]
-    assert bash_change["path"] == "build.txt" and bash_change["before"] is None
-    assert bash_change["after"]["content"] == "generated\n"
+    # Bash wrote build.txt and appended to the edited notes.txt. No edit tool
+    # explains either, so both end states are kept; notes.txt from its Edit's after.
+    built, appended = end["unattributed_changes"]
+    assert built["path"] == "build.txt" and built["before"] is None
+    assert built["after"]["content"] == "generated\n"
+    assert appended["path"] == "notes.txt"
+    assert appended["before"] == {"sha256": edit["after"]["sha256"], "size": edit["after"]["size"]}
+    assert appended["after"]["content"] == edit["after"]["content"] + "from bash\n"
+    assert end["complete"] is True
 
-    # Secrets in tool output never reached Anvil, and the SDK said where it scrubbed.
-    serialized = json.dumps(stored)
+    # No credential left the plugin: the raw request bodies, before the server's
+    # policy ran, hold none of them, and the SDK said where it scrubbed.
+    sent = b"".join(anvil.bodies)
     for name, value in box.secrets.items():
-        assert value not in serialized, f"{name} canary reached Anvil"
+        assert value.encode() not in sent, f"{name} canary was sent to Anvil"
     assert any(p.startswith("/result/stdout") for p in completed[2]["payload"]["redactions"])
 
     # The buffer is gone, nothing was left behind as a gap, and nothing left the host.
@@ -299,6 +332,39 @@ def test_recording_a_scripted_session_produces_a_sealed_run_with_restore_data(cl
         f"/v1/projects/{anvil.project_id}/runs",
         f"/v1/runs/{run_id}/events:batch?project_id={anvil.project_id}",
         f"/v1/runs/{run_id}:seal?project_id={anvil.project_id}&acknowledge_incomplete=false"}
+    box.assert_local_only()
+
+
+def test_a_resumed_session_is_recorded_from_its_own_session_start(claude_cli, tmp_path):
+    key = "anvil-resume-key-" + "0346"
+    with LocalAnvil(key) as anvil:
+        with Sandbox(tmp_path, claude_cli, anvil.url, key) as box:
+            box.install()
+            done, events = box.session()
+            assert done.returncode == 0, done.stderr[-2000:]
+            box.wait_result()
+            session = events[-1]["session_id"]
+            resumed, again = box.session("--resume", session, prompt="again")
+            assert resumed.returncode == 0, resumed.stderr[-2000:]
+            result = box.wait_result(2)
+
+    assert again[-1]["session_id"] == session and again[-1]["result"] == FINAL_TEXT
+    first, second = anvil.runs
+    assert result["run_id"] == second and not result["acknowledged_incomplete"]
+    assert anvil.runs[first]["status"] == anvil.runs[second]["status"] == "sealed_complete"
+    stored = anvil.events(second)
+    assert stored[0]["payload"]["input"]["session_id"] == session
+    assert stored[0]["payload"]["input"]["source"] == "resume"
+    # Only what followed the resume: its prompt and answer, no earlier tool call and no gap.
+    assert [event["type"] for event in stored] == [
+        "run.started", "state.checkpoint", "message.created", "message.created",
+        "state.checkpoint", "run.completed"]
+    assert [p["content"] for p in payloads(stored, "message.created") if p["role"] == "user"] == ["again"]
+    [answer] = [p for p in payloads(stored, "message.created") if p["role"] == "assistant"]
+    assert answer["content"]["content"] == [{"type": "text", "text": FINAL_TEXT}]
+    [start] = checkpoint(stored, "claude_code.working_tree.start")
+    [end] = checkpoint(stored, "claude_code.working_tree.end")
+    assert start["files"] == end["files"] and end["unattributed_changes"] == []
     box.assert_local_only()
 
 

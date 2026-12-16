@@ -6,6 +6,7 @@ These run everywhere the repository's Python environment does. Uploads go to
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -16,8 +17,8 @@ from pathlib import Path
 
 import pytest
 
-from anvil_claude_code import SUPPORTED_CLAUDE_CODE, files, hooks
-from anvil_claude_code.upload import plan, upload_buffer
+from anvil_claude_code import SUPPORTED_CLAUDE_CODE, files, hooks, redact, upload
+from anvil_claude_code.upload import end_state, plan, upload_buffer
 from local_anvil import PROJECT, LocalAnvil
 
 PACKAGE = Path(__file__).resolve().parents[1]
@@ -68,26 +69,35 @@ def transcript_entries(work: Path, version: str = SUPPORTED_CLAUDE_CODE) -> list
     ]
 
 
-def record_session(tmp_path: Path, env: dict[str, str], version: str = SUPPORTED_CLAUDE_CODE) -> Path:
-    """Drive the real hook code through one session, without handing off."""
+def record_session(tmp_path: Path, env: dict[str, str], version: str = SUPPORTED_CLAUDE_CODE,
+                   stdout: str = SECRET, old: str = "old\n", new: str = "new\n",
+                   bash_writes: str | None = None) -> Path:
+    """Drive the real hook code through one session, without handing off.
+
+    The Write replaces ``a.txt``'s ``old`` text with ``new``; the Bash call
+    prints ``stdout`` and, given ``bash_writes``, then overwrites ``a.txt``.
+    """
     work = tmp_path / "work"
     work.mkdir()
-    (work / "a.txt").write_text("old\n")
+    (work / "a.txt").write_text(old)
     (work / "token.txt").write_text(SECRET + "\n")
     transcript = tmp_path / "transcript.jsonl"
-    transcript.write_text("".join(json.dumps(e) + "\n" for e in transcript_entries(work, version)))
-    write_input = {"file_path": str(work / "a.txt"), "content": "new\n"}
+    write_input = {"file_path": str(work / "a.txt"), "content": new}
     hooks.record(hook("SessionStart", work, transcript, source="startup"), env, str(HOOK))
+    # Claude Code writes the session's transcript after SessionStart.
+    transcript.write_text("".join(json.dumps(e) + "\n" for e in transcript_entries(work, version)))
     hooks.record(hook("PreToolUse", work, transcript, tool_name="Write", tool_input=write_input,
                       tool_use_id="toolu_1"), env, str(HOOK))
-    (work / "a.txt").write_text("new\n")
+    (work / "a.txt").write_text(new)
     hooks.record(hook("PostToolUse", work, transcript, tool_name="Write", tool_input=write_input,
                       tool_use_id="toolu_1", tool_response={"type": "update"}), env, str(HOOK))
     bash_input = {"command": "cat token.txt"}
     hooks.record(hook("PreToolUse", work, transcript, tool_name="Bash", tool_input=bash_input,
                       tool_use_id="toolu_2"), env, str(HOOK))
+    if bash_writes is not None:
+        (work / "a.txt").write_text(bash_writes)
     hooks.record(hook("PostToolUse", work, transcript, tool_name="Bash", tool_input=bash_input,
-                      tool_use_id="toolu_2", tool_response={"stdout": SECRET, "stderr": ""},
+                      tool_use_id="toolu_2", tool_response={"stdout": stdout, "stderr": ""},
                       duration_ms=3), env, str(HOOK))
     buffer = hooks.data_dir(env) / "sessions" / f"{SESSION}.jsonl"
     claimed = hooks.private_dir(hooks.data_dir(env) / "uploading") / f"{SESSION}.1.jsonl"
@@ -122,6 +132,221 @@ def test_upload_seals_a_run_with_redacted_tool_output_and_restore_data(tmp_path)
     assert json.loads((hooks.data_dir(env) / "results" / f"{SESSION}.1.json").read_text()) == result
 
 
+def pattern_canaries() -> dict[str, str]:
+    """One credential per plugin pattern, each caught by that pattern alone.
+
+    Assembled here so no credential-shaped literal sits in the repository.
+    """
+    return {
+        "aws_key_id": "AK" + "IA" + "UNITCANARY000346",
+        "github": "gh" + "p_" + "PatC4n4ry" * 3,
+        "github_pat": "github" + "_pat_" + "PatC4n4ry0346" * 2,
+        "slack": "xo" + "xb-" + "1234567890-slackcanary",
+        "jwt": "ey" + "JhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiJjYW5hcnkifQ." + "c2lnbmF0dXJlY2FuYXJ5",
+        "pem": "MIIEcanary" + "PemBody0346",
+        "url_password": "url" + "Canary" + "0346",
+    }
+
+
+def named_canaries() -> dict[str, str]:
+    """Credentials written next to their name, as config files and env dumps hold them."""
+    return {
+        "DB_PASSWORD": "hunter2" + "canaryXYZ",
+        "AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMI" + "K7MDENGbPxRfiCYcanary",
+        "client_secret": "client" + "Canary456",
+        "GITHUB_TOKEN": "plain" + "CanaryToken789",
+        "password": "json" + "Canary123",
+    }
+
+
+def pattern_text(values: dict[str, str]) -> str:
+    return (f"{values['aws_key_id']}\n{values['github']}\n{values['github_pat']}\n"
+            f"{values['slack']}\n{values['jwt']}\n"
+            f"-----BEGIN RSA PRIVATE KEY-----\n{values['pem']}\n-----END RSA PRIVATE KEY-----\n"
+            f"remote = https://deploy:{values['url_password']}@git.example.invalid/r.git\n")
+
+
+def named_text(values: dict[str, str]) -> str:
+    return (f"DB_PASSWORD={values['DB_PASSWORD']}\n"
+            f"export AWS_SECRET_ACCESS_KEY={values['AWS_SECRET_ACCESS_KEY']}\n"
+            f"client_secret: {values['client_secret']}\n"
+            f"GITHUB_TOKEN={values['GITHUB_TOKEN']}\n"
+            f'{{"user": "ci", "password": "{values["password"]}"}}\n')
+
+
+def upload_secrets(tmp_path: Path) -> tuple[bytes, list[dict]]:
+    """Record a session whose Bash output and edited file hold every canary.
+
+    Returns the raw request bodies the uploader sent, before any server policy
+    ran, and the events as stored.
+    """
+    canary_text = pattern_text(pattern_canaries()) + named_text(named_canaries()) + KEY + "\n"
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        buffer = record_session(tmp_path, env, stdout=canary_text, old="v1\n" + canary_text,
+                                new="v2\n" + canary_text)
+        result = upload_buffer(buffer, env)
+    assert result["state"] == "seal_requested", result
+    [run_id] = anvil.runs
+    return b"".join(anvil.bodies), anvil.events(run_id)
+
+
+def test_every_credential_is_redacted_in_the_request_bodies_the_plugin_sends(tmp_path):
+    raw, stored = upload_secrets(tmp_path)
+    canaries = {**pattern_canaries(), **named_canaries(), "anvil_key": KEY}
+    leaked = sorted(name for name, value in canaries.items() if value.encode() in raw)
+    assert leaked == [], f"sent before any server policy ran: {leaked}"
+    # The names stay, so a reader can see which credential was there.
+    sent = raw.decode()
+    assert "DB_PASSWORD=[REDACTED]" in sent and "client_secret: [REDACTED]" in sent
+    assert '\\"password\\": \\"[REDACTED]\\"' in sent
+    # Tool output, the edit's before and after snapshots and the end tree all carry them.
+    completed = next(e for e in stored if e["type"] == "tool.completed"
+                     and e["payload"]["tool_name"] == "Bash")
+    assert "/result/stdout" in completed["payload"]["redactions"]
+    change = next(e["payload"] for e in stored if e["type"] == "state.checkpoint"
+                  and e["payload"]["label"] == "claude_code.file_change")
+    assert {"/state/before/content", "/state/after/content"} <= set(change["redactions"])
+    assert change["replay_safe"] is False
+
+
+@pytest.mark.parametrize("name", [*pattern_canaries(), "anvil_key", "named"])
+def test_removing_any_plugin_redaction_rule_makes_a_credential_leak(tmp_path, monkeypatch, name):
+    """The test above fails when any one plugin rule is removed."""
+    if name == "anvil_key":
+        monkeypatch.setattr(upload, "KEY_REDACTION", False)
+        expected = {"anvil_key": KEY}
+    elif name == "named":
+        monkeypatch.setattr(redact, "redact_named", lambda text: text)
+        expected = named_canaries()
+    else:
+        index = list(pattern_canaries()).index(name)
+        monkeypatch.setattr(upload, "PATTERNS", upload.PATTERNS[:index] + upload.PATTERNS[index + 1:])
+        expected = {name: pattern_canaries()[name]}
+    raw, _ = upload_secrets(tmp_path)
+    assert all(value.encode() in raw for value in expected.values())
+
+
+def test_a_bash_change_to_an_edited_file_is_kept_as_restore_data(tmp_path):
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        result = upload_buffer(record_session(tmp_path, env, bash_writes="new\nappended\n"), env)
+    [run_id] = anvil.runs
+    assert result["state"] == "seal_requested"
+    [end] = [e["payload"]["state"] for e in anvil.events(run_id) if e["type"] == "state.checkpoint"
+             and e["payload"]["label"] == "claude_code.working_tree.end"]
+    [change] = end["unattributed_changes"]
+    assert change["path"] == "a.txt"
+    # Its start is the Write's after state, and its end is the real end state.
+    assert change["before"] == {"sha256": hashlib.sha256(b"new\n").hexdigest(), "size": 4}
+    assert change["after"]["content"] == "new\nappended\n"
+    assert end["complete"] is True
+
+
+def test_end_state_flags_edited_files_changed_after_their_last_edit():
+    def snap(path, text):
+        return {"path": path, "exists": True, "kind": "file", "size": len(text),
+                "sha256": hashlib.sha256(text.encode()).hexdigest(), "content": text}
+    written = snap("a.txt", "x\n")
+    steps = [{"type": "state.checkpoint", "call": "t1", "payload": {
+        "label": "claude_code.file_change", "state": {
+            "path": "a.txt", "before": {"path": "a.txt", "exists": False}, "after": written}}}]
+    start = {"files": [], "complete": True}
+    unchanged = {"files": [{"path": "a.txt", "sha256": written["sha256"], "size": 2}], "complete": True}
+    assert end_state(start, unchanged, steps, "/nonexistent")["unattributed_changes"] == []
+    moved_on = {"files": [{"path": "a.txt", "sha256": "0" * 64, "size": 4}], "complete": True}
+    state = end_state(start, moved_on, steps, "/nonexistent")
+    [change] = state["unattributed_changes"]
+    assert change["path"] == "a.txt" and change["before"] == {"sha256": written["sha256"], "size": 2}
+    # The file is gone by the time the end snapshot is read, so the end state
+    # cannot be restored: the checkpoint says so rather than claiming complete.
+    assert state["complete"] is False
+
+
+def test_a_resumed_session_records_only_what_follows_its_session_start(tmp_path):
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        upload_buffer(record_session(tmp_path, env), env)
+        # Resuming keeps the session ID and appends to the same transcript.
+        work, transcript = tmp_path / "work", tmp_path / "transcript.jsonl"
+        hooks.record(hook("SessionStart", work, transcript, source="resume"), env, str(HOOK))
+        with open(transcript, "a") as handle:
+            for kind, content in (("user", "again"), ("assistant", [{"type": "text", "text": "again done"}])):
+                handle.write(json.dumps({"type": kind, "version": SUPPORTED_CLAUDE_CODE, "sessionId": SESSION,
+                                         "message": {"id": "msg_9", "model": "m", "role": kind,
+                                                     "content": content}}) + "\n")
+        buffer = hooks.data_dir(env) / "sessions" / f"{SESSION}.jsonl"
+        claimed = hooks.data_dir(env) / "uploading" / f"{SESSION}.2.jsonl"
+        os.rename(buffer, claimed)
+        result = upload_buffer(claimed, env)
+    first, second = anvil.runs
+    assert result["run_id"] == second and anvil.runs[second]["status"] == "sealed_complete"
+    stored = anvil.events(second)
+    assert [e["type"] for e in stored] == ["run.started", "state.checkpoint", "message.created",
+                                           "message.created", "state.checkpoint", "run.completed"]
+    assert stored[0]["payload"]["input"]["source"] == "resume"
+    assert stored[2]["payload"]["content"] == "again"
+    assert stored[3]["payload"]["content"]["content"] == [{"type": "text", "text": "again done"}]
+
+
+def test_a_transcript_shorter_than_its_session_start_is_not_uploaded(tmp_path):
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        buffer = record_session(tmp_path, env)
+        (tmp_path / "transcript.jsonl").write_text("")
+        lines = buffer.read_text().splitlines()
+        start = json.loads(lines[0])
+        start["transcript_offset"] = 10 ** 9
+        buffer.write_text("\n".join([json.dumps(start), *lines[1:]]) + "\n")
+        result = upload_buffer(buffer, env)
+    assert anvil.requests == [] and result["state"] == "capture_gap"
+    assert [g["detail"] for g in gaps(env)] == ["session transcript is unavailable"]
+
+
+def test_an_event_the_schema_refuses_becomes_a_gap_in_a_sealed_run(tmp_path):
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        buffer = record_session(tmp_path, env)
+        # A hook payload holding 1e999 is buffered as Infinity, which no event may carry.
+        lines = [line.replace('"duration_ms":3', '"duration_ms":3,"tool_response":{"n":Infinity}')
+                 if '"PostToolUse"' in line and '"toolu_2"' in line else line
+                 for line in buffer.read_text().splitlines()]
+        buffer.write_text("\n".join(lines) + "\n")
+        result = upload_buffer(buffer, env)
+    [run_id] = anvil.runs
+    assert result["state"] == "seal_requested" and result["acknowledged_incomplete"]
+    assert anvil.runs[run_id]["status"] == "sealed_incomplete"
+    [gap] = [e["payload"] for e in anvil.events(run_id) if e["type"] == "capture.gap"]
+    assert gap["detail"] == "a tool.completed event could not be recorded"
+    assert gaps(env) == []
+
+
+def test_file_tool_results_drop_the_unbounded_original_file():
+    entries = [{"type": "assistant", "message": {"id": "m", "content": [
+        {"type": "tool_use", "id": "t1", "name": "Edit", "input": {}}]}}]
+    snapshot = {"path": "x", "exists": True}
+    records = [
+        {"hook": "PreToolUse", "file": snapshot,
+         "payload": {"tool_use_id": "t1", "tool_name": "Edit", "tool_input": {}}},
+        {"hook": "PostToolUse", "file": snapshot, "payload": {
+            "tool_use_id": "t1", "tool_name": "Edit", "tool_input": {},
+            "tool_response": {"filePath": "x", "oldString": "a", "originalFile": "a" * 300_000}}}]
+    [completed] = [s for s in plan(records, entries) if s["type"] == "tool.completed"]
+    assert completed["payload"]["result"] == {"filePath": "x", "oldString": "a"}
+
+
+def test_subagent_tool_calls_are_not_placed_on_the_main_thread():
+    entries = [{"type": "assistant", "message": {"id": "m", "content": [
+        {"type": "text", "text": "done"}]}}]
+    records = [{"hook": kind, "payload": {"tool_use_id": "t9", "tool_name": "Bash", "tool_input": {},
+                                          "agent_id": "a1", "agent_type": "general-purpose"}}
+               for kind in ("PreToolUse", "PostToolUse")]
+    described = [(s["type"], s["payload"].get("detail")) for s in plan(records, entries)]
+    assert described == [("capture.gap", "session start was not recorded"),
+                         ("message.created", None),
+                         ("capture.gap", "subagent tool calls are not recorded")]
+
+
 def test_unreachable_anvil_records_a_local_capture_gap_without_content(tmp_path):
     env = config(tmp_path, closed_url())
     buffer = record_session(tmp_path, env)
@@ -129,6 +354,8 @@ def test_unreachable_anvil_records_a_local_capture_gap_without_content(tmp_path)
     assert result["state"] == "capture_gap" and result["run_id"] is None
     [gap] = gaps(env)
     assert gap["session_id"] == SESSION and gap["reason"] == "exporter_failure"
+    # A local record, not a v1 capture gap: it has no run, stream or sequence.
+    assert "schema_version" not in gap and gap["format"] == "anvil-claude-code.local-gap.v1"
     assert not buffer.exists()
     stored = "".join(p.read_text() for p in hooks.data_dir(env).rglob("*") if p.is_file())
     assert SECRET not in stored
