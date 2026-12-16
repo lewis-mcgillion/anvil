@@ -133,6 +133,28 @@ class TestFailures:
         output = json.loads(result.stdout)
         assert output["unprojectable_runs"] == ["00000000-0000-7000-8000-000000000401"]
 
+    def test_a_recording_with_no_canonical_form_exits_2_without_a_traceback(self, policies, tmp_path):
+        from anvil_server.canonical import NO_CANONICAL_FORM
+
+        document = json.loads(SUCCEEDED.read_text())
+        document["events"][1]["payload"]["arguments"]["sku"] = 2**60  # past +/-(2^53 - 1)
+        huge = tmp_path / "huge.json"
+        huge.write_text(json.dumps(document))
+        result = replay(policies, "deny-inventory", huge, FAILED)
+        assert result.returncode == 2, result.stderr
+        assert "Traceback" not in result.stderr and "Traceback" not in result.stdout
+        output = json.loads(result.stdout)
+        assert output["unprojectable_runs"] == ["00000000-0000-7000-8000-000000000101"]
+        [unprojectable] = [run for run in output["runs"] if run["error"]]
+        assert unprojectable["error"] == "recording cannot be projected: " + NO_CANONICAL_FORM
+        assert output["blocked_successful_runs"] == []
+
+        markdown = replay(policies, "deny-inventory", huge, extra=("--format", "markdown"))
+        assert markdown.returncode == 2, markdown.stderr
+        assert "Traceback" not in markdown.stderr
+        assert [line for line in markdown.stdout.splitlines() if NO_CANONICAL_FORM in line] == [
+            "Not evaluated: recording cannot be projected: " + NO_CANONICAL_FORM]
+
     def test_an_incomplete_recording_exits_2_after_reporting(self, policies):
         incomplete = GOLDEN / "recordings/unmatched-completion.json"
         result = replay(policies, "deny-payments", incomplete, FAILED)

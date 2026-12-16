@@ -82,7 +82,11 @@ one as `unchanged`, `newly_blocked`, `newly_allowed` or `newly_needs_approval`,
 named after the proposed effect when it differs from the baseline. It is a
 pure function over the playback projection (`docs/playback.md`). It never
 creates a job, calls the broker, or runs an agent, tool or model, and a
-recording that cannot be projected raises `PlaybackError`.
+recording that cannot be projected raises `PlaybackError`. A recording that
+projects but has no canonical hash, such as one holding an integer outside
+±(2^53 - 1), raises `CanonicalizationError`. Over many runs, either one makes
+that run's item carry an `error` rather than failing the whole replay, and the
+error names the reason, not the recorded value.
 
 How recorded calls are read:
 
@@ -148,7 +152,7 @@ both policies over the project's sealed runs.
 - Each item carries the run's states and `blocks_successful_run`, which is
   true when the run succeeded and the proposed policy newly blocks one of its
   calls. It also carries the report and its hash, or an `error` when the
-  recording cannot be projected. A report with `complete: false` lists what
+  recording cannot be projected or has no canonical hash. A report with `complete: false` lists what
   it could not evaluate.
 - Malformed or ambiguous policies are `400`, with the parser's message in
   `detail`. A listed run that is not a sealed run of the project is `404`.

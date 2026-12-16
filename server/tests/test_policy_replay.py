@@ -275,6 +275,30 @@ class TestRunsAndRendering:
                           "error": "recording cannot be projected: Stream 00000000-0000-7000-8000-000000000402 "
                                    "has a sequence gap"}
 
+    def test_a_recording_with_no_canonical_form_is_unprojectable_not_fatal(self):
+        from anvil_server.canonical import NO_CANONICAL_FORM
+
+        events = recording("parallel-calls")
+        events[1]["payload"]["arguments"]["sku"] = 2**60  # past +/-(2^53 - 1): no canonical hash
+        item = policy_replay.run_item("huge", "succeeded", "sealed_complete", events, BASELINE, PROPOSED)
+        assert item == {"run_id": "huge", "execution_state": "succeeded", "capture_state": "sealed_complete",
+                        "blocks_successful_run": False, "report": None, "report_hash": None,
+                        "error": "recording cannot be projected: " + NO_CANONICAL_FORM}
+        assert str(2**60) not in item["error"]
+        fine = policy_replay.run_item("errors", "succeeded", None, recording("errors"), BASELINE, PROPOSED)
+        result = policy_replay.combine([item, fine], BASELINE, PROPOSED)
+        assert result["unprojectable_runs"] == ["huge"]
+        assert result["blocked_successful_runs"] == ["errors"]
+        assert result["incomplete_runs"] == []
+        assert "Not evaluated: recording cannot be projected: " + NO_CANONICAL_FORM in \
+            policy_replay.render_markdown(result)
+
+    def test_a_string_with_no_canonical_form_is_unprojectable_too(self):
+        events = recording("parallel-calls")
+        events[1]["payload"]["arguments"]["sku"] = "\ud800"  # an unpaired surrogate has no canonical form
+        item = policy_replay.run_item("surrogate", "succeeded", None, events, BASELINE, PROPOSED)
+        assert item["report"] is None and item["error"].startswith("recording cannot be projected: ")
+
     def test_combine_totals_and_lists(self):
         items = [policy_replay.run_item(name, "succeeded", None, recording(name), BASELINE, PROPOSED)
                  for name in ("errors", "parallel-calls", "missing-events", "retries")]

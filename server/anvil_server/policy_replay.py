@@ -23,7 +23,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
-from .canonical import canonical_hash
+from .canonical import NO_CANONICAL_FORM, CanonicalizationError, canonical_hash
 from .playback import PlaybackError, order_events, project, projection_hash
 from .policy_rules import ArgumentMatch, Match, Policy, compile_glob
 
@@ -229,7 +229,10 @@ def ambiguous_resolutions(ordered: Iterable[Mapping[str, Any]]) -> list[dict[str
 
 
 def evaluate(events: Iterable[Mapping[str, Any]], baseline: Policy, proposed: Policy) -> dict[str, Any]:
-    """Decide every recorded tool invocation under both policies. Raises PlaybackError."""
+    """Decide every recorded tool invocation under both policies.
+
+    Raises PlaybackError, or CanonicalizationError when the recording has no canonical hash.
+    """
     events = list(events)
     projection = project(events)
     requests = {str(event["event_id"]): event.get("payload") or {}
@@ -278,17 +281,26 @@ def report_hash(report: Mapping[str, Any]) -> str:
 
 def run_item(run_id: str, execution_state: str | None, capture_state: str | None,
              events: Iterable[Mapping[str, Any]], baseline: Policy, proposed: Policy) -> dict[str, Any]:
-    """Evaluate one run. An unprojectable recording becomes an item with an error."""
+    """Evaluate one run. An unprojectable recording becomes an item with an error.
+
+    So does one that projects but has no canonical hash (an integer outside
+    +/-(2^53 - 1), say): it ingests and seals, and must not fail the whole replay.
+    The error names the generic reason, not the recorded value.
+    """
     item: dict[str, Any] = {"run_id": run_id, "execution_state": execution_state,
                             "capture_state": capture_state, "blocks_successful_run": False,
                             "report": None, "report_hash": None, "error": None}
     try:
         report = evaluate(events, baseline, proposed)
+        hashed = report_hash(report)
     except PlaybackError as error:
         item["error"] = f"recording cannot be projected: {error}"
         return item
+    except CanonicalizationError:
+        item["error"] = "recording cannot be projected: " + NO_CANONICAL_FORM
+        return item
     item["report"] = report
-    item["report_hash"] = report_hash(report)
+    item["report_hash"] = hashed
     item["blocks_successful_run"] = execution_state == "succeeded" and report["summary"]["newly_blocked"] > 0
     return item
 

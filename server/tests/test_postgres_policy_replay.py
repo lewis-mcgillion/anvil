@@ -240,6 +240,42 @@ async def test_an_unprojectable_run_is_reported_not_fatal(engine, api):
 
 
 @pytest.mark.asyncio
+async def test_a_run_with_no_canonical_form_is_unprojectable_not_a_500(engine, api):
+    from anvil_server.canonical import NO_CANONICAL_FORM
+
+    project, headers = await _project(engine, ("runs:read",))
+    shell = await _sealed_run(engine, project, "Bash")
+    run_id, stream_id = await create_run(engine, project)
+    invocation = new_uuid7()
+    now = datetime.now(timezone.utc)
+    huge = {"count": 2**60}  # ingests and seals, but has no canonical hash
+    await ingest(engine, project, run_id, stream_id, [
+        Event(schema_version="1", event_id=new_uuid7(), run_id=run_id, stream_id=stream_id, sequence=0,
+              type="tool.requested", occurred_at=now, invocation_id=invocation,
+              payload=_payload(tool_name="Bash", arguments=huge)),
+        Event(schema_version="1", event_id=new_uuid7(), run_id=run_id, stream_id=stream_id, sequence=1,
+              type="tool.completed", occurred_at=now, invocation_id=invocation,
+              payload=_payload(tool_name="Bash", arguments=huge, result="ok")),
+    ])
+    async with project_connection(engine, project) as connection:
+        await connection.execute(text("""
+            UPDATE runs SET capture_status = 'sealed_complete', execution_outcome = 'succeeded'
+            WHERE project_id = :project AND id = :run
+        """), {"project": project, "run": run_id})
+
+    response = await _replay(api, project, headers)
+
+    assert response.status_code == 200, response.text
+    assert str(2**60) not in response.text
+    items = {item["run_id"]: item for item in response.json()["items"]}
+    assert set(items) == {shell, str(run_id)}
+    assert items[str(run_id)]["report"] is None and items[str(run_id)]["report_hash"] is None
+    assert items[str(run_id)]["blocks_successful_run"] is False
+    assert items[str(run_id)]["error"] == "recording cannot be projected: " + NO_CANONICAL_FORM
+    assert items[shell]["blocks_successful_run"] is True
+
+
+@pytest.mark.asyncio
 async def test_the_cli_pages_through_the_api_and_gates(engine, tmp_path, monkeypatch):
     project, headers = await _project(engine, ("runs:read",))
     for _ in range(3):
