@@ -410,3 +410,30 @@ class TestPlaybackClock:
     def test_manual_clock_rejects_negative_sleep(self):
         with pytest.raises(ValueError, match="negative duration"):
             ManualClock().sleep(-1)
+
+
+class TestResponseSize:
+    """Frames carry their own delta; the full text appears once per stream."""
+
+    def test_a_long_stream_serialises_in_linear_size(self):
+        import json
+        records = reconstruct_streams(streamed_run(tuple("abcdef" for _ in range(10_000))))
+        body = json.dumps([{**record, "frames": [frame.as_dict() for frame in record["frames"]]}
+                           for record in records])
+        assert len(body) < 5_000_000
+        assert len(records[0]["text"]) == 60_000
+
+    def test_a_frame_serialises_its_delta_and_offset_but_not_cumulative_text(self):
+        frames = reconstruct_streams(streamed_run())[0]["frames"]
+        assert [frame.as_dict() for frame in frames] == [
+            {"invocation_id": "inv-m", "event_id": f"c{index}", "index": index, "delta": delta,
+             "offset": frame.offset, "final": index == 2}
+            for index, (delta, frame) in enumerate(zip(("Hel", "lo, ", "world"), frames))]
+
+    def test_the_transcript_at_each_position_is_still_the_cumulative_text(self):
+        session = PlaybackSession(reconstruct_streams(streamed_run())[0]["frames"],
+                                  clock=ManualClock())
+        seen = []
+        while session.step() is not None:
+            seen.append(session.transcript())
+        assert seen == ["Hel", "Hello, ", "Hello, world"]

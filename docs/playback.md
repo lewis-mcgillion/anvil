@@ -86,7 +86,11 @@ events in memory between requests, least recently used first out, up to
 200,000 events across runs. Every request still checks authorization and that
 the run exists before using them. `streams` returns the
 reconstructed presentation per invocation: the text a user saw, its frames and
-whether the stream was `truncated`.
+whether the stream was `truncated`. The full `text` appears once per stream.
+Each frame carries only its own `delta`, its `index` and its presentation
+`offset`; the text shown at frame *i* is the concatenation of the deltas of
+frames `0..i`. Repeating the cumulative text in every frame made a response
+grow with the square of the stream's length.
 
 Failure responses use the standard problem shape, where the stable identifier
 is in `code` (`type` stays `about:blank`):
