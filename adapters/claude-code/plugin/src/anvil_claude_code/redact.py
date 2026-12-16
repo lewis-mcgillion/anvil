@@ -17,16 +17,22 @@ redacts the value of every assignment whose name holds a credential word:
 - an HTTP auth scheme (``Basic``, ``Bearer``, ``Digest`` ...) before a bare
   value is kept and the credential after it redacted;
 - a YAML block scalar (``password: |`` or ``>``) loses every indented line
-  that follows, replaced by one ``[REDACTED]`` line.
+  that follows, replaced by one ``[REDACTED]`` line;
+- only a credential name's value is consumed. After any other name
+  (``https:``, ``env:``, ``redirect_uri=``) the scan goes on right after its
+  separator, so ``https://h/?access_token=...`` and ``env:DB_PASSWORD=...``
+  are still found.
 
 The name stays, so a reader can see which credential was there. Every
-repetition is bounded and each match must start where a name can start, so
-a scan stays linear on adversarial input. Standard library only.
+repetition is bounded, each match must start where a name can start, and
+each search starts where the last one ended, so a scan stays linear on
+adversarial input. Standard library only.
 """
 
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from typing import Any
 
 MARKER = "[REDACTED]"
@@ -48,29 +54,25 @@ _NAME = r"[A-Za-z0-9_.-]{1,128}"
 _NAME_START = r"(?<![A-Za-z0-9_.-])"
 _SEP = r"\s{0,16}[:=]\s{0,16}"
 _SCHEME = r"(?i:basic|bearer|digest|token|negotiate|ntlm|apikey|key|hoba|mutual)[ \t]{1,16}"
-_QUOTED_ASSIGNMENT = re.compile(
-    rf"(?:(?P<quote>[\"'])(?P<quoted_name>{_NAME})(?P=quote)|{_NAME_START}(?P<name>{_NAME}))"
-    rf"{_SEP}(?P<open>[\"'])(?P<value>(?:(?!(?P=open))[^\\]|\\[\s\S]){{1,4096}})(?P=open)")
-_BARE_ASSIGNMENT = re.compile(
-    rf"{_NAME_START}(?P<name>{_NAME}){_SEP}(?:{_SCHEME})?"
-    r"(?P<value>[^\s,;\"']{6,4096})")
+#: A name and its separator. Only a credential name's value is consumed, so a
+#: name that is not one (``https:``, ``env:``, ``redirect_uri=``) never hides a
+#: credential inside what follows it: the scan resumes right after its separator.
+_ASSIGNMENT = re.compile(
+    rf"(?:(?P<quote>[\"'])(?P<quoted_name>{_NAME})(?P=quote)|{_NAME_START}(?P<name>{_NAME})){_SEP}")
+_QUOTED_VALUE = re.compile(
+    r"(?P<open>[\"'])(?P<value>(?:(?!(?P=open))[^\\]|\\[\s\S]){1,4096})(?P=open)")
+_BARE_VALUE = re.compile(rf"(?:{_SCHEME})?(?P<value>[^\s,;\"']{{6,4096}})")
 _BLOCK_HEADER = re.compile(
     rf"(?P<indent>[ \t]{{0,128}})(?:-[ \t]{{1,16}})?(?P<quote>[\"']?)(?P<name>{_NAME})(?P=quote)"
     r"[ \t]{0,16}:[ \t]{1,16}[|>][-+0-9]{0,3}[ \t]{0,16}(?:#.{0,4096})?")
 
 
+@lru_cache(maxsize=4096)
 def is_credential_name(name: str) -> bool:
     words = [word.lower() for word in _WORDS.findall(_WORD_BREAK.sub(" ", name))]
     if any(word.endswith(_GLUED) for word in words):
         return True
     return any(f"{left} {right}" in CREDENTIAL_PAIRS for left, right in zip(words, words[1:]))
-
-
-def _named(match: re.Match[str]) -> str:
-    if not is_credential_name(match.groupdict().get("quoted_name") or match["name"]):
-        return match[0]
-    start, end = match.span("value")
-    return match[0][:start - match.start()] + MARKER + match[0][end - match.start():]
 
 
 def _indent(line: str) -> int:
@@ -108,11 +110,30 @@ def _redact_blocks(text: str) -> str:
     return "".join(out)
 
 
+def _redact_assignments(text: str) -> str:
+    """Every credential name's quoted or bare value replaced, scanning left to right.
+
+    Each search starts where the last match ended, and a value is read only
+    after a credential name, so every character is scanned a bounded number
+    of times.
+    """
+    out: list[str] = []
+    done = position = 0
+    while (match := _ASSIGNMENT.search(text, position)) is not None:
+        position = match.end()
+        if not is_credential_name(match["quoted_name"] or match["name"]):
+            continue
+        value = _QUOTED_VALUE.match(text, position) or _BARE_VALUE.match(text, position)
+        if value is None:
+            continue
+        out += (text[done:value.start("value")], MARKER)
+        done = position = value.end("value")
+    return "".join(out) + text[done:] if out else text
+
+
 def redact_named(text: str) -> str:
     """``text`` with the value of every named credential replaced."""
-    text = _redact_blocks(text)
-    text = _QUOTED_ASSIGNMENT.sub(_named, text)
-    return _BARE_ASSIGNMENT.sub(_named, text)
+    return _redact_assignments(_redact_blocks(text))
 
 
 def _pointer(key: str) -> str:

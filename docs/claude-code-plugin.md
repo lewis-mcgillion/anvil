@@ -84,7 +84,7 @@ detached uploader, so Claude Code neither waits for Anvil nor runs into its
 | `tool.requested` | `PreToolUse` | `tool_name`, `arguments` (the hook's `tool_input`) |
 | `tool.completed` | `PostToolUse` | Adds `result` (`tool_response`) and `duration_ms`. For edit tools, `originalFile` (the whole file, unbounded) is dropped; the `before` snapshot holds it, bounded |
 | `tool.failed` | `PostToolUseFailure`, or an `is_error` transcript result | The SDK replaces the error with a fixed marker |
-| `state.checkpoint` `claude_code.file_change` | edit hooks | `tool_use_id`, `path`, `before` and `after` snapshots |
+| `state.checkpoint` `claude_code.file_change` | edit hooks | `tool_use_id`, `path`, `before` and `after` snapshots, `complete` |
 | `state.checkpoint` `claude_code.working_tree.end` | uploader | The end manifest and `unattributed_changes` |
 | `capture.gap` | uploader | Evidence the hooks did not record, see below |
 | `run.completed` | SDK | `outcome: succeeded` once the session ended |
@@ -111,6 +111,11 @@ conversation and its tool calls stay in the earlier run.
   copy ends at the first entry stamped at or after it, the first without a
   timestamp, or the first that calls a tool this session's hooks recorded, so
   a clock that went backwards cannot drop the session's own tool calls.
+  The same cut applies to every session. Only tool calls are protected: if
+  the clock steps backwards between `SessionStart` and the first prompt
+  (an NTP correction), the prompts and text-only replies stamped before
+  `SessionStart` and before the first hooked tool call are dropped, and no
+  gap records it.
 - A session killed before `SessionEnd` leaves its buffer in `sessions/`. When
   a later `SessionStart` with the same session ID arrives (a resume), the hook
   closes the dead session's buffer where the new session starts: it records
@@ -150,15 +155,22 @@ file no edit tool touched is expected as the start manifest lists it; a file
 an edit tool touched is expected as its last edit's `after` left it, so a
 `Bash` command that changes it later is reported too. Earlier content was never
 read, so only the end state can be restored: apply each `unattributed_changes`
-`after` once every edit has been applied. The end checkpoint's `complete` is
-false when either manifest is partial or an end snapshot cannot restore the
-end manifest's file (its text is omitted as too large or binary, or it no
-longer matches the manifest's digest). A redacted `content` holds `[REDACTED]`
-and is listed in the event's `redactions`; it no longer restores byte for byte.
-Redaction also applies to paths: a file named like a credential
-(`token=abc123.txt`) is listed under a redacted path, which no longer says
-where the file goes, and two such files can collapse to the same path. A
-working-tree checkpoint with any redacted path therefore has `complete: false`.
+`after` once every edit has been applied.
+
+A checkpoint's `complete` says whether its snapshots restore what it
+describes byte for byte. The end checkpoint's `complete` is false when either
+manifest is partial or an end snapshot cannot restore the end manifest's file
+(its text is omitted as too large or binary, or it no longer matches the
+manifest's digest). A `claude_code.file_change` checkpoint's `complete` is
+false when its `before` or `after` snapshot is a regular file whose text is
+omitted, or neither a file nor a link (`kind: "other"`). Redaction makes any
+checkpoint incomplete: a redacted `content` holds `[REDACTED]`, is listed in
+the event's `redactions` and no longer restores byte for byte, even when what
+was redacted was not a secret (`const token = getTokenFromVault();` loses
+its right-hand side). Redaction also applies to paths: a file named like a
+credential (`token=abc123.txt`) is listed under a redacted path, which no
+longer says where the file goes, and two such files can collapse to the same
+path. So a checkpoint with any redaction under `/state` has `complete: false`.
 
 ### Redaction
 
@@ -183,11 +195,16 @@ payload (`anvil_claude_code.redact`), before and after the SDK's patterns:
   and `sort_key` do not.
 - In `name=value` and `name: value`, with the name bare or quoted, the value
   is replaced and the name kept.
+- Only a credential name's value is taken. After any other name the scan goes
+  on right after its `=` or `:`, so a credential inside that value is still
+  found: `https://h/me?access_token=...`, `redirect_uri=https://app/cb?client_secret=...`,
+  `#id_token=...`, `postgres://u@h/db?PGPASSWORD=...` and `env:DB_PASSWORD=...`.
 - A quoted value (`KEY="..."`, `KEY='...'`, `"name": "..."`) is replaced
   whole, spaces included, and keeps its quotes.
 - An unquoted value runs to the next space, comma, semicolon or quote, and is
   replaced only from 6 characters on, so a shorter one such as
-  `DB_PASSWORD=Ab1!x` is sent as it is.
+  `DB_PASSWORD=Ab1!x` is sent as it is. It includes `&` and `=`, so in a query
+  string the parameters after a credential go with it.
 - An HTTP auth scheme (`Basic`, `Bearer`, `Digest`, `Token` ...) after the
   name is kept and the credential after it replaced:
   `Authorization: Basic [REDACTED]`.
@@ -200,7 +217,15 @@ policy again. Credentials the plugin does not recognize are sent as they are:
 unquoted values under 6 characters, the part of an unquoted value after a
 space, comma or semicolon, names over 128 characters, and credentials not
 written as a name and value, such as `--password x` on a command line, an XML
-element, a `.netrc` line or JSON escaped inside a string.
+element, a `.netrc` line or JSON escaped inside a string. Also sent as they
+are, by choice, because matching them would redact far more that is not a
+credential:
+
+- abbreviations that are not credential words: `DB_PASS=`, `pw=` and `PWD=`
+  (`PWD` is almost always the working directory);
+- passwords glued to or following a short option: `mysql -p<password>`,
+  `sshpass -p <password>`;
+- separators other than ASCII `=` and `:`, such as the full-width colon `：`.
 
 Working-tree manifests are lists of `{"path", "sha256", "size"}`, not objects
 keyed by path, so a file named like a credential (`secrets.env`) keeps its
@@ -210,7 +235,11 @@ digest instead of being scrubbed as a key.
 
 The plugin never invents evidence. Inside a run, the uploader emits
 `capture.gap` (`reason: unknown`) when a transcript tool call has no hook
-record, when a call has no recorded outcome, when an edit is missing its
+record (this includes a call Claude Code refuses in input validation, before
+`PreToolUse` runs, such as a blocked `sleep 60` or a `Write` or `Edit` of a
+file not read since compaction: its `is_error` result is in the transcript,
+but the gap says `... call has no hook evidence` and the run is sealed
+incomplete), when a call has no recorded outcome, when an edit is missing its
 before or after snapshot, when `SessionStart` was not recorded, when a
 subagent made tool calls, when a session ended without `SessionEnd` (see
 resumed sessions above), or in place of an event the SDK refuses (the event
@@ -272,11 +301,16 @@ have already passed the server's policy, redaction is checked on
 `LocalAnvil.bodies`, the raw request bodies as the plugin sent them. One test
 plants a credential for each plugin pattern, the capture key and five named
 credentials in `Bash` output and an edited file, and another plants quoted,
-glued, auth-scheme, YAML block and password-only URL credentials; a
+glued, auth-scheme, YAML block and password-only URL credentials; one test per
+shape plants a credential inside the value of a name that is not one (a URL
+query or fragment, `env:DB_PASSWORD=`), and timing tests feed the named rule
+about a megabyte of adversarial input each; a
 parametrized test removes each pattern, the key pattern and the named rule in
 turn and shows the matching credential then reaches the request bodies. Other
-tests cover a fork's copied history, a dead session closed by its resume,
-compaction, redacted paths and a transcript shorter than its offset.
+tests cover a fork's copied history, a dead session closed by its resume
+(and its end tree, taken when the resume started), compaction (copied history
+is cut at the first `SessionStart`, not a compaction's), redacted paths and
+content, and a transcript shorter than its offset.
 
 `tests/test_plugin.py` drives the real `claude` 2.1.348 binary (`claude` on
 `PATH` or `ANVIL_CLAUDE_CLI`), and skips only when it is missing or another

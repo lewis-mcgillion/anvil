@@ -13,6 +13,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -281,6 +282,82 @@ def test_named_credential_rule(text, expected):
     assert redact.redact_named(text) == expected
 
 
+@pytest.mark.parametrize("text, expected", [
+    # A name that is not a credential never hides one inside its value.
+    ("https://h/me?access_token=abcdefgh", "https://h/me?access_token=[REDACTED]"),
+    ("redirect_uri=https://app/cb?client_secret=abcdefgh",
+     "redirect_uri=https://app/cb?client_secret=[REDACTED]"),
+    ("env:DB_PASSWORD=abcdefgh", "env:DB_PASSWORD=[REDACTED]"),
+    ("time=12:00:01 token=abcdefgh", "time=12:00:01 token=[REDACTED]"),
+    ("a:b:password=abcdefgh", "a:b:password=[REDACTED]"),
+    ('url="https://h/?refresh_token=abcdefgh"', 'url="https://h/?refresh_token=[REDACTED]"'),
+    ("'cmd': 'export API_TOKEN=\"abc def\"'", "'cmd': 'export API_TOKEN=\"[REDACTED]\"'"),
+    ("https://h/cb#id_token=abcdefgh&state=1", "https://h/cb#id_token=[REDACTED]"),
+    # Non-credential names around them stay as they are.
+    ("https://h/me?page=abcdefgh", "https://h/me?page=abcdefgh"),
+    ("env:HOME=/home/someone", "env:HOME=/home/someone"),
+])
+def test_a_credential_inside_another_assignments_value_is_redacted(text, expected):
+    assert redact.redact_named(text) == expected
+
+
+def embedded_canaries() -> dict[str, str]:
+    """Credentials inside the value of a name that is not one: a URL, a prefix."""
+    return {
+        "query_access_token": "oauthAccess" + "Canary1111",
+        "query_client_secret": "clientSecret" + "Canary2222",
+        "query_refresh_token": "refresh" + "Canary3333",
+        "fragment_id_token": "idToken" + "Canary4444",
+        "prefixed_db_password": "dbPass" + "Canary5555",
+        "query_pgpassword": "pgPass" + "Canary6666",
+    }
+
+
+EMBEDDED_SHAPES = {
+    "query_access_token": "* GET https://graph.example.com/v19.0/me?access_token={} HTTP/1.1",
+    "query_client_secret": "redirect_uri=https://app/cb?client_secret={}",
+    "query_refresh_token": "curl https://h/oauth?grant=x&refresh_token={}",
+    "fragment_id_token": "Location: https://app/cb#id_token={}&state=s",
+    "prefixed_db_password": "env:DB_PASSWORD={}",
+    "query_pgpassword": "DSN postgres://u@h/db?PGPASSWORD={}",
+}
+
+
+@pytest.mark.parametrize("shape", sorted(EMBEDDED_SHAPES))
+def test_a_credential_embedded_in_a_url_or_after_a_prefix_never_reaches_the_request_bodies(tmp_path, shape):
+    value = embedded_canaries()[shape]
+    line = EMBEDDED_SHAPES[shape].format(value) + "\n"
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        buffer = record_session(tmp_path, env, stdout=line, new="v2\n" + line, bash_writes="v3\n" + line)
+        result = upload_buffer(buffer, env)
+    assert result["state"] == "seal_requested", result
+    raw = b"".join(anvil.bodies)
+    # Tool output, the edit's after snapshot and the Bash-written end snapshot all carried it.
+    assert raw.count(b"[REDACTED]") >= 3
+    assert value.encode() not in raw, f"sent before any server policy ran: {shape}"
+
+
+@pytest.mark.parametrize("text", [
+    'a="' * 300_000,
+    'password="' * 100_000,
+    ('password="' + "y" * 4090 + "\n") * 250,
+    "a:" * 500_000,
+    "a=" * 500_000,
+    ("a" * 127 + ".") * 8_000,
+    ("token" + " " * 16 + "=" + " " * 16 + "basic ") * 25_000,
+    "x=https://h/?" + "a=b&" * 250_000,
+    'k="' + "\\\"" * 300_000,
+    "password: |\n" * 80_000,
+], ids=["unclosed", "unclosed_named", "long_unclosed_named", "colons", "equals", "long_names",
+        "spaced_schemes", "query_run", "escaped_quotes", "block_headers"])
+def test_the_named_rule_stays_linear_on_adversarial_input(text):
+    """About a megabyte of the worst shapes for the rule, scrubbed well within a second or two."""
+    started = time.perf_counter()
+    redact.redact_named(text)
+    assert time.perf_counter() - started < 3.0
+
+
 @pytest.mark.parametrize("name", [*pattern_canaries(), "anvil_key", "named"])
 def test_removing_any_plugin_redaction_rule_makes_a_credential_leak(tmp_path, monkeypatch, name):
     """The test above fails when any one plugin rule is removed."""
@@ -416,6 +493,50 @@ def test_an_end_checkpoint_whose_paths_were_redacted_does_not_claim_complete(tmp
     assert end["complete"] is False
 
 
+def checkpoints(anvil: LocalAnvil, run_id: str, label: str) -> list[dict]:
+    return [e["payload"] for e in anvil.events(run_id) if e["type"] == "state.checkpoint"
+            and e["payload"]["label"] == label]
+
+
+def test_a_checkpoint_whose_file_content_was_redacted_does_not_claim_complete(tmp_path):
+    # Not a secret, but the named rule cannot tell: the snapshot no longer restores the file.
+    text = "const token = getTokenFromVault();\n"
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        result = upload_buffer(record_session(tmp_path, env, new=text, bash_writes=text + "// more\n"), env)
+    [run_id] = anvil.runs
+    assert result["state"] == "seal_requested"
+    [change] = checkpoints(anvil, run_id, "claude_code.file_change")
+    assert change["state"]["after"]["content"].startswith("const [REDACTED]")
+    assert "/state/after/content" in change["redactions"]
+    assert change["state"]["complete"] is False
+    [end] = checkpoints(anvil, run_id, "claude_code.working_tree.end")
+    assert end["redactions"] == ["/state/unattributed_changes/0/after/content"]
+    assert end["state"]["complete"] is False
+
+
+def test_a_file_change_checkpoint_is_complete_only_when_its_snapshots_restore_the_file(tmp_path):
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        upload_buffer(record_session(tmp_path, env), env)
+    [run_id] = anvil.runs
+    [change] = checkpoints(anvil, run_id, "claude_code.file_change")
+    assert change.get("redactions", []) == [] and change["state"]["complete"] is True
+    missing = {"path": "a.txt", "exists": False}
+    text = {"path": "a.txt", "exists": True, "kind": "file", "size": 2, "sha256": "0" * 64, "content": "x\n"}
+    large = {"path": "a.txt", "exists": True, "kind": "file", "size": 2, "sha256": "0" * 64, "omitted": "size"}
+    link = {"path": "a.txt", "exists": True, "kind": "symlink", "target": "b"}
+
+    def complete(before, after):
+        records = [{"hook": "PreToolUse", "file": before, "payload": {"tool_use_id": "t"}},
+                   {"hook": "PostToolUse", "file": after, "payload": {"tool_use_id": "t"}}]
+        [step] = [s for s in upload._tool_steps("t", "Write", {}, {r["hook"]: r for r in records}, None)
+                  if s["type"] == "state.checkpoint"]
+        return step["payload"]["state"]["complete"]
+    assert complete(missing, text) and complete(text, link)
+    assert not complete(large, text) and not complete(text, large)
+
+
 def entry_at(kind: str, content, stamp: str, message_id: str = "msg_f", session: str = SESSION) -> dict:
     return {"type": kind, "version": SUPPORTED_CLAUDE_CODE, "sessionId": session, "timestamp": stamp,
             "message": {"id": message_id, "model": "m", "role": kind, "content": content}}
@@ -462,6 +583,38 @@ def test_copied_history_ends_at_the_first_call_this_session_has_hook_evidence_fo
     assert upload.own_entries(records, entries) == entries[2:]
     assert upload.own_entries(records[:1], entries) == []
     assert upload.own_entries([], entries) == entries
+
+
+def test_copied_history_is_measured_from_the_sessions_first_start_not_a_compaction():
+    # Compaction fires SessionStart again inside the same session, later on.
+    records = [{"hook": "SessionStart", "recorded_at": 1000.0, "payload": {"source": "startup"}},
+               {"hook": "SessionStart", "recorded_at": 2000.0, "payload": {"source": "compact"}}]
+    before_compaction = [entry_at("user", "early", "1970-01-01T00:25:00.000Z"),
+                         entry_at("assistant", [{"type": "text", "text": "early done"}],
+                                  "1970-01-01T00:25:00.001Z")]
+    after_compaction = [entry_at("user", "late", "1970-01-01T00:40:00.000Z")]
+    entries = before_compaction + after_compaction
+    assert upload.own_entries(records, entries) == entries
+
+
+def test_a_dead_sessions_end_tree_is_the_one_recorded_when_its_resume_started(tmp_path, monkeypatch):
+    started: list[Path] = []
+    monkeypatch.setattr(hooks.subprocess, "Popen", lambda args, **_: started.append(Path(args[-1])))
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        record_session(tmp_path, env, claim=False)
+        work, transcript = tmp_path / "work", tmp_path / "transcript.jsonl"
+        hooks.record(hook("SessionStart", work, transcript, source="resume"), env, str(HOOK))
+        [dead] = started
+        # The resumed session is live and changes the tree before the dead one is uploaded.
+        (work / "resumed.txt").write_text("written by the resume\n")
+        (work / "a.txt").unlink()
+        upload_buffer(dead, env)
+    [run_id] = anvil.runs
+    [end] = checkpoints(anvil, run_id, "claude_code.working_tree.end")
+    paths = [f["path"] for f in end["state"]["files"]]
+    assert "resumed.txt" not in paths and "a.txt" in paths
+    assert end["state"]["unattributed_changes"] == []
 
 
 def test_a_session_that_died_before_session_end_is_recorded_apart_from_its_resume(tmp_path, monkeypatch):

@@ -302,6 +302,11 @@ def test_recording_a_scripted_session_produces_a_sealed_run_with_restore_data(cl
     assert write["after"]["content"].startswith("hello\nDB_PASSWORD=[REDACTED]\n")
     assert edit["after"]["content"] == write["after"]["content"].replace("hello", "hello world", 1)
     assert edit["after"]["sha256"] != edit["before"]["sha256"]
+    # The file holds named credentials, so the snapshots that carry them no
+    # longer restore it byte for byte: the empty file before the Write still does.
+    assert [change["payload"]["redactions"] for change in changes] == [
+        ["/state/after/content"], ["/state/after/content", "/state/before/content"]]
+    assert write["complete"] is False and edit["complete"] is False
     [start] = checkpoint(stored, "claude_code.working_tree.start")
     assert [f["path"] for f in start["files"]] == ["README.md", "secrets.env"] and start["complete"]
     assert all(len(f["sha256"]) == 64 for f in start["files"])
@@ -315,7 +320,8 @@ def test_recording_a_scripted_session_produces_a_sealed_run_with_restore_data(cl
     assert appended["path"] == "notes.txt"
     assert appended["before"] == {"sha256": edit["after"]["sha256"], "size": edit["after"]["size"]}
     assert appended["after"]["content"] == edit["after"]["content"] + "from bash\n"
-    assert end["complete"] is True
+    # notes.txt's end snapshot was redacted, so the end tree cannot be restored exactly.
+    assert end["complete"] is False
 
     # No credential left the plugin: the raw request bodies, before the server's
     # policy ran, hold none of them, and the SDK said where it scrubbed.

@@ -194,7 +194,8 @@ def _tool_steps(call: str, name: str, arguments: Any, hooks: Mapping[str, dict],
             steps.append({"type": "state.checkpoint", "call": call, "payload": {
                 "label": "claude_code.file_change",
                 "state": {"tool_use_id": call, "tool_name": name, "path": after["path"],
-                          "before": before, "after": after}}})
+                          "before": before, "after": after,
+                          "complete": _restores(before) and _restores(after)}}})
     return steps
 
 
@@ -313,6 +314,12 @@ def end_state(start: Mapping[str, Any], end: Mapping[str, Any], steps: list[dict
             "unattributed_changes": unattributed}
 
 
+def _restores(snapshot: Mapping[str, Any]) -> bool:
+    """Whether a snapshot alone can put its file back: absent, a link, or its whole text."""
+    return (snapshot.get("exists") is False or snapshot.get("kind") == "symlink"
+            or (snapshot.get("kind") == "file" and "content" in snapshot))
+
+
 def _manifest_entry(snapshot: Mapping[str, Any]) -> dict[str, Any] | None:
     """A snapshot as a manifest lists it: regular files in the workspace only."""
     if (snapshot.get("exists") and snapshot.get("kind") == "file"
@@ -341,9 +348,13 @@ def _policy(api_key: str):
             if found != set(result["redactions"]):
                 result["redactions"] = sorted(found)
                 result["replay_safe"] = False
-            if _paths(result.get("state")) != _paths(payload.get("state")):
-                # A redacted path no longer says where its file goes, and two
-                # files can collapse to one name: the tree cannot be restored.
+            if isinstance(result.get("state"), dict) and "complete" in result["state"] and (
+                    any(path == "/state" or path.startswith("/state/") for path in found)
+                    or _paths(result["state"]) != _paths(payload.get("state"))):
+                # Redacted content no longer restores its file byte for byte. A
+                # redacted path no longer says where its file goes, and two
+                # files can collapse to one name. Either way the checkpoint
+                # cannot restore what it describes.
                 result["state"]["complete"] = False
             return result
 
