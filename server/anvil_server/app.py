@@ -30,7 +30,7 @@ from .playback import (
     ProjectionIndex,
     projection_hash,
 )
-from .repositories import EventRepository, RunRepository
+from .repositories import EventRepository, RunRepository, run_resource
 from .security import AccessDenied, Unauthenticated, authorize
 from .routes import router
 from .fault_routes import router as fault_router
@@ -247,12 +247,7 @@ async def get_project_run(request: Request, project_id: uuid.UUID, run_id: uuid.
     run = await RunRepository(engine).get(project_id, run_id)
     if run is None:
         return problem(request, 404, "not_found", "Run not found")
-    return {"id": str(run["id"]), "project_id": str(run["project_id"]),
-            "execution_state": run["execution_outcome"], "capture_state": run["capture_status"],
-            "agent_name": run["agent_name"], "adapter": run["adapter"],
-            "adapter_version": run["adapter_version"], "trace_id": run["trace_id"],
-            "started_at": (run["started_at"] or run["created_at"]).isoformat(),
-            "ended_at": run["finished_at"].isoformat() if run["finished_at"] else None}
+    return run_resource(run)
 
 
 @app.get("/v1/runs/{run_id}")

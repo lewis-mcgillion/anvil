@@ -26,7 +26,8 @@ from .bundles import MAX_ARTIFACT, MAX_BUNDLE, export_bundle, validate_recording
 from .identifiers import new_uuid7
 from .database import project_connection
 from .events import (Conflict, EVENT_TYPES, Event, MAX_RUN_BYTES, PayloadTooLarge, RunNotFound,
-                     require_storable, stored_event)
+                     require_storable, stored_event, event_resource)
+from .repositories import RunRepository, run_resource
 from .jobs import JobQueue, LeaseLost
 from .metric_labels import resource_gauge
 from .policy import enforce
@@ -396,8 +397,7 @@ async def open_run(request: Request, project_id: UUID, payload: RunCreate):
                                              **payload.model_dump())
     except CaptureConflict:
         return failure(request, 409, "conflict")
-    return {"id": str(run_id), "project_id": str(project_id), "stream_id": str(stream_id),
-            "capture_state": "open", "execution_state": "running", **payload.model_dump()}
+    return run_resource(await RunRepository(engine).get(project_id, run_id), stream_id)
 
 
 @router.post("/projects/{project_id}/runs/{run_id}/events:batch")
@@ -875,7 +875,7 @@ async def list_events(request: Request, project_id: UUID, run_id: UUID, limit: i
                "event": position[2] if position else None, "limit": limit + 1,
                "filter_stream": str(stream_id) if stream_id else None,
                "filter_type": type})).mappings().all()
-    items = [stored_event(row) for row in rows[:limit]]
+    items = [event_resource(row) for row in rows[:limit]]
     next_cursor = codec.encode("events", str(project_id), json.dumps([
         str(rows[limit - 1]["stream_id"]), rows[limit - 1]["sequence"], str(rows[limit - 1]["event_id"])]),
                                filters) if len(rows) > limit else None

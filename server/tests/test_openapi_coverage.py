@@ -1,10 +1,14 @@
 """Compare published REST operations to the running Python service."""
 
+import re
 from pathlib import Path
 
+import pytest
 import yaml
 
 from anvil_server.app import app
+
+from test_postgres_integration import engine  # noqa: F401  (fixture)
 
 
 
@@ -40,3 +44,97 @@ def test_readiness_failure_is_a_not_ready_problem():
     assert problem["schema"] == {"$ref": "#/components/schemas/Problem"}
     assert problem["example"]["code"] == "not_ready"
     assert "not_ready" in published["components"]["schemas"]["Problem"]["properties"]["code"]["enum"]
+
+
+def schema_validator(name):
+    """A JSON Schema validator for one OpenAPI 3.0 component schema."""
+    import copy
+
+    from jsonschema import Draft202012Validator
+
+    def convert(node):
+        if isinstance(node, list):
+            return [convert(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        node = {key: convert(value) for key, value in node.items()}
+        if "$ref" in node:
+            node["$ref"] = node["$ref"].replace("#/components/schemas/", "#/$defs/")
+        if node.pop("nullable", False):
+            node = {"anyOf": [node, {"type": "null"}]}
+        return node
+
+    schemas = copy.deepcopy(contract()["components"]["schemas"])
+    definitions = {key: convert(value) for key, value in schemas.items()}
+    return Draft202012Validator({"$defs": definitions, "$ref": f"#/$defs/{name}"})
+
+
+def schema_errors(name, document):
+    return [f"{list(error.absolute_path)}: {error.message}"
+            for error in schema_validator(name).iter_errors(document)]
+
+
+@pytest.mark.asyncio
+async def test_run_responses_match_the_published_run_schema(engine):
+    from httpx import ASGITransport, AsyncClient
+
+    from test_postgres_integration import PROJECT, _key, new_uuid7
+
+    writer = {"Authorization": f"Bearer {await _key(engine, ['capture:write'])}"}
+    reader = {"Authorization": f"Bearer {await _key(engine, ['runs:read'])}"}
+    app.state.engine = engine
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        created = await client.post(f"/v1/projects/{PROJECT}/runs",
+                                    headers={**writer, "Idempotency-Key": str(new_uuid7())},
+                                    json={"agent_name": "a", "adapter": "manual", "adapter_version": "1"})
+        assert created.status_code == 201, created.text
+        fetched = await client.get(f"/v1/runs/{created.json()['id']}",
+                                   params={"project_id": str(PROJECT)}, headers=reader)
+    assert fetched.status_code == 200, fetched.text
+    assert schema_errors("Run", created.json()) == []
+    assert schema_errors("Run", fetched.json()) == []
+    assert fetched.json()["started_at"] == created.json()["started_at"]
+    assert "trace_id" not in created.json() and "trace_id" not in fetched.json()
+
+
+@pytest.mark.asyncio
+async def test_captured_events_match_the_published_event_schema(engine, monkeypatch):
+    import asyncio
+    import os
+
+    from httpx import ASGITransport, AsyncClient
+
+    from anvil import AnvilClient, RedactionPolicy
+    from test_postgres_capture import CURSOR_SECRET, LiveServer
+    from test_postgres_integration import PROJECT, _key
+
+    capture = await _key(engine, ["capture:write"])
+    reader = await _key(engine, ["runs:read"])
+    monkeypatch.setenv("ANVIL_DATABASE_URL", os.environ["ANVIL_TEST_DATABASE_URL"])
+    monkeypatch.setenv("ANVIL_CURSOR_SECRET", CURSOR_SECRET.decode())
+
+    def upload(endpoint):
+        with AnvilClient(endpoint, capture, project_id=str(PROJECT),
+                         redaction=RedactionPolicy(allow=("/content", "/arguments", "/result"))) as sdk:
+            with sdk.run("schema-agent") as run:
+                run.message("user", "hello")
+                with run.span():
+                    run.tool_requested("lookup", {"sku": "A"})
+                    run.tool_completed("lookup", {"sku": "A"}, {"ok": True})
+        return run.run_id
+
+    with LiveServer(app) as endpoint:
+        run_id = await asyncio.to_thread(upload, endpoint)
+    app.state.engine = engine
+    app.state.cursor_secret = CURSOR_SECRET
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/v1/runs/{run_id}/events",
+                                    params={"project_id": str(PROJECT)},
+                                    headers={"Authorization": f"Bearer {reader}"})
+    assert response.status_code == 200, response.text
+    items = response.json()["items"]
+    assert len(items) == 5
+    assert {item["event_id"]: schema_errors("Event", item) for item in items} == {
+        item["event_id"]: [] for item in items}
+    for item in items:
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", item["occurred_at"]), item

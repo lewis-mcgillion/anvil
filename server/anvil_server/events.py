@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from datetime import datetime
+from datetime import datetime, timezone
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -109,6 +109,27 @@ def stored_event(row) -> dict:
             "span_id": row["span_id"], "parent_event_ids": row["parent_event_ids"],
             "invocation_id": str(row["invocation_id"]) if row["invocation_id"] else None,
             "payload": row["payload"], "replay_safe": row["replay_safe"]}
+
+
+def event_resource(row) -> dict:
+    """Render a stored event row as the published `Event` resource.
+
+    Unlike `stored_event`, which archives and seal hashes depend on, absent
+    optional fields are omitted rather than null, the storage-only
+    `replay_safe` column is left out (the payload carries its own flag), and
+    `occurred_at` is UTC with millisecond precision.
+    """
+    occurred = row["occurred_at"].astimezone(timezone.utc)
+    resource = {"schema_version": row["schema_version"], "event_id": str(row["event_id"]),
+                "run_id": str(row["run_id"]), "stream_id": str(row["stream_id"]),
+                "sequence": row["sequence"], "type": row["event_type"],
+                "occurred_at": occurred.strftime("%Y-%m-%dT%H:%M:%S.") + f"{occurred.microsecond // 1000:03d}Z",
+                "parent_event_ids": row["parent_event_ids"],
+                "payload": row["payload"]}
+    for field in ("trace_id", "span_id", "invocation_id"):
+        if row[field] is not None:
+            resource[field] = str(row[field])
+    return resource
 
 
 def validate_batch(run_id: UUID, stream_id: UUID, events: list[Event]) -> None:
