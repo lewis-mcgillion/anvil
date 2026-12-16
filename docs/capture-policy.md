@@ -41,12 +41,20 @@ credential-shaped on any reading.
 **Credential-named keys**, matched word-aware rather than by substring —
 `token` must not condemn `tokenizer`, and `key` must not condemn `sort_key`.
 Keys are split on underscores, hyphens, dots and camelCase boundaries, and a
-pair list covers `api key`, `private key`, `secret key` and similar. A false
-positive is silent: nobody discovers the deleted evidence until they need it.
+pair list covers `api key`, `private key`, `secret key` and similar. A word
+that *ends* in `password`, `passwd`, `secret` or `token` also names a
+credential, so glued environment names such as `PGPASSWORD` and `MYSQLPASSWD`
+are caught, while `max_tokens`, `tokenizer`, `secretariat` and `passwordless`
+are kept. `key` and `auth` are not used as suffixes, because `monkey` and
+`oauth` end in them. A false positive is silent: nobody discovers the deleted
+evidence until they need it.
 
 **Credential-shaped values**, regardless of the key holding them: `Bearer`
 tokens, `sk-` provider keys, AWS `AKIA`/`ASIA` identifiers, GitHub `gh*_`
-tokens, Slack `xox*-` tokens, JWTs and PEM private key blocks.
+tokens, Slack `xox*-` tokens, JWTs and PEM private key blocks. `Basic`
+credentials are removed only after an `Authorization` name, because `Basic` is
+an ordinary word: `Authorization: Basic dXNl…` becomes
+`Authorization: Basic [REDACTED]`, and `Proxy-Authorization` is covered too.
 
 **Credentials written next to their name inside a string.** The name is judged
 by the same word-aware rule as a key, and only the value is replaced, so the
@@ -55,6 +63,16 @@ name stays readable:
 - `NAME=value` and `NAME: value` assignments, wherever the credential word sits
   in the name: `client_secret=…` and `AWS_SECRET_ACCESS_KEY=…` become
   `client_secret=[REDACTED]`, while `tokenizer=bpe` and `sort_key=…` are kept.
+- Quoted values after `=` or `:`, as in shell exports and YAML:
+  `export DB_PASSWORD="correct horse battery staple"` becomes
+  `export DB_PASSWORD="[REDACTED]"`, and `API_TOKEN='…'` likewise. The quotes
+  are kept. A quoted value ends at the next quote of its kind on the same
+  line; backslash escapes are not honoured, so the part of a value after an
+  escaped quote can survive.
+- YAML block scalars: under `password: |` (or `>`, `|-`, `>+` and other
+  indicators), every following line that is blank or indented more than the
+  name is the value, and the block is replaced by one indented `[REDACTED]`
+  line. The header and the lines after the block are kept.
 - JSON-encoded pairs inside a string value, such as a tool's `arguments`
   string: `"password": "…"` becomes `"password": "[REDACTED]"`. The value
   stays a string; it is not parsed.
@@ -66,8 +84,20 @@ as HTTP headers are often recorded, a credential-named `name` (`Authorization`,
 `X-Api-Key`, `Cookie`) has its `value` replaced. `Content-Type` and other
 innocent headers are kept.
 
+**Values shorter than 6 characters are kept**, in every named form above
+(`password: x`, `TOKEN="abc"`, a YAML block of `short`). Short values after a
+credential-looking name are far more often flags, placeholders and enum values
+(`auth: none`, `token: true`) than secrets, and removing them would destroy
+evidence for little protection. The floor is deliberate. `Basic` credentials
+after `Authorization` are the exception: any value of 4 or more base64
+characters is removed, because the context leaves no innocent reading.
+
 Every pattern is bounded, so scanning stays linear in the length of the string
-however it is crafted.
+however it is crafted. YAML blocks are walked line by line rather than with a
+regex, and each scan resumes after the lines it walked. The tests in
+`server/tests/test_capture_policy.py` time each pattern on adversarial input
+such as long runs of `a="`, unterminated quotes, repeated block headers and
+deep indentation.
 
 Nesting is walked to a bounded depth. A payload too deep to inspect is
 rejected rather than stored unexamined — the policy never stores what it could

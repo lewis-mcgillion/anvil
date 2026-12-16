@@ -387,3 +387,130 @@ class TestDocumentedCredentialShapes:
         assert time.perf_counter() - started < 2.0
         if "=" not in value and ":" not in value:
             assert result["text"] == value
+
+
+class TestMoreCredentialShapes:
+    """#446: quoted values, glued names, Basic auth and YAML block scalars."""
+
+    @pytest.mark.parametrize("text, kept, secret", [
+        ('export AWS_SECRET_ACCESS_KEY="wJalrXUtnFEMIK7MDENG"', "export AWS_SECRET_ACCESS_KEY=",
+         "wJalrXUtnFEMIK7MDENG"),
+        ('DB_PASSWORD="correct horse battery staple"', "DB_PASSWORD=", "correct horse"),
+        ("API_TOKEN='tok-1234567890'", "API_TOKEN=", "tok-1234567890"),
+        ('password: "hunter2hunter2"', "password: ", "hunter2hunter2"),
+        ("client_secret = 'abc def ghi'", "client_secret = ", "abc def ghi"),
+    ])
+    def test_a_quoted_value_after_a_credential_name(self, text, kept, secret):
+        result, redacted = enforce("tool.requested", {"cmd": text, "replay_safe": True})
+        assert secret not in result["cmd"]
+        assert result["cmd"].startswith(kept)
+        assert MARKER in result["cmd"]
+        assert redacted == ["/cmd"] and result["replay_safe"] is False
+
+    def test_the_quotes_and_the_rest_of_the_line_are_kept(self):
+        result, _ = enforce("tool.requested",
+                            {"cmd": "A_TOKEN='abcdefgh' B_PASSWORD=\"ijklmnop\" ./run.sh"})
+        assert result["cmd"] == f"A_TOKEN='{MARKER}' B_PASSWORD=\"{MARKER}\" ./run.sh"
+
+    @pytest.mark.parametrize("text", [
+        'tokenizer="bpe-large-v2"', "sort_key='created_at_desc'",
+        'max_tokens="409600"', 'model: "claude-opus-5"', 'password: "short"',
+    ])
+    def test_a_quoted_value_after_an_innocent_or_short_value_is_kept(self, text):
+        result, redacted = enforce("tool.requested", {"cmd": text})
+        assert result["cmd"] == text and redacted == []
+
+    @pytest.mark.parametrize("text, kept", [
+        ("PGPASSWORD=s3cretpw99 psql -h db", "PGPASSWORD="),
+        ("MYSQLPASSWD=s3cretpw99", "MYSQLPASSWD="),
+        ("GITHUBTOKEN=abcdefgh1234", "GITHUBTOKEN="),
+        ("APPSECRET: abcdefgh1234", "APPSECRET: "),
+        ('PGPASSWORD="s3cret pw99"', "PGPASSWORD="),
+    ])
+    def test_a_credential_word_glued_to_the_end_of_a_name(self, text, kept):
+        result, redacted = enforce("tool.requested", {"env": text})
+        assert "s3cret" not in result["env"] and "abcdefgh1234" not in result["env"]
+        assert result["env"].startswith(kept + ("\"" if '"' in text else "") + MARKER)
+        assert redacted == ["/env"]
+
+    def test_a_glued_credential_key_is_redacted_too(self):
+        result, redacted = enforce("tool.requested", {"env": {"PGPASSWORD": "s3cretpw99"}})
+        assert result["env"]["PGPASSWORD"] == MARKER and redacted == ["/env/PGPASSWORD"]
+
+    @pytest.mark.parametrize("name", [
+        "max_tokens", "tokenizer", "tokens", "maxtokens", "num_tokens", "sort_key",
+        "secretariat", "passwordless", "tokenize", "secrets_manager_region",
+    ])
+    def test_a_name_that_only_contains_a_credential_word_is_kept(self, name):
+        payload = {"cfg": f"{name}=abcdefgh1234", name: "abcdefgh1234"}
+        result, redacted = enforce("tool.requested", payload)
+        assert result == payload and redacted == []
+
+    @pytest.mark.parametrize("text, kept", [
+        ("Authorization: Basic dXNlcjpwYXNzd29yZA==", "Authorization: Basic "),
+        ("curl -H 'authorization: basic dXNlcjpwYXNzd29yZA==' x", "curl -H 'authorization: basic "),
+        ("Proxy-Authorization: Basic dXNlcjpwYXNzd29yZA== next", "Proxy-Authorization: Basic "),
+    ])
+    def test_basic_authorization_credentials(self, text, kept):
+        result, redacted = enforce("tool.requested", {"log": text})
+        assert "dXNlcjpwYXNzd29yZA" not in result["log"]
+        assert result["log"].startswith(kept + MARKER)
+        assert redacted == ["/log"]
+
+    @pytest.mark.parametrize("text", [
+        "Basic information about the account",
+        "the basic authorization model is described below",
+        "WWW-Authenticate: Basic realm=example",
+    ])
+    def test_the_word_basic_on_its_own_is_kept(self, text):
+        result, redacted = enforce("tool.requested", {"log": text})
+        assert result["log"] == text and redacted == []
+
+    @pytest.mark.parametrize("indicator", ["|", ">", "|-", ">+", "|2"])
+    def test_a_yaml_block_scalar_under_a_credential_name(self, indicator):
+        text = (f"db:\n  host: db.internal\n  password: {indicator}\n"
+                "    correct horse\n\n    battery staple\n  port: 5432\n")
+        result, redacted = enforce("tool.requested", {"config": text})
+        assert "horse" not in result["config"] and "staple" not in result["config"]
+        assert result["config"] == (f"db:\n  host: db.internal\n  password: {indicator}\n"
+                                    f"    {MARKER}\n  port: 5432\n")
+        assert redacted == ["/config"]
+
+    def test_a_yaml_block_at_the_end_of_the_string(self):
+        result, _ = enforce("tool.requested", {"config": "client_secret: |\n  abcdefgh\n  ijkl"})
+        assert result["config"] == f"client_secret: |\n  {MARKER}"
+
+    @pytest.mark.parametrize("text", [
+        "description: |\n  a long multi-line\n  description\n",
+        "tokenizer: >\n  bpe-large-v2\n",
+        "password: |\n  short\nnext: 1\n",
+        "password: |\nnot_indented: value\n",
+    ])
+    def test_an_innocent_short_or_empty_yaml_block_is_kept(self, text):
+        result, redacted = enforce("tool.requested", {"config": text})
+        assert result["config"] == text and redacted == []
+
+    @pytest.mark.parametrize("value", [
+        'a="' * 70_000,
+        "a='" * 70_000,
+        'password="' + "a" * 200_000,
+        'password="' * 20_000,
+        "x" + "a" * 200_000 + "password=",
+        "password: |\n" * 20_000,
+        "password: |\n" + "  a\n" * 50_000,
+        "  password: |\n" * 15_000,
+        "".join(" " * (i % 60) + "password: |\n" for i in range(5_000)),
+        ("password: |\n" + "\n" * 50) * 3_000,
+        "a=\" a=' " * 25_000,
+        'password="\\' * 20_000,
+        " " * 200_000 + "password: |",
+        "authorization: Basic " * 10_000,
+        "Authorization: Basic " + "A" * 200_000,
+        "a" * 200_000 + "token=abcdefgh",
+    ])
+    def test_new_shapes_are_scanned_in_linear_time(self, value):
+        import time
+
+        started = time.perf_counter()
+        enforce("tool.requested", {"text": value})
+        assert time.perf_counter() - started < 2.0
