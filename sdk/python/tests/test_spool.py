@@ -592,3 +592,57 @@ class TestSpoolKeepsSequenceOrderAtClose:
         transport.never.set()
         client._exporter._thread.join(5)
         assert [item["sequence"] for item in _spooled_events(client.spool)] == list(range(7))
+
+
+class TestWorkerAndCloseSpoolABatchOnce:
+    def test_close_in_the_window_after_the_worker_spools_a_failed_batch_adds_nothing(
+            self, tmp_path: Path) -> None:
+        import threading
+
+        class FailsBatches:
+            def post(self, path, body, key, timeout):
+                if path.endswith("/runs"):
+                    return Response(201, {}, json.dumps({"id": uuid7()}).encode())
+                raise CaptureError("network down")
+
+        client = AnvilClient(project_id=uuid7(), transport=FailsBatches(),
+                             exporter=ExporterConfig(max_attempts=1),
+                             spool=SpoolConfig(directory=tmp_path / "spool"),
+                             redaction=RedactionPolicy(allow=("/content",)))
+        exporter = client._exporter
+        real, worker = exporter._condition, exporter._thread
+        stored, triggered = threading.Event(), threading.Event()
+        original_store = client.spool.store
+
+        def store(event):
+            if threading.current_thread() is worker:
+                stored.set()
+            return original_store(event)
+
+        client.spool.store = store
+
+        class Window:
+            """Runs close()'s spooling step right after the worker leaves the block that spooled."""
+
+            def __enter__(self):
+                return real.__enter__()
+
+            def __exit__(self, *exc):
+                result = real.__exit__(*exc)
+                if (threading.current_thread() is worker and stored.is_set()
+                        and not triggered.is_set()):
+                    triggered.set()
+                    exporter._spool_queued()
+                return result
+
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+        exporter._condition = Window()
+        with client.run("agent", run_id=uuid7()):
+            pass
+        with pytest.raises(CaptureError):
+            client.close(5)
+        assert triggered.is_set()
+        spooled = _spooled_events(client.spool)
+        assert sorted(item["sequence"] for item in spooled) == [0, 1]

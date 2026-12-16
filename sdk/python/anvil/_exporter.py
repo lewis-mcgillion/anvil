@@ -293,8 +293,10 @@ class Exporter:
                         self._requeue_gap(entries[0])
                         backoff = True
                     elif not control:
-                        # Empty if close() already spooled this batch.
-                        unspooled = self._in_flight
+                        # Empty if close() already spooled this batch. Cleared
+                        # in this same locked block, so close() cannot spool
+                        # it again after the worker has.
+                        unspooled, self._in_flight = self._in_flight, []
                         for entry in entries:
                             # Spooled evidence survives this process; the gap
                             # still stands, because the server has not accepted
