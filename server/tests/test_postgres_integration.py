@@ -740,7 +740,8 @@ async def test_verified_archive_import_is_scoped_and_immutable(engine):
         falsified = {**recording, "events": [{**recording["events"][0], "payload": {"changed": True}}]}
         validate_recording_archive(export_bundle(sealed["recording_id"], {}, falsified))
     import_project = UUID("0199b167-0000-7000-8000-000000000012")
-    async with engine.begin() as connection:
+    # ON CONFLICT checks the new row against the projects read policy, so scope it.
+    async with project_connection(engine, import_project) as connection:
         await connection.execute(text("""
             INSERT INTO projects(id, organization_id, slug, name)
             VALUES (:id, '0199b167-0000-7000-8000-000000000001', 'import-target', 'Import target')
@@ -1380,6 +1381,23 @@ async def test_immutable_rows_can_only_be_deleted_by_a_declared_deletion(engine)
         assert (await connection.execute(text("""
             SELECT count(*) FROM events WHERE project_id = :project AND event_id = :event
         """), {"project": PROJECT, "event": event_id})).scalar_one() == 1
+
+
+@pytest.mark.asyncio
+async def test_runtime_role_sees_and_changes_only_the_scoped_project(engine):
+    other = UUID("0199b167-0000-7000-8000-000000000012")
+    async with engine.begin() as connection:
+        assert (await connection.execute(text("SELECT count(*) FROM projects"))).scalar_one() == 0
+        unscoped = await connection.execute(text("UPDATE projects SET name = name"))
+        assert unscoped.rowcount == 0
+    async with project_connection(engine, PROJECT) as connection:
+        visible = (await connection.execute(text("SELECT id FROM projects"))).scalars().all()
+        assert visible == [PROJECT]
+        foreign = await connection.execute(text("UPDATE projects SET name = name WHERE id = :other"),
+                                           {"other": other})
+        assert foreign.rowcount == 0
+        scoped = await connection.execute(text("UPDATE projects SET name = name"))
+        assert scoped.rowcount == 1
 
 
 @pytest.mark.asyncio
