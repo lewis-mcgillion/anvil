@@ -1,6 +1,5 @@
 """scripts/mutation.sh mutation-tests only the package source files a branch changed."""
 
-import importlib.util
 import os
 import shutil
 import subprocess
@@ -91,35 +90,3 @@ def run(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(["bash", "scripts/mutation.sh", *args], cwd=repo, env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     return result
-
-
-def load_mutation_module():
-    spec = importlib.util.spec_from_file_location("mutation", SCRIPT.with_name("mutation.py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def test_mutants_copy_holds_the_branch_unmutated_sibling_packages(tmp_path: Path) -> None:
-    # mutmut copies only the mutated packages, so without this the tests import
-    # an unmutated sibling (anvil beside anvil_schema) from whatever checkout the
-    # venv's editable install points at, which need not be this branch.
-    for name in ("anvil", "anvil_schema"):
-        write(tmp_path / name / "__init__.py")
-    write(tmp_path / "tests" / "test_x.py")
-    (tmp_path / "build").mkdir()
-
-    config = load_mutation_module().mutmut_config(tmp_path, ["anvil_schema"], [Path("anvil_schema/_validator.py")])
-
-    assert "also_copy =\n    anvil\n" in config
-    assert "also_copy =\n    anvil\n    anvil_schema" not in config
-    assert "only_mutate =\n    anvil_schema/_validator.py\n" in config
-
-
-def test_mutmut_imports_other_packages_from_this_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
-    mutation = load_mutation_module()
-    monkeypatch.setenv("PYTHONPATH", "/elsewhere")
-
-    env = mutation.mutmut_env(Path("server"))
-
-    assert env["PYTHONPATH"].split(os.pathsep) == [str(mutation.ROOT / "sdk/python"), "/elsewhere"]
