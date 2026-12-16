@@ -155,3 +155,19 @@ class ProjectRowSecurityMigrationContractTests(unittest.TestCase):
         self.assertIn(f"USING ({scope})", self.sql)
         self.assertIn(f"WITH CHECK ({scope})", self.sql)
         self.assertIn("INSERT INTO schema_migrations (version) VALUES ('0016_project_rls')", self.sql)
+
+
+class OpenCaptureIndexMigrationContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.sql = (Path(__file__).parents[1] / "migrations" / "0017_open_capture_index.sql").read_text(
+            encoding="utf-8")
+
+    def test_the_quota_index_covers_every_unsealed_state(self):
+        self.assertTrue(self.sql.startswith("-- Copyright"))
+        self.assertIn("BEGIN;", self.sql)
+        self.assertIn("COMMIT;", self.sql)
+        self.assertIn("CREATE INDEX runs_unsealed_capture_bytes ON runs (project_id) INCLUDE (capture_bytes)\n"
+                      "    WHERE capture_status IN ('open', 'sealing');", self.sql)
+        self.assertIn("DROP INDEX runs_open_capture_bytes;", self.sql)
+        self.assertIn("INSERT INTO schema_migrations (version) VALUES ('0017_open_capture_index')", self.sql)
