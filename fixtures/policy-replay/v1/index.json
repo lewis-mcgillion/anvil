@@ -1,0 +1,41 @@
+{
+  "evaluator_version": "1",
+  "baseline": "baseline.json",
+  "proposed": "proposed.json",
+  "reports": [
+    {
+      "fixture": "streaming",
+      "file": "reports/streaming.json",
+      "sha256": "5ea8fafa22516e33d3a2c9df12042457cec038b54e176bc4a496a6daf33a2b4f"
+    },
+    {
+      "fixture": "parallel-calls",
+      "file": "reports/parallel-calls.json",
+      "sha256": "32405145292304388463703e73108d1261a8de101aa2ee08fe7c5d87d82781ff"
+    },
+    {
+      "fixture": "errors",
+      "file": "reports/errors.json",
+      "sha256": "61770e8a546e0ffe7ed3bad2f2135a715885244d9699ad4e81fe6e53da344287"
+    },
+    {
+      "fixture": "redaction",
+      "file": "reports/redaction.json",
+      "sha256": "0c6c4168ce8d530ea854ef9dfadbce530717c0a14e0c367428fa8c59285de59b"
+    },
+    {
+      "fixture": "missing-events",
+      "error": "SequenceError"
+    },
+    {
+      "fixture": "retries",
+      "file": "reports/retries.json",
+      "sha256": "226abe7184a564db7ba54125372706cffb58f220fff98e0b1c36c2786972b2b9"
+    },
+    {
+      "fixture": "cancellation",
+      "file": "reports/cancellation.json",
+      "sha256": "fe8c3d063e77c9ebf2933bfed52909dae3e6f9c494931b113350d54ac73db71f"
+    }
+  ]
+}

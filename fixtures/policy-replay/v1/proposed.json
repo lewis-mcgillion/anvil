@@ -1,0 +1,10 @@
+{
+  "schema_version": "1",
+  "default": "ask",
+  "rules": [
+    { "id": "no-payments", "effect": "deny", "match": { "tool": "payments.*" } },
+    { "id": "sku-a-only", "effect": "allow",
+      "match": { "tool": "inventory.lookup", "arguments": [{ "pointer": "/sku", "glob": "A" }] } },
+    { "id": "weather", "effect": "allow", "match": { "tool": "weather.lookup" } }
+  ]
+}

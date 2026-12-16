@@ -1,0 +1,50 @@
+{
+  "evaluator_version": "1",
+  "projection_version": "1",
+  "run_id": "00000000-0000-7000-8000-000000000101",
+  "projection_hash": "307c2b608334da1827bbebf5b48d413df5241e9027e6dab5a250a0d9d67636e6",
+  "baseline_policy_hash": "73929b1986be259f0594b3b588fce1cfaee11481d4bf7418b61d7732cad7fd84",
+  "proposed_policy_hash": "0539dcead59d1a255d712daa3d7fcf6c525bd19ebdab0c80ca78d91527fd4b57",
+  "summary": {
+    "unchanged": 1,
+    "newly_blocked": 0,
+    "newly_allowed": 0,
+    "newly_needs_approval": 1
+  },
+  "invocations": [
+    {
+      "invocation_id": "00000000-0000-7000-8000-000000000120",
+      "request_event_id": "00000000-0000-7000-8000-000000000111",
+      "tool": "inventory.lookup",
+      "mcp_server": null,
+      "baseline": {
+        "effect": "allow",
+        "rule_id": "lookups",
+        "indeterminate": false
+      },
+      "proposed": {
+        "effect": "allow",
+        "rule_id": "sku-a-only",
+        "indeterminate": false
+      },
+      "change": "unchanged"
+    },
+    {
+      "invocation_id": "00000000-0000-7000-8000-000000000121",
+      "request_event_id": "00000000-0000-7000-8000-000000000112",
+      "tool": "inventory.lookup",
+      "mcp_server": null,
+      "baseline": {
+        "effect": "allow",
+        "rule_id": "lookups",
+        "indeterminate": false
+      },
+      "proposed": {
+        "effect": "ask",
+        "rule_id": null,
+        "indeterminate": false
+      },
+      "change": "newly_needs_approval"
+    }
+  ]
+}

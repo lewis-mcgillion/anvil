@@ -71,3 +71,36 @@ The fixtures in `fixtures/policy/v1` hold the cases:
 - `*.valid.json` passes both the schema and the parser.
 - `*.invalid.json` fails both.
 - `*.ambiguous.json` passes the schema, and only the parser refuses it.
+
+## Replaying a policy change
+
+`anvil_server.policy_replay.evaluate(events, baseline, proposed)` decides
+every tool invocation in a recording under two policies. It classifies each
+one as `unchanged`, `newly_blocked`, `newly_allowed` or `newly_needs_approval`,
+named after the proposed effect when it differs from the baseline. It is a
+pure function over the playback projection (`docs/playback.md`). It never
+creates a job, calls the broker, or runs an agent, tool or model, and a
+recording that cannot be projected raises `PlaybackError`.
+
+How recorded calls are read:
+
+- The tool name comes from the `tool.requested` event. Claude Code and the
+  Agent SDK name MCP tools `mcp__<server>__<tool>`, so for those names
+  `mcp_server` is `<server>` and `tool` is `<tool>`. Every other name is a tool
+  from no MCP server.
+- Argument pointers resolve against the recorded `arguments`.
+
+Evaluation fails closed:
+
+- A call without a tool name is denied.
+- The capture policy may have redacted an argument (`redactions` on the
+  request). A condition on a pointer that overlaps a redacted path cannot be
+  known. If the first rule not already ruled out depends on such a condition,
+  the call is denied, and the decision names that rule and is marked
+  `indeterminate`.
+
+The report records the evaluator version, the projection version and hash, and
+the canonical hash of each policy, with a summary count per change and one
+entry per invocation. Its canonical hash (`report_hash`) is repeatable for a
+pinned recording, pair of policies and evaluator version.
+`fixtures/policy-replay/v1` holds the golden reports for the conformance corpus.
