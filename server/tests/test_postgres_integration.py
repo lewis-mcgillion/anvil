@@ -1514,3 +1514,18 @@ async def test_ready_reads_migrations_as_the_runtime_role_which_cannot_write_the
     with pytest.raises(ProgrammingError, match="permission denied"):
         async with engine.begin() as connection:
             await connection.execute(text("INSERT INTO schema_migrations (version) VALUES ('9999_forged')"))
+
+
+@pytest.mark.asyncio
+async def test_readiness_against_a_healthy_database_answers_within_a_second(engine, monkeypatch):
+    import time
+
+    monkeypatch.setattr(app.state, "engine", engine, raising=False)
+    monkeypatch.setattr(app.state, "cursor_secret", b"0123456789abcdef0123456789abcdef", raising=False)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        started = time.monotonic()
+        response = await client.get("/health/ready")
+        elapsed = time.monotonic() - started
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "ok"}
+    assert elapsed < 1
