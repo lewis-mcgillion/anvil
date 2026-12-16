@@ -280,8 +280,8 @@ class TestRunsAndRendering:
                                         json.loads((GOLDEN / entry["recording"]).read_text())["events"],
                                         BASELINE, PROPOSED) for entry in INDEX["cases"]]
         result = policy_replay.combine(items, BASELINE, PROPOSED)
-        assert result["incomplete_runs"] == ["unmatched-completion", "capture-gap"]
-        assert result["summary"]["unevaluated"] == 2
+        assert result["incomplete_runs"] == ["unmatched-completion", "capture-gap", "ambiguous-resolution"]
+        assert result["summary"]["unevaluated"] == 4
         assert result["summary"]["indeterminate"] == 3
 
     def test_markdown(self):
