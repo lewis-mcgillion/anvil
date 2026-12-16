@@ -12,9 +12,14 @@ buffer the hooks wrote, deletes it, and builds the run in two steps:
    rule (``redact``), scrubs every payload before it is buffered or sent, then
    asks the server to seal the run.
 
-A resumed session keeps its session ID and appends to the same transcript,
-so only transcript entries written after this session's ``SessionStart``
-(from the byte offset that hook recorded) belong to the run.
+A run holds only what happened after its own ``SessionStart``. A resumed
+session keeps its session ID and appends to the same transcript, so the
+transcript is read from the byte offset that hook recorded. A forked session
+gets a new ID and a new transcript, written after its ``SessionStart``, that
+starts with a copy of the earlier conversation under the copied entries'
+original timestamps; ``own_entries`` drops that copy. A session that died
+before ``SessionEnd`` is closed by the next ``SessionStart`` with its ID
+(``hooks.abandon``), and read only up to where that one starts.
 
 When Anvil cannot be reached, or the session cannot be recorded faithfully,
 a capture gap is appended to ``capture-gaps.jsonl`` in the plugin data
@@ -26,6 +31,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import os
 import re
 import secrets
@@ -36,12 +42,13 @@ from typing import Any, Iterable, Mapping
 from urllib.parse import urlencode, urlsplit
 
 from . import ADAPTER, PLUGIN_VERSION, SUPPORTED_CLAUDE_CODE, files, redact
-from .hooks import FILE_TOOLS, append, data_dir, private_dir
+from .hooks import ABANDONED, FILE_TOOLS, append, data_dir, private_dir
 
 #: Payload fields opted into capture. The SDK scrubs credentials in all of them.
 ALLOW = ("/input", "/content", "/arguments", "/result", "/state", "/label", "/detail")
 #: Credential shapes beyond the SDK's built-in bearer, assignment and ``sk-``
-#: patterns, matching the server's mandatory policy so the SDK redacts first.
+#: patterns, so they are redacted before anything leaves this process. The
+#: URL pattern takes the whole userinfo, with or without a user name.
 PATTERNS = (
     r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
     r"\bgh[pousr]_[A-Za-z0-9]{16,}\b",
@@ -49,7 +56,7 @@ PATTERNS = (
     r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b",
     r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
-    r"(?<=://)[^/\s:@]{1,256}:[^/\s@]{1,256}(?=@)",
+    r"(?<=://)[^/\s:@]{0,256}:[^/\s@]{1,256}(?=@)",
 )
 #: Whether the configured capture key is itself a redaction pattern. Only a
 #: test turns this off, to show that the key would otherwise leak.
@@ -74,18 +81,24 @@ class Unrecordable(Exception):
         self.run_id = run_id
 
 
-def read_jsonl(path: Path, offset: int = 0) -> list[dict[str, Any]]:
-    """JSON objects, one per line, from byte ``offset`` on.
+def read_jsonl(path: Path, offset: int = 0, end: int | None = None) -> list[dict[str, Any]]:
+    """JSON objects, one per line, from byte ``offset`` on, and before byte ``end``.
 
-    An offset past the end of the file means it was replaced or truncated
-    since the offset was taken, so it is read as unavailable.
+    An offset or end past the end of the file means it was replaced or
+    truncated since they were taken, so it is read as unavailable. A line
+    that runs past ``end`` was not complete there, and is left out.
     """
     entries = []
     with open(path, "rb") as handle:
-        if offset > os.fstat(handle.fileno()).st_size:
+        size = os.fstat(handle.fileno()).st_size
+        if offset > size or (end is not None and end > size):
             raise OSError("transcript is shorter than its recorded offset")
         handle.seek(offset)
+        position = offset
         for line in handle:
+            position += len(line)
+            if end is not None and position > end:
+                break
             try:
                 item = json.loads(line)
             except ValueError:
@@ -93,6 +106,51 @@ def read_jsonl(path: Path, offset: int = 0) -> list[dict[str, Any]]:
             if isinstance(item, dict):
                 entries.append(item)
     return entries
+
+
+TOOL_HOOKS = ("PreToolUse", "PostToolUse", "PostToolUseFailure")
+
+
+def _millis(stamp: Any) -> int | None:
+    """A transcript timestamp (ISO 8601, UTC) in epoch milliseconds."""
+    if not isinstance(stamp, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return round(moment.timestamp() * 1000) if moment.tzinfo is not None else None
+
+
+def own_entries(records: list[dict[str, Any]], entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The transcript from this session's first own conversation entry on.
+
+    A forked session's transcript starts with a copy of the conversation it
+    forked, under the copied entries' original timestamps, all earlier than
+    this session's ``SessionStart``. That leading copy is dropped. The copy
+    ends at the first entry stamped at or after ``SessionStart``, the first
+    one without a timestamp, or the first that calls a tool this session's
+    hooks saw, so a clock that went backwards cannot drop the session's own
+    calls.
+    """
+    start = next((item for item in records if item["hook"] == "SessionStart"), None)
+    began = start.get("recorded_at") if start else None
+    if type(began) not in (int, float) or not math.isfinite(began):
+        return entries
+    cutoff = math.floor(began * 1000)
+    hooked = {item["payload"].get("tool_use_id") for item in records if item["hook"] in TOOL_HOOKS}
+    hooked.discard(None)
+    for index, entry in enumerate(entries):
+        message = entry.get("message")
+        if entry.get("type") not in ("user", "assistant") or not isinstance(message, dict):
+            continue
+        stamp = _millis(entry.get("timestamp"))
+        content = message.get("content")
+        calls = {block.get("id") for block in content if isinstance(block, dict)
+                 and block.get("type") == "tool_use"} if isinstance(content, list) else set()
+        if stamp is None or stamp >= cutoff or calls & hooked:
+            return entries[index:]
+    return []
 
 
 def _gap(detail: str, reason: str = "unknown") -> dict[str, Any]:
@@ -210,6 +268,8 @@ def plan(records: list[dict[str, Any]], entries: list[dict[str, Any]],
                                  first.get("tool_input"), hooks, results.get(call))
     if subagent:
         steps.append(_gap("subagent tool calls are not recorded"))
+    if any(item["hook"] == ABANDONED for item in records):
+        steps.append(_gap("session ended without SessionEnd"))
 
     if start is not None and "tree" in start and end_tree is not None:
         steps.append({"type": "state.checkpoint", "payload": {
@@ -267,18 +327,50 @@ def _policy(api_key: str):
 
     class Policy(RedactionPolicy):
         def apply(self, event_type, payload):
-            result = super().apply(event_type, payload)
-            found = set(result["redactions"])
+            # The named rule runs first as well as last: the SDK's assignment
+            # pattern would otherwise take a name with its value (``password: |``)
+            # and leave what follows, such as a YAML block, for nobody to find.
+            early: set[str] = set()
+            named = {field: value if field in ("redactions", "replay_safe")
+                     else redact.scrub(value, "/" + field, early)
+                     for field, value in payload.items()}
+            result = super().apply(event_type, named)
+            found = set(result["redactions"]) | {path for path in early if _resolves(result, path)}
             for field in [f for f in result if f not in ("redactions", "replay_safe")]:
                 result[field] = redact.scrub(result[field], "/" + field, found)
             if found != set(result["redactions"]):
                 result["redactions"] = sorted(found)
                 result["replay_safe"] = False
+            if _paths(result.get("state")) != _paths(payload.get("state")):
+                # A redacted path no longer says where its file goes, and two
+                # files can collapse to one name: the tree cannot be restored.
+                result["state"]["complete"] = False
             return result
 
     # The capture key is in Claude Code's environment, so a tool can print it.
     key = (re.escape(api_key),) if KEY_REDACTION else ()
     return Policy(allow=ALLOW, patterns=(*PATTERNS, *key))
+
+
+def _resolves(document: Any, pointer: str) -> bool:
+    """Whether a JSON pointer names a value in ``document``."""
+    for token in pointer.split("/")[1:]:
+        key = token.replace("~1", "/").replace("~0", "~")
+        if isinstance(document, dict) and key in document:
+            document = document[key]
+        elif isinstance(document, list) and key.isdigit() and int(key) < len(document):
+            document = document[int(key)]
+        else:
+            return False
+    return True
+
+
+def _paths(state: Any) -> list[Any] | None:
+    """The file paths a working-tree checkpoint restores to, or None for any other state."""
+    if not isinstance(state, dict) or "complete" not in state:
+        return None
+    entries = [*(state.get("files") or ()), *(state.get("unattributed_changes") or ())]
+    return [entry.get("path") if isinstance(entry, dict) else entry for entry in entries]
 
 
 def _seal(base_url: str, api_key: str, project_id: str, run_id: str, incomplete: bool) -> bool:
@@ -307,26 +399,44 @@ def upload(records: list[dict[str, Any]], env: Mapping[str, str]) -> dict[str, A
     payloads = [item["payload"] for item in records]
     transcript = next((p["transcript_path"] for p in payloads
                        if isinstance(p.get("transcript_path"), str)), None)
-    start = next((item for item in records if item["hook"] == "SessionStart"), None)
+    starts = [item for item in records if item["hook"] == "SessionStart"
+              and item["payload"].get("source") != "compact"]
+    if len(starts) > 1:
+        # Two sessions in one buffer cannot be told apart reliably.
+        raise Unrecordable("unknown", "session buffer holds more than one session")
+    start = starts[0] if starts else None
     # A resumed session appends to the transcript it resumed: only what was
-    # written after this session's start belongs to this run.
+    # written after this session's start belongs to this run. A session that
+    # died is read up to where the session that closed it started.
     offset = start.get("transcript_offset") if start else None
+    abandoned = next((item for item in records if item["hook"] == ABANDONED), None)
+    stop = abandoned.get("transcript_end") if abandoned else None
+    if not (type(stop) is int and stop >= 0 and abandoned["payload"].get("transcript_path") == transcript):
+        stop = None
     try:
-        entries = read_jsonl(Path(transcript), offset if type(offset) is int and offset > 0 else 0) \
-            if transcript else []
+        entries = read_jsonl(Path(transcript), offset if type(offset) is int and offset > 0 else 0,
+                             stop) if transcript else []
     except OSError:
         entries = []
+    entries = own_entries(records, entries)
     if not entries:
         raise Unrecordable("unknown", "session transcript is unavailable")
     version = next((e["version"] for e in entries if isinstance(e.get("version"), str)), None)
     if version != SUPPORTED_CLAUDE_CODE:
         raise Unrecordable("unknown", "unsupported Claude Code version")
     cwd = start["payload"].get("cwd") if start else None
-    steps = plan(records, entries, files.manifest(cwd) if isinstance(cwd, str) else None)
+    if abandoned is not None:
+        end_tree = abandoned.get("tree") if isinstance(abandoned.get("tree"), dict) else None
+    else:
+        end_tree = files.manifest(cwd) if isinstance(cwd, str) else None
+    steps = plan(records, entries, end_tree)
     gaps = sum(step["type"] == "capture.gap" for step in steps)
     session = payloads[0].get("session_id")
     end = next((p for p in reversed(payloads) if p.get("hook_event_name") == "SessionEnd"), {})
-    model = next((p["model"] for p in payloads if isinstance(p.get("model"), str)), None)
+    # Tool hooks carry the model; a session without tool calls has it only in its replies.
+    model = next((p["model"] for p in payloads if isinstance(p.get("model"), str)), None) or next(
+        (e["message"]["model"] for e in _conversation(entries)
+         if e["type"] == "assistant" and isinstance(e["message"].get("model"), str)), None)
 
     url, key, project = env["ANVIL_URL"], env["ANVIL_API_KEY"], env["ANVIL_PROJECT_ID"]
     run_id = None

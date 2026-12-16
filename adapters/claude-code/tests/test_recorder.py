@@ -71,11 +71,12 @@ def transcript_entries(work: Path, version: str = SUPPORTED_CLAUDE_CODE) -> list
 
 def record_session(tmp_path: Path, env: dict[str, str], version: str = SUPPORTED_CLAUDE_CODE,
                    stdout: str = SECRET, old: str = "old\n", new: str = "new\n",
-                   bash_writes: str | None = None) -> Path:
+                   bash_writes: str | None = None, claim: bool = True) -> Path:
     """Drive the real hook code through one session, without handing off.
 
     The Write replaces ``a.txt``'s ``old`` text with ``new``; the Bash call
     prints ``stdout`` and, given ``bash_writes``, then overwrites ``a.txt``.
+    Without ``claim`` the buffer stays where a session that died left it.
     """
     work = tmp_path / "work"
     work.mkdir()
@@ -100,6 +101,8 @@ def record_session(tmp_path: Path, env: dict[str, str], version: str = SUPPORTED
                       tool_use_id="toolu_2", tool_response={"stdout": stdout, "stderr": ""},
                       duration_ms=3), env, str(HOOK))
     buffer = hooks.data_dir(env) / "sessions" / f"{SESSION}.jsonl"
+    if not claim:
+        return buffer
     claimed = hooks.private_dir(hooks.data_dir(env) / "uploading") / f"{SESSION}.1.jsonl"
     os.rename(buffer, claimed)
     return claimed
@@ -159,6 +162,32 @@ def named_canaries() -> dict[str, str]:
     }
 
 
+def shape_canaries() -> dict[str, str]:
+    """Credentials in shapes beyond a bare ``name=value``: quoted, glued, schemed, block, URL."""
+    return {
+        "double_quoted": "wJalrQuoted" + "CanaryAAAA",
+        "spaced": "correct horse " + "spacedCanary",
+        "single_quoted": "sqToken" + "Canary99",
+        "yaml_quoted": "yaml quoted " + "yamlCanary",
+        "glued": "pg" + "Canary12345",
+        "basic": "dXNlcjpi" + "YXNlNjRDYW5hcnk=",
+        "block_1": "multiLine" + "CanaryAAA",
+        "block_2": "multiLine" + "CanaryBBB",
+        "password_only_url": "redisOnly" + "PassCanary",
+    }
+
+
+def shape_text(values: dict[str, str]) -> str:
+    return (f'export AWS_SECRET_ACCESS_KEY="{values["double_quoted"]}"\n'
+            f'DB_PASSWORD="{values["spaced"]}"\n'
+            f"API_TOKEN='{values['single_quoted']}'\n"
+            f'password: "{values["yaml_quoted"]}"\n'
+            f"PGPASSWORD={values['glued']}\n"
+            f"Authorization: Basic {values['basic']}\n"
+            f"password: |\n  {values['block_1']}\n  {values['block_2']}\nafter_block: kept-value\n"
+            f"REDIS_URL=redis://:{values['password_only_url']}@cache:6379/0\n")
+
+
 def pattern_text(values: dict[str, str]) -> str:
     return (f"{values['aws_key_id']}\n{values['github']}\n{values['github_pat']}\n"
             f"{values['slack']}\n{values['jwt']}\n"
@@ -180,7 +209,8 @@ def upload_secrets(tmp_path: Path) -> tuple[bytes, list[dict]]:
     Returns the raw request bodies the uploader sent, before any server policy
     ran, and the events as stored.
     """
-    canary_text = pattern_text(pattern_canaries()) + named_text(named_canaries()) + KEY + "\n"
+    canary_text = (pattern_text(pattern_canaries()) + named_text(named_canaries())
+                   + shape_text(shape_canaries()) + KEY + "\n")
     with LocalAnvil(KEY) as anvil:
         env = config(tmp_path, anvil.url)
         buffer = record_session(tmp_path, env, stdout=canary_text, old="v1\n" + canary_text,
@@ -208,6 +238,47 @@ def test_every_credential_is_redacted_in_the_request_bodies_the_plugin_sends(tmp
                   and e["payload"]["label"] == "claude_code.file_change")
     assert {"/state/before/content", "/state/after/content"} <= set(change["redactions"])
     assert change["replay_safe"] is False
+
+
+def test_quoted_glued_schemed_block_and_password_only_url_credentials_are_redacted(tmp_path):
+    raw, stored = upload_secrets(tmp_path)
+    leaked = sorted(name for name, value in shape_canaries().items() if value.encode() in raw)
+    assert leaked == [], f"sent before any server policy ran: {leaked}"
+    # Every word of a quoted value with spaces goes, not only the first.
+    assert b"correct horse" not in raw and b"yaml quoted" not in raw
+    sent = raw.decode()
+    # Names, quotes, the auth scheme and the block indicator stay; what follows a block stays.
+    for kept in ('AWS_SECRET_ACCESS_KEY=\\"[REDACTED]\\"', "API_TOKEN='[REDACTED]'",
+                 "PGPASSWORD=[REDACTED]", "Authorization: Basic [REDACTED]",
+                 # The SDK's own assignment pattern then takes the block's header line.
+                 "\\n  [REDACTED]\\nafter_block: kept-value",
+                 "redis://[REDACTED]@cache:6379/0"):
+        assert kept in sent, kept
+
+
+@pytest.mark.parametrize("text, expected", [
+    ('KEY_SECRET="a b c d e f"', 'KEY_SECRET="[REDACTED]"'),
+    ("token = 'abcdefgh'", "token = '[REDACTED]'"),
+    ("'password': 'abc def'", "'password': '[REDACTED]'"),
+    ('"api_key": "x"', '"api_key": "[REDACTED]"'),
+    ("MYSQLPASSWORD=abcdefgh", "MYSQLPASSWORD=[REDACTED]"),
+    ("csrftoken: abcdefgh", "csrftoken: [REDACTED]"),
+    ("AWSSECRETKEY=abcdefgh", "AWSSECRETKEY=[REDACTED]"),
+    ("Authorization: Bearer abcdefgh", "Authorization: Bearer [REDACTED]"),
+    ("proxy_authorization=Digest abcdefgh", "proxy_authorization=Digest [REDACTED]"),
+    ("  secret: >-\n    one\n\n    two\n  name: x\n", "  secret: >-\n    [REDACTED]\n  name: x\n"),
+    ("- token: |\n    abc\nnext: 1", "- token: |\n    [REDACTED]\nnext: 1"),
+    # Kept: names that only start with a credential word, non-credential names,
+    # empty values, bare values under six characters, and blocks under other names.
+    ("tokenizer=wordpiece", "tokenizer=wordpiece"),
+    ("author: someone-else", "author: someone-else"),
+    ("sort_key='abcdefgh'", "sort_key='abcdefgh'"),
+    ('password=""', 'password=""'),
+    ("DB_PASSWORD=Ab1!x", "DB_PASSWORD=Ab1!x"),
+    ("script: |\n  echo hi\n", "script: |\n  echo hi\n"),
+])
+def test_named_credential_rule(text, expected):
+    assert redact.redact_named(text) == expected
 
 
 @pytest.mark.parametrize("name", [*pattern_canaries(), "anvil_key", "named"])
@@ -301,6 +372,162 @@ def test_a_transcript_shorter_than_its_session_start_is_not_uploaded(tmp_path):
         result = upload_buffer(buffer, env)
     assert anvil.requests == [] and result["state"] == "capture_gap"
     assert [g["detail"] for g in gaps(env)] == ["session transcript is unavailable"]
+
+
+def test_reading_past_the_end_of_a_transcript_is_an_error_not_an_empty_read(tmp_path):
+    path = tmp_path / "t.jsonl"
+    first, second = '{"n": 1}\n', '{"n": 2}\n'
+    path.write_text(first + second)
+    assert upload.read_jsonl(path) == [{"n": 1}, {"n": 2}]
+    assert upload.read_jsonl(path, len(first)) == [{"n": 2}]
+    assert upload.read_jsonl(path, 0, len(first)) == [{"n": 1}]
+    # Rewritten to something shorter than the recorded offset: not this session's transcript.
+    with pytest.raises(OSError):
+        upload.read_jsonl(path, len(first + second) + 1)
+    with pytest.raises(OSError):
+        upload.read_jsonl(path, 0, len(first + second) + 1)
+
+
+def test_the_plugin_lists_what_only_its_own_rule_redacted():
+    """A field only the named-credential rule touches is listed, and the event is not replay safe."""
+    content = "DB_PASSWORD=" + "onlyNamed" + "Canary1\n"
+    out = upload._policy(KEY).apply("state.checkpoint", {
+        "label": "claude_code.file_change", "replay_safe": True,
+        "state": {"path": "app.env", "after": {"path": "app.env", "content": content}}})
+    assert out["state"]["after"]["content"] == "DB_PASSWORD=[REDACTED]\n"
+    assert out["redactions"] == ["/state/after/content"]
+    assert out["replay_safe"] is False
+
+
+def test_an_end_checkpoint_whose_paths_were_redacted_does_not_claim_complete(tmp_path):
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        buffer = record_session(tmp_path, env)
+        # Bash leaves files named like credentials: redaction cannot tell them apart.
+        (tmp_path / "work" / ("token=" + "fileNameCanary777.txt")).write_text("x")
+        (tmp_path / "work" / ("api_key=" + "otherNameCanary777.txt")).write_text("y")
+        result = upload_buffer(buffer, env)
+    [run_id] = anvil.runs
+    assert result["state"] == "seal_requested"
+    assert b"NameCanary777" not in b"".join(anvil.bodies)
+    [end] = [e["payload"]["state"] for e in anvil.events(run_id) if e["type"] == "state.checkpoint"
+             and e["payload"]["label"] == "claude_code.working_tree.end"]
+    assert sum("[REDACTED]" in f["path"] for f in end["files"]) == 2
+    assert end["complete"] is False
+
+
+def entry_at(kind: str, content, stamp: str, message_id: str = "msg_f", session: str = SESSION) -> dict:
+    return {"type": kind, "version": SUPPORTED_CLAUDE_CODE, "sessionId": session, "timestamp": stamp,
+            "message": {"id": message_id, "model": "m", "role": kind, "content": content}}
+
+
+def test_a_forked_session_records_only_what_follows_its_session_start(tmp_path):
+    """A fork has a new session ID and a new transcript that starts with a copy of the history."""
+    fork = "5f0c7a52-3a1e-4d2a-9d6e-00000000f0f0"
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        work, transcript = tmp_path / "work", tmp_path / "fork.jsonl"
+        work.mkdir()
+        # Claude Code writes the fork's transcript only after its SessionStart.
+        hooks.record(hook("SessionStart", work, transcript, source="fork", session_id=fork), env, str(HOOK))
+        copied = [dict(e, timestamp="2026-01-01T00:00:00.000Z", sessionId=fork)
+                  for e in transcript_entries(work) if e.get("type") in ("user", "assistant")]
+        own = [entry_at("user", "fork", "2999-01-01T00:00:00.000Z", session=fork),
+               entry_at("assistant", [{"type": "text", "text": "forked"}], "2999-01-01T00:00:00.001Z",
+                        session=fork)]
+        transcript.write_text("".join(json.dumps(e) + "\n" for e in copied + own))
+        buffer = hooks.data_dir(env) / "sessions" / f"{fork}.jsonl"
+        claimed = hooks.data_dir(env) / "uploading" / f"{fork}.1.jsonl"
+        hooks.private_dir(claimed.parent)
+        os.rename(buffer, claimed)
+        result = upload_buffer(claimed, env)
+    [run_id] = anvil.runs
+    assert result["run_id"] == run_id and anvil.runs[run_id]["status"] == "sealed_complete"
+    stored = anvil.events(run_id)
+    assert [e["type"] for e in stored] == ["run.started", "state.checkpoint", "message.created",
+                                           "message.created", "state.checkpoint", "run.completed"]
+    started = stored[0]["payload"]["input"]
+    assert (started["session_id"], started["source"], started["model"]) == (fork, "fork", "m")
+    assert stored[2]["payload"]["content"] == "fork"
+
+
+def test_copied_history_ends_at_the_first_call_this_session_has_hook_evidence_for():
+    early = "2026-01-01T00:00:00.000Z"
+    call = {"type": "tool_use", "id": "toolu_own", "name": "Bash", "input": {}}
+    entries = [entry_at("user", "copied", early), entry_at("user", "mine", early),
+               entry_at("assistant", [call], early), entry_at("user", "later", early)]
+    records = [{"hook": "SessionStart", "recorded_at": 1.9e9, "payload": {}},
+               {"hook": "PreToolUse", "payload": {"tool_use_id": "toolu_own"}}]
+    # A clock that went backwards cannot drop a call the hooks saw, or anything after it.
+    assert upload.own_entries(records, entries) == entries[2:]
+    assert upload.own_entries(records[:1], entries) == []
+    assert upload.own_entries([], entries) == entries
+
+
+def test_a_session_that_died_before_session_end_is_recorded_apart_from_its_resume(tmp_path, monkeypatch):
+    started: list[Path] = []
+    monkeypatch.setattr(hooks.subprocess, "Popen", lambda args, **_: started.append(Path(args[-1])))
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        # Claude Code was killed: no SessionEnd, so the buffer was never handed off.
+        leftover = record_session(tmp_path, env, claim=False)
+        work, transcript = tmp_path / "work", tmp_path / "transcript.jsonl"
+        hooks.record(hook("SessionStart", work, transcript, source="resume"), env, str(HOOK))
+        # The resume hands the dead session's buffer off and starts a fresh one.
+        [dead] = started
+        assert dead.parent.name == "uploading" and leftover.exists()
+        assert [json.loads(line)["hook"] for line in leftover.read_text().splitlines()] == ["SessionStart"]
+        with open(transcript, "a") as handle:
+            for entry in (entry_at("user", "again", "2999-01-01T00:00:00.000Z"),
+                          entry_at("assistant", [{"type": "text", "text": "again done"}],
+                                   "2999-01-01T00:00:00.001Z")):
+                handle.write(json.dumps(entry) + "\n")
+        hooks.record(hook("SessionEnd", work, transcript, reason="other"), env, str(HOOK))
+        _, resumed = started
+        first, second = upload_buffer(dead, env), upload_buffer(resumed, env)
+    assert (first["run_id"], second["run_id"]) == tuple(anvil.runs)
+    dead_run = anvil.events(first["run_id"])
+    assert anvil.runs[first["run_id"]]["status"] == "sealed_incomplete"
+    assert [e["payload"]["detail"] for e in dead_run if e["type"] == "capture.gap"] == [
+        "session ended without SessionEnd"]
+    assert [e["payload"]["tool_name"] for e in dead_run if e["type"] == "tool.requested"] == ["Write", "Bash"]
+    assert "again" not in json.dumps(dead_run)
+    assert [e["type"] for e in dead_run][-2:] == ["state.checkpoint", "run.completed"]
+    resumed_run = anvil.events(second["run_id"])
+    assert anvil.runs[second["run_id"]]["status"] == "sealed_complete"
+    assert [e["type"] for e in resumed_run] == ["run.started", "state.checkpoint", "message.created",
+                                                "message.created", "state.checkpoint", "run.completed"]
+    assert resumed_run[2]["payload"]["content"] == "again"
+
+
+def test_compaction_inside_a_session_neither_splits_nor_refuses_its_run(tmp_path, monkeypatch):
+    started: list[Path] = []
+    monkeypatch.setattr(hooks.subprocess, "Popen", lambda args, **_: started.append(Path(args[-1])))
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        buffer = record_session(tmp_path, env, claim=False)
+        work, transcript = tmp_path / "work", tmp_path / "transcript.jsonl"
+        # Claude Code fires SessionStart again, in the same session, after compacting it.
+        hooks.record(hook("SessionStart", work, transcript, source="compact"), env, str(HOOK))
+        assert started == []
+        claimed = hooks.private_dir(hooks.data_dir(env) / "uploading") / f"{SESSION}.1.jsonl"
+        os.rename(buffer, claimed)
+        result = upload_buffer(claimed, env)
+    assert result["state"] == "seal_requested" and not result["acknowledged_incomplete"]
+    assert anvil.runs[result["run_id"]]["status"] == "sealed_complete"
+
+
+def test_a_buffer_holding_two_session_starts_is_a_gap_not_a_replay(tmp_path):
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        buffer = record_session(tmp_path, env)
+        lines = buffer.read_text().splitlines()
+        again = json.loads(lines[0])
+        again["transcript_offset"] = 1
+        buffer.write_text("\n".join([*lines, json.dumps(again)]) + "\n")
+        result = upload_buffer(buffer, env)
+    assert anvil.requests == [] and result["state"] == "capture_gap"
+    assert [g["detail"] for g in gaps(env)] == ["session buffer holds more than one session"]
 
 
 def test_an_event_the_schema_refuses_becomes_a_gap_in_a_sealed_run(tmp_path):

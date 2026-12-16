@@ -95,12 +95,36 @@ Hook records from inside a subagent (they carry `agent_id`) are left off the
 main thread, and the run gets one `capture.gap` saying subagent tool calls are
 not recorded. Files a subagent changed still show in `unattributed_changes`.
 
-A resumed session (`--resume`, `--continue`) keeps its session ID and appends
-to the transcript of the session it resumes. It is recorded as a new run from
-its own `SessionStart`: the uploader reads only the transcript entries written
-after the offset that hook recorded, so the earlier conversation and its tool
-calls stay in the earlier run. A transcript shorter than that offset (replaced
-or truncated) is not uploaded; a local gap records it as unavailable.
+A run holds only what happened after its own `SessionStart`; the earlier
+conversation and its tool calls stay in the earlier run.
+
+- A resumed session (`--resume`, `--continue`) keeps its session ID and
+  appends to the transcript of the session it resumes. The uploader reads
+  only the transcript entries written after the offset `SessionStart`
+  recorded. A transcript shorter than that offset (replaced or truncated) is
+  not uploaded; a local gap records it as unavailable.
+- A forked session (`--resume <id> --fork-session`, `SessionStart` source
+  `fork`) gets a new session ID and a new transcript. Claude Code writes that
+  transcript after `SessionStart`, starting with a copy of the conversation it
+  forked, and the copied entries keep their original timestamps. The uploader
+  drops the leading entries stamped before this session's `SessionStart`. The
+  copy ends at the first entry stamped at or after it, the first without a
+  timestamp, or the first that calls a tool this session's hooks recorded, so
+  a clock that went backwards cannot drop the session's own tool calls.
+- A session killed before `SessionEnd` leaves its buffer in `sessions/`. When
+  a later `SessionStart` with the same session ID arrives (a resume), the hook
+  closes the dead session's buffer where the new session starts: it records
+  the transcript offset and working tree at that moment as the dead session's
+  end, hands that buffer to the uploader, and starts a fresh buffer. The dead
+  session becomes its own run, ending with a `capture.gap` saying it ended
+  without `SessionEnd`, so it is sealed incomplete. The resumed session is
+  recorded as above.
+- `SessionStart` with source `compact` fires inside a live session after
+  compaction. It neither closes the session nor starts a new run.
+
+A buffer that still holds more than one session start is not uploaded; a
+local gap says so. `run.started` takes the model from the tool hooks, or from
+the session's own replies when it made no tool calls.
 
 Every event the plugin plans carries `replay_safe: false`. Hook capture cannot
 prove a built-in tool had no other effect, and no hook can substitute a
@@ -131,23 +155,52 @@ false when either manifest is partial or an end snapshot cannot restore the
 end manifest's file (its text is omitted as too large or binary, or it no
 longer matches the manifest's digest). A redacted `content` holds `[REDACTED]`
 and is listed in the event's `redactions`; it no longer restores byte for byte.
+Redaction also applies to paths: a file named like a credential
+(`token=abc123.txt`) is listed under a redacted path, which no longer says
+where the file goes, and two such files can collapse to the same path. A
+working-tree checkpoint with any redacted path therefore has `complete: false`.
 
 ### Redaction
 
 The uploader allows `/input`, `/content`, `/arguments`, `/result`, `/state`,
 `/label` and `/detail` into capture, and the SDK scrubs credential-named keys
 and its built-in bearer, assignment and `sk-` patterns everywhere in them (see
-[sdk.md](sdk.md#privacy-before-buffering)). The plugin adds patterns for the
-shapes the server's [mandatory policy](capture-policy.md) removes: AWS access
-key IDs, GitHub and Slack tokens, JWTs, PEM private key blocks, URL passwords,
-and the configured `ANVIL_API_KEY`. It also applies the server's named-credential
-rule to every string of every payload (`anvil_claude_code.redact`): in
-`name=value`, `name: value` and `"name": "value"`, a value whose name holds a
-credential word (split on `_`, `-`, `.` and case changes, so `DB_PASSWORD`,
-`AWS_SECRET_ACCESS_KEY`, `client_secret`, `GITHUB_TOKEN` and a JSON `"password"`)
-is replaced and the name kept. This covers tool output, tool arguments, file
-snapshots and manifests alike, in the uploader process before anything is
-sent. The server applies its own policy again.
+[sdk.md](sdk.md#privacy-before-buffering)). The plugin adds its own patterns:
+AWS access key IDs, GitHub and Slack tokens, JWTs, PEM private key blocks, the
+password in URL userinfo (the whole `user:password` or `:password` before `@`,
+so a password-only URL such as `redis://:pw@host` is covered), and the
+configured `ANVIL_API_KEY`. These are the plugin's own rules and are not the
+same as the server's [mandatory policy](capture-policy.md).
+
+The plugin also applies a named-credential rule to every string of every
+payload (`anvil_claude_code.redact`), before and after the SDK's patterns:
+
+- A name holds a credential when one of its parts (split on `_`, `-`, `.` and
+  case changes) is or ends with a credential word (`password`, `secret`,
+  `token`, `auth`, `apikey` ...) or a glued pair (`secretkey`, `privatekey`
+  ...). So `DB_PASSWORD`, `PGPASSWORD`, `AWS_SECRET_ACCESS_KEY`,
+  `client_secret`, `GITHUB_TOKEN` and `csrftoken` do; `tokenizer`, `author`
+  and `sort_key` do not.
+- In `name=value` and `name: value`, with the name bare or quoted, the value
+  is replaced and the name kept.
+- A quoted value (`KEY="..."`, `KEY='...'`, `"name": "..."`) is replaced
+  whole, spaces included, and keeps its quotes.
+- An unquoted value runs to the next space, comma, semicolon or quote, and is
+  replaced only from 6 characters on, so a shorter one such as
+  `DB_PASSWORD=Ab1!x` is sent as it is.
+- An HTTP auth scheme (`Basic`, `Bearer`, `Digest`, `Token` ...) after the
+  name is kept and the credential after it replaced:
+  `Authorization: Basic [REDACTED]`.
+- A YAML block scalar (`password: |` or `>`) loses every following line
+  indented deeper than its name, replaced by one `[REDACTED]` line.
+
+This covers tool output, tool arguments, file snapshots and manifests alike,
+in the uploader process before anything is sent. The server applies its own
+policy again. Credentials the plugin does not recognize are sent as they are:
+unquoted values under 6 characters, the part of an unquoted value after a
+space, comma or semicolon, names over 128 characters, and credentials not
+written as a name and value, such as `--password x` on a command line, an XML
+element, a `.netrc` line or JSON escaped inside a string.
 
 Working-tree manifests are lists of `{"path", "sha256", "size"}`, not objects
 keyed by path, so a file named like a credential (`secrets.env`) keeps its
@@ -159,7 +212,8 @@ The plugin never invents evidence. Inside a run, the uploader emits
 `capture.gap` (`reason: unknown`) when a transcript tool call has no hook
 record, when a call has no recorded outcome, when an edit is missing its
 before or after snapshot, when `SessionStart` was not recorded, when a
-subagent made tool calls, or in place of an event the SDK refuses (the event
+subagent made tool calls, when a session ended without `SessionEnd` (see
+resumed sessions above), or in place of an event the SDK refuses (the event
 schema or the redaction policy rejects its payload, for example a non-finite
 number). In the last case the run still ends and is sealed. The run is
 then sealed with `acknowledge_incomplete=true` and stays `sealed_incomplete`.
@@ -201,7 +255,8 @@ or is open to group or others. Files are `0o600`.
 | `capture-gaps.jsonl` | Local capture gaps, no content |
 
 A session that ends without `SessionEnd` (Claude Code killed) leaves its buffer
-in `sessions/`, unuploaded and without a local gap record.
+in `sessions/`. It is uploaded, with a capture gap, only when a session with
+the same ID starts again (a resume); until then it has no local gap record.
 
 ## Tests
 
@@ -216,9 +271,12 @@ keeps runs in memory but parses, scrubs and seals them with the server's own
 have already passed the server's policy, redaction is checked on
 `LocalAnvil.bodies`, the raw request bodies as the plugin sent them. One test
 plants a credential for each plugin pattern, the capture key and five named
-credentials in `Bash` output and an edited file; a parametrized test removes
-each pattern, the key pattern and the named rule in turn and shows the
-matching credential then reaches the request bodies.
+credentials in `Bash` output and an edited file, and another plants quoted,
+glued, auth-scheme, YAML block and password-only URL credentials; a
+parametrized test removes each pattern, the key pattern and the named rule in
+turn and shows the matching credential then reaches the request bodies. Other
+tests cover a fork's copied history, a dead session closed by its resume,
+compaction, redacted paths and a transcript shorter than its offset.
 
 `tests/test_plugin.py` drives the real `claude` 2.1.348 binary (`claude` on
 `PATH` or `ANVIL_CLAUDE_CLI`), and skips only when it is missing or another
@@ -239,6 +297,9 @@ in a network namespace with only loopback, for example
   checkpoint keeps that change.
 - Resuming the session with `--resume` records a second `sealed_complete` run
   holding only the new prompt and answer, with no gap.
+- Forking it with `--resume <id> --fork-session` records a second
+  `sealed_complete` run under the fork's new session ID, holding only the
+  fork's prompt and answer, with no copied tool call and no gap.
 - With Anvil on a closed port, Claude Code's exit, result, every model request
   and the final working tree equal a run without the plugin, and a
   `exporter_failure` gap is recorded with no session content.

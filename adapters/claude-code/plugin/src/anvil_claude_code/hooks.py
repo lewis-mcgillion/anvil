@@ -31,6 +31,8 @@ FILE_TOOLS = {"Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path
               "NotebookEdit": "notebook_path"}
 RECORDED = frozenset({"SessionStart", "PreToolUse", "PostToolUse", "PostToolUseFailure",
                       "SessionEnd"})
+#: The record a new ``SessionStart`` appends to the buffer of a session that died.
+ABANDONED = "SessionAbandoned"
 CONFIG = ("ANVIL_URL", "ANVIL_API_KEY", "ANVIL_PROJECT_ID")
 MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
 _SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -97,7 +99,8 @@ def _transcript_size(path: Any) -> int:
 
     A resumed session keeps its session ID and appends to the transcript of
     the session it resumes, so everything before this offset belongs to an
-    earlier run. A new session's transcript does not exist yet.
+    earlier run. A new or forked session's transcript does not exist yet; a
+    fork's is written later, starting with a copy of the history it forked.
     """
     if not isinstance(path, str):
         return 0
@@ -123,9 +126,29 @@ def record(payload: Mapping[str, Any], env: Mapping[str, str], entry: str) -> No
         item["file"] = files.snapshot(target, cwd)
     sessions = private_dir(data_dir(env) / "sessions")
     buffer = sessions / f"{session}.jsonl"
+    # Compaction fires SessionStart again inside the same, live session.
+    if event == "SessionStart" and payload.get("source") != "compact" and os.path.lexists(buffer):
+        abandon(buffer, item, env, entry)
     append(buffer, item)
     if event == "SessionEnd":
         handoff(buffer, env, entry)
+
+
+def abandon(buffer: Path, start: Mapping[str, Any], env: Mapping[str, str], entry: str) -> None:
+    """Hand off the buffer of a session that died before ``SessionEnd``.
+
+    Resuming it starts a new session with the same ID, which would otherwise
+    append to the dead one's buffer. The dead session is closed where the new
+    one starts: its transcript ends at the new start's offset, and its end
+    tree is the new start's tree. The uploader records the missing
+    ``SessionEnd`` as a capture gap.
+    """
+    payload = start["payload"]
+    append(buffer, {"hook": ABANDONED, "recorded_at": start["recorded_at"], "tree": start["tree"],
+                    "transcript_end": start["transcript_offset"],
+                    "payload": {"hook_event_name": ABANDONED, "session_id": payload.get("session_id"),
+                                "transcript_path": payload.get("transcript_path")}})
+    handoff(buffer, env, entry)
 
 
 def handoff(buffer: Path, env: Mapping[str, str], entry: str) -> None:

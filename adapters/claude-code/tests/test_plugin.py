@@ -368,6 +368,41 @@ def test_a_resumed_session_is_recorded_from_its_own_session_start(claude_cli, tm
     box.assert_local_only()
 
 
+def test_a_forked_session_is_recorded_from_its_own_session_start(claude_cli, tmp_path):
+    key = "anvil-fork-key-" + "0346"
+    with LocalAnvil(key) as anvil:
+        with Sandbox(tmp_path, claude_cli, anvil.url, key) as box:
+            box.install()
+            done, events = box.session()
+            assert done.returncode == 0, done.stderr[-2000:]
+            box.wait_result()
+            session = events[-1]["session_id"]
+            # A fork gets a new session ID and a transcript holding a copy of the history.
+            forked, fork = box.session("--resume", session, "--fork-session", prompt="fork")
+            assert forked.returncode == 0, forked.stderr[-2000:]
+            result = box.wait_result(2)
+
+    fork_session = fork[-1]["session_id"]
+    assert fork_session != session and fork[-1]["result"] == FINAL_TEXT
+    first, second = anvil.runs
+    assert result["run_id"] == second and not result["acknowledged_incomplete"]
+    assert anvil.runs[first]["status"] == anvil.runs[second]["status"] == "sealed_complete"
+    stored = anvil.events(second)
+    started = stored[0]["payload"]["input"]
+    assert (started["session_id"], started["source"], started["model"]) == (fork_session, "fork", MODEL)
+    # Only what followed the fork: its prompt and answer, no copied tool call and no gap.
+    assert [event["type"] for event in stored] == [
+        "run.started", "state.checkpoint", "message.created", "message.created",
+        "state.checkpoint", "run.completed"]
+    assert [p["content"] for p in payloads(stored, "message.created") if p["role"] == "user"] == ["fork"]
+    [answer] = [p for p in payloads(stored, "message.created") if p["role"] == "assistant"]
+    assert answer["content"]["content"] == [{"type": "text", "text": FINAL_TEXT}]
+    [start] = checkpoint(stored, "claude_code.working_tree.start")
+    [end] = checkpoint(stored, "claude_code.working_tree.end")
+    assert start["files"] == end["files"] and end["unattributed_changes"] == []
+    box.assert_local_only()
+
+
 def test_unreachable_anvil_leaves_claude_code_unchanged_and_records_a_capture_gap(claude_cli, tmp_path):
     key = "anvil-unreachable-key-0346"
     expected = baseline(claude_cli, tmp_path / "baseline", key)

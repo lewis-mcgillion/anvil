@@ -4,15 +4,24 @@ The Anvil SDK's built-in patterns catch ``password=...`` only where the name
 starts a word, so ``DB_PASSWORD=...``, ``AWS_SECRET_ACCESS_KEY=...``,
 ``client_secret: ...`` and a JSON ``"password": "..."`` inside a tool's
 output or a file snapshot would leave the process in cleartext. This module
-applies the same rule as the server's mandatory policy
-(``anvil_server.policy``): a ``name=value``, ``name: value`` or
-``"name": "value"`` whose name contains a credential word, split on ``_``,
-``-``, ``.`` and case changes, has its value replaced. The name stays, so a
-reader can see which credential was there, and ``tokenizer=...`` or
-``sort_key=...`` are kept.
+redacts the value of every assignment whose name holds a credential word:
 
-Every repetition is bounded and each match must start where a name can
-start, so a scan stays linear on adversarial input. Standard library only.
+- the name is split on ``_``, ``-``, ``.`` and case changes, and a part
+  that is or ends with a credential word counts, so ``DB_PASSWORD``,
+  ``PGPASSWORD`` and ``csrftoken`` do, and ``tokenizer`` or ``sort_key`` do not;
+- ``name=value`` and ``name: value``, with the name bare or quoted;
+- a quoted value (``"..."`` or ``'...'``) goes whole, spaces included, and
+  keeps its quotes;
+- a bare value runs to the next space, comma, semicolon or quote, and is
+  redacted from 6 characters on, so ``token: true`` stays readable;
+- an HTTP auth scheme (``Basic``, ``Bearer``, ``Digest`` ...) before a bare
+  value is kept and the credential after it redacted;
+- a YAML block scalar (``password: |`` or ``>``) loses every indented line
+  that follows, replaced by one ``[REDACTED]`` line.
+
+The name stays, so a reader can see which credential was there. Every
+repetition is bounded and each match must start where a name can start, so
+a scan stays linear on adversarial input. Standard library only.
 """
 
 from __future__ import annotations
@@ -31,33 +40,77 @@ CREDENTIAL_PAIRS = frozenset({
     "api key", "private key", "secret key", "session key", "access key",
     "signing key", "encryption key", "set cookie",
 })
+#: A name part that ends with one of these is a credential: ``PGPASSWORD``, ``AWSSECRETKEY``.
+_GLUED = tuple(sorted(CREDENTIAL_WORDS | {pair.replace(" ", "") for pair in CREDENTIAL_PAIRS}))
 _WORD_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _WORDS = re.compile(r"[A-Za-z0-9]+")
 _NAME = r"[A-Za-z0-9_.-]{1,128}"
+_NAME_START = r"(?<![A-Za-z0-9_.-])"
+_SEP = r"\s{0,16}[:=]\s{0,16}"
+_SCHEME = r"(?i:basic|bearer|digest|token|negotiate|ntlm|apikey|key|hoba|mutual)[ \t]{1,16}"
 _QUOTED_ASSIGNMENT = re.compile(
-    rf'"(?P<name>{_NAME})"(?P<sep>\s{{0,16}}:\s{{0,16}})"(?P<value>(?:[^"\\]|\\.){{1,4096}})"')
+    rf"(?:(?P<quote>[\"'])(?P<quoted_name>{_NAME})(?P=quote)|{_NAME_START}(?P<name>{_NAME}))"
+    rf"{_SEP}(?P<open>[\"'])(?P<value>(?:(?!(?P=open))[^\\]|\\[\s\S]){{1,4096}})(?P=open)")
 _BARE_ASSIGNMENT = re.compile(
-    rf"(?<![A-Za-z0-9_.-])(?P<name>{_NAME})(?P<sep>\s{{0,16}}[:=]\s{{0,16}})"
+    rf"{_NAME_START}(?P<name>{_NAME}){_SEP}(?:{_SCHEME})?"
     r"(?P<value>[^\s,;\"']{6,4096})")
+_BLOCK_HEADER = re.compile(
+    rf"(?P<indent>[ \t]{{0,128}})(?:-[ \t]{{1,16}})?(?P<quote>[\"']?)(?P<name>{_NAME})(?P=quote)"
+    r"[ \t]{0,16}:[ \t]{1,16}[|>][-+0-9]{0,3}[ \t]{0,16}(?:#.{0,4096})?")
 
 
 def is_credential_name(name: str) -> bool:
     words = [word.lower() for word in _WORDS.findall(_WORD_BREAK.sub(" ", name))]
-    if any(word in CREDENTIAL_WORDS for word in words):
+    if any(word.endswith(_GLUED) for word in words):
         return True
     return any(f"{left} {right}" in CREDENTIAL_PAIRS for left, right in zip(words, words[1:]))
 
 
 def _named(match: re.Match[str]) -> str:
-    if not is_credential_name(match["name"]):
+    if not is_credential_name(match.groupdict().get("quoted_name") or match["name"]):
         return match[0]
-    if match[0].startswith('"'):
-        return f'"{match["name"]}"{match["sep"]}"{MARKER}"'
-    return f'{match["name"]}{match["sep"]}{MARKER}'
+    start, end = match.span("value")
+    return match[0][:start - match.start()] + MARKER + match[0][end - match.start():]
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" \t"))
+
+
+def _redact_blocks(text: str) -> str:
+    """YAML block scalars under a credential name lose their indented lines."""
+    if "|" not in text and ">" not in text:
+        return text
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        out.append(line)
+        index += 1
+        header = _BLOCK_HEADER.fullmatch(line.rstrip("\r\n"))
+        if header is None or not is_credential_name(header["name"]):
+            continue
+        base, last = len(header["indent"]), None
+        for ahead in range(index, len(lines)):
+            body = lines[ahead].rstrip("\r\n")
+            if not body.strip():
+                continue
+            if _indent(body) <= base:
+                break
+            last = ahead
+        if last is None:
+            continue
+        first = lines[index]
+        ending = lines[last][len(lines[last].rstrip("\r\n")):]
+        out.append(first[:_indent(first)] + MARKER + ending)
+        index = last + 1
+    return "".join(out)
 
 
 def redact_named(text: str) -> str:
     """``text`` with the value of every named credential replaced."""
+    text = _redact_blocks(text)
     text = _QUOTED_ASSIGNMENT.sub(_named, text)
     return _BARE_ASSIGNMENT.sub(_named, text)
 
