@@ -44,3 +44,35 @@ def test_event_cursor_position_rejects_invalid_sequence_types():
     for sequence in (-1, 2**63, True, "1", 1.5, None):
         with pytest.raises(ValueError):
             event_cursor_position([identifier, sequence, identifier])
+
+
+@pytest.mark.parametrize("other", ["runs:read", "replay:write", "suites:write", "suites:read", "admin"])
+def test_capture_keys_cannot_hold_a_scope_that_reads_replays_or_administers(other):
+    with pytest.raises(ValueError, match="^Capture keys may only add metrics:read$"):
+        validate_scopes(["capture:write", other])
+    with pytest.raises(ValueError):
+        validate_scopes([other, "metrics:read", "capture:write"])
+    assert not allows(["capture:write", other], "capture:write")
+    assert validate_scopes([other]) == frozenset({other})
+
+
+def test_capture_keys_may_add_metrics_read():
+    assert validate_scopes(["capture:write"]) == frozenset({"capture:write"})
+    assert validate_scopes(["capture:write", "metrics:read"]) == frozenset({"capture:write", "metrics:read"})
+    assert allows(["capture:write", "metrics:read"], "metrics:read")
+
+
+def test_every_scope_but_metrics_read_is_refused_beside_capture_write():
+    from anvil_server.auth import SCOPES
+
+    refused = {scope for scope in SCOPES - {"capture:write"}
+               if _rejects(["capture:write", scope])}
+    assert refused == SCOPES - {"capture:write", "metrics:read"}
+
+
+def _rejects(scopes):
+    try:
+        validate_scopes(scopes)
+    except ValueError:
+        return True
+    return False
