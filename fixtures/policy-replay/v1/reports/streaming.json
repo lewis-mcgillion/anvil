@@ -1,0 +1,19 @@
+{
+  "evaluator_version": "1",
+  "projection_version": "1",
+  "run_id": "00000000-0000-7000-8000-000000000001",
+  "projection_hash": "473142b3d9e6b9e29dd0cd3b809ecdd6a0c63fee239b7e192c8d9510d2ce3f4c",
+  "baseline_policy_hash": "73929b1986be259f0594b3b588fce1cfaee11481d4bf7418b61d7732cad7fd84",
+  "proposed_policy_hash": "0539dcead59d1a255d712daa3d7fcf6c525bd19ebdab0c80ca78d91527fd4b57",
+  "complete": true,
+  "summary": {
+    "unchanged": 0,
+    "newly_blocked": 0,
+    "newly_allowed": 0,
+    "newly_needs_approval": 0,
+    "indeterminate": 0,
+    "unevaluated": 0
+  },
+  "invocations": [],
+  "unevaluated": []
+}

@@ -73,3 +73,64 @@ The fixtures in `fixtures/policy/v1` hold the cases:
 - `*.valid.json` passes both the schema and the parser.
 - `*.invalid.json` fails both.
 - `*.ambiguous.json` passes the schema, and only the parser refuses it.
+
+## Replaying a policy change
+
+`anvil_server.policy_replay.evaluate(events, baseline, proposed)` decides
+every tool invocation in a recording under two policies. It classifies each
+one as `unchanged`, `newly_blocked`, `newly_allowed` or `newly_needs_approval`,
+named after the proposed effect when it differs from the baseline. It is a
+pure function over the playback projection (`docs/playback.md`). It never
+creates a job, calls the broker, or runs an agent, tool or model, and a
+recording that cannot be projected raises `PlaybackError`.
+
+How recorded calls are read:
+
+- The tool name comes from the `tool.requested` event. Claude Code and the
+  Agent SDK name MCP tools `mcp__<server>__<tool>`, so for those names
+  `mcp_server` is `<server>` and `tool` is `<tool>`. Every other name is a tool
+  from no MCP server.
+- Argument pointers resolve against the recorded `arguments`.
+
+Evaluation fails closed:
+
+- A call without a tool name is denied, and the decision is marked
+  `indeterminate`.
+- A call whose tool name the capture policy hid is decided the same way. The
+  name counts as hidden when a `redactions` pointer covers `/tool_name` (or
+  the whole payload), or when the name contains the redaction marker
+  `[REDACTED]`, which credential scrubbing writes into any payload string. No
+  rule is matched against the placeholder, and the default never decides it.
+- The capture policy may have redacted an argument (`redactions` on the
+  request). A condition on a pointer that overlaps a redacted path cannot be
+  known. If the first rule not already ruled out depends on such a condition,
+  the call is denied, and the decision names that rule and is marked
+  `indeterminate`. A redaction of the whole payload hides every argument.
+- Tool activity the projection cannot tie to a recorded request cannot be
+  decided at all. The report lists each replay blocker that may hide a tool
+  call under `unevaluated` (`event_id` and the projection's `reason`): a
+  `tool.completed` or `tool.failed` without a matching request, a
+  `capture.gap`, or an event of an unknown type. Such a report has
+  `complete: false`. Blockers that cannot hide a tool call are not listed:
+  an event marked replay unsafe, an invocation that never resolved (its
+  request was recorded and is decided), and model activity.
+- The projection ties a `tool.completed` or `tool.failed` to the latest
+  request with the same `invocation_id`. A retry reuses the id, and each
+  attempt is a new request resolved once, which is decided normally. A
+  resolution of a request that was already resolved, or one whose `tool_name`
+  differs from its request's, is ambiguous: it may record a call no request
+  describes. It is listed under `unevaluated` with the reason
+  `<type> for an already resolved request` or
+  `<type> names a different tool from its request`, and the `tool_name` it
+  records, and the report has `complete: false`.
+
+The report records the evaluator version, the projection version and hash, and
+the canonical hash of each policy, `complete`, a summary, one entry per
+invocation, and the `unevaluated` list. The summary counts each kind of
+change, the invocations with an `indeterminate` decision under either policy,
+and the `unevaluated` events. Read a report with `complete: false` as unknown,
+not as "no change". Its canonical hash (`report_hash`) is repeatable for a
+pinned recording, pair of policies and evaluator version.
+`fixtures/policy-replay/v1` holds the golden reports for the conformance
+corpus, and for recordings of each fail-closed path (`cases` in its
+`index.json`).

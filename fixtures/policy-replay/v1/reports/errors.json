@@ -1,0 +1,37 @@
+{
+  "evaluator_version": "1",
+  "projection_version": "1",
+  "run_id": "00000000-0000-7000-8000-000000000201",
+  "projection_hash": "0c0078be4f0b05d01501499f9e21d672f9ba9bce2c1468c0176cccbcc33da4f0",
+  "baseline_policy_hash": "73929b1986be259f0594b3b588fce1cfaee11481d4bf7418b61d7732cad7fd84",
+  "proposed_policy_hash": "0539dcead59d1a255d712daa3d7fcf6c525bd19ebdab0c80ca78d91527fd4b57",
+  "complete": true,
+  "summary": {
+    "unchanged": 0,
+    "newly_blocked": 1,
+    "newly_allowed": 0,
+    "newly_needs_approval": 0,
+    "indeterminate": 0,
+    "unevaluated": 0
+  },
+  "invocations": [
+    {
+      "invocation_id": "00000000-0000-7000-8000-000000000220",
+      "request_event_id": "00000000-0000-7000-8000-000000000211",
+      "tool": "payments.charge",
+      "mcp_server": null,
+      "baseline": {
+        "effect": "allow",
+        "rule_id": null,
+        "indeterminate": false
+      },
+      "proposed": {
+        "effect": "deny",
+        "rule_id": "no-payments",
+        "indeterminate": false
+      },
+      "change": "newly_blocked"
+    }
+  ],
+  "unevaluated": []
+}
