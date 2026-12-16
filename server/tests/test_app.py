@@ -37,7 +37,8 @@ def test_archive_import_has_its_own_bounded_request_limit():
     from anvil_server.bundles import MAX_BUNDLE
 
     url = "/v1/projects/0199b167-0000-7000-8000-000000000011/imports:verified"
-    allowed = client.post(url, content=b"x" * (8 * 1024 * 1024))
+    allowed = client.post(url, content=b"x" * (8 * 1024 * 1024),
+                          headers={"Authorization": "Bearer not-checked-by-the-limit"})
     assert allowed.status_code != 413
     from anvil_server.app import BodyLimitMiddleware
     import asyncio
@@ -63,6 +64,12 @@ def test_archive_import_has_its_own_bounded_request_limit():
 
 client = TestClient(app)
 PUBLISHED = Path(__file__).parents[2] / "api/openapi.yaml"
+
+
+@pytest.fixture(autouse=True)
+def restore_app_engine(monkeypatch):
+    """Undo any engine a test's lifespan leaves on the shared app, so no test inherits one."""
+    monkeypatch.setattr(app.state, "engine", getattr(app.state, "engine", None), raising=False)
 
 
 def test_live_health():
@@ -155,7 +162,10 @@ def test_python_capture_routes_are_published():
     assert "/v1/projects/{project_id}/recordings/{recording_id}/archive" in paths
 
 
-def test_capture_without_credentials_is_rejected():
+def test_capture_without_credentials_is_rejected(monkeypatch):
+    # Configured persistence, so the missing credentials are what is refused,
+    # not the missing database. The engine is never reached.
+    monkeypatch.setattr(app.state, "engine", object(), raising=False)
     response = client.post("/v1/projects/0199b167-0000-7000-8000-000000000011/runs",
                            json={"agent_name": "test", "adapter": "adk", "adapter_version": "1"})
     assert response.status_code == 401
@@ -268,6 +278,79 @@ def test_successful_responses_are_unchanged_without_a_database(monkeypatch):
     assert response.headers["Content-Security-Policy"] == CSP
 
 
+def _limited(path, headers, declared=None, body=b""):
+    """Run BodyLimitMiddleware alone; returns (status or None, bytes read, reached handler)."""
+    import asyncio
+    from anvil_server.app import BodyLimitMiddleware
+
+    async def run():
+        sent, read, reached = [], [0], [False]
+
+        async def downstream(scope, receive, send):
+            reached[0] = True
+            while (message := await receive())["more_body"]:
+                pass
+
+        chunk = 1024 * 1024
+        pieces = [body[index:index + chunk] for index in range(0, len(body), chunk)] or [b""]
+
+        async def receive():
+            piece = pieces.pop(0)
+            read[0] += len(piece)
+            return {"type": "http.request", "body": piece, "more_body": bool(pieces)}
+
+        async def send(message):
+            sent.append(message)
+
+        raw = [(name.lower().encode(), value.encode()) for name, value in headers.items()]
+        if declared is not None:
+            raw.append((b"content-length", str(declared).encode()))
+        await BodyLimitMiddleware(downstream)({"type": "http", "path": path, "headers": raw},
+                                              receive, send)
+        status = sent[0]["status"] if sent else None
+        return status, read[0], reached[0]
+
+    return asyncio.run(run())
+
+
+IMPORT = "/v1/projects/0199b167-0000-7000-8000-000000000011/imports:verified"
+BEARER = {"Authorization": "Bearer some-key"}
+
+
+def test_an_unauthenticated_import_gets_only_the_default_body_allowance():
+    status, read, reached = _limited(IMPORT, {}, declared=80 * 1024 * 1024)
+    assert (status, read, reached) == (413, 0, False)
+    status, read, reached = _limited(IMPORT, {}, body=b"x" * (6 * 1024 * 1024))
+    assert (status, reached) == (413, False)
+    assert read <= 5 * 1024 * 1024
+
+
+@pytest.mark.parametrize("authorization", ["", "Bearer", "Bearer ", "Basic abc", "bearer"])
+def test_an_import_without_a_bearer_credential_is_held_to_the_default(authorization):
+    status, _, reached = _limited(IMPORT, {"Authorization": authorization},
+                                  declared=5 * 1024 * 1024)
+    assert (status, reached) == (413, False)
+
+
+@pytest.mark.parametrize("path", [
+    "/v1/nonexistent/imports:verified",
+    "/v1/projects/not-a-uuid/imports:verified",
+    "/v1/projects/0199b167-0000-7000-8000-000000000011/runs/imports:verified",
+    "/imports:verified",
+    IMPORT + "/extra",
+])
+def test_only_the_real_import_route_gets_the_import_allowance(path):
+    status, _, reached = _limited(path, BEARER, declared=5 * 1024 * 1024)
+    assert (status, reached) == (413, False)
+
+
+@pytest.mark.parametrize("authorization", ["Bearer some-key", "bearer some-key", "BEARER k"])
+def test_an_authenticated_import_keeps_its_large_allowance(authorization):
+    status, read, reached = _limited(IMPORT, {"Authorization": authorization},
+                                     body=b"x" * (14 * 1024 * 1024))
+    assert (status, read, reached) == (None, 14 * 1024 * 1024, True)
+
+
 class TestUnroutedRequests:
     """Unknown paths and methods answer with the same problem document as every other error."""
 
@@ -372,14 +455,14 @@ def test_ready_when_every_migration_is_applied_and_the_secret_is_set(monkeypatch
 def test_not_ready_when_a_migration_is_missing(monkeypatch, caplog):
     from anvil_server.app import REQUIRED_MIGRATIONS
 
-    assert REQUIRED_MIGRATIONS[-1] == "0017_open_capture_index"
+    assert REQUIRED_MIGRATIONS[-1] == "0018_retention_index"
     response, _ = _ready_with(monkeypatch, REQUIRED_MIGRATIONS[:-1])
 
     assert response.status_code == 503
     assert response.headers["content-type"] == "application/problem+json"
     assert response.json()["code"] == "not_ready"
     assert response.json()["detail"] == "Database schema is not fully migrated"
-    assert "Readiness: migrations not applied: 0017_open_capture_index" in caplog.text
+    assert "Readiness: migrations not applied: 0018_retention_index" in caplog.text
 
 
 def test_not_ready_names_every_missing_migration_in_order(monkeypatch, caplog):
