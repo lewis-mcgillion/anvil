@@ -10,6 +10,7 @@ untested function cannot hide behind well-tested code in the same file.
 import ast
 import fnmatch
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -68,25 +69,22 @@ def run_package(package: Path, files: list[Path], globs: list[str]) -> dict[str,
     sources = sorted({f.parts[0] for f in files})
     # forkserver runs the stats, clean and mutant runs each in a fresh fork, so
     # state one test run leaves in a module never reaches the next.
-    config.write_text(
-        "[mutmut]\nprocess_isolation = forkserver\n"
-        + "source_paths =\n" + "".join(f"    {s}\n" for s in sources)
-        + "only_mutate =\n" + "".join(f"    {f.as_posix()}\n" for f in files)
-    )
+    config.write_text(mutmut_config(cwd, sources, files))
     copy.mkdir()
     link.symlink_to(copy, target_is_directory=True)
     try:
         with tempfile.TemporaryFile("w+") as log:
             started = time.monotonic()
             run = subprocess.run(
-                [sys.executable, "-m", "mutmut", "run", *globs], cwd=cwd, stdout=log, stderr=subprocess.STDOUT
+                [sys.executable, "-m", "mutmut", "run", *globs],
+                cwd=cwd, env=mutmut_env(package), stdout=log, stderr=subprocess.STDOUT,
             )
             print(f"mutation: mutmut ran in {package} for {time.monotonic() - started:.0f}s")
             log.seek(0)
             output = log.read()
         listing = subprocess.run(
             [sys.executable, "-m", "mutmut", "results", "--all", "true"],
-            cwd=cwd, capture_output=True, text=True, check=True,
+            cwd=cwd, env=mutmut_env(package), capture_output=True, text=True, check=True,
         ).stdout
         statuses = {
             name: status
@@ -107,6 +105,30 @@ def run_package(package: Path, files: list[Path], globs: list[str]) -> dict[str,
         return statuses
     finally:
         clean(config, link, copy)
+
+
+def mutmut_config(cwd: Path, sources: list[str], files: list[Path]) -> str:
+    """The mutmut config for `cwd`, which mutates `files` within the packages `sources`."""
+    # mutmut's copy holds only the mutated packages and removes `cwd` from
+    # sys.path, so an unmutated sibling (anvil beside anvil_schema) would be
+    # imported through the venv's editable install, from whichever checkout
+    # that points at. Copy the siblings so the tests run this branch's code.
+    siblings = sorted(
+        path.name for path in cwd.iterdir() if (path / "__init__.py").is_file() and path.name not in sources
+    )
+    return (
+        "[mutmut]\nprocess_isolation = forkserver\n"
+        + "source_paths =\n" + "".join(f"    {s}\n" for s in sources)
+        + "only_mutate =\n" + "".join(f"    {f.as_posix()}\n" for f in files)
+        + ("also_copy =\n" + "".join(f"    {s}\n" for s in siblings) if siblings else "")
+    )
+
+
+def mutmut_env(package: Path) -> dict[str, str]:
+    """The environment for mutmut in `package`: the other packages import from this checkout."""
+    others = [str(ROOT / p) for p in PACKAGES if p != package]
+    inherited = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+    return {**os.environ, "PYTHONPATH": os.pathsep.join(others + inherited)}
 
 
 def clean(config: Path, link: Path, copy: Path) -> None:
