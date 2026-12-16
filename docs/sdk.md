@@ -147,7 +147,13 @@ unexported evidence with it. The spool is the optional answer: a small
 on-disk queue that survives the crash and can be drained by the next process.
 
 ```python
+from pathlib import Path
+
+from anvil import AnvilClient, SpoolConfig
+
 client = AnvilClient(
+    "http://127.0.0.1:8080/v1",
+    api_key="project-capture-write-key",
     project_id=project,
     spool=SpoolConfig(directory=Path("~/.anvil/spool").expanduser()),
 )
@@ -236,9 +242,13 @@ gaps, cleanup deadlines and loopback HTTP without production credentials.
 the real exporter to the real API over PostgreSQL and reads the same event
 identities back through the events API.
 
-An opt-in durable crash spool, OTLP ingestion or export, release
-publication and a CI Python-version matrix are **not implemented** here.
-There is no disk queue`anvil.otel.map_span(span)` maps one finished OpenTelemetry span to its
+OTLP ingestion or export, release publication and a CI Python-version matrix
+are **not implemented** here. The opt-in crash-recovery spool is described in
+[Optional crash-recovery spool](#optional-crash-recovery-spool).
+
+## OpenTelemetry correlation
+
+`anvil.otel.map_span(span)` maps one finished OpenTelemetry span to its
 trace, span and parent-span identifiers, its name and the
 `gen_ai.operation.name` and `gen_ai.system` attributes. It accepts:
 
@@ -278,4 +288,3 @@ responsibility, as before.
 The supported surface is span-level mapping of `ReadableSpan` objects and
 their exported dictionaries. Anvil does not receive OTLP, run an OTLP
 exporter or install a tracer. OTLP ingestion is out of scope.
-an identities raise `ValueError`; no resources are allocated.
