@@ -4,7 +4,7 @@ from uuid import UUID
 import pytest
 
 from anvil_server.events import (Conflict, Event, MAX_BATCH_EVENTS, MAX_EVENT_BYTES,
-                                 event_hash, validate_batch)
+                                 apply_policy, event_hash, validate_batch)
 
 
 RUN = UUID("0199b167-0000-7000-8000-000000000021")
@@ -107,3 +107,46 @@ def test_raw_non_finite_number_is_400_before_any_database_access(literal):
     assert response.status_code == 400, response.text
     assert response.headers["content-type"].startswith("application/problem+json")
     assert response.json()["code"] == "invalid_request"
+
+
+@pytest.mark.parametrize(("sqlstate", "unique"), [("23505", True), ("23514", False),
+                                                  ("23503", False), (None, False)])
+def test_only_a_unique_violation_counts_as_an_identity_collision(sqlstate, unique):
+    from types import SimpleNamespace
+    from sqlalchemy.exc import IntegrityError
+    from anvil_server.events import is_unique_violation
+    original = SimpleNamespace() if sqlstate is None else SimpleNamespace(sqlstate=sqlstate)
+    assert is_unique_violation(IntegrityError("INSERT", {}, original)) is unique
+
+
+def _flagged(payload, **top):
+    return sample().model_copy(update={"payload": payload, **top})
+
+
+@pytest.mark.parametrize(("payload", "top", "expected"), [
+    # The schema and the SDK carry the flag in the payload.
+    ({"content": "hi", "replay_safe": True, "redactions": []}, {}, True),
+    ({"content": "hi", "replay_safe": False, "redactions": []}, {}, False),
+    # A flag present in the payload takes precedence over the legacy field.
+    ({"content": "hi", "replay_safe": False}, {"replay_safe": True}, False),
+    ({"content": "hi", "replay_safe": True}, {"replay_safe": False}, True),
+    # Only a real boolean true grants eligibility.
+    ({"content": "hi", "replay_safe": "yes"}, {"replay_safe": True}, False),
+    # Legacy: the top-level field is used only when the payload has no flag.
+    ({"content": "hi"}, {"replay_safe": True}, True),
+    ({"content": "hi"}, {}, False),
+    # Server redaction removes eligibility whatever the client declared.
+    ({"api_key": "sk-test", "replay_safe": True}, {"replay_safe": True}, False),
+    ({"api_key": "sk-test"}, {"replay_safe": True}, False),
+])
+def test_stored_replay_safe_follows_payload_flag(payload, top, expected):
+    [event] = apply_policy([_flagged(payload, **top)])
+    assert event.replay_safe is expected
+
+
+def test_server_redaction_is_recorded_in_payload_and_column():
+    [event] = apply_policy([_flagged({"api_key": "sk-test", "replay_safe": True},
+                                     replay_safe=True)])
+    assert event.payload["redactions"] == ["/api_key"]
+    assert event.payload["replay_safe"] is False
+    assert event.replay_safe is False

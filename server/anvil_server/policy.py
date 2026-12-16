@@ -69,8 +69,37 @@ CREDENTIAL_VALUES = (
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"),
     re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
-    re.compile(r"(?i)\b(?:api[_-]?key|password|secret|token)\s*[:=]\s*[^\s,;\"']{6,}"),
 )
+
+# Credentials written next to their name inside a string. The name decides,
+# with the same word-aware rule as payload keys, so `client_secret=...` and
+# `AWS_SECRET_ACCESS_KEY=...` are redacted while `tokenizer=...` and
+# `sort_key=...` are kept. Only the value is replaced: the name stays, so a
+# reader can see which credential was there.
+#
+# Every repetition is bounded and every match must start where a name can
+# start, so each starting position costs a bounded number of steps and a
+# scan stays linear on adversarial input.
+_NAME = r"[A-Za-z0-9_.-]{1,128}"
+# `"name": "value"`, as in a JSON document carried inside a string.
+_QUOTED_ASSIGNMENT = re.compile(
+    rf'"(?P<name>{_NAME})"(?P<sep>\s{{0,16}}:\s{{0,16}})"(?P<value>(?:[^"\\]|\\.){{1,4096}})"')
+# `name=value` or `name: value`, as in environment dumps, logs and configs.
+_BARE_ASSIGNMENT = re.compile(
+    rf"(?<![A-Za-z0-9_.-])(?P<name>{_NAME})(?P<sep>\s{{0,16}}[:=]\s{{0,16}})"
+    r"(?P<value>[^\s,;\"']{6,4096})")
+# The password in URL userinfo: `scheme://user:password@host`.
+_URL_PASSWORD = re.compile(
+    r"(?<![A-Za-z0-9+.-])(?P<prefix>[A-Za-z][A-Za-z0-9+.-]{0,31}://[^/\s:@]{0,256}:)"
+    r"(?P<password>[^/\s@]{1,256})@")
+
+
+def _redact_named(match: re.Match[str]) -> str:
+    if not is_credential_key(match["name"]):
+        return match[0]
+    quote = '"' if match[0].startswith('"') else ""
+    value = f'"{MARKER}"' if quote else MARKER
+    return f'{quote}{match["name"]}{quote}{match["sep"]}{value}'
 
 # PEM private-key blocks are matched in two steps rather than with one
 # `BEGIN[\s\S]*?END` regex. That regex rescans to the end of the string for
@@ -99,12 +128,20 @@ def _redact_private_keys(value: str) -> str:
 
 
 def _redact_values(value: str) -> str:
-    # Private keys are removed after the token patterns and before the
-    # key=value pattern, the order the single-regex version applied them in.
-    for pattern in CREDENTIAL_VALUES[:-1]:
+    # Private keys are removed after the token patterns and before the named
+    # credentials, the order the single-regex version applied them in.
+    for pattern in CREDENTIAL_VALUES:
         value = pattern.sub(MARKER, value)
     value = _redact_private_keys(value)
-    return CREDENTIAL_VALUES[-1].sub(MARKER, value)
+    value = _QUOTED_ASSIGNMENT.sub(_redact_named, value)
+    value = _BARE_ASSIGNMENT.sub(_redact_named, value)
+    return _URL_PASSWORD.sub(lambda match: f"{match['prefix']}{MARKER}@", value)
+
+
+def _is_credential_header(value: dict) -> bool:
+    """A `{name, value}` pair, as HTTP headers are often recorded, naming a credential."""
+    name = value.get("name")
+    return "value" in value and isinstance(name, str) and is_credential_key(name)
 
 
 class PolicyError(ValueError):
@@ -165,11 +202,12 @@ def enforce(event_type: str, payload: dict) -> tuple[dict, list[str]]:
                     for index, item in enumerate(value)]
         if isinstance(value, dict):
             scrubbed: dict[str, Any] = {}
+            header = _is_credential_header(value)
             for key, child in value.items():
                 if not isinstance(key, str):
                     raise PolicyError("payload object keys must be strings")
                 child_path = f"{path}/{_pointer_token(key)}"
-                if is_credential_key(key):
+                if is_credential_key(key) or (header and key == "value"):
                     # Replaced rather than dropped: a reader needs to see that
                     # the field was present, otherwise a redacted credential is
                     # indistinguishable from one that was never sent.
@@ -181,13 +219,14 @@ def enforce(event_type: str, payload: dict) -> tuple[dict, list[str]]:
         return value
 
     result: dict[str, Any] = {}
+    header = _is_credential_header(payload)
     for key, value in payload.items():
         if key in ("redactions", "replay_safe"):
             continue
         if not isinstance(key, str):
             raise PolicyError("payload object keys must be strings")
         child_path = f"/{_pointer_token(key)}"
-        if is_credential_key(key):
+        if is_credential_key(key) or (header and key == "value"):
             result[key] = MARKER
             redacted.add(child_path)
         else:

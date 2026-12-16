@@ -18,6 +18,13 @@ from ._transport import (CaptureError, CaptureIncomplete, Transport, acknowledge
 from ._types import Event, Sequence, timestamp, uuid7
 
 
+#: Bytes the server may count per event beyond its SDK encoding. The server
+#: measures each event as its own re-serialization, which adds
+#: ``"replay_safe":false`` (20 bytes) and microsecond timestamps (3 bytes); it
+#: writes text unescaped, so a payload never grows. The rest is headroom.
+SERVER_EVENT_OVERHEAD = 64
+
+
 def encode(value: object) -> bytes:
     return json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode()
 
@@ -70,6 +77,8 @@ class _Entry:
     event: Event
     wire: bytes
     sequence: Sequence
+    # True once event carries its wire sequence rather than its local one.
+    numbered: bool = False
 
 
 #: Every live exporter, so a fork can give each a working copy in the child.
@@ -108,6 +117,8 @@ class Exporter:
         self._gaps: dict[tuple[str, str], _Entry] = {}
         self._events = self._bytes = self._dropped = self._failed = 0
         self._active = False
+        # The worker's current batch, until close() hands it to the spool.
+        self._in_flight: list[_Entry] = []
         self._closed = False
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._work, name="anvil-exporter", daemon=True)
@@ -178,7 +189,7 @@ class Exporter:
         with self._condition:
             if self._closed:
                 raise CaptureError("capture exporter is closed")
-            if len(wire) > 256 * 1024 or len(wire) + 13 > self.config.batch_bytes:
+            if len(wire) + SERVER_EVENT_OVERHEAD > 256 * 1024 or len(wire) + 13 > self.config.batch_bytes:
                 self._gap(snapshot, "size_limit", sequence)
                 return False
             if self._events >= self.config.max_events or self._bytes + len(wire) > self.config.max_bytes:
@@ -216,6 +227,37 @@ class Exporter:
             with self._condition:
                 self._condition.notify_all()
             self._thread.join(max(0.0, deadline - time.monotonic()))
+            self._spool_queued()
+
+    def _spool_queued(self) -> None:
+        """Hand every event still queued at close to the spool, if one is configured.
+
+        The worker has stopped, so nothing else will send them, and the process
+        may exit next. They still count as buffered: the server never received them.
+
+        A batch the worker still has in flight is spooled first, so the spool
+        keeps each run's events in sequence order: the queued events follow it,
+        and a drain that sent them first would be answered 409. Spooling it
+        here, rather than when its request finally fails, also keeps it if
+        the process exits before then. The worker then spools it no more.
+        """
+        if self._spool is None:
+            return
+        with self._condition:
+            entries = self._in_flight + list(self._queue)
+            self._in_flight = []
+            self._queue.clear()
+            # Each event is spooled with the wire sequence the worker gave it,
+            # or would have given it next, never its local one: gap markers
+            # consume local numbers, so those have holes the server refuses.
+            # The worker numbers a batch only under this lock, so a batch is
+            # either wholly numbered here or not at all. One it numbers after
+            # this is never sent: _stop is already set.
+            events = [entry.event if entry.numbered
+                      else {**entry.event, "sequence": entry.sequence.export_next()}
+                      for entry in entries]
+        for event in events:
+            self._persist(event)
 
     def _persist(self, event: Event) -> None:
         """Best-effort hand-off to the optional crash-recovery spool.
@@ -276,7 +318,7 @@ class Exporter:
                     entries = [self._gaps.pop(key)]
                 else:
                     entries = [self._queue.popleft()]
-                    size = len(entries[0].wire) + 13
+                    size = len(entries[0].wire) + 13 + SERVER_EVENT_OVERHEAD
                     while self._queue and len(entries) < self.config.batch_events:
                         candidate = self._queue[0]
                         if (
@@ -284,21 +326,33 @@ class Exporter:
                             or candidate.event["stream_id"] != entries[0].event["stream_id"]
                         ):
                             break
-                        if size + len(candidate.wire) + 1 > self.config.batch_bytes:
+                        added = len(candidate.wire) + 1 + SERVER_EVENT_OVERHEAD
+                        if size + added > self.config.batch_bytes:
                             break
                         entries.append(self._queue.popleft())
-                        size += len(candidate.wire) + 1
+                        size += added
                 self._active = True
+                if not control:
+                    self._in_flight = entries
             backoff = False
             sending: list[_Entry] = []
             try:
-                for entry in entries:
-                    event: Event = {**entry.event, "sequence": entry.sequence.export_next()}
-                    if control:
-                        event["payload"] = {**event["payload"], "after_sequence": event["sequence"] - 1}
-                    sending.append(_Entry(event, encode(event), entry.sequence))
+                # Numbered under the lock, so close() sees this batch either
+                # before any of it has a wire sequence or after all of it has.
+                with self._condition:
+                    for entry in entries:
+                        event: Event = {**entry.event, "sequence": entry.sequence.export_next()}
+                        if control:
+                            event["payload"] = {**event["payload"], "after_sequence": event["sequence"] - 1}
+                        sending.append(_Entry(event, encode(event), entry.sequence, True))
+                    if not control and self._in_flight:
+                        # Not yet taken by close(), which spools it as sent.
+                        self._in_flight = sending
                 self._send(sending)
-            except CaptureError as error:
+            except Exception as error:
+                # Any failure, including one from a custom transport outside
+                # the CaptureError hierarchy, costs this batch only: the
+                # exporter thread must survive to deliver later events.
                 refused = isinstance(error, _Refused)
                 if refused:
                     # The server stored nothing, so its numbers go back to the
@@ -313,11 +367,22 @@ class Exporter:
                         self._requeue_gap(entries[0])
                         backoff = True
                     elif not control:
-                        for entry in entries:
+                        # Empty if close() already spooled this batch. Cleared
+                        # in this same locked block, so close() cannot spool
+                        # it again after the worker has.
+                        unspooled, self._in_flight = self._in_flight, []
+                        # Every entry was given a wire sequence unless numbering
+                        # itself failed part-way; the rest keep their local one.
+                        unsent = [entry.event for entry in entries[len(sending):]]
+                        for spooled, entry in zip([e.event for e in sending] + unsent, entries):
                             # Spooled evidence survives this process; the gap
                             # still stands, because the server has not accepted
-                            # the event and may never be given it.
-                            self._persist(entry.event)
+                            # the event and may never be given it. It is spooled
+                            # with the wire sequence it was sent at, not its
+                            # local one: gap markers consume local numbers, so
+                            # those have holes the server would refuse.
+                            if unspooled:
+                                self._persist(spooled)
                             self._gap(entry.event, "exporter_failure", entry.sequence)
                     if not backoff:
                         self._failed += 1
@@ -327,6 +392,7 @@ class Exporter:
                         self._events -= len(entries)
                         self._bytes -= sum(len(e.wire) for e in entries)
                     self._active = False
+                    self._in_flight = []
                     self._condition.notify_all()
             if backoff:
                 self._stop.wait(self.config.max_retry_delay)
