@@ -1,0 +1,1 @@
+{ "schema_version": "1", "default": "deny", "rules": [{ "id": "a", "effect": "allow", "match": { "tool": "**" } }] }
