@@ -225,3 +225,87 @@ class TestRecordedCalls:
                                     "/result/secret", "/argumentsx", {"reason": "no path"}, 7]) == ("/token", "")
         assert argument_redactions(None) == ()
         assert argument_redactions({"path": "/arguments"}) == ()
+
+
+class TestRunsAndRendering:
+    def test_run_item_reports_or_explains(self):
+        item = policy_replay.run_item("r", "succeeded", "sealed_complete", recording("errors"), BASELINE, PROPOSED)
+        report = evaluate(recording("errors"), BASELINE, PROPOSED)
+        assert item == {"run_id": "r", "execution_state": "succeeded", "capture_state": "sealed_complete",
+                        "blocks_successful_run": True, "report": report, "report_hash": report_hash(report),
+                        "error": None}
+        failed = policy_replay.run_item("r", "failed", None, recording("errors"), BASELINE, PROPOSED)
+        assert failed["blocks_successful_run"] is False
+        unchanged = policy_replay.run_item("r", "succeeded", None, recording("retries"), BASELINE, PROPOSED)
+        assert unchanged["blocks_successful_run"] is False
+        broken = policy_replay.run_item("r", "succeeded", None, recording("missing-events"), BASELINE, PROPOSED)
+        assert broken == {"run_id": "r", "execution_state": "succeeded", "capture_state": None,
+                          "blocks_successful_run": False, "report": None, "report_hash": None,
+                          "error": "recording cannot be projected: Stream 00000000-0000-7000-8000-000000000402 "
+                                   "has a sequence gap"}
+
+    def test_combine_totals_and_lists(self):
+        items = [policy_replay.run_item(name, "succeeded", None, recording(name), BASELINE, PROPOSED)
+                 for name in ("errors", "parallel-calls", "missing-events", "retries")]
+        result = policy_replay.combine(items, BASELINE, PROPOSED)
+        assert result == {"evaluator_version": "1",
+                          "baseline_policy_hash": policy_replay.policy_hash(BASELINE),
+                          "proposed_policy_hash": policy_replay.policy_hash(PROPOSED),
+                          "summary": {"unchanged": 1, "newly_blocked": 1, "newly_allowed": 2,
+                                      "newly_needs_approval": 1},
+                          "blocked_successful_runs": ["errors"], "unprojectable_runs": ["missing-events"],
+                          "runs": items}
+
+    def test_markdown(self):
+        items = [policy_replay.run_item(name, state, None, recording(name), BASELINE, PROPOSED)
+                 for name, state in (("errors", "succeeded"), ("missing-events", None), ("streaming", "succeeded"))]
+        markdown = policy_replay.render_markdown(policy_replay.combine(items, BASELINE, PROPOSED))
+        baseline, proposed = policy_replay.policy_hash(BASELINE), policy_replay.policy_hash(PROPOSED)
+        assert markdown == "\n".join([
+            "# Policy replay", "",
+            f"Evaluator version 1. Baseline `{baseline[:12]}`, proposed `{proposed[:12]}`.", "",
+            "| Change | Calls |", "|---|---|",
+            "| unchanged | 0 |", "| newly_blocked | 1 |", "| newly_allowed | 0 |", "| newly_needs_approval | 0 |", "",
+            "**Would block previously successful runs:** `errors`", "",
+            "## Run `errors` (succeeded)", "",
+            "| Tool | MCP server | Baseline | Proposed | Change |", "|---|---|---|---|---|",
+            "| payments.charge | — | allow (default) | deny (no-payments) | newly_blocked |", "",
+            "## Run `missing-events` (—)", "",
+            "Not evaluated: recording cannot be projected: Stream 00000000-0000-7000-8000-000000000402 has a "
+            "sequence gap", "",
+            "## Run `streaming` (succeeded)", "", "No decision changes.", ""])
+
+    def test_markdown_marks_indeterminate_decisions_and_escapes_cells(self):
+        report = {"invocations": [{"tool": "a|b\\c\nd", "mcp_server": "srv", "change": "newly_blocked",
+                                   "baseline": {"effect": "allow", "rule_id": None, "indeterminate": False},
+                                   "proposed": {"effect": "deny", "rule_id": "r", "indeterminate": True}}]}
+        result = {"evaluator_version": "1", "baseline_policy_hash": "a" * 64, "proposed_policy_hash": "b" * 64,
+                  "summary": {}, "blocked_successful_runs": [], "runs": [
+                      {"run_id": "x", "execution_state": "failed", "error": None, "report": report}]}
+        lines = policy_replay.render_markdown(result).splitlines()
+        assert "| a\\|b\\\\c d | srv | allow (default) | deny (r) indeterminate | newly_blocked |" in lines
+        assert not any(line.startswith("**Would block") for line in lines)
+
+
+class TestStrictBody:
+    def test_duplicate_keys_and_non_finite_numbers_are_refused(self):
+        from anvil_server.policy_replay_routes import _strict_json
+        from anvil_server.policy_rules import PolicyError
+
+        assert _strict_json(b'{"a": {"b": [1, {"c": 2}]}}') == {"a": {"b": [1, {"c": 2}]}}
+        with pytest.raises(PolicyError, match="^duplicate key 'c' in a JSON object$"):
+            _strict_json(b'{"a": {"c": 1, "b": 0, "c": 2}}')
+        with pytest.raises(PolicyError, match="^NaN is not valid JSON$"):
+            _strict_json(b'{"a": NaN}')
+
+    def test_policy_problems_are_explained(self):
+        from types import SimpleNamespace
+
+        from anvil_server.policy_replay_routes import _explained
+
+        request = SimpleNamespace(state=SimpleNamespace(request_id="req"))
+        response = _explained(request, ValueError("x" * 2000))
+        body = json.loads(response.body)
+        assert response.status_code == 400
+        assert body["code"] == "invalid_request" and body["detail"] == "x" * 1000
+        assert body["request_id"] == "req"

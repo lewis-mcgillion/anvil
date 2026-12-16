@@ -257,6 +257,16 @@ schemas. Version 1 is closed (`additionalProperties: false`), and adding a
 field, an effect or a matcher requires `schema_version: "2"`. The parser
 refuses any other version rather than guessing.
 
+## Policy replay route
+
+`POST /v1/projects/{project_id}/policy-replays` (`replayPolicy`) is a new
+operation, so adding it is compatible. Its request and response schemas
+(`PolicyReplayRequest`, `PolicyReplayPage`, `PolicyReplayItem`,
+`PolicyReport`, `PolicyDecision`, `ToolPolicy`) are closed. Reports carry
+`evaluator_version: "1"`. A change to evaluation that alters any decision
+needs a new evaluator version, because report hashes are pinned to it
+(`fixtures/policy-replay/v1`).
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one

@@ -18,6 +18,10 @@ Code  Meaning
 130   Interrupted by the operator (SIGINT).
 ====  ==========================================================
 
+``anvil policy replay`` adds 4: the proposed policy newly blocks a call in a
+run that succeeded (``--fail-on`` widens this to any new block, or turns it
+off). 2 means a recording could not be projected; nothing executes either way.
+
 ``anvil test run`` is the exception: it schedules a suite run on the server
 and exits with the suite's gate. 0 every case passed, 1 a case failed, 2 the
 suite or command line is invalid, 3 infrastructure or API error, 4
@@ -581,6 +585,150 @@ def test_run_command(
     typer.echo(f"suite {name}: {gate}", err=True)
     if GATE_EXIT_CODES[gate]:
         raise typer.Exit(GATE_EXIT_CODES[gate])
+
+
+policy_app = typer.Typer(
+    help="Evaluate tool policy changes against recorded runs. Nothing executes.",
+    no_args_is_help=True,
+)
+app.add_typer(policy_app, name="policy")
+
+#: ``anvil policy replay`` gate: the proposed policy blocks a call it should not.
+EXIT_POLICY_GATE = 4
+FAIL_ON = ("blocked-success", "any-block", "never")
+MAX_REPLAY_PAGES = 1000
+
+
+def _policy_file(path: pathlib.Path):
+    from .policy_rules import PolicyError, parse_policy
+
+    try:
+        source = path.read_bytes()
+    except OSError as error:
+        raise CliError(f"Cannot read {path}: {error.strerror or error}", EXIT_USAGE)
+    try:
+        return parse_policy(source)
+    except PolicyError as error:
+        raise CliError(f"{path}: {error}", EXIT_USAGE)
+
+
+def _selector(runs: str) -> list[str] | None:
+    if runs == "all":
+        return None
+    ids = [part.strip() for part in runs.split(",")]
+    try:
+        parsed = [str(uuid.UUID(part)) for part in ids]
+    except ValueError:
+        raise CliError("--runs takes 'all' or comma-separated run ids", EXIT_USAGE)
+    if not 1 <= len(set(parsed)) <= 100:
+        raise CliError("--runs takes at most 100 run ids", EXIT_USAGE)
+    return sorted(set(parsed))
+
+
+def _local_items(recordings: list[pathlib.Path], baseline, proposed) -> list[dict[str, Any]]:
+    from .playback import project
+    from .policy_replay import run_item
+
+    items = []
+    for path in recordings:
+        document = _read_file(path)
+        events = _events_from(document, str(path))
+        run = document.get("run") if isinstance(document.get("run"), dict) else {}
+        state = run.get("outcome") or document.get("execution_state")
+        if state is None:
+            try:
+                state = project(events)["status"]
+            except PlaybackError:
+                state = None
+        item = run_item(_run_id_from(document) or str(path), state, run.get("capture_completeness"),
+                        events, baseline, proposed)
+        items.append(item)
+    return items
+
+
+def _api_items(api: str, project: str, runs: str, execution_state: str | None, baseline_path: pathlib.Path,
+               proposed_path: pathlib.Path, token: str | None, timeout: float) -> list[dict[str, Any]]:
+    if urllib.parse.urlparse(api).scheme not in {"http", "https"}:
+        raise CliError("--api must be an http or https URL", EXIT_USAGE)
+    body: dict[str, Any] = {"baseline": json.loads(baseline_path.read_bytes()),
+                            "proposed": json.loads(proposed_path.read_bytes()), "limit": 50}
+    if (selected := _selector(runs)) is not None:
+        body["run_ids"] = selected
+    if execution_state is not None:
+        body["execution_state"] = execution_state
+    url = f"{api.rstrip('/')}/v1/projects/{urllib.parse.quote(project)}/policy-replays"
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for _ in range(MAX_REPLAY_PAGES):
+        try:
+            page = _object(_send("POST", url, token, timeout, body, invalid=frozenset({400, 404}))[1])
+        except CliError as error:
+            # 400 and 404 mean the request was wrong (a policy, a run id), not the API.
+            raise CliError(str(error), EXIT_USAGE if error.code == EXIT_INVALID else error.code)
+        if not isinstance(page.get("items"), list):
+            raise CliError("API returned a page without items", EXIT_API)
+        items.extend(page["items"])
+        cursor = page.get("next_cursor")
+        if cursor is None:
+            return items
+        if not isinstance(cursor, str) or cursor in seen:
+            raise CliError("API returned a repeated or invalid pagination cursor", EXIT_API)
+        seen.add(cursor)
+        body["cursor"] = cursor
+    raise CliError(f"Run set exceeds {MAX_REPLAY_PAGES} pages", EXIT_API)
+
+
+@policy_app.command("replay")
+def policy_replay_command(
+    baseline: pathlib.Path = typer.Option(..., "--baseline", help="Current policy (JSON)."),
+    proposed: pathlib.Path = typer.Option(..., "--proposed", help="Proposed policy (JSON)."),
+    recording: list[pathlib.Path] = typer.Option(
+        None, "--recording", "-r", help="Recording file to evaluate locally. Repeatable."),
+    api: str = _API,
+    project: str = typer.Option(None, "--project", help="Project id, required with --api."),
+    runs: str = typer.Option(None, "--runs", help="With --api: 'all' sealed runs or comma-separated run ids."),
+    execution_state: str = typer.Option(None, "--execution-state", help="With --api: only runs in this state."),
+    format: str = typer.Option("json", "--format", help="json or markdown"),
+    fail_on: str = typer.Option("blocked-success", "--fail-on",
+                                help="Exit 4 when: blocked-success, any-block or never."),
+    token: str = _TOKEN,
+    timeout: float = _TIMEOUT,
+) -> None:
+    """Report which recorded tool calls a policy change would block, allow or send for approval.
+
+    Exits 0, or 4 when the gate chosen by --fail-on trips: by default, when the
+    proposed policy newly blocks a call in a run that succeeded. Exits 2 when a
+    recording cannot be projected, 1 on bad input and 3 on API errors.
+    """
+    from .policy_replay import combine, render_markdown
+
+    if format not in {"json", "markdown"}:
+        raise CliError("--format must be json or markdown", EXIT_USAGE)
+    if fail_on not in FAIL_ON:
+        raise CliError("--fail-on must be blocked-success, any-block or never", EXIT_USAGE)
+    baseline_policy, proposed_policy = _policy_file(baseline), _policy_file(proposed)
+    if recording and api is not None:
+        raise CliError("Use either --recording or --api, not both", EXIT_USAGE)
+    if recording:
+        items = _local_items(recording, baseline_policy, proposed_policy)
+    elif api is not None:
+        if not project or not runs:
+            raise CliError("--api requires --project and --runs", EXIT_USAGE)
+        items = _api_items(api, project, runs, execution_state, baseline, proposed,
+                           _token_or_env(token), timeout)
+    else:
+        raise CliError("Provide --recording PATH or --api URL", EXIT_USAGE)
+    result = combine(items, baseline_policy, proposed_policy)
+    if format == "json":
+        _emit(result)
+    else:
+        sys.stdout.write(render_markdown(result) + "\n")
+    if result["unprojectable_runs"]:
+        raise typer.Exit(EXIT_UNPROJECTABLE)
+    blocked = (result["blocked_successful_runs"] if fail_on == "blocked-success"
+               else result["summary"]["newly_blocked"] if fail_on == "any-block" else 0)
+    if blocked:
+        raise typer.Exit(EXIT_POLICY_GATE)
 
 
 def _click_modules() -> tuple[Any, ...]:

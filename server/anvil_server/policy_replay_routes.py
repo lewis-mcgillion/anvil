@@ -1,0 +1,122 @@
+"""POST /v1/projects/{id}/policy-replays: evaluate a policy change over sealed runs.
+
+The request carries both policies and a run selector; the response evaluates one page
+of the selected runs synchronously and offers a cursor for the next. Evaluation is
+recorded playback only (anvil_server.policy_replay): no job is created, the broker is
+never called, and nothing executes. Policies are parsed strictly from the raw body, so
+duplicate keys are refused rather than silently collapsed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Annotated, Any, Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Request
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy import text
+
+from .database import project_connection
+from .events import stored_event
+from .pagination import CursorCodec
+from .policy_replay import EVALUATOR_VERSION, policy_hash, run_item
+from .policy_rules import MAX_POLICY_BYTES, PolicyError, parse_policy
+from .routes import failure, scoped
+
+router = APIRouter(prefix="/v1")
+
+MAX_REPLAY_BODY = 2 * MAX_POLICY_BYTES + 64 * 1024
+SEALED = ("sealed_complete", "sealed_incomplete")
+
+
+class _ReplayRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    baseline: dict[str, Any]
+    proposed: dict[str, Any]
+    run_ids: Annotated[list[UUID], Field(min_length=1, max_length=100)] | None = None
+    execution_state: Literal["running", "succeeded", "failed", "cancelled", "unknown"] | None = None
+    limit: int = Field(default=20, ge=1, le=50)
+    cursor: str | None = Field(default=None, min_length=1, max_length=4096)
+
+
+def _explained(request: Request, error: Exception):
+    from .app import problem
+    return problem(request, 400, "invalid_request", str(error)[:1000])
+
+
+def _strict_json(body: bytes) -> Any:
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        keys = [key for key, _ in pairs]
+        duplicate = next((key for key in keys if keys.count(key) > 1), None)
+        if duplicate is not None:
+            raise PolicyError(f"duplicate key {duplicate!r} in a JSON object")
+        return dict(pairs)
+
+    def non_finite(constant: str) -> None:
+        raise PolicyError(f"{constant} is not valid JSON")
+
+    return json.loads(body, object_pairs_hook=unique, parse_constant=non_finite)
+
+
+@router.post("/projects/{project_id}/policy-replays")
+async def replay_policy(request: Request, project_id: UUID):
+    engine, error = await scoped(request, project_id, "runs:read")
+    if error is not None:
+        return error
+    body = await request.body()
+    if len(body) > MAX_REPLAY_BODY:
+        return failure(request, 413, "payload_too_large")
+    try:
+        payload = _ReplayRequest.model_validate_json(json.dumps(_strict_json(body)))
+        baseline = parse_policy(json.dumps(payload.baseline))
+        proposed = parse_policy(json.dumps(payload.proposed))
+    except PolicyError as problem:
+        return _explained(request, problem)
+    except (ValidationError, ValueError, UnicodeError):
+        return failure(request, 400, "invalid_request")
+    secret = getattr(request.app.state, "cursor_secret", None)
+    if not secret:
+        return failure(request, 503, "not_ready")
+    codec = CursorCodec(secret)
+    run_ids = sorted({str(run_id) for run_id in payload.run_ids or ()}, reverse=True) or None
+    query = json.dumps([policy_hash(baseline), policy_hash(proposed), run_ids, payload.execution_state])
+    filters = {"query": hashlib.sha256(query.encode()).hexdigest()}
+    try:
+        after = UUID(codec.decode(payload.cursor, "policy-replays", str(project_id), filters)) \
+            if payload.cursor is not None else None
+    except ValueError:
+        return failure(request, 400, "invalid_cursor")
+    async with project_connection(engine, project_id) as connection:
+        if run_ids is not None:
+            found = set((await connection.execute(text("""
+                SELECT CAST(id AS text) FROM runs
+                WHERE project_id = :project AND CAST(id AS text) = ANY(:ids) AND capture_status = ANY(:sealed)
+            """), {"project": project_id, "ids": run_ids, "sealed": list(SEALED)})).scalars())
+            if found != set(run_ids):
+                return failure(request, 404, "not_found")
+        runs = (await connection.execute(text("""
+            SELECT id, execution_outcome, capture_status FROM runs
+            WHERE project_id = :project AND capture_status = ANY(:sealed)
+              AND (CAST(:ids AS text[]) IS NULL OR CAST(id AS text) = ANY(CAST(:ids AS text[])))
+              AND (CAST(:execution AS text) IS NULL OR execution_outcome = :execution)
+              AND (CAST(:after AS uuid) IS NULL OR id < CAST(:after AS uuid))
+            ORDER BY id DESC LIMIT :limit
+        """), {"project": project_id, "sealed": list(SEALED), "ids": run_ids,
+               "execution": payload.execution_state, "after": str(after) if after else None,
+               "limit": payload.limit + 1})).mappings().all()
+        items = []
+        for run in runs[:payload.limit]:
+            rows = (await connection.execute(text("""
+                SELECT event_id, run_id, stream_id, sequence, schema_version, event_type, occurred_at,
+                       trace_id, span_id, parent_event_ids, invocation_id, payload, replay_safe
+                FROM events WHERE project_id = :project AND run_id = :run
+            """), {"project": project_id, "run": run["id"]})).mappings().all()
+            items.append(run_item(str(run["id"]), run["execution_outcome"], run["capture_status"],
+                                  [stored_event(row) for row in rows], baseline, proposed))
+    next_cursor = codec.encode("policy-replays", str(project_id), str(runs[payload.limit - 1]["id"]),
+                               filters) if len(runs) > payload.limit else None
+    return {"evaluator_version": EVALUATOR_VERSION,
+            "baseline_policy_hash": policy_hash(baseline), "proposed_policy_hash": policy_hash(proposed),
+            "items": items, "next_cursor": next_cursor}

@@ -953,6 +953,45 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '429': { $ref: '#/components/responses/Throttled' }
 
+  /projects/{project_id}/policy-replays:
+    post:
+      tags: [replay]
+      operationId: replayPolicy
+      summary: |
+        Evaluate a proposed tool policy against the project's sealed runs.
+        Each recorded tool call is decided under the baseline and the
+        proposed policy and classified as unchanged, newly blocked, newly
+        allowed or newly needing approval. This is recorded playback only:
+        no job is created, the broker is not called and nothing executes.
+        One page of runs is evaluated per request, newest run id first;
+        send `next_cursor` back with the same request body for the next
+        page. Policies are parsed strictly (docs/policy-rules.md):
+        duplicate keys, unknown fields and ambiguous rule sets are `400`
+        with the location in `detail`. A `run_ids` entry that is not a
+        sealed run of this project is `404`.
+      security:
+        - bearerAuth: [runs:read]
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PolicyReplayRequest'
+      responses:
+        '200':
+          description: One page of evaluated runs.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyReplayPage'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+
   /suites/{suite_id}/versions:
     post:
       tags: [suites]
@@ -2274,6 +2313,118 @@ components:
         created_at:
           type: string
           format: date-time
+    ToolPolicy:
+      type: object
+      description: |
+        A tool policy, version 1. The authoritative schema is
+        `schemas/policy/v1/policy.schema.json`; the server also refuses
+        duplicate keys and ambiguous rule sets.
+      required: [schema_version, default, rules]
+      properties:
+        schema_version: { type: string, enum: ['1'] }
+        default: { type: string, enum: [allow, ask, deny] }
+        rules:
+          type: array
+          maxItems: 1000
+          items: { type: object }
+    PolicyReplayRequest:
+      type: object
+      additionalProperties: false
+      required: [baseline, proposed]
+      properties:
+        baseline: { $ref: '#/components/schemas/ToolPolicy' }
+        proposed: { $ref: '#/components/schemas/ToolPolicy' }
+        run_ids:
+          description: Evaluate only these sealed runs. Omit for every sealed run.
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { $ref: '#/components/schemas/Uuid' }
+        execution_state: { $ref: '#/components/schemas/ExecutionState' }
+        limit: { type: integer, minimum: 1, maximum: 50, default: 20 }
+        cursor:
+          type: string
+          maxLength: 4096
+          description: '`next_cursor` from the previous page; bound to the rest of the request body.'
+    PolicyDecision:
+      type: object
+      additionalProperties: false
+      required: [effect, rule_id, indeterminate]
+      properties:
+        effect: { type: string, enum: [allow, ask, deny] }
+        rule_id:
+          type: string
+          nullable: true
+          description: The deciding rule, or null when `default` decided.
+        indeterminate:
+          type: boolean
+          description: The decision turned on a redacted argument or a missing tool name, so it fails closed to deny.
+    PolicyReport:
+      type: object
+      additionalProperties: false
+      required: [evaluator_version, projection_version, run_id, projection_hash, baseline_policy_hash,
+                 proposed_policy_hash, summary, invocations]
+      properties:
+        evaluator_version: { type: string, enum: ['1'] }
+        projection_version: { type: string }
+        run_id: { type: string, nullable: true }
+        projection_hash: { type: string, pattern: '^[0-9a-f]{64}$' }
+        baseline_policy_hash: { type: string, pattern: '^[0-9a-f]{64}$' }
+        proposed_policy_hash: { type: string, pattern: '^[0-9a-f]{64}$' }
+        summary:
+          type: object
+          additionalProperties: false
+          required: [unchanged, newly_blocked, newly_allowed, newly_needs_approval]
+          properties:
+            unchanged: { type: integer, minimum: 0 }
+            newly_blocked: { type: integer, minimum: 0 }
+            newly_allowed: { type: integer, minimum: 0 }
+            newly_needs_approval: { type: integer, minimum: 0 }
+        invocations:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [invocation_id, request_event_id, tool, mcp_server, baseline, proposed, change]
+            properties:
+              invocation_id: { type: string, nullable: true }
+              request_event_id: { type: string }
+              tool: { type: string, nullable: true }
+              mcp_server: { type: string, nullable: true }
+              baseline: { $ref: '#/components/schemas/PolicyDecision' }
+              proposed: { $ref: '#/components/schemas/PolicyDecision' }
+              change: { type: string, enum: [unchanged, newly_blocked, newly_allowed, newly_needs_approval] }
+    PolicyReplayItem:
+      type: object
+      additionalProperties: false
+      required: [run_id, execution_state, capture_state, blocks_successful_run, report, report_hash, error]
+      properties:
+        run_id: { $ref: '#/components/schemas/Uuid' }
+        execution_state: { $ref: '#/components/schemas/ExecutionState' }
+        capture_state: { $ref: '#/components/schemas/CaptureState' }
+        blocks_successful_run:
+          type: boolean
+          description: The run succeeded and the proposed policy newly blocks at least one of its calls.
+        report:
+          allOf: [{ $ref: '#/components/schemas/PolicyReport' }]
+          nullable: true
+        report_hash: { type: string, nullable: true, pattern: '^[0-9a-f]{64}$' }
+        error:
+          type: string
+          nullable: true
+          description: Why the recording could not be evaluated; `report` is then null.
+    PolicyReplayPage:
+      type: object
+      additionalProperties: false
+      required: [evaluator_version, baseline_policy_hash, proposed_policy_hash, items, next_cursor]
+      properties:
+        evaluator_version: { type: string, enum: ['1'] }
+        baseline_policy_hash: { type: string, pattern: '^[0-9a-f]{64}$' }
+        proposed_policy_hash: { type: string, pattern: '^[0-9a-f]{64}$' }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/PolicyReplayItem' }
+        next_cursor: { type: string, nullable: true }
     SuiteCreate:
       type: object
       additionalProperties: false

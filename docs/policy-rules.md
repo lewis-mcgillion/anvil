@@ -104,3 +104,41 @@ the canonical hash of each policy, with a summary count per change and one
 entry per invocation. Its canonical hash (`report_hash`) is repeatable for a
 pinned recording, pair of policies and evaluator version.
 `fixtures/policy-replay/v1` holds the golden reports for the conformance corpus.
+
+## API and CLI
+
+`POST /v1/projects/{project_id}/policy-replays` (scope `runs:read`) evaluates
+both policies over the project's sealed runs.
+
+- The body holds `baseline` and `proposed`, and optionally `run_ids` (up to
+  100), `execution_state`, `limit` (1 to 50, default 20) and `cursor`.
+- Each request evaluates one page of runs, newest run id first, and returns
+  `next_cursor`. The cursor is bound to the rest of the body, so send the same
+  body with the cursor.
+- Each item carries the run's states and `blocks_successful_run`, which is
+  true when the run succeeded and the proposed policy newly blocks one of its
+  calls. It also carries the report and its hash, or an `error` when the
+  recording cannot be projected.
+- Malformed or ambiguous policies are `400`, with the parser's message in
+  `detail`. A listed run that is not a sealed run of the project is `404`.
+- Nothing is scheduled and nothing executes.
+
+```bash
+anvil policy replay --baseline current.json --proposed proposed.json \
+  --api https://anvil.example.com --project "$PROJECT" --runs all --format markdown
+anvil policy replay --baseline current.json --proposed proposed.json \
+  --recording run-1.json --recording run-2.json
+```
+
+`--runs` takes `all` (every sealed run) or comma-separated run ids. The CLI
+follows every page. `--recording` evaluates local recording files with no
+server at all. `--format` is `json` (default) or `markdown`. The token comes
+from `ANVIL_TOKEN` or `--token`.
+
+| Exit | Meaning |
+|---|---|
+| 0 | The gate did not trip. |
+| 1 | Bad input: an invalid or ambiguous policy, a bad option, an unreadable file, or a run the server does not know. |
+| 2 | A recording could not be projected. The report is still printed. |
+| 3 | The API could not be reached or refused the request. |
+| 4 | The gate tripped. By default (`--fail-on blocked-success`) that means the proposed policy newly blocks a call in a run that succeeded. `--fail-on any-block` counts any newly blocked call, and `--fail-on never` turns the gate off. |

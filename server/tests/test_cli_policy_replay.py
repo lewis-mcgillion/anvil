@@ -1,0 +1,325 @@
+"""Black-box tests for `anvil policy replay`: run the CLI as a process, check output and exit codes."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import socket
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+CONFORMANCE = ROOT / "fixtures/conformance/v1"
+GOLDEN = ROOT / "fixtures/policy-replay/v1"
+SUCCEEDED = CONFORMANCE / "parallel-calls.json"   # inventory.lookup twice, run succeeded
+FAILED = CONFORMANCE / "errors.json"               # payments.charge, run failed
+UNPROJECTABLE = CONFORMANCE / "missing-events.json"
+
+
+def anvil(*arguments: str, env: dict[str, str] | None = None) -> SimpleNamespace:
+    """Run the CLI entry point in-process: argv in, exit code and both streams out."""
+    from anvil_server.cli import main
+
+    stdout, stderr = io.StringIO(), io.StringIO()
+    saved = os.environ.pop("ANVIL_TOKEN", None)
+    try:
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = main(["policy", "replay", *arguments])
+    finally:
+        if saved is not None:
+            os.environ["ANVIL_TOKEN"] = saved
+    return SimpleNamespace(returncode=code, stdout=stdout.getvalue(), stderr=stderr.getvalue())
+
+
+def test_the_installed_entry_point_runs_as_a_process(tmp_path):
+    policy = tmp_path / "deny.json"
+    policy.write_text(json.dumps({"schema_version": "1", "default": "allow", "rules": [
+        {"id": "no-inventory", "effect": "deny", "match": {"tool": "inventory.*"}}]}))
+    environment = {**os.environ,
+                   "PYTHONPATH": os.pathsep.join([str(ROOT / "server"), str(ROOT / "sdk/python")])}
+    result = subprocess.run([sys.executable, "-m", "anvil_server.cli", "policy", "replay",
+                             "--baseline", str(GOLDEN / "baseline.json"), "--proposed", str(policy),
+                             "--recording", str(SUCCEEDED)], capture_output=True, text=True,
+                            env=environment, timeout=60)
+    assert result.returncode == 4, result.stderr
+    assert json.loads(result.stdout)["blocked_successful_runs"] == ["00000000-0000-7000-8000-000000000101"]
+
+
+@pytest.fixture
+def policies(tmp_path: Path) -> dict[str, Path]:
+    def write(name: str, *rules: dict, default: str = "allow") -> Path:
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps({"schema_version": "1", "default": default, "rules": list(rules)}))
+        return path
+
+    return {
+        "allow": write("allow"),
+        "deny-inventory": write("deny-inventory", {"id": "no-inventory", "effect": "deny",
+                                                   "match": {"tool": "inventory.*"}}),
+        "deny-payments": write("deny-payments", {"id": "no-payments", "effect": "deny",
+                                                 "match": {"tool": "payments.*"}}),
+    }
+
+
+def replay(policies, proposed: str, *recordings: Path, extra: tuple[str, ...] = ()):
+    arguments = ["--baseline", str(policies["allow"]), "--proposed", str(policies[proposed])]
+    for recording in recordings:
+        arguments += ["--recording", str(recording)]
+    return anvil(*arguments, *extra)
+
+
+class TestGate:
+    def test_blocking_a_successful_run_exits_4(self, policies):
+        result = replay(policies, "deny-inventory", SUCCEEDED, FAILED)
+        assert result.returncode == 4, result.stderr
+        output = json.loads(result.stdout)
+        assert output["blocked_successful_runs"] == ["00000000-0000-7000-8000-000000000101"]
+        assert output["summary"] == {"unchanged": 1, "newly_blocked": 2, "newly_allowed": 0,
+                                     "newly_needs_approval": 0}
+        assert [run["run_id"] for run in output["runs"]] == ["00000000-0000-7000-8000-000000000101",
+                                                            "00000000-0000-7000-8000-000000000201"]
+
+    def test_blocking_only_a_failed_run_exits_0(self, policies):
+        result = replay(policies, "deny-payments", SUCCEEDED, FAILED)
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["summary"]["newly_blocked"] == 1
+
+    def test_any_block_counts_failed_runs_too(self, policies):
+        result = replay(policies, "deny-payments", FAILED, extra=("--fail-on", "any-block"))
+        assert result.returncode == 4
+
+    def test_never_reports_but_does_not_gate(self, policies):
+        result = replay(policies, "deny-inventory", SUCCEEDED, extra=("--fail-on", "never"))
+        assert result.returncode == 0
+        assert json.loads(result.stdout)["blocked_successful_runs"]
+
+    def test_no_change_exits_0(self, policies):
+        result = replay(policies, "allow", SUCCEEDED, FAILED, extra=("--fail-on", "any-block"))
+        assert result.returncode == 0
+        assert json.loads(result.stdout)["summary"]["unchanged"] == 3
+
+
+class TestReports:
+    def test_json_matches_the_golden_report(self):
+        result = anvil("--baseline", str(GOLDEN / "baseline.json"), "--proposed", str(GOLDEN / "proposed.json"),
+                       "--recording", str(CONFORMANCE / "retries.json"))
+        assert result.returncode == 0, result.stderr
+        [run] = json.loads(result.stdout)["runs"]
+        assert run["report"] == json.loads((GOLDEN / "reports/retries.json").read_text())
+        index = json.loads((GOLDEN / "index.json").read_text())
+        assert run["report_hash"] == next(entry["sha256"] for entry in index["reports"]
+                                          if entry["fixture"] == "retries")
+
+    def test_markdown_lists_the_changed_calls(self, policies):
+        result = replay(policies, "deny-inventory", SUCCEEDED, extra=("--format", "markdown"))
+        assert result.returncode == 4
+        assert result.stdout.startswith("# Policy replay\n")
+        assert "| newly_blocked | 2 |" in result.stdout
+        assert ("| inventory.lookup | — | allow (default) | deny (no-inventory) | newly_blocked |"
+                in result.stdout)
+        assert "**Would block previously successful runs:** `00000000-0000-7000-8000-000000000101`" in result.stdout
+
+
+class TestFailures:
+    def test_an_unprojectable_recording_exits_2_after_reporting(self, policies):
+        result = replay(policies, "deny-inventory", UNPROJECTABLE, SUCCEEDED)
+        assert result.returncode == 2
+        output = json.loads(result.stdout)
+        assert output["unprojectable_runs"] == ["00000000-0000-7000-8000-000000000401"]
+
+    @pytest.mark.parametrize(("arguments", "message"), [
+        (("--format", "xml"), "--format must be json or markdown"),
+        (("--fail-on", "sometimes"), "--fail-on must be blocked-success, any-block or never"),
+        ((), "Provide --recording PATH or --api URL"),
+        (("--api", "http://127.0.0.1:1"), "--api requires --project and --runs"),
+        (("--api", "ftp://x", "--project", "p", "--runs", "all"), "--api must be an http or https URL"),
+        (("--api", "http://127.0.0.1:1", "--project", "p", "--runs", "nope"),
+         "--runs takes 'all' or comma-separated run ids"),
+        (("--recording", str(SUCCEEDED), "--api", "http://127.0.0.1:1"), "Use either --recording or --api"),
+        (("--recording", "/nonexistent.json"), "Cannot read /nonexistent.json"),
+    ])
+    def test_usage_errors_exit_1(self, policies, arguments, message):
+        result = anvil("--baseline", str(policies["allow"]), "--proposed", str(policies["allow"]), *arguments)
+        assert result.returncode == 1, result.stderr
+        assert message in result.stderr
+
+    def test_too_many_run_ids_exit_1(self, policies):
+        ids = ",".join(f"00000000-0000-7000-8000-{index:012d}" for index in range(101))
+        result = anvil("--baseline", str(policies["allow"]), "--proposed", str(policies["allow"]),
+                       "--api", "http://127.0.0.1:1", "--project", "p", "--runs", ids)
+        assert result.returncode == 1 and "at most 100 run ids" in result.stderr
+
+    def test_an_invalid_policy_exits_1_naming_the_problem(self, policies, tmp_path):
+        bad = tmp_path / "bad.json"
+        bad.write_text('{"schema_version": "1", "default": "deny", "rules": [{"id": "a", "effect": "deny",'
+                       ' "match": {"tool": "*"}}]}')
+        result = anvil("--baseline", str(policies["allow"]), "--proposed", str(bad),
+                       "--recording", str(SUCCEEDED))
+        assert result.returncode == 1
+        assert f"{bad}: rules[0]: rule 'a' matches every call; set default instead" in result.stderr
+        missing = anvil("--baseline", "/nonexistent-policy.json", "--proposed", str(bad))
+        assert missing.returncode == 1 and "Cannot read /nonexistent-policy.json" in missing.stderr
+
+    def test_an_unreachable_api_exits_3(self, policies):
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            port = closed.getsockname()[1]
+        result = anvil("--baseline", str(policies["allow"]), "--proposed", str(policies["allow"]),
+                       "--api", f"http://127.0.0.1:{port}", "--project", "p", "--runs", "all")
+        assert result.returncode == 3 and "Cannot reach" in result.stderr
+
+    def test_help_exits_0(self):
+        result = anvil("--help")
+        assert result.returncode == 0 and "--fail-on" in result.stdout
+
+
+class StubApi:
+    """A canned policy-replays endpoint that records what the CLI sends."""
+
+    def __init__(self, pages: list[tuple[int, object]]):
+        import http.server
+        import threading
+
+        self.pages, self.requests = list(pages), []
+        stub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802 (http.server API)
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                stub.requests.append({"path": self.path, "body": json.loads(body),
+                                      "authorization": self.headers.get("Authorization")})
+                status, page = stub.pages.pop(0)
+                data = page if isinstance(page, bytes) else json.dumps(page).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *_args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self) -> str:
+        self.thread.start()
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def __exit__(self, *_exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _item(run_id: str, blocks: bool, error: str | None = None) -> dict:
+    report = None if error else {"summary": {"unchanged": 0, "newly_blocked": int(blocks), "newly_allowed": 0,
+                                             "newly_needs_approval": 0}, "invocations": []}
+    return {"run_id": run_id, "execution_state": "succeeded", "capture_state": "sealed_complete",
+            "blocks_successful_run": blocks, "report": report, "report_hash": None if error else "0" * 64,
+            "error": error}
+
+
+RUN_A, RUN_B = "00000000-0000-7000-8000-00000000000a", "00000000-0000-7000-8000-00000000000b"
+
+
+class TestApi:
+    def call(self, policies, base, *extra, proposed="deny-inventory"):
+        return anvil("--baseline", str(policies["allow"]), "--proposed", str(policies[proposed]),
+                     "--api", base + "/", "--project", "proj ect", *extra)
+
+    def test_every_page_is_followed_with_the_same_body(self, policies, monkeypatch):
+        monkeypatch.setenv("ANVIL_TOKEN", "anv_from_env")
+        stub = StubApi([(200, {"items": [_item(RUN_B, True)], "next_cursor": "c1"}),
+                        (200, {"items": [_item(RUN_A, False)], "next_cursor": None})])
+        with stub as base:
+            result = anvil("--baseline", str(policies["allow"]), "--proposed", str(policies["deny-inventory"]),
+                           "--api", base + "/", "--project", "proj ect", "--runs", f"{RUN_B},{RUN_A},{RUN_B}",
+                           "--execution-state", "succeeded", "--token", "anv_flag")
+        assert result.returncode == 4, result.stderr
+        assert [run["run_id"] for run in json.loads(result.stdout)["runs"]] == [RUN_B, RUN_A]
+        first, second = stub.requests
+        assert first["path"] == "/v1/projects/proj%20ect/policy-replays"
+        assert first["authorization"] == "Bearer anv_flag"
+        assert first["body"] == {"baseline": json.loads(policies["allow"].read_text()),
+                                 "proposed": json.loads(policies["deny-inventory"].read_text()),
+                                 "limit": 50, "run_ids": [RUN_A, RUN_B], "execution_state": "succeeded"}
+        assert second["body"] == first["body"] | {"cursor": "c1"}
+
+    def test_the_token_defaults_to_the_environment(self, policies, monkeypatch):
+        stub = StubApi([(200, {"items": [], "next_cursor": None})])
+        with stub as base:
+            monkeypatch.setenv("ANVIL_TOKEN", "anv_env")
+            from anvil_server.cli import main
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main(["policy", "replay", "--baseline", str(policies["allow"]), "--proposed",
+                             str(policies["allow"]), "--api", base, "--project", "p", "--runs", "all"])
+        assert code == 0
+        assert stub.requests[0]["authorization"] == "Bearer anv_env"
+        assert "run_ids" not in stub.requests[0]["body"] and "execution_state" not in stub.requests[0]["body"]
+
+    def test_an_unprojectable_run_from_the_api_exits_2(self, policies):
+        with StubApi([(200, {"items": [_item(RUN_A, True, error="recording cannot be projected: x")],
+                             "next_cursor": None})]) as base:
+            result = self.call(policies, base, "--runs", "all")
+        assert result.returncode == 2
+        assert json.loads(result.stdout)["unprojectable_runs"] == [RUN_A]
+
+    @pytest.mark.parametrize(("status", "code"), [(400, 1), (404, 1), (401, 3), (403, 3), (500, 3)])
+    def test_refusals_map_to_exit_codes(self, policies, status, code):
+        problem = {"code": "x", "detail": f"detail {status}"}
+        with StubApi([(status, problem)]) as base:
+            result = self.call(policies, base, "--runs", "all")
+        assert result.returncode == code
+        expected = f"API returned {status} for POST /v1/projects/proj%20ect/policy-replays: detail {status}"
+        assert expected in result.stderr
+
+    @pytest.mark.parametrize(("pages", "message"), [
+        ([(200, {"items": [], "next_cursor": "c"}), (200, {"items": [], "next_cursor": "c"})],
+         "API returned a repeated or invalid pagination cursor"),
+        ([(200, {"items": [], "next_cursor": 7})], "API returned a repeated or invalid pagination cursor"),
+        ([(200, {"next_cursor": None})], "API returned a page without items"),
+        ([(200, [])], "API returned a non-object response"),
+        ([(200, b"not json")], "API returned invalid JSON"),
+    ])
+    def test_malformed_pages_exit_3(self, policies, pages, message):
+        with StubApi(pages) as base:
+            result = self.call(policies, base, "--runs", "all")
+        assert result.returncode == 3 and message in result.stderr
+
+    def test_the_page_loop_is_bounded(self, policies, monkeypatch):
+        import anvil_server.cli as cli
+
+        monkeypatch.setattr(cli, "MAX_REPLAY_PAGES", 2)
+        with StubApi([(200, {"items": [], "next_cursor": "a"}), (200, {"items": [], "next_cursor": "b"})]) as base:
+            result = self.call(policies, base, "--runs", "all")
+        assert result.returncode == 3 and "Run set exceeds 2 pages" in result.stderr
+
+
+class TestLocalRecordings:
+    def test_states_come_from_the_recording(self, policies, tmp_path):
+        events = json.loads(SUCCEEDED.read_text())["events"]
+        bare = tmp_path / "bare.json"
+        bare.write_text(json.dumps({"events": events}))
+        labelled = tmp_path / "labelled.json"
+        labelled.write_text(json.dumps({"run_id": "r-1", "execution_state": "failed", "events": events}))
+        broken = tmp_path / "broken.json"
+        broken.write_text(json.dumps({"events": events[1:]}))
+        result = replay(policies, "deny-inventory", bare, labelled, broken)
+        assert result.returncode == 2
+        runs = json.loads(result.stdout)["runs"]
+        assert [(run["run_id"], run["execution_state"], run["capture_state"]) for run in runs] == [
+            (str(bare), "succeeded", None), ("r-1", "failed", None), (str(broken), None, None)]
+        assert [run["blocks_successful_run"] for run in runs] == [True, False, False]
+        assert json.loads(result.stdout)["blocked_successful_runs"] == [str(bare)]
+
+    def test_the_conformance_capture_state_is_reported(self, policies):
+        [run] = json.loads(replay(policies, "allow", SUCCEEDED).stdout)["runs"]
+        assert run["capture_state"] == json.loads(SUCCEEDED.read_text())["run"]["capture_completeness"]
