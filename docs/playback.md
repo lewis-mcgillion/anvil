@@ -26,8 +26,20 @@ the suite fails if playback ever schedules or calls out.
 ## Projection
 
 A projection is a deterministic fold over a recording's events, pinned by
-`projection_version` (currently `1`). Supported versions are advertised by the
-API; an unsupported version is refused rather than approximated.
+`projection_version`. Supported versions are advertised by the API; an
+unsupported version is refused rather than approximated.
+
+| Version | Status | What it reads |
+|---|---|---|
+| `1` | Default, frozen | Message `text`, capture-gap `dropped_events`, fault `kind` and `target`. Arguments and results fall back to `request`/`response` when falsy, so `0`, `false`, `""` and `[]` project as the other field or `null`. |
+| `2` | Opt in with `projection_version=2` or `--projection-version 2` | The names schemas/v1 and the SDK emit: message `content`; capture-gap `after_sequence`, `expected_count` and `detail`; fault `fault_type` and `target_invocation_id`. Arguments and results are taken when present, so falsy values are kept. |
+
+Version 1 never reads a message's `content`, so two runs that differ only in a
+message hash the same under it. Use version 2 to verify that a recording's
+payloads are unchanged. Version 1 output and its published golden hashes are
+unchanged, and it remains the default in the API, the CLI and `openapi.yaml`.
+The legacy `/projects/{project_id}/recordings/{recording_id}/projection` route
+accepts only version 1.
 
 Ordering is derived from **causality and sequence, never arrival order and
 never wall-clock time**. `occurred_at` is presentation metadata: a test
@@ -56,6 +68,16 @@ Streamed content uses the `chunk` and `chunk_index` fields published in
 Google ADK adapter emit, and the fields playback and stream reconstruction
 read. A regression test asserts all four agree, because a producer/consumer
 field-name split silently drops streamed content from every projection.
+
+Stream reconstruction checks each invocation's `chunk_index` values against
+their causal order. A missing, duplicate or out-of-order index marks the
+stream `truncated` and adds `chunk_gaps`, which names each index and its
+problem (`missing`, `duplicate` or `out_of_order`, with the chunk's
+`event_id` where one exists). A duplicate chunk is dropped, so its text is
+never presented twice. A stream whose indexes run contiguously from 0 has no
+`chunk_gaps` and reconstructs exactly as before. A chunk without an index is
+presented as recorded and is not checked. An index that is not a
+non-negative integer makes the stream unreconstructable.
 
 ## REST interface
 

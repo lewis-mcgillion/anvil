@@ -10,6 +10,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from .database import project_connection
@@ -85,6 +86,17 @@ def require_storable(value: object) -> None:
 
 class Conflict(ValueError):
     pass
+
+
+def is_unique_violation(error: IntegrityError) -> bool:
+    """Whether an insert collided with an existing key.
+
+    Identifiers are global, but row-level security hides other projects'
+    rows from the lookups that precede an insert. A collision with an
+    invisible row therefore surfaces only as this violation, and is answered
+    as the same conflict a visible one gets.
+    """
+    return getattr(error.orig, "sqlstate", None) == "23505"
 
 
 class RunNotFound(ValueError):
@@ -163,12 +175,13 @@ async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
     async with project_connection(engine, project_id) as connection:
         if limits is not None:
             await claim_in_flight_slot(connection, project_id, limits)
-        status = (await connection.execute(text("""
-            SELECT capture_status FROM runs WHERE id = :run AND project_id = :project FOR UPDATE
-        """), {"run": run_id, "project": project_id})).scalar_one_or_none()
-        if status is None:
+        run = (await connection.execute(text("""
+            SELECT capture_status, capture_bytes FROM runs
+            WHERE id = :run AND project_id = :project FOR UPDATE
+        """), {"run": run_id, "project": project_id})).first()
+        if run is None:
             raise RunNotFound("Run not found")
-        if status != "open":
+        if run.capture_status != "open":
             raise Conflict("Run is sealed or unavailable")
         row = (await connection.execute(text("""
             SELECT next_sequence FROM run_streams
@@ -176,46 +189,64 @@ async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
         """), {"project": project_id, "run": run_id, "stream": stream_id})).first()
         if row is None:
             raise ValueError("Unknown or inaccessible stream")
-        current_bytes = (await connection.execute(text("""
-            SELECT COALESCE((SELECT sum(octet_length(payload::text)) FROM events
-                     WHERE project_id = :project AND run_id = :run), 0)
-                 + COALESCE((SELECT sum(size_bytes) FROM artifacts
-                     WHERE project_id = :project AND run_id = :run), 0)
-        """), {"project": project_id, "run": run_id})).scalar_one()
-        sizes = {event.event_id: len(json.dumps(event.payload, separators=(",", ":")).encode())
-                 for event in events}
+        # Every stored event and artifact is charged to capture_bytes, so the run's
+        # size is read, not re-measured over all of its events on every batch.
+        current_bytes = run.capture_bytes
+        stored = dict((await connection.execute(text("""
+            SELECT event_id, content_hash FROM events
+            WHERE project_id = :project AND event_id = ANY(:events)
+        """), {"project": project_id, "events": [event.event_id for event in events]})).all())
         sequence = row.next_sequence
+        new = []
         for event in events:
             digest = event_hash(event)
-            existing = (await connection.execute(text("""
-                SELECT content_hash FROM events WHERE project_id = :project AND event_id = :event
-            """), {"project": project_id, "event": event.event_id})).scalar_one_or_none()
-            if existing is not None:
-                if existing != digest:
+            if event.event_id in stored:
+                if stored[event.event_id] != digest:
                     raise Conflict("Event identity reused with different contents")
                 duplicates += 1
                 continue
             if event.sequence != sequence:
                 raise Conflict("Sequence mismatch")
-            if current_bytes + sizes[event.event_id] > MAX_RUN_BYTES:
+            size = len(json.dumps(event.payload, separators=(",", ":")).encode())
+            if current_bytes + size > MAX_RUN_BYTES:
                 raise PayloadTooLarge("Run storage limit exceeded")
-            await connection.execute(text("""
-                INSERT INTO events (event_id, project_id, run_id, stream_id, sequence,
-                  schema_version, event_type, occurred_at, trace_id, span_id,
-                  parent_event_ids, invocation_id, payload, content_hash, replay_safe)
-                VALUES (:event, :project, :run, :stream, :sequence, '1', :type,
-                  :occurred_at, :trace_id, :span_id, CAST(:parents AS jsonb),
-                  :invocation, CAST(:payload AS jsonb), :hash, :replay_safe)
-            """), {"event": event.event_id, "project": project_id, "run": run_id,
-                   "stream": stream_id, "sequence": event.sequence, "type": event.type,
-                   "occurred_at": event.occurred_at, "trace_id": event.trace_id,
-                   "span_id": event.span_id, "parents": json.dumps([str(item) for item in event.parent_event_ids]),
-                   "invocation": event.invocation_id, "payload": json.dumps(event.payload),
-                   "hash": digest, "replay_safe": event.replay_safe})
+            new.append((event, digest))
             sequence += 1
             accepted += 1
-            charged += sizes[event.event_id]
-            current_bytes += sizes[event.event_id]
+            charged += size
+            current_bytes += size
+        if new:
+            try:
+                await connection.execute(text("""
+                    INSERT INTO events (event_id, project_id, run_id, stream_id, sequence,
+                      schema_version, event_type, occurred_at, trace_id, span_id,
+                      parent_event_ids, invocation_id, payload, content_hash, replay_safe)
+                    SELECT event_id, :project, :run, :stream, sequence, '1', event_type,
+                      occurred_at, trace_id, span_id, parent_event_ids, invocation_id,
+                      payload, content_hash, replay_safe
+                    FROM unnest(CAST(:ids AS uuid[]), CAST(:sequences AS bigint[]),
+                      CAST(:types AS text[]), CAST(:occurred AS timestamptz[]),
+                      CAST(:traces AS text[]), CAST(:spans AS text[]), CAST(:parents AS jsonb[]),
+                      CAST(:invocations AS uuid[]), CAST(:payloads AS jsonb[]),
+                      CAST(:hashes AS bytea[]), CAST(:replay_safe AS boolean[]))
+                      AS batch(event_id, sequence, event_type, occurred_at, trace_id, span_id,
+                        parent_event_ids, invocation_id, payload, content_hash, replay_safe)
+                """), {"project": project_id, "run": run_id, "stream": stream_id,
+                       "ids": [event.event_id for event, _ in new],
+                       "sequences": [event.sequence for event, _ in new],
+                       "types": [event.type for event, _ in new],
+                       "occurred": [event.occurred_at for event, _ in new],
+                       "traces": [event.trace_id for event, _ in new],
+                       "spans": [event.span_id for event, _ in new],
+                       "parents": [json.dumps([str(item) for item in event.parent_event_ids]) for event, _ in new],
+                       "invocations": [event.invocation_id for event, _ in new],
+                       "payloads": [json.dumps(event.payload) for event, _ in new],
+                       "hashes": [digest for _, digest in new],
+                       "replay_safe": [event.replay_safe for event, _ in new]})
+            except IntegrityError as error:
+                if is_unique_violation(error):
+                    raise Conflict("Event identity already exists") from None
+                raise
         await charge_open_bytes(connection, project_id, run_id, charged, limits)
         if accepted:
             await connection.execute(text("""

@@ -51,6 +51,11 @@ Native links, forms, selects and buttons support keyboard use; a skip link focus
 the main landmark without changing the hash route. Data and errors are rendered
 as text, never raw HTML.
 
+Opening the event inspector moves focus into it. The event timeline is a single
+tab stop: arrow keys, Page Up, Page Down, Home and End move the selection, the
+selected row is marked `aria-current="true"` and highlighted, and a polite live
+region announces its position and type.
+
 ## Failure, cancellation and cleanup
 
 Loading, no visible projects, unavailable project, forbidden access, expired key,
@@ -83,6 +88,11 @@ project in the path or in a required `project_id` query parameter:
   that resumes with `Last-Event-ID`.
 - `GET /v1/recordings/{recording_id}?project_id=...` returns manifest
   eligibility.
+
+Watching a run refreshes the first page of the run list at most once a second,
+however many frames arrive, and merges it into the runs already loaded. When the
+stream ends the Watch control returns to idle and a status says live updates
+ended.
 
 The run explorer (#74) and read-only event inspector (#75) are implemented.
 The inspector loads event pages explicitly and renders only a bounded window of
