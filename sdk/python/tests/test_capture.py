@@ -530,3 +530,63 @@ def test_refused_gap_marker_is_sent_later_so_the_loss_stays_visible() -> None:
     assert gap["payload"]["expected_count"] == 1
     assert gap["payload"]["after_sequence"] == gap["sequence"] - 1
     assert_contract(stored)
+
+
+class FailingOnceTransport(RecordingTransport):
+    """Raises an error outside the CaptureError hierarchy on the first batch."""
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__()
+        self.error: BaseException | None = error
+
+    def post(self, path: str, body: bytes, idempotency_key: str, timeout: float) -> Response:
+        if self.error is not None and path.endswith("events:batch"):
+            error, self.error = self.error, None
+            self.calls.append((path, body, idempotency_key, timeout))
+            raise error
+        return super().post(path, body, idempotency_key, timeout)
+
+
+def _types_after_first_batch(transport: RecordingTransport) -> list[str]:
+    return [e["type"] for _, body, _, _ in transport.calls[1:] for e in json.loads(body)["events"]]
+
+
+def test_unexpected_transport_error_costs_one_batch_and_export_continues() -> None:
+    transport = FailingOnceTransport(ConnectionResetError("reset by peer"))
+    sdk = client(transport)
+    with sdk.run("agent", run_id=uuid7()) as run:
+        with pytest.raises(CaptureIncomplete):
+            sdk.flush(5)
+        assert sdk.status.failed_batches == 1
+        assert sdk.status.incomplete
+        run.message("user", "later")
+    with pytest.raises(CaptureIncomplete):
+        sdk.flush(5)
+    sdk_status = sdk.status
+    with pytest.raises(CaptureIncomplete):
+        sdk.close()
+    assert sdk_status.failed_batches == 1
+    assert sdk_status.buffered_events == 0
+    assert _types_after_first_batch(transport) == ["capture.gap", "message.created", "run.completed"]
+
+
+def test_unparseable_acknowledgement_is_a_failed_batch_and_export_continues() -> None:
+    transport = RecordingTransport()
+    transport.responses = [Response(200, {}, b"[" * 60000)]
+    sdk = client(transport)
+    with sdk.run("agent", run_id=uuid7()) as run:
+        with pytest.raises(CaptureIncomplete):
+            sdk.flush(5)
+        assert sdk.status.incomplete
+        assert sdk.status.failed_batches == 1
+        run.message("user", "later")
+    with pytest.raises(CaptureIncomplete):
+        sdk.close()
+    assert sdk.status.failed_batches == 1
+    assert _types_after_first_batch(transport) == ["capture.gap", "message.created", "run.completed"]
+
+
+def test_deeply_nested_acknowledgement_is_a_capture_error() -> None:
+    from anvil._transport import acknowledged
+    with pytest.raises(CaptureError, match="invalid event batch acknowledgement"):
+        acknowledged(Response(200, {}, b"[" * 60000), 1)

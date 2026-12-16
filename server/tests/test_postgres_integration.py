@@ -233,21 +233,29 @@ async def test_kind_specific_job_claim(engine):
 
 @pytest.mark.asyncio
 async def test_kind_specific_worker_recovers_expired_lease(engine):
+    # acquire_kind claims the oldest seal job in the project, so the test gets
+    # a project of its own: other tests and earlier runs leave seal jobs behind.
+    project = new_uuid7()
+    async with project_connection(engine, project) as connection:
+        await connection.execute(text("""
+            INSERT INTO projects (id, organization_id, slug, name)
+            VALUES (:project, '0199b167-0000-7000-8000-000000000001', :slug, 'Lease recovery')
+        """), {"project": project, "slug": f"lease-{project}"})
     queue = JobQueue(engine, timedelta(seconds=30))
     job_id, first_token, second_token = new_uuid7(), new_uuid7(), new_uuid7()
-    await queue.create(PROJECT, job_id, "seal")
-    assert (await queue.acquire_kind(PROJECT, first_token, "seal"))["id"] == job_id
-    async with project_connection(engine, PROJECT) as connection:
+    await queue.create(project, job_id, "seal")
+    assert (await queue.acquire_kind(project, first_token, "seal"))["id"] == job_id
+    async with project_connection(engine, project) as connection:
         await connection.execute(text("""
             UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second'
             WHERE project_id = :project AND id = :job
-        """), {"project": PROJECT, "job": job_id})
-    claim = await queue.acquire_kind(PROJECT, second_token, "seal")
+        """), {"project": project, "job": job_id})
+    claim = await queue.acquire_kind(project, second_token, "seal")
     assert claim["id"] == job_id
     assert claim["attempts"] == 2
     with pytest.raises(LeaseLost):
-        await queue.complete(PROJECT, job_id, first_token, "succeeded")
-    await queue.complete(PROJECT, job_id, second_token, "succeeded")
+        await queue.complete(project, job_id, first_token, "succeeded")
+    await queue.complete(project, job_id, second_token, "succeeded")
 
 
 @pytest.mark.asyncio
@@ -911,6 +919,51 @@ async def test_an_identical_candidate_passes_and_has_no_findings(engine):
     assert page == [] and cursor is None
 
 
+def _chained_tool_events(run_id, stream_id, calls):
+    """A run of ``calls`` sequential tool calls, each caused by the previous result."""
+    common = {"schema_version": "1", "run_id": run_id, "stream_id": stream_id,
+              "occurred_at": datetime.now(timezone.utc), "replay_safe": True}
+    events = [Event(**common, event_id=new_uuid7(), sequence=0, type="run.started",
+                    payload={"agent": {"name": "demo"}})]
+    for number in range(calls):
+        invocation, request_id = new_uuid7(), new_uuid7()
+        events.append(Event(**common, event_id=request_id, sequence=len(events),
+                            type="tool.requested", invocation_id=invocation,
+                            parent_event_ids=[events[-1].event_id],
+                            payload={"tool_name": "step", "arguments": {"n": number}}))
+        events.append(Event(**common, event_id=new_uuid7(), sequence=len(events),
+                            type="tool.completed", invocation_id=invocation,
+                            parent_event_ids=[request_id],
+                            payload={"tool_name": "step", "result": {"n": number}}))
+    events.append(Event(**common, event_id=new_uuid7(), sequence=len(events), type="run.completed",
+                        parent_event_ids=[events[-1].event_id], payload={"outcome": "succeeded"}))
+    return events
+
+
+async def _sealed_chained_run(engine, calls):
+    run_id, stream_id = await create_run(engine, PROJECT)
+    events = _chained_tool_events(run_id, stream_id, calls)
+    for start in range(0, len(events), 500):
+        await ingest(engine, PROJECT, run_id, stream_id, events[start:start + 500])
+    return run_id, await seal_run(engine, PROJECT, run_id)
+
+
+@pytest.mark.asyncio
+async def test_a_comparison_of_two_10k_event_runs_finishes_within_five_seconds(engine):
+    _, baseline = await _sealed_chained_run(engine, 4999)
+    candidate_run, _ = await _sealed_chained_run(engine, 4999)
+    queued = await create_comparison(engine, PROJECT,
+                                     baseline_recording_id=UUID(baseline["recording_id"]),
+                                     candidate_run_id=candidate_run)
+    started = time.perf_counter()
+    assert await process_comparison(engine, PROJECT, queued["job_id"])
+    elapsed = time.perf_counter() - started
+    resolved = await get_comparison(engine, PROJECT, queued["comparison_id"])
+    assert resolved["status"] == "succeeded"
+    assert resolved["deterministic"] == "pass"
+    assert elapsed < 5, elapsed
+
+
 @pytest.mark.asyncio
 async def test_comparison_inputs_are_validated_before_a_job_exists(engine):
     baseline_recording = await _sealed_baseline(engine, {"sku": "ABC"})
@@ -1345,3 +1398,18 @@ async def test_runtime_role_sees_and_changes_only_the_scoped_project(engine):
         assert foreign.rowcount == 0
         scoped = await connection.execute(text("UPDATE projects SET name = name"))
         assert scoped.rowcount == 1
+
+
+@pytest.mark.asyncio
+async def test_ready_reads_migrations_as_the_runtime_role_which_cannot_write_them(engine, monkeypatch):
+    monkeypatch.setattr(app.state, "engine", engine, raising=False)
+    monkeypatch.setattr(app.state, "cursor_secret", b"0123456789abcdef0123456789abcdef", raising=False)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/health/ready")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "ok"}
+
+    from sqlalchemy.exc import ProgrammingError
+    with pytest.raises(ProgrammingError, match="permission denied"):
+        async with engine.begin() as connection:
+            await connection.execute(text("INSERT INTO schema_migrations (version) VALUES ('9999_forged')"))
