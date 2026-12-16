@@ -63,6 +63,18 @@ name stays readable:
 - `NAME=value` and `NAME: value` assignments, wherever the credential word sits
   in the name: `client_secret=…` and `AWS_SECRET_ACCESS_KEY=…` become
   `client_secret=[REDACTED]`, while `tokenizer=bpe` and `sort_key=…` are kept.
+  Every name in the string is judged, including names inside another
+  assignment's value. An innocent name such as `https:` or `env:` never hides
+  what follows it, so `curl https://h/p?access_token=…&x=1` becomes
+  `curl https://h/p?access_token=[REDACTED]&x=1`, `env: DB_PASSWORD=…` becomes
+  `env: DB_PASSWORD=[REDACTED]`, and `x=y=DB_PASSWORD=…` is caught too.
+- Query strings: a bare value also ends at an `&` that starts another
+  parameter (`&name=`), so only the credential parameters are replaced and
+  `?code=…&refresh_token=…&page=2` keeps `code` and `page`. An `&` followed by
+  anything else is part of the value, so `password=abc&defghij` is replaced
+  whole. A name straight after `://` is URL userinfo or a host and is left to
+  the userinfo rule below, so `https://oauth2accesstoken:…@gcr.io/x` keeps its
+  host.
 - Quoted values after `=` or `:`, as in shell exports and YAML:
   `export DB_PASSWORD="correct horse battery staple"` becomes
   `export DB_PASSWORD="[REDACTED]"`, and `API_TOKEN='…'` likewise. The quotes
@@ -120,8 +132,11 @@ Every pattern is bounded, so scanning stays linear in the length of the string
 however it is crafted. YAML blocks are walked line by line rather than with a
 regex, and each scan resumes after the lines it walked. The tests in
 `server/tests/test_capture_policy.py` time each pattern on adversarial input
-such as long runs of `a="`, unterminated quotes, repeated block headers and
-deep indentation.
+such as long runs of `a="`, unterminated quotes, repeated block headers,
+deep indentation, long query strings, many `a=b&` pairs and nested `x=y=z`
+chains. Named assignments are scanned name first: each name is read once, an
+innocent one resumes the scan after its `=` or `:`, and a value is read only
+after a credential name.
 
 Nesting is walked to a bounded depth. A payload too deep to inspect is
 rejected rather than stored unexamined — the policy never stores what it could

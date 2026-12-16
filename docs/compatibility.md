@@ -373,6 +373,30 @@ exported before this change that holds one of these forms, such as
 imported. No published fixture or canonical hash changes. See
 [capture-policy.md](capture-policy.md#what-it-removes).
 
+## Server redaction inside innocent assignments
+
+The server's mandatory capture policy used to read `NAME=value` and
+`NAME: value` assignments in one pass that skipped over every value it
+matched, so an innocent name hid the credentials in its value:
+`https://h/p?access_token=…`, `env: DB_PASSWORD=…` and
+`see https://h/cb?client_secret=…` were stored in cleartext. Every name in a
+string is now judged, including names inside another assignment's value and
+query parameters, and those credentials are redacted. A bare value now also
+ends at an `&` that starts another query parameter, so
+`access_token=…&page=2` keeps `&page=2` where it used to be replaced along
+with the token. This changes default redaction behavior, which this policy
+lists as breaking, and is made deliberately because a stored credential is a
+defect, not a contract. Events captured from now on that hold these forms are
+stored with `[REDACTED]` and lose replay eligibility. Stored events are not
+rewritten.
+
+Verified import applies the same policy and refuses with `400 invalid_request`
+any archive that it would redact (`import_verified_recording`). An archive
+exported before this change that holds a credential inside an innocent value,
+such as `https://h/p?access_token=…`, can therefore no longer be imported. No
+published fixture or canonical hash changes. See
+[capture-policy.md](capture-policy.md#what-it-removes).
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one

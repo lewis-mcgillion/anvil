@@ -91,18 +91,27 @@ _NAME = r"[A-Za-z0-9_.-]{1,128}"
 # `"name": "value"`, as in a JSON document carried inside a string.
 _QUOTED_ASSIGNMENT = re.compile(
     rf'"(?P<name>{_NAME})"(?P<sep>\s{{0,16}}:\s{{0,16}})"(?P<value>(?:[^"\\]|\\.){{1,4096}})"')
-# `name="value"` or `name: 'value'`, as in shell exports and YAML. A quoted
-# value may hold spaces but not its own quote or a line break: honouring
-# backslash escapes would let one opening quote scan past every later one, so
-# each start could cost the full 4096 steps. Without them a value ends at the
-# next quote of its kind, and the values a scan tries never overlap.
-_QUOTED_VALUE_ASSIGNMENT = re.compile(
-    rf"(?<![A-Za-z0-9_.-])(?P<name>{_NAME})(?P<sep>\s{{0,16}}[:=]\s{{0,16}})"
-    r"(?:\"(?P<double>[^\"\n]{6,4096})\"|'(?P<single>[^'\n]{6,4096})')")
-# `name=value` or `name: value`, as in environment dumps, logs and configs.
-_BARE_ASSIGNMENT = re.compile(
-    rf"(?<![A-Za-z0-9_.-])(?P<name>{_NAME})(?P<sep>\s{{0,16}}[:=]\s{{0,16}})"
-    r"(?P<value>[^\s,;\"']{6,4096})")
+# `name=value`, `name: value`, `name="value"` and `name: 'value'`, as in
+# environment dumps, logs, configs, shell exports and YAML. A scan finds each
+# name and its separator first, and reads a value only after a credential
+# name. An innocent name consumes nothing past its separator, so its value is
+# scanned for names like any other text: `https://h/p?access_token=...` and
+# `env: DB_PASSWORD=...` cannot hide the credential behind `https:` or `env:`.
+# A name straight after `://` is URL userinfo or a host, which
+# `_URL_PASSWORD` handles without swallowing the host.
+_ASSIGNMENT_HEAD = re.compile(
+    rf"(?<![A-Za-z0-9_.-])(?<!://)(?P<name>{_NAME})(?P<sep>\s{{0,16}}[:=]\s{{0,16}})")
+# A quoted value may hold spaces but not its own quote or a line break:
+# honouring backslash escapes would let one opening quote scan past every
+# later one, so each start could cost the full 4096 steps. Without them a value
+# ends at the next quote of its kind, and the values a scan tries never overlap.
+_QUOTED_VALUE = re.compile(r"\"(?P<double>[^\"\n]{6,4096})\"|'(?P<single>[^'\n]{6,4096})'")
+# A bare value ends at whitespace, `,`, `;` or a quote, and at an `&` that
+# starts another query parameter (`&name=`), so `?access_token=...&page=2`
+# keeps `page=2`. An `&` followed by anything else stays in the value, so a
+# password holding `&` is still removed whole.
+_BARE_VALUE = re.compile(
+    rf"(?:[^\s,;\"'&]|&(?!{_NAME}=)){{6,4096}}")
 # The password in URL userinfo: `scheme://user:password@host`.
 _URL_PASSWORD = re.compile(
     r"(?<![A-Za-z0-9+.-])(?P<prefix>[A-Za-z][A-Za-z0-9+.-]{0,31}://[^/\s:@]{0,256}:)"
@@ -125,19 +134,40 @@ _YAML_BLOCK_HEADER = re.compile(
     r"[|>][1-9+-]{0,2}[ \t]{0,64}(?:#[^\r\n]{0,1024})?\r?$\n?")
 
 
-def _redact_named(match: re.Match[str]) -> str:
+def _redact_json_pair(match: re.Match[str]) -> str:
     if not is_credential_key(match["name"]):
         return match[0]
-    quote = '"' if match[0].startswith('"') else ""
-    value = f'"{MARKER}"' if quote else MARKER
-    return f'{quote}{match["name"]}{quote}{match["sep"]}{value}'
+    return f'"{match["name"]}"{match["sep"]}"{MARKER}"'
 
 
-def _redact_quoted_value(match: re.Match[str]) -> str:
-    if not is_credential_key(match["name"]):
-        return match[0]
-    quote = '"' if match["double"] is not None else "'"
-    return f'{match["name"]}{match["sep"]}{quote}{MARKER}{quote}'
+def _redact_assignments(value: str) -> str:
+    """Replace the value after every credential name, quoted or bare.
+
+    Each name start is tried once: an innocent name resumes the scan after its
+    separator, and a credential resumes it after the value it replaced. A
+    name, a separator and a value are each bounded, so every position costs a
+    bounded number of steps and the scan stays linear.
+    """
+    parts: list[str] = []
+    position = search_from = 0
+    while (head := _ASSIGNMENT_HEAD.search(value, search_from)) is not None:
+        search_from = head.end()
+        if not is_credential_key(head["name"]):
+            continue
+        if (quoted := _QUOTED_VALUE.match(value, head.end())) is not None:
+            quote = '"' if quoted["double"] is not None else "'"
+            replacement, end = f"{quote}{MARKER}{quote}", quoted.end()
+        elif (bare := _BARE_VALUE.match(value, head.end())) is not None:
+            replacement, end = MARKER, bare.end()
+        else:
+            continue
+        parts.append(value[position:head.end()])
+        parts.append(replacement)
+        position = search_from = end
+    if not parts:
+        return value
+    parts.append(value[position:])
+    return "".join(parts)
 
 
 def _redact_yaml_blocks(value: str) -> str:
@@ -220,9 +250,8 @@ def _redact_values(value: str) -> str:
     value = _redact_private_keys(value)
     value = _BASIC_AUTHORIZATION.sub(lambda match: f"{match['prefix']}{MARKER}", value)
     value = _redact_yaml_blocks(value)
-    value = _QUOTED_ASSIGNMENT.sub(_redact_named, value)
-    value = _QUOTED_VALUE_ASSIGNMENT.sub(_redact_quoted_value, value)
-    value = _BARE_ASSIGNMENT.sub(_redact_named, value)
+    value = _QUOTED_ASSIGNMENT.sub(_redact_json_pair, value)
+    value = _redact_assignments(value)
     return _URL_PASSWORD.sub(lambda match: f"{match['prefix']}{MARKER}@", value)
 
 

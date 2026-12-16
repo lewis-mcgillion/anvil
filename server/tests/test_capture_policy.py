@@ -610,3 +610,110 @@ class TestCredentialShapeBoundaries:
         started = time.perf_counter()
         enforce("tool.requested", {"text": value})
         assert time.perf_counter() - started < 2.0
+
+
+class TestShieldedCredentials:
+    """#448: a non-credential assignment's value must not hide a credential."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("curl https://h/p?access_token=SECRETVALUE123&x=1",
+         f"curl https://h/p?access_token={MARKER}&x=1"),
+        ("env: DB_PASSWORD=SECRETVALUE123", f"env: DB_PASSWORD={MARKER}"),
+        ("see https://h/cb?client_secret=SECRETVALUE123",
+         f"see https://h/cb?client_secret={MARKER}"),
+        ("GET /cb?refresh_token=SECRETVALUE123", f"GET /cb?refresh_token={MARKER}"),
+        ("redirect:https://h/#id_token=SECRETVALUE123", f"redirect:https://h/#id_token={MARKER}"),
+    ])
+    def test_a_credential_inside_an_innocent_value_is_redacted(self, text, expected):
+        result, redacted = enforce("tool.requested", {"log": text, "replay_safe": True})
+        assert result["log"] == expected
+        assert redacted == ["/log"] and result["replay_safe"] is False
+
+    def test_only_the_credential_parameters_of_a_query_string_are_redacted(self):
+        text = ("https://h/cb?code=abcdef123&state=xyz987654&refresh_token=SECRETVALUE123"
+                "&scope=openid+profile&id_token=OTHERSECRET99&page=2")
+        result, _ = enforce("tool.requested", {"url": text})
+        assert result["url"] == (f"https://h/cb?code=abcdef123&state=xyz987654"
+                                 f"&refresh_token={MARKER}&scope=openid+profile"
+                                 f"&id_token={MARKER}&page=2")
+
+    @pytest.mark.parametrize("text, expected", [
+        ("x=y=DB_PASSWORD=SECRETVALUE123", f"x=y=DB_PASSWORD={MARKER}"),
+        ("cmd: env API_TOKEN=SECRETVALUE123 run", f"cmd: env API_TOKEN={MARKER} run"),
+        ("args=--url=https://h/?api_key=SECRETVALUE123",
+         f"args=--url=https://h/?api_key={MARKER}"),
+        ("a='DB_PASSWORD=\"SECRETVALUE123\"'", f"a='DB_PASSWORD=\"{MARKER}\"'"),
+    ])
+    def test_a_credential_nested_in_an_assignment_chain_is_redacted(self, text, expected):
+        result, _ = enforce("tool.requested", {"log": text})
+        assert result["log"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        # `&` ends a value only where a parameter follows it, so a password
+        # holding `&` loses all of it.
+        ("password=abcdefgh&x=1", f"password={MARKER}&x=1"),
+        ("password=abc&defghij", f"password={MARKER}"),
+        ("password=abcdefgh&&x", f"password={MARKER}"),
+        ("password=abcdefgh& x=1", f"password={MARKER} x=1"),
+    ])
+    def test_an_ampersand_ends_a_value_only_before_another_parameter(self, text, expected):
+        result, _ = enforce("tool.requested", {"log": text})
+        assert result["log"] == expected
+
+    @pytest.mark.parametrize("text", [
+        "https://h/search?q=tokenizer&sort_key=created_at_desc&page=2",
+        "https://db.internal:5432/x?user=admin&sslmode=require",
+        "env: TOKENIZER=bpe-large-v2 SORT_KEY=created_at_desc",
+        "x=y=z=tokenizer=bpe-large-v2",
+        "https://h/p?max_tokens=4096&auth=none",
+    ])
+    def test_innocent_query_strings_and_chains_are_kept(self, text):
+        result, redacted = enforce("tool.requested", {"log": text})
+        assert result["log"] == text and redacted == []
+
+    def test_url_userinfo_with_a_credential_named_user_keeps_the_host(self):
+        text = "https://oauth2accesstoken:ya29secretvalue@gcr.io/v2/x"
+        result, _ = enforce("tool.requested", {"url": text})
+        assert result["url"] == f"https://oauth2accesstoken:{MARKER}@gcr.io/v2/x"
+
+    @pytest.mark.parametrize("value", [
+        "https://h/p?" + "a=b&" * 100_000,
+        "?" + "access_token=SECRETVALUE123&" * 20_000,
+        "x=" + "y=" * 100_000 + "z",
+        "x=y=" * 50_000,
+        "a:" * 100_000,
+        "https://h/p?" + "abcdefgh=" * 50_000,
+        "password=" + "a&" * 100_000,
+        "password=" + ("&" + "a" * 127) * 2_000,
+        "password=abcdefgh" + "&" * 200_000,
+        "token=" + "&a" * 100_000 + "=",
+        "x=" + "&" + "a" * 200_000 + "=",
+        "a=" + "/b=" * 70_000,
+        "a=b " * 50_000,
+    ])
+    def test_query_strings_and_chains_are_scanned_in_linear_time(self, value):
+        import time
+
+        started = time.perf_counter()
+        enforce("tool.requested", {"text": value})
+        assert time.perf_counter() - started < 2.0
+
+    @pytest.mark.parametrize("unit", [
+        "a=b&", "x=y=", "access_token=SECRETVALUE123&", "q=tokenizer&", "e:p=",
+    ])
+    def test_scan_time_scales_linearly_with_input_length(self, unit):
+        import time
+
+        def best_of_three(repeats):
+            text = unit * repeats
+            timings = []
+            for _ in range(3):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        small, large = best_of_three(5_000), best_of_three(40_000)
+        # Eight times the input; quadratic work would take about 64 times as
+        # long. The slack absorbs timer noise on a busy machine.
+        assert large < small * 24 + 0.05
