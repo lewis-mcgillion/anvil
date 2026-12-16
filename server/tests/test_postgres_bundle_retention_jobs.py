@@ -392,6 +392,20 @@ async def test_retention_deletes_only_expired_sealed_unheld_runs(engine):
 
 
 @pytest.mark.asyncio
+async def test_one_sweep_queues_every_expired_run_beyond_its_batch_size(engine):
+    project_id = await fresh_project(engine)
+    await set_retention(engine, project_id, 1)
+    runs = [(await sealed_recording(engine, project_id))[0] for _ in range(5)]
+    for run_id in runs:
+        await age(engine, project_id, run_id, 3)
+
+    assert await sweep_retention(engine, project_id, limit=2) == 5
+    assert await sweep_retention(engine, project_id, limit=2) == 0
+    for run_id in runs:
+        assert await retention_job(engine, project_id, run_id) is not None
+
+
+@pytest.mark.asyncio
 async def test_retention_honors_a_hold_set_after_deletion_is_queued(engine):
     project_id = await fresh_project(engine)
     await set_retention(engine, project_id, 1)

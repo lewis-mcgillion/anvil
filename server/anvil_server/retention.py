@@ -31,7 +31,22 @@ EXPIRED_RUNS_SQL = """
 """
 
 
-async def sweep_retention(engine: AsyncEngine, project_id: UUID, limit: int = 100) -> int:
+# The worker sweeps at most once a minute, so one sweep queues the whole
+# backlog: batches of `limit` runs, each in its own short transaction, until a
+# batch comes back short. max_batches bounds a single pass (10,000 runs at the
+# defaults); anything beyond it is picked up by the next sweep.
+async def sweep_retention(engine: AsyncEngine, project_id: UUID, limit: int = 100,
+                          max_batches: int = 100) -> int:
+    queued = 0
+    for _ in range(max_batches):
+        found, batch_queued = await _sweep_batch(engine, project_id, limit)
+        queued += batch_queued
+        if found < limit:
+            break
+    return queued
+
+
+async def _sweep_batch(engine: AsyncEngine, project_id: UUID, limit: int) -> tuple[int, int]:
     async with project_connection(engine, project_id) as connection:
         await connection.execute(text("""
             SELECT pg_advisory_xact_lock(hashtextextended(:lock, 0))
@@ -57,4 +72,4 @@ async def sweep_retention(engine: AsyncEngine, project_id: UUID, limit: int = 10
                 VALUES (:id, :project, 'run', :run, :job, 'retention')
             """), {"id": new_uuid7(), "project": project_id, "run": run_id, "job": job_id})
             queued += 1
-    return queued
+    return len(expired), queued
