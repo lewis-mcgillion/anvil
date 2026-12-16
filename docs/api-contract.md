@@ -99,7 +99,7 @@ creates another.
 
 | Scope | Permits |
 |---|---|
-| `capture:write` | Create runs, ingest event batches, upload artifacts, seal runs. Cannot read or replay. |
+| `capture:write` | Create runs, ingest event batches, upload artifacts, seal runs. Cannot read or replay. A key with it may add only `metrics:read`. |
 | `runs:read` | Read projects, runs, events, recordings, projections, comparisons; export and download recordings. |
 | `replay:write` | Register agent versions, request re-executions, imports, comparisons. |
 | `suites:write` | Create suites, compile versions, start suite runs. |
