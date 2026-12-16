@@ -175,6 +175,14 @@ class TestInput:
         source = (FIXTURES / "coding-agent.valid.json").read_text()
         assert parse_policy(source) == parse_policy(source.encode())
 
+    @pytest.mark.parametrize("source", [
+        "9" * 5000,
+        policy().replace('"rules": []', '"rules": [], "description": ' + "9" * 5000),
+    ], ids=["bare", "nested"])
+    def test_an_integer_too_long_to_parse_is_refused(self, source: str):
+        with pytest.raises(PolicyError, match="^invalid JSON: "):
+            parse_policy(source)
+
     def test_non_utf8_is_refused(self):
         with pytest.raises(PolicyError, match="^policy is not UTF-8$"):
             parse_policy(b'{"schema_version": "1", "default": "\xff", "rules": []}')

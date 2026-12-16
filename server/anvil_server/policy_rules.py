@@ -171,6 +171,11 @@ def parse_policy(source: str | bytes) -> Policy:
         raise PolicyError(f"invalid JSON: {exc}") from exc
     except RecursionError as exc:
         raise PolicyError("policy nests JSON too deeply") from exc
+    except PolicyError:
+        raise
+    except ValueError as exc:
+        # json.loads refuses integer literals past Python's digit limit with a plain ValueError.
+        raise PolicyError(f"invalid JSON: {exc}") from exc
     try:
         policy = Policy.model_validate_json(text)
     except ValidationError as exc:
