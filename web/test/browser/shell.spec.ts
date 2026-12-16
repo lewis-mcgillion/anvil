@@ -696,6 +696,43 @@ test("resubmitting a lookup with the same ID fetches it again", async ({ page })
   await expect.poll(() => counts.events).toBeGreaterThan(eventsBefore);
 });
 
+test("submitting one lookup form leaves the other inspector alone", async ({ page }) => {
+  const comparisonId = "0199b167-0000-7000-8000-000000000021";
+  const runId = "0199b167-0000-7000-8000-000000000023";
+  const counts = { comparison: 0, events: 0 };
+  await projects(page, [first]);
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [], next_cursor: null } }));
+  await page.route("**/v1/runs/*/events?*", (route) => {
+    counts.events++;
+    return route.fulfill({ json: eventPage(runId, 0, null) });
+  });
+  await page.route("**/v1/comparisons/**", (route) => {
+    if (new URL(route.request().url()).pathname.endsWith("/divergences")) {
+      return route.fulfill({ json: { items: [], next_cursor: null } });
+    }
+    counts.comparison++;
+    return route.fulfill({ json: { id: comparisonId, status: "succeeded", deterministic: "pass",
+      judge: "not_run", infrastructure: "ok", alignment_confidence: "high" } });
+  });
+  await page.goto("/");
+  await signIn(page);
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await page.getByLabel("Run ID").fill(runId);
+  await page.getByRole("button", { name: "Inspect run" }).click();
+  await expect(page.getByText("500 events loaded", { exact: false })).toBeVisible();
+  await page.getByLabel("Seek to event").fill("10");
+  await expect(page.getByText("Event ID:", { exact: false })).toBeVisible();
+  const eventsBefore = counts.events;
+  await page.getByLabel("Comparison ID").fill(comparisonId);
+  await page.getByRole("button", { name: "Inspect comparison" }).click();
+  await expect(page.getByText("Deterministic: pass")).toBeVisible();
+  const comparisonsBefore = counts.comparison;
+  await page.getByRole("button", { name: "Inspect run" }).click();
+  await expect.poll(() => counts.events).toBeGreaterThan(eventsBefore);
+  await page.waitForTimeout(300);
+  expect(counts.comparison).toBe(comparisonsBefore);
+});
+
 function runRow(index: number) {
   return { id: `0199b167-0000-7000-8000-${String(1000 + index).padStart(12, "0")}`, project_id: first.id,
     agent_name: `agent-${index}`, capture_state: "sealed_complete", execution_state: "succeeded",

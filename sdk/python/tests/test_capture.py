@@ -312,6 +312,72 @@ def test_size_limit_gap_and_byte_limit() -> None:
         assert any(e["type"] == "capture.gap" and e["payload"]["reason"] == reason for e in transport.events)
 
 
+def server_measured_bytes(event: dict) -> int:
+    """Bytes the server counts for one event: its own re-serialization of every field.
+
+    The server adds ``replay_safe`` and writes microsecond timestamps; it does
+    not escape non-ASCII text, so the payload never grows.
+    """
+    stored = {**event, "occurred_at": event["occurred_at"][:-1] + "000Z",
+              "replay_safe": event.get("replay_safe", False)}
+    return len(json.dumps(stored, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+@pytest.mark.parametrize(("spare", "reason"), [(0, None), (1, "size_limit")])
+def test_the_event_size_limit_leaves_room_for_the_servers_measure(spare, reason) -> None:
+    from anvil._exporter import SERVER_EVENT_OVERHEAD
+
+    probe = RecordingTransport()
+    with client(probe, redaction=RedactionPolicy(allow=("/content",))) as sdk:
+        with sdk.run("agent", run_id=uuid7()) as run:
+            run.message("user", "")
+    [empty] = [e for e in probe.events if e["type"] == "message.created"]
+    base = len(json.dumps(empty, separators=(",", ":")).encode())
+    content = "x" * (256 * 1024 - SERVER_EVENT_OVERHEAD - base + spare)
+
+    transport = RecordingTransport()
+    sdk = client(transport, redaction=RedactionPolicy(allow=("/content",)))
+    with sdk.run("agent", run_id=uuid7()) as run:
+        if reason:
+            with pytest.warns(CaptureWarning):
+                run.message("user", content)
+        else:
+            run.message("user", content)
+    if reason:
+        with pytest.raises(CaptureIncomplete):
+            sdk.close()
+    else:
+        sdk.close()
+    gaps = [e["payload"]["reason"] for e in transport.events if e["type"] == "capture.gap"]
+    messages = [e for e in transport.events if e["type"] == "message.created"]
+    assert gaps == ([reason] if reason else [])
+    assert [len(json.dumps(e, separators=(",", ":")).encode()) + SERVER_EVENT_OVERHEAD
+            for e in messages] == ([] if reason else [256 * 1024])
+
+
+def test_a_backlog_of_large_events_is_sent_in_batches_the_server_accepts() -> None:
+    transport = RecordingTransport()
+    sdk = client(transport, exporter=ExporterConfig(request_timeout=120.0),
+                 redaction=RedactionPolicy(allow=("/content",)))
+    transport.release.clear()
+    # Hold the first request until the whole backlog is queued, as a slow
+    # server would. Releasing on emission finishing, not on a timer, keeps
+    # the test independent of how fast this machine emits.
+    with sdk.run("agent", run_id=uuid7()) as run:
+        for index in range(900):
+            run.message("user", f"{index:06d}" + "x" * 10_000)
+        assert transport.entered.wait(30)
+        transport.release.set()
+    sdk.close(timeout=60)
+    batches = [json.loads(body)["events"] for path, body, _, _ in transport.calls
+               if path.split("?")[0].endswith("events:batch")]
+    assert sdk.status.dropped_events == 0
+    assert sum(len(batch) for batch in batches) == 902
+    assert max(len(batch) for batch in batches) > 300
+    for batch in batches:
+        assert sum(server_measured_bytes(event) for event in batch) <= 4 * 1024 * 1024
+
+
 @pytest.mark.parametrize("first", [
     Response(429, {"Retry-After": "0"}, b""),
     Response(503, {}, b""),
@@ -530,3 +596,175 @@ def test_refused_gap_marker_is_sent_later_so_the_loss_stays_visible() -> None:
     assert gap["payload"]["expected_count"] == 1
     assert gap["payload"]["after_sequence"] == gap["sequence"] - 1
     assert_contract(stored)
+
+
+def test_redaction_keeps_token_counts_in_model_usage() -> None:
+    transport = RecordingTransport()
+    with client(transport, redaction=RedactionPolicy(allow=("/response", "/usage"))) as sdk:
+        with sdk.run("agent", run_id=uuid7()) as run:
+            run.emit("model.completed", {
+                "model": "m", "response": {}, "usage": {"input_tokens": 12, "output_tokens": 34},
+            })
+    completed = next(e["payload"] for e in transport.events if e["type"] == "model.completed")
+    assert completed["usage"] == {"input_tokens": 12, "output_tokens": 34}
+    assert completed["redactions"] == []
+    assert completed["replay_safe"] is True
+    assert_contract(transport.events)
+
+
+def test_redaction_scrubs_credential_keys_but_not_token_limits() -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply("model.requested", {
+        "model": "m",
+        "request": {"max_tokens": 256, "tokenizer": "x", "access_token": "s", "api_key": "k"},
+    })
+    assert payload["request"] == {
+        "max_tokens": 256, "tokenizer": "x", "access_token": "[REDACTED]", "api_key": "[REDACTED]",
+    }
+    assert payload["redactions"] == ["/request/access_token", "/request/api_key"]
+    assert payload["replay_safe"] is False
+
+
+@pytest.mark.parametrize("key", [
+    "secretary", "cookie_banner_shown", "passwordless", "max_output_tokens", "prompt_token_count",
+    "candidates_token_count", "tokens", "token_count", "keyboard", "sort_key", "monkey",
+    "authorizations_count", "secret_santa_enabled", "password_policy", "", "value", "_-",
+])
+def test_redaction_keeps_keys_that_only_contain_credential_words(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: "visible"}},
+    )
+    assert payload["request"] == {key: "visible"}
+    assert payload["redactions"] == []
+
+
+@pytest.mark.parametrize("key", [
+    "authorization", "Authorization", "cookie", "set-cookie", "Set-Cookie", "session_cookie",
+    "password", "db_password", "passwd", "passphrase", "secret", "client_secret", "token",
+    "access_token", "refresh_token", "id_token", "accessToken", "bearer", "auth", "x-auth",
+    "api_key", "api-key", "apiKey", "apikey", "x_api_key", "X-API-Key", "credential",
+    "credentials", "aws_credentials", "private_key", "secret_key", "session_key", "access_key",
+    "signing_key", "encryption_key", "password_value", "token_value", "secret_header",
+])
+def test_redaction_scrubs_credential_keys(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: "visible"}},
+    )
+    assert payload["request"] == {key: "[REDACTED]"}
+    assert payload["redactions"] == ["/request/" + key]
+
+
+@pytest.mark.parametrize("key", [
+    # A credential word followed by another word: the server redacts these and so did the old SDK rule.
+    "password_confirmation", "client_secret_jwt", "GITHUB_TOKEN_ENTERPRISE", "private_key_pem",
+    "secret_b64", "token_secret_value", "auth_header_raw", "api_key_id", "cookie_jar",
+    "passwordConfirmation", "accessTokenEncrypted",
+    # Numbered suffixes: the credential word is glued to a digit.
+    "apiKey2", "new_password1", "token1", "secret2", "API_KEY_2", "client_secret_v2", "Token3Value",
+])
+def test_redaction_scrubs_keys_with_a_credential_word_anywhere(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: "hunter2"}},
+    )
+    assert payload["request"] == {key: "[REDACTED]"}
+    assert payload["redactions"] == ["/request/" + key]
+
+
+@pytest.mark.parametrize("key", [
+    "input_tokens", "output_tokens", "max_tokens", "total_tokens", "cached_tokens",
+    "max_output_tokens", "prompt_token_count", "candidates_token_count", "total_token_count",
+    "token_count", "token_limit", "tokenCount", "promptTokenCount", "token_budget",
+    "auth_enabled", "password_required", "cookie_banner_shown", "token_count2",
+])
+def test_redaction_keeps_token_counts_and_credential_metadata(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: 7}},
+    )
+    assert payload["request"] == {key: 7}
+    assert payload["redactions"] == []
+
+
+@pytest.mark.parametrize("key", [
+    "api_keys", "apiKeys", "access_tokens", "refresh_tokens", "client_secrets", "secrets",
+    "passwords", "cookies", "auth_tokens", "accessTokens", "private_keys", "set_cookies",
+    "github_tokens2", "passphrases", "tokens_secret",
+])
+def test_redaction_scrubs_plural_credential_keys(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: ["hunter2"]}},
+    )
+    assert payload["request"] == {key: "[REDACTED]"}
+    assert payload["redactions"] == ["/request/" + key]
+
+
+@pytest.mark.parametrize("key", [
+    "tokens", "max_tokens", "input_tokens", "output_tokens", "total_tokens", "prompt_tokens",
+    "completion_tokens", "reasoning_tokens", "cached_tokens", "cache_read_input_tokens",
+    "cache_creation_input_tokens", "maxTokens", "max_output_tokens", "max_completion_tokens",
+    "output_tokens_details",
+])
+def test_redaction_keeps_plural_token_usage_keys(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: 7}},
+    )
+    assert payload["request"] == {key: 7}
+    assert payload["redactions"] == []
+
+
+class FailingOnceTransport(RecordingTransport):
+    """Raises an error outside the CaptureError hierarchy on the first batch."""
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__()
+        self.error: BaseException | None = error
+
+    def post(self, path: str, body: bytes, idempotency_key: str, timeout: float) -> Response:
+        if self.error is not None and path.endswith("events:batch"):
+            error, self.error = self.error, None
+            self.calls.append((path, body, idempotency_key, timeout))
+            raise error
+        return super().post(path, body, idempotency_key, timeout)
+
+
+def _types_after_first_batch(transport: RecordingTransport) -> list[str]:
+    return [e["type"] for _, body, _, _ in transport.calls[1:] for e in json.loads(body)["events"]]
+
+
+def test_unexpected_transport_error_costs_one_batch_and_export_continues() -> None:
+    transport = FailingOnceTransport(ConnectionResetError("reset by peer"))
+    sdk = client(transport)
+    with sdk.run("agent", run_id=uuid7()) as run:
+        with pytest.raises(CaptureIncomplete):
+            sdk.flush(5)
+        assert sdk.status.failed_batches == 1
+        assert sdk.status.incomplete
+        run.message("user", "later")
+    with pytest.raises(CaptureIncomplete):
+        sdk.flush(5)
+    sdk_status = sdk.status
+    with pytest.raises(CaptureIncomplete):
+        sdk.close()
+    assert sdk_status.failed_batches == 1
+    assert sdk_status.buffered_events == 0
+    assert _types_after_first_batch(transport) == ["capture.gap", "message.created", "run.completed"]
+
+
+def test_unparseable_acknowledgement_is_a_failed_batch_and_export_continues() -> None:
+    transport = RecordingTransport()
+    transport.responses = [Response(200, {}, b"[" * 60000)]
+    sdk = client(transport)
+    with sdk.run("agent", run_id=uuid7()) as run:
+        with pytest.raises(CaptureIncomplete):
+            sdk.flush(5)
+        assert sdk.status.incomplete
+        assert sdk.status.failed_batches == 1
+        run.message("user", "later")
+    with pytest.raises(CaptureIncomplete):
+        sdk.close()
+    assert sdk.status.failed_batches == 1
+    assert _types_after_first_batch(transport) == ["capture.gap", "message.created", "run.completed"]
+
+
+def test_deeply_nested_acknowledgement_is_a_capture_error() -> None:
+    from anvil._transport import acknowledged
+    with pytest.raises(CaptureError, match="invalid event batch acknowledgement"):
+        acknowledged(Response(200, {}, b"[" * 60000), 1)

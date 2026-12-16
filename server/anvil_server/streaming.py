@@ -75,11 +75,13 @@ class Frame:
     """One presentation step of a reconstructed stream.
 
     ``offset`` is the capture-relative presentation time in seconds at speed
-    1.0. ``text`` is the cumulative text after this chunk, and ``delta`` is the
-    chunk that produced it.
+    1.0, and ``delta`` is the chunk this step adds. ``text`` is the cumulative
+    text after this chunk; it is derived on demand from the stream's chunks
+    rather than stored or serialised with every frame, because a copy per
+    frame makes a stream's size quadratic in its length.
     """
 
-    __slots__ = ("invocation_id", "event_id", "index", "delta", "text", "offset", "final")
+    __slots__ = ("invocation_id", "event_id", "index", "delta", "offset", "final", "_deltas")
 
     def __init__(
         self,
@@ -87,17 +89,21 @@ class Frame:
         event_id: str,
         index: int,
         delta: str,
-        text: str,
         offset: float,
         final: bool,
+        deltas: Sequence[str],
     ) -> None:
         self.invocation_id = invocation_id
         self.event_id = event_id
         self.index = index
         self.delta = delta
-        self.text = text
         self.offset = offset
         self.final = final
+        self._deltas = deltas
+
+    @property
+    def text(self) -> str:
+        return "".join(self._deltas[: self.index + 1])
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -105,7 +111,6 @@ class Frame:
             "event_id": self.event_id,
             "index": self.index,
             "delta": self.delta,
-            "text": self.text,
             "offset": self.offset,
             "final": self.final,
         }
@@ -156,7 +161,9 @@ def reconstruct_streams(events: Iterable[Mapping[str, Any]]) -> list[dict[str, A
 
     Returns one record per streamed invocation in deterministic causal order,
     each containing the reconstructed ``text``, its ``frames`` and whether the
-    stream was ``truncated`` (chunks present with no terminal resolution).
+    stream was ``truncated``: chunks present with no terminal resolution, or a
+    missing, duplicate or out-of-order ``chunk_index``. A stream with such a
+    problem also carries ``chunk_gaps``, naming each index and the problem.
 
     Raises :class:`StreamingError` if a chunk carries no invocation identity or
     a non-string ``chunk`` payload, because the reconstruction would otherwise
@@ -193,12 +200,17 @@ def reconstruct_streams(events: Iterable[Mapping[str, Any]]) -> list[dict[str, A
                 raise StreamingError(
                     f"Event {event['event_id']} has a non-string chunk payload"
                 )
+            index = payload.get("chunk_index")
+            if index is not None and (type(index) is not int or index < 0):
+                raise StreamingError(
+                    f"Event {event['event_id']} has an invalid chunk_index {index!r}"
+                )
             record = records.get(invocation)
             if record is None:
                 order.append(invocation)
                 record = records[invocation] = _new_record(invocation)
             record["_chunks"].append(
-                (str(event["event_id"]), delta, _parse_time(event.get("occurred_at")))
+                (str(event["event_id"]), index, delta, _parse_time(event.get("occurred_at")))
             )
             continue
 
@@ -210,26 +222,61 @@ def reconstruct_streams(events: Iterable[Mapping[str, Any]]) -> list[dict[str, A
     results: list[dict[str, Any]] = []
     for invocation in order:
         record = records[invocation]
-        chunks = record.pop("_chunks")
+        chunks, gaps = _checked_chunks(record.pop("_chunks"))
         base = next((moment for _, _, moment in chunks if moment is not None), None)
-        text = ""
+        deltas = tuple(delta for _, delta, _ in chunks)
         previous_offset = 0.0
         frames: list[Frame] = []
         for index, (event_id, delta, moment) in enumerate(chunks):
-            text += delta
             if base is None or moment is None:
                 offset = previous_offset
             else:
                 offset = max(moment - base, previous_offset)
             previous_offset = offset
             frames.append(
-                Frame(invocation, event_id, index, delta, text, offset, index == len(chunks) - 1)
+                Frame(invocation, event_id, index, delta, offset, index == len(chunks) - 1, deltas)
             )
-        record["text"] = text
+        record["text"] = "".join(deltas)
         record["frames"] = frames
-        record["truncated"] = bool(chunks) and record["status"] == "pending"
+        record["truncated"] = bool(gaps) or (bool(chunks) and record["status"] == "pending")
+        if gaps:
+            record["chunk_gaps"] = gaps
         results.append(record)
     return results
+
+
+def _checked_chunks(
+    chunks: list[tuple[str, int | None, str, float | None]],
+) -> tuple[list[tuple[str, str, float | None]], list[dict[str, Any]]]:
+    """Check one stream's ``chunk_index`` values against their causal order.
+
+    Returns the chunks to present and the problems found. A duplicate index is
+    reported and dropped, so its text is never presented twice. An index that
+    arrives after a later one is reported as out of order, and every index
+    below the highest one seen that never arrived is reported as missing. A
+    chunk without an index is presented as recorded and is not checked.
+    """
+    kept: list[tuple[str, str, float | None]] = []
+    gaps: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    # One past the highest index seen so far: an unseen index below it arrived late.
+    following = 0
+    for event_id, index, delta, moment in chunks:
+        if index is not None:
+            if index in seen:
+                gaps.append({"chunk_index": index, "problem": "duplicate", "event_id": event_id})
+                continue
+            if index < following:
+                gaps.append({"chunk_index": index, "problem": "out_of_order", "event_id": event_id})
+            seen.add(index)
+            following = max(following, index + 1)
+        kept.append((event_id, delta, moment))
+    gaps.extend(
+        {"chunk_index": index, "problem": "missing"}
+        for index in range(following)
+        if index not in seen
+    )
+    return kept, gaps
 
 
 class PlaybackSession:
@@ -335,6 +382,4 @@ class PlaybackSession:
 
     def transcript(self) -> str:
         """Return the text presented up to the current position."""
-        if self._position == 0:
-            return ""
-        return self._frames[self._position - 1].text
+        return "".join(frame.delta for frame in self._frames[: self._position])
