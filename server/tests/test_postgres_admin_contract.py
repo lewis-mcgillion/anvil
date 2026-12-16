@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -138,6 +139,9 @@ async def test_cancel_is_repeatable_and_rejects_finished_jobs(engine):
             assert first.status_code == 200, first.text
             assert first.json()["status"] == state
             assert set(first.json()) == published_properties("JobCancellation")
+            assert (first.json()["id"], first.json()["kind"], first.json()["attempts"]) == (
+                str(job), "export", 1 if job == running else 0)
+            assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?\+00:00", first.json()["created_at"])
             repeated = await cancel(job)
             assert repeated.status_code == 200, repeated.text
             assert repeated.json() == first.json()
@@ -347,3 +351,24 @@ async def test_every_project_scoped_mutation_rejects_a_foreign_key_identically(e
     assert before == {table: await count(engine, OTHER_PROJECT,
                                          f"SELECT count(*) FROM {table} WHERE project_id = :project")
                       for table in tables}
+
+
+@pytest.mark.asyncio
+async def test_a_capture_key_cannot_be_created_with_a_reading_replaying_or_admin_scope(engine):
+    app.state.engine = engine
+    admin = await project_key(engine, PROJECT, ["admin"])
+    url = f"/v1/projects/{PROJECT}/keys"
+
+    async def create(scopes):
+        return await http.post(url, json={"name": f"capture-{new_uuid7()}", "scopes": scopes},
+                               headers={**admin, "Idempotency-Key": str(new_uuid7())})
+
+    async with client() as http:
+        for other in ("suites:write", "suites:read", "admin"):
+            refused = await create(["capture:write", other])
+            assert refused.status_code == 400, refused.text
+            assert refused.json()["code"] == "invalid_request"
+        for scopes in (["capture:write"], ["capture:write", "metrics:read"]):
+            created = await create(scopes)
+            assert created.status_code == 201, created.text
+            assert sorted(created.json()["scopes"]) == sorted(scopes)
