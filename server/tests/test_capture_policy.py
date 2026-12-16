@@ -296,3 +296,94 @@ class TestPrivateKeyBlocks:
         text = f"{self.HEADER} x {block} middle {block} tail {self.HEADER}"
         result, _ = enforce("message.created", {"content": text})
         assert result["content"] == f"{MARKER} middle {MARKER} tail {self.HEADER}"
+
+
+class TestDocumentedCredentialShapes:
+    """#278: credential shapes the policy documents but used to let through."""
+
+    def test_assignments_with_a_credential_word_anywhere_in_the_name(self):
+        payload = {"env": "client_secret=abc123def456 AWS_SECRET_ACCESS_KEY=abcdefghijkl",
+                   "replay_safe": True}
+        result, redacted = enforce("tool.requested", payload)
+        assert "abc123def456" not in result["env"] and "abcdefghijkl" not in result["env"]
+        assert f"client_secret={MARKER}" in result["env"]
+        assert f"AWS_SECRET_ACCESS_KEY={MARKER}" in result["env"]
+        assert redacted == ["/env"] and result["redactions"] == ["/env"]
+        assert result["replay_safe"] is False
+
+    @pytest.mark.parametrize("arguments, secret", [
+        ('{"password": "hunter2hunter2"}', "hunter2hunter2"),
+        ('{"api_key":"zzzz9999yyyy"}', "zzzz9999yyyy"),
+        ('{"auth": {"clientSecret": "s3cr3tvalue"}}', "s3cr3tvalue"),
+    ])
+    def test_a_json_encoded_credential_inside_a_string(self, arguments, secret):
+        result, redacted = enforce("tool.requested", {"arguments": arguments})
+        assert secret not in result["arguments"]
+        assert MARKER in result["arguments"]
+        assert isinstance(result["arguments"], str)
+        assert redacted == ["/arguments"]
+
+    def test_the_redacted_string_keeps_its_shape(self):
+        result, _ = enforce("tool.requested", {"a": '{"password": "hunter2hunter2", "n": 1}',
+                                                "b": "user=bob password: hunter2hunter2 x"})
+        assert result["a"] == f'{{"password": "{MARKER}", "n": 1}}'
+        assert result["b"] == f"user=bob password: {MARKER} x"
+
+    def test_a_credential_named_header_pair_loses_its_value_but_keeps_its_name(self):
+        payload = {"headers": [{"name": "X-Api-Key", "value": "abcd1234efgh"}]}
+        result, redacted = enforce("tool.requested", payload)
+        assert result["headers"][0] == {"name": "X-Api-Key", "value": MARKER}
+        assert redacted == ["/headers/0/value"]
+        assert result["redactions"] == ["/headers/0/value"]
+
+    def test_a_credential_named_pair_at_the_payload_root(self):
+        result, redacted = enforce("tool.requested", {"name": "Authorization", "value": "x" * 12})
+        assert result["value"] == MARKER and result["name"] == "Authorization"
+        assert redacted == ["/value"]
+
+    @pytest.mark.parametrize("name", ["Content-Type", "Accept", "X-Request-ID"])
+    def test_an_innocent_header_pair_is_untouched(self, name):
+        payload = {"headers": [{"name": name, "value": "application/json"}]}
+        result, redacted = enforce("tool.requested", payload)
+        assert result == payload and redacted == []
+
+    def test_the_password_in_url_userinfo(self):
+        result, redacted = enforce("tool.requested",
+                                   {"url": "https://admin:s3cretpw99@db.internal/x"})
+        assert "s3cretpw99" not in result["url"]
+        assert result["url"].endswith("@db.internal/x")
+        assert result["url"].startswith("https://admin:")
+        assert redacted == ["/url"]
+
+    @pytest.mark.parametrize("url", [
+        "https://db.internal:5432/x?user=admin",
+        "https://admin@db.internal/x",
+        "mailto:someone@example.com",
+    ])
+    def test_a_url_without_a_password_is_untouched(self, url):
+        result, redacted = enforce("tool.requested", {"url": url})
+        assert result["url"] == url and redacted == []
+
+    def test_innocent_names_stay_as_they_are(self):
+        payload = {"tokenizer": "bpe", "sort_key": "a",
+                   "cfg": "tokenizer=bpe-large-v2 sort_key=created_at_desc",
+                   "replay_safe": True}
+        result, redacted = enforce("tool.requested", payload)
+        assert result == payload and redacted == []
+
+    @pytest.mark.parametrize("value", [
+        "a_secret_" * 100_000,
+        "https://" + "a" * 100_000,
+        "x" + ":" * 100_000,
+        '"' + 'password"' * 50_000,
+        "a=" * 100_000,
+        "/" * 100_000 + "a",
+    ])
+    def test_adversarial_strings_are_scanned_in_linear_time(self, value):
+        import time
+
+        started = time.perf_counter()
+        result, _ = enforce("tool.requested", {"text": value})
+        assert time.perf_counter() - started < 2.0
+        if "=" not in value and ":" not in value:
+            assert result["text"] == value

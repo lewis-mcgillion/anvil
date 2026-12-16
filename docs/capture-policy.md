@@ -46,8 +46,28 @@ positive is silent: nobody discovers the deleted evidence until they need it.
 
 **Credential-shaped values**, regardless of the key holding them: `Bearer`
 tokens, `sk-` provider keys, AWS `AKIA`/`ASIA` identifiers, GitHub `gh*_`
-tokens, Slack `xox*-` tokens, JWTs, PEM private key blocks and `key=value`
-assignments of credential-named variables.
+tokens, Slack `xox*-` tokens, JWTs and PEM private key blocks.
+
+**Credentials written next to their name inside a string.** The name is judged
+by the same word-aware rule as a key, and only the value is replaced, so the
+name stays readable:
+
+- `NAME=value` and `NAME: value` assignments, wherever the credential word sits
+  in the name: `client_secret=…` and `AWS_SECRET_ACCESS_KEY=…` become
+  `client_secret=[REDACTED]`, while `tokenizer=bpe` and `sort_key=…` are kept.
+- JSON-encoded pairs inside a string value, such as a tool's `arguments`
+  string: `"password": "…"` becomes `"password": "[REDACTED]"`. The value
+  stays a string; it is not parsed.
+- The password in URL userinfo: `https://admin:…@db.internal/x` becomes
+  `https://admin:[REDACTED]@db.internal/x`. A URL with no password is kept.
+
+**Credential-named header pairs.** In an object with `name` and `value` keys,
+as HTTP headers are often recorded, a credential-named `name` (`Authorization`,
+`X-Api-Key`, `Cookie`) has its `value` replaced. `Content-Type` and other
+innocent headers are kept.
+
+Every pattern is bounded, so scanning stays linear in the length of the string
+however it is crafted.
 
 Nesting is walked to a bounded depth. A payload too deep to inspect is
 rejected rather than stored unexamined — the policy never stores what it could
