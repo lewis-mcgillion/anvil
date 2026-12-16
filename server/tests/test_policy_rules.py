@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import time
 from pathlib import Path
 
 import jsonschema
@@ -140,6 +141,35 @@ class TestAmbiguity:
             parse_policy(text)
 
 
+class TestNull:
+    """The schema has no null anywhere: an optional field is omitted, never null."""
+
+    @pytest.mark.parametrize(("document", "message"), [
+        ({"schema_version": "1", "default": "deny",
+          "rules": [rule("a", tool=None, mcp_server="github")]},
+         "rules[0].match.tool: must not be null; omit the field instead"),
+        ({"schema_version": "1", "default": "deny",
+          "rules": [rule("a", tool="Bash", mcp_server=None)]},
+         "rules[0].match.mcp_server: must not be null; omit the field instead"),
+        ({"schema_version": "1", "default": "deny",
+          "rules": [rule("a", tool="Bash", arguments=None)]},
+         "rules[0].match.arguments: must not be null; omit the field instead"),
+        ({"schema_version": "1", "default": "deny",
+          "rules": [rule("a", tool="Bash") | {"description": None}]},
+         "rules[0].description: must not be null; omit the field instead"),
+    ])
+    def test_explicit_null_is_refused_like_the_schema(self, document: dict, message: str):
+        assert not schema_accepts(document)
+        with pytest.raises(PolicyError) as error:
+            parse_policy(json.dumps(document))
+        assert str(error.value) == message
+
+    def test_absent_optional_fields_are_fine(self):
+        document = {"schema_version": "1", "default": "deny", "rules": [rule("a", tool="Bash")]}
+        assert schema_accepts(document)
+        assert parse_policy(json.dumps(document)).rules[0].description is None
+
+
 class TestInput:
     def test_bytes_and_text_parse_alike(self):
         source = (FIXTURES / "coding-agent.valid.json").read_text()
@@ -168,6 +198,32 @@ class TestInput:
         parse_policy(padded)
         with pytest.raises(PolicyError, match=f"^policy exceeds {MAX_POLICY_BYTES} bytes$"):
             parse_policy(padded + " ")
+
+    @pytest.mark.parametrize("source", [
+        "[" * 100_000 + "]" * 100_000,
+        '{"a":' * 100_000 + "0" + "}" * 100_000,
+    ], ids=["arrays", "objects"])
+    def test_deep_nesting_is_refused(self, source: str):
+        with pytest.raises(PolicyError, match="^policy nests JSON too deeply$"):
+            parse_policy(source)
+
+    def test_many_keys_are_checked_in_linear_time(self):
+        keys = ", ".join(f'"k{index}": 0' for index in range(60_000))
+        source = policy().replace('"rules": []', '"rules": [], ' + keys)
+        started = time.perf_counter()
+        with pytest.raises(PolicyError, match="^k0: Extra inputs are not permitted$"):
+            parse_policy(source)
+        # Quadratic checking took tens of seconds here; linear takes well under one.
+        assert time.perf_counter() - started < 10
+
+    def test_a_duplicate_among_many_keys_is_found(self):
+        keys = ", ".join(f'"k{index}": 0' for index in range(5_000))
+        with pytest.raises(PolicyError, match="^duplicate key 'k4999' in a JSON object$"):
+            parse_policy("{" + keys + ', "k4999": 1}')
+
+    def test_a_lone_surrogate_in_text_is_refused(self):
+        with pytest.raises(PolicyError, match="^policy is not UTF-8$"):
+            parse_policy(policy()[:-1] + ', "description": "\ud800"}')
 
     def test_a_parsed_policy_round_trips(self):
         parsed = parse_policy((FIXTURES / "coding-agent.valid.json").read_bytes())

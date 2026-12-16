@@ -48,9 +48,11 @@ other character it is an error. Every other character matches itself.
 
 The parser refuses everything the schema does: unknown fields, unknown
 effects, an empty `match`, malformed pointers or globs, a missing `default`,
-and documents over 1 MiB. Beyond the schema, it also refuses:
+an explicit `null` for an optional field (omit the field instead), and
+documents over 1 MiB. Beyond the schema, it also refuses:
 
 - duplicate keys in any JSON object, and `NaN` or `Infinity`;
+- JSON nested too deeply to parse, and text that is not valid UTF-8;
 - a repeated rule `id`;
 - a rule with the same match as an earlier rule, which could never apply.
   Matches compare after collapsing runs of `*`, and argument conditions

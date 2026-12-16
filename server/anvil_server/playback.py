@@ -40,7 +40,11 @@ __all__ = [
 ]
 
 PROJECTION_VERSION = "1"
-SUPPORTED_PROJECTION_VERSIONS = frozenset({"1"})
+#: Version 2 reads the field names schemas/v1 and the SDK emit (message
+#: ``content``, capture-gap ``expected_count``, fault ``fault_type``), and keeps
+#: falsy arguments and results. Version 1 is frozen: its published hashes and
+#: output never change, and it stays the default.
+SUPPORTED_PROJECTION_VERSIONS = frozenset({"1", "2"})
 
 _TERMINAL_STATUS = {
     "run.completed": "succeeded",
@@ -170,11 +174,17 @@ def _initial_state(run_id: str | None, version: str) -> dict[str, Any]:
     }
 
 
-def _apply(state: dict[str, Any], event: Mapping[str, Any]) -> None:
+def _apply(
+    state: dict[str, Any],
+    event: Mapping[str, Any],
+    invocations: dict[tuple[str, str], dict[str, Any]],
+) -> None:
     """Fold a single event into ``state`` in place.
 
-    Pure with respect to the outside world: it reads only ``event`` and mutates
-    only ``state``.
+    ``invocations`` maps ``(invocation_id, kind)`` to the latest invocation
+    record of that identity in ``state``, so a resolution finds its request in
+    constant time. Pure with respect to the outside world: it reads only
+    ``event`` and mutates only ``state`` and ``invocations``.
     """
     event_type = str(event["type"])
     event_id = str(event["event_id"])
@@ -202,12 +212,13 @@ def _apply(state: dict[str, Any], event: Mapping[str, Any]) -> None:
     if event_type == "run.started":
         state["status"] = "running"
         return
+    v2 = state["projection_version"] == "2"
     if event_type == "message.created":
         state["messages"].append(
             {
                 "event_id": event_id,
                 "role": payload.get("role"),
-                "text": payload.get("text"),
+                ("content" if v2 else "text"): payload.get("content" if v2 else "text"),
                 "invocation_id": invocation_id,
             }
         )
@@ -216,55 +227,55 @@ def _apply(state: dict[str, Any], event: Mapping[str, Any]) -> None:
         state["checkpoints"].append({"event_id": event_id, "state": payload.get("state")})
         return
     if event_type == "capture.gap":
-        state["capture_gaps"].append(
-            {
-                "event_id": event_id,
-                "stream_id": stream_id,
-                "reason": payload.get("reason"),
-                "dropped_events": payload.get("dropped_events"),
-            }
-        )
+        gap = {"event_id": event_id, "stream_id": stream_id, "reason": payload.get("reason")}
+        if v2:
+            gap.update(after_sequence=payload.get("after_sequence"),
+                       expected_count=payload.get("expected_count"),
+                       detail=payload.get("detail"))
+        else:
+            gap["dropped_events"] = payload.get("dropped_events")
+        state["capture_gaps"].append(gap)
         state["replay_blockers"].append({"event_id": event_id, "reason": "capture gap"})
         return
     if event_type == "fault.applied":
-        state["faults"].append(
-            {
-                "event_id": event_id,
-                "fault_id": payload.get("fault_id"),
-                "kind": payload.get("kind"),
-                "target": payload.get("target"),
-            }
-        )
+        fault = {"event_id": event_id, "fault_id": payload.get("fault_id")}
+        if v2:
+            fault.update(fault_type=payload.get("fault_type"),
+                         target_invocation_id=payload.get("target_invocation_id"))
+        else:
+            fault.update(kind=payload.get("kind"), target=payload.get("target"))
+        state["faults"].append(fault)
         return
     if event_type in _REQUEST_TYPES:
-        state["invocations"].append(
-            {
-                "invocation_id": invocation_id,
-                "kind": _REQUEST_TYPES[event_type],
-                "name": payload.get("tool_name") or payload.get("model"),
-                "status": "pending",
-                "request_event_id": event_id,
-                "arguments": payload.get("arguments") or payload.get("request"),
-                "result": None,
-                "error": None,
-                "chunks": [],
+        record = {
+            "invocation_id": invocation_id,
+            "kind": _REQUEST_TYPES[event_type],
+            "name": payload.get("tool_name") or payload.get("model"),
+            "status": "pending",
+            "request_event_id": event_id,
+            "arguments": _either(payload, "arguments", "request", present=v2),
+            "result": None,
+            "error": None,
+            "chunks": [],
             }
-        )
+        state["invocations"].append(record)
+        if invocation_id is not None:
+            invocations[(invocation_id, record["kind"])] = record
         return
     if event_type in _RESOLUTION_TYPES:
         kind, status = _RESOLUTION_TYPES[event_type]
-        record = _find_pending(state, invocation_id, kind)
+        record = invocations.get((invocation_id, kind))
         if record is None:
             state["replay_blockers"].append(
                 {"event_id": event_id, "reason": f"{event_type} without a matching request"}
             )
             return
         record["status"] = status
-        record["result"] = payload.get("result") or payload.get("response")
+        record["result"] = _either(payload, "result", "response", present=v2)
         record["error"] = payload.get("error")
         return
     if event_type == "model.chunk":
-        record = _find_pending(state, invocation_id, "model")
+        record = invocations.get((invocation_id, "model"))
         if record is None:
             state["replay_blockers"].append(
                 {"event_id": event_id, "reason": "model.chunk without a matching request"}
@@ -284,13 +295,17 @@ def _apply(state: dict[str, Any], event: Mapping[str, Any]) -> None:
     state["replay_blockers"].append({"event_id": event_id, "reason": f"unknown event type {event_type}"})
 
 
-def _find_pending(state: dict[str, Any], invocation_id: str | None, kind: str) -> dict[str, Any] | None:
-    if invocation_id is None:
-        return None
-    for record in reversed(state["invocations"]):
-        if record["invocation_id"] == invocation_id and record["kind"] == kind:
-            return record
-    return None
+def _either(payload: Mapping[str, Any], first: str, second: str, *, present: bool) -> Any:
+    """``first`` if the payload has it, else ``second``.
+
+    Version 2 asks whether the field is *present*, so a recorded ``0``,
+    ``False``, ``""`` or ``[]`` is kept. Version 1 asked whether it was truthy,
+    which replaced those values with the other field or ``None``; it keeps that
+    behaviour so its published hashes stay valid.
+    """
+    if present:
+        return payload[first] if first in payload else payload.get(second)
+    return payload.get(first) or payload.get(second)
 
 
 def _finalize(state: dict[str, Any]) -> dict[str, Any]:
@@ -320,8 +335,9 @@ def project(
     if version not in SUPPORTED_PROJECTION_VERSIONS:
         raise PlaybackError(f"Unsupported projection version {version!r}")
     state = _initial_state(run_id, version)
+    invocations: dict[tuple[str, str], dict[str, Any]] = {}
     for event in order_events(events):
-        _apply(state, event)
+        _apply(state, event, invocations)
     return _finalize(state)
 
 
@@ -380,8 +396,9 @@ class ProjectionIndex:
         if position < 0 or position > len(self.events):
             raise IndexError(f"Position {position} is outside the recording")
         state = _initial_state(self._run_id, self.version)
+        invocations: dict[tuple[str, str], dict[str, Any]] = {}
         for event in self.events[:position]:
-            _apply(state, event)
+            _apply(state, event, invocations)
         return _finalize(state)
 
     def seek(self, cursor: str | None) -> dict[str, Any]:
