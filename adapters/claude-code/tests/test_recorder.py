@@ -18,7 +18,8 @@ from pathlib import Path
 
 import pytest
 
-from anvil_claude_code import SUPPORTED_CLAUDE_CODE, files, hooks, redact, upload
+from anvil_claude_code import (MINIMUM_CLAUDE_CODE, SUPPORTED_CLAUDE_CODE, VERIFIED_CLAUDE_CODE, files, hooks,
+                               redact, upload, version_support)
 from anvil_claude_code.upload import end_state, plan, upload_buffer
 from local_anvil import PROJECT, LocalAnvil
 
@@ -801,13 +802,98 @@ def test_unreachable_anvil_records_a_local_capture_gap_without_content(tmp_path)
     assert SECRET not in stored
 
 
-def test_unsupported_claude_code_version_is_not_uploaded(tmp_path):
+def test_the_verified_list_starts_at_the_minimum_and_is_ordered():
+    assert VERIFIED_CLAUDE_CODE[0] == MINIMUM_CLAUDE_CODE == SUPPORTED_CLAUDE_CODE == "2.1.348"
+    numbers = [tuple(int(part) for part in v.split(".")) for v in VERIFIED_CLAUDE_CODE]
+    assert numbers == sorted(set(numbers))
+
+
+@pytest.mark.parametrize("version", VERIFIED_CLAUDE_CODE)
+def test_version_support_verified(version):
+    assert version_support(version) == "verified"
+
+
+@pytest.mark.parametrize("version", ["2.1.352", "2.1.1000", "2.2.0", "3.0.0", "10.0.0"])
+def test_version_support_newer_unverified(version):
+    assert version not in VERIFIED_CLAUDE_CODE
+    assert version_support(version) == "unverified"
+
+
+@pytest.mark.parametrize("version", ["2.1.347", "2.1.0", "2.0.999", "1.9.400", "0.0.0"])
+def test_version_support_older(version):
+    assert version_support(version) == "unsupported"
+
+
+@pytest.mark.parametrize("version", [
+    None, "", "2.1", "2", "2.1.348.1", "v2.1.348", "2.1.348-beta.1", "2.1.348+build", " 2.1.348",
+    "2.1.348\n", "2.1.x", "2.1.0349", "02.1.349", "\uff12.1.349", "2.1.\u0663\u0665\u0660", "latest",
+    2.1, 21348, ["2.1.348"], {"version": "2.1.348"}])
+def test_version_support_malformed(version):
+    assert version_support(version) == "unsupported"
+
+
+@pytest.mark.parametrize("version", VERIFIED_CLAUDE_CODE)
+def test_a_verified_version_uploads_a_complete_run_without_a_version_gap(tmp_path, version):
     with LocalAnvil(KEY) as anvil:
         env = config(tmp_path, anvil.url)
-        result = upload_buffer(record_session(tmp_path, env, version="9.9.9"), env)
+        result = upload_buffer(record_session(tmp_path, env, version=version), env)
+    [run_id] = anvil.runs
+    assert result["state"] == "seal_requested" and not result["acknowledged_incomplete"]
+    assert result["gaps"] == 0 and anvil.runs[run_id]["status"] == "sealed_complete"
+    stored = anvil.events(run_id)
+    assert stored[0]["payload"]["input"]["claude_code_version"] == version
+    assert "capture.gap" not in [e["type"] for e in stored]
+    assert gaps(env) == []
+
+
+@pytest.mark.parametrize("version", ["2.1.352", "3.0.0"])
+def test_a_newer_unverified_version_uploads_with_a_version_gap_and_seals_incomplete(tmp_path, version):
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        result = upload_buffer(record_session(tmp_path, env, version=version), env)
+    [run_id] = anvil.runs
+    assert result["state"] == "seal_requested" and result["run_id"] == run_id
+    assert result["acknowledged_incomplete"] and result["gaps"] == 1
+    run = anvil.runs[run_id]
+    assert run["status"] == "sealed_incomplete", run.get("seal_error")
+    stored = anvil.events(run_id)
+    # Everything a verified version records is still recorded; the gap comes
+    # first, right after run.started, and qualifies the whole run.
+    assert [e["type"] for e in stored] == [
+        "run.started", "capture.gap", "state.checkpoint", "message.created", "tool.requested",
+        "tool.completed", "state.checkpoint", "tool.requested", "tool.completed", "message.created",
+        "state.checkpoint", "run.completed"]
+    assert stored[0]["payload"]["input"]["claude_code_version"] == version
+    gap = stored[1]["payload"]
+    assert gap["reason"] == "unknown" and gap["after_sequence"] == 0
+    assert gap["detail"] == (f"Claude Code {version} is not a verified version: its hook and "
+                             "transcript formats are unverified")
+    assert SECRET not in json.dumps(stored)
+    # Nothing was lost locally: the run itself says what is unverified.
+    assert gaps(env) == []
+
+
+@pytest.mark.parametrize("version", ["2.1.347", "2.0.0", "1.0.0"])
+def test_a_version_older_than_the_minimum_is_not_uploaded(tmp_path, version):
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        result = upload_buffer(record_session(tmp_path, env, version=version), env)
+    assert anvil.requests == []
+    assert result["state"] == "capture_gap" and result["run_id"] is None
+    assert [g["detail"] for g in gaps(env)] == ["unsupported Claude Code version"]
+
+
+@pytest.mark.parametrize("version", ["9.9", "v2.1.351", "2.1.351-beta.1", "\uff12.1.351"])
+def test_a_malformed_version_is_not_uploaded(tmp_path, version):
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        result = upload_buffer(record_session(tmp_path, env, version=version), env)
     assert anvil.requests == []
     assert result["state"] == "capture_gap"
-    assert [g["detail"] for g in gaps(env)] == ["unsupported Claude Code version"]
+    [gap] = gaps(env)
+    assert gap["detail"] == "unsupported Claude Code version"
+    # The local gap holds no transcript content, not even the version string.
+    assert version not in json.dumps(gap)
 
 
 def test_missing_hook_evidence_becomes_a_gap_and_seals_incomplete(tmp_path):

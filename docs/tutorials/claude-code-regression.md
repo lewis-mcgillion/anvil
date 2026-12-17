@@ -207,9 +207,10 @@ The stand-in replaces three things a real workflow has:
    With `ANVIL_URL`, `ANVIL_API_KEY` and `ANVIL_PROJECT_ID` set, every session
    is uploaded to your Anvil server and sealed when it ends (see
    [the recorder](../claude-code-plugin.md)). `session.py` does what those
-   hooks do, for a session that never ran. The recorder supports Claude Code
-   2.1.348 and the case format was verified on 2.1.351; a session from another
-   version is not uploaded.
+   hooks do, for a session that never ran. The recorder is verified on Claude
+   Code 2.1.348 to 2.1.351 and the case format on 2.1.351. A session from a
+   newer version is uploaded but sealed incomplete, so it cannot be exported;
+   one from an older version is not uploaded.
 2. **The recording.** You download the corrected session's archive with
    `GET /v1/projects/{project_id}/recordings/{recording_id}/archive` instead of
    writing it with `session.py`. Only a `sealed_complete` session with one
