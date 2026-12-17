@@ -1102,3 +1102,21 @@ def test_a_tab_is_never_written_raw_in_the_review(secrets_pattern):
     assert "\t" not in text
     assert "\\t" in text
     assert corpus.parse_review(text)[0] == content
+
+
+def test_a_glob_with_a_space_still_matches_two_spaces():
+    assert deny_hits("a ?b\n", "a  b")
+
+
+def test_a_double_star_glob_still_does_not_cross_a_newline():
+    assert not deny_hits("acme **corp\n", "acme\ncorp")
+    assert deny_hits("acme **corp\n", "acme xx corp")
+
+
+@pytest.mark.parametrize("line", [
+    ("." + " " * 63) * 6 + "SECRET",
+    ("." + "\t" * 7) * 8 + "SECRET",
+    ("." + " " * 20) * 20 + "SECRET",
+])
+def test_text_pushed_off_screen_by_repeated_gaps_is_flagged_unreadable(line):
+    assert corpus._opaque("ok\n" + line + "\nend")

@@ -186,10 +186,12 @@ def secret_pattern(repository: Path) -> re.Pattern[str]:
 
 
 _SPACES = re.compile(r"\s+")
-#: A whitespace run this many screen columns wide (a tab counted as 8) can push
+#: Whitespace gaps adding up to this many screen columns on a line (a tab counted as 8) can push
 #: the rest of a review line out of sight in an editor that does not wrap.
 OPAQUE_GAP = 64
 _GAP = re.compile(r"[ \t]+")
+#: Gaps narrower than this many columns are indentation or alignment, not a hiding place.
+_WIDE = 8
 
 
 def _hidden(character: str) -> bool:
@@ -201,9 +203,12 @@ def _hidden(character: str) -> bool:
 
 def _fold(text: str) -> str:
     """NFKC with case folding, the form deny entries and scanned text are compared in."""
-    folded = unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", text).casefold())
-    # Any run of whitespace compares as one space, so "Acme Corp" matches "Acme\nCorp".
-    return _SPACES.sub(" ", folded)
+    return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", text).casefold())
+
+
+def _squash(text: str) -> str:
+    """Any run of whitespace as one space, so the word "Acme Corp" matches "Acme\nCorp"."""
+    return _SPACES.sub(" ", text)
 
 
 def _mark(character: str) -> bool:
@@ -444,19 +449,19 @@ class DenyList:
             if any(character in entry for character in "/*?["):
                 globs.append(entry)
             else:
-                words.append(_fold(entry))
+                words.append(_squash(_fold(entry)))
         return cls(tuple(words), tuple(globs))
 
     @functools.cached_property
     def _folded_words(self) -> tuple[tuple[str, frozenset[str]], ...]:
-        return tuple((word, frozenset(_forms(word))) for word in self.words)
+        return tuple((word, frozenset(_squash(form) for form in _forms(word))) for word in self.words)
 
     @functools.cached_property
     def _compiled(self) -> tuple[_Glob, ...]:
         return tuple(_Glob(entry) for entry in self.globs)
 
     def word_hits(self, text: str) -> list[str]:
-        forms = _forms(text)
+        forms = {_squash(form) for form in _forms(text)}
         return [word for word, spellings in self._folded_words
                 if any(spelling in form for spelling in spellings for form in forms)]
 
@@ -592,8 +597,10 @@ def _opaque(text: str) -> bool:
     """Content a reviewer cannot practically read; see the Unreadable content section."""
     if any(len(line) > OPAQUE_LINE for line in text.split("\n")):
         return True
-    if any(run.count(" ") + 8 * run.count("\t") >= OPAQUE_GAP for run in _GAP.findall(text)):
-        return True
+    for line in text.split("\n"):
+        widths = (run.count(" ") + 8 * run.count("\t") for run in _GAP.findall(line))
+        if sum(width for width in widths if width >= _WIDE) >= OPAQUE_GAP:
+            return True
     if _HEX_RUN.search(text):
         return True
 
@@ -751,7 +758,7 @@ def render_review(content: dict, *, secrets: re.Pattern[str], deny: DenyList) ->
         "",
         f"## Unreadable content ({len(findings.opaque)})",
         "",
-        f"Fields with a line over {OPAQUE_LINE} characters, a run of whitespace {OPAQUE_GAP} or more columns wide,",
+        f"Fields with a line over {OPAQUE_LINE} characters, whitespace gaps adding up to {OPAQUE_GAP} or more columns,",
         "64 or more hex digits in a row,",
         "a base64-like run (on one line or wrapped over lines), or a JWT-shaped value:",
         "neither you nor the secret scan can read them as they are: review by hand, decoded.",

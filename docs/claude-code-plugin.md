@@ -485,9 +485,9 @@ The file has:
 - **Unreadable content**: every field (its value or any key on its path)
   holding any of:
   - a line over 500 characters;
-  - a run of spaces and tabs 64 or more screen columns wide (a tab counted
-    as 8), which could push the rest of a line out of sight in an editor that
-    does not wrap;
+  - a line whose runs of spaces and tabs, each 8 or more screen columns wide
+    (a tab counted as 8), add up to 64 or more columns, which could push the
+    rest of the line out of sight in an editor that does not wrap;
   - a run of 64 or more hexadecimal digits, upper or lower case. A recording's
     own digests are not flagged: a value of exactly 64 lower-case hex digits
     under a key named `sha256` or ending in `_sha256`;
@@ -579,8 +579,8 @@ refused (`deny_list_unavailable`), never treated as empty.
 
 Entries and every string scanned are compared after NFKC normalisation and case
 folding, so `Nestlé` matches its decomposed (NFD, as macOS paths record it)
-spelling and `acme` matches fullwidth `Ａｃｍｅ`. Any run of whitespace compares as one
-space, so `Acme Corp` also matches `Acme` and `Corp` split by a newline, a tab
+spelling and `acme` matches fullwidth `Ａｃｍｅ`. For a word entry, any run of whitespace compares as one
+space (path globs are matched without that folding), so `Acme Corp` also matches `Acme` and `Corp` split by a newline, a tab
 or two spaces. Each string is also scanned
 with JSON escapes decoded (`Nestl\u00e9` inside a tool result that is itself
 JSON), percent-decoded, HTML-unescaped (up to three levels of these
