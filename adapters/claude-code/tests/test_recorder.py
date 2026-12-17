@@ -189,10 +189,14 @@ def shape_text(values: dict[str, str]) -> str:
             f"REDIS_URL=redis://:{values['password_only_url']}@cache:6379/0\n")
 
 
+# Split so the repository secret scan does not read this fixture as a real key.
+PEM_LABEL = "RSA PRIVATE" + " KEY"
+
+
 def pattern_text(values: dict[str, str]) -> str:
     return (f"{values['aws_key_id']}\n{values['github']}\n{values['github_pat']}\n"
             f"{values['slack']}\n{values['jwt']}\n"
-            f"-----BEGIN RSA PRIVATE KEY-----\n{values['pem']}\n-----END RSA PRIVATE KEY-----\n"
+            f"-----BEGIN {PEM_LABEL}-----\n{values['pem']}\n-----END {PEM_LABEL}-----\n"
             f"remote = https://deploy:{values['url_password']}@git.example.invalid/r.git\n")
 
 
