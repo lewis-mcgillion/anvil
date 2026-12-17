@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import uuid
 import os
 import json
@@ -97,6 +98,26 @@ class ProjectCreate(BaseModel):
     retention_days: int | None = Field(default=None, ge=1, le=365)
 
 
+_startup_heap_frozen = False
+
+
+def _freeze_startup_heap() -> None:
+    """Exempt everything built at import from later garbage collections.
+
+    Modules, routes and schemas live as long as the process, yet a full
+    collection walks all of them. The first large read after a start, such as a
+    cold seek that loads a 10k-event recording, set one off, and it cost that
+    seek 60 to 90 ms (#477). Garbage is collected first so none is kept, and
+    only once per process: a later startup in the same process (tests) would
+    only pay the collection again.
+    """
+    global _startup_heap_frozen
+    if not _startup_heap_frozen:
+        gc.collect()
+        gc.freeze()
+        _startup_heap_frozen = True
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     database_url = os.getenv("ANVIL_DATABASE_URL")
@@ -105,6 +126,7 @@ async def lifespan(application: FastAPI):
     application.state.cursor_secret = cursor_secret.encode() if cursor_secret and len(cursor_secret) >= 16 else None
     application.state.oidc = oidc_settings()
     application.state.capture_limits = capture_limits()
+    _freeze_startup_heap()
     try:
         yield
     finally:

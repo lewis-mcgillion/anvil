@@ -124,7 +124,81 @@ def _sort_key(key: str) -> bytes:
         raise CanonicalizationError("Object key contains an unpaired surrogate") from error
 
 
+#: Member order of each object shape seen, as ``(key, '"key":')`` pairs. A
+#: projection holds thousands of objects with the same members, and sorting and
+#: escaping their keys again for each one was most of the cost of hashing it
+#: (#477). Bounded in entries and in key length, so recorded keys cannot pin
+#: memory: a shape with long keys is sorted each time instead of cached, and a
+#: full cache is emptied so a long-running process keeps caching new shapes.
+_MEMBER_ORDERS: dict[tuple[str, ...], tuple[tuple[str, str], ...]] = {}
+_MAX_MEMBER_ORDERS = 4096
+_MAX_CACHED_MEMBERS = 64
+_MAX_CACHED_KEY_CHARS = 1024
+
+
+def _members(value: dict) -> tuple[tuple[str, str], ...]:
+    """``value``'s keys in canonical order, each with its rendered ``"key":``."""
+    keys = tuple(value)
+    for key in keys:
+        if not isinstance(key, str):
+            raise CanonicalizationError(
+                f"Object keys must be strings, found {type(key).__name__}"
+            )
+    order = _MEMBER_ORDERS.get(keys)
+    if order is None:
+        order = tuple((key, _format_string(key) + ":") for key in sorted(keys, key=_sort_key))
+        if len(keys) <= _MAX_CACHED_MEMBERS and sum(map(len, keys)) <= _MAX_CACHED_KEY_CHARS:
+            if len(_MEMBER_ORDERS) >= _MAX_MEMBER_ORDERS:
+                _MEMBER_ORDERS.clear()
+            _MEMBER_ORDERS[keys] = order
+    return order
+
+
 def _write(value: Any, out: list[str], seen: set[int]) -> None:
+    # Plain str, dict, list and int, nearly every value, are dispatched on
+    # their exact type; anything else, subclasses included, takes the general path.
+    kind = type(value)
+    if kind is str:
+        out.append('"' + value + '"' if _VERBATIM.fullmatch(value) else _format_string(value))
+        return
+    if kind is dict:
+        if id(value) in seen:
+            raise CanonicalizationError("Cycle detected while canonicalizing")
+        seen.add(id(value))
+        out.append("{")
+        first = True
+        for key, rendered in _members(value):
+            if first:
+                first = False
+            else:
+                out.append(",")
+            out.append(rendered)
+            _write(value[key], out, seen)
+        out.append("}")
+        seen.discard(id(value))
+        return
+    if kind is list:
+        if id(value) in seen:
+            raise CanonicalizationError("Cycle detected while canonicalizing")
+        seen.add(id(value))
+        out.append("[")
+        first = True
+        for item in value:
+            if first:
+                first = False
+            else:
+                out.append(",")
+            _write(item, out, seen)
+        out.append("]")
+        seen.discard(id(value))
+        return
+    if kind is int:
+        out.append(_format_number(value))
+        return
+    _write_any(value, out, seen)
+
+
+def _write_any(value: Any, out: list[str], seen: set[int]) -> None:
     if value is None:
         out.append("null")
         return

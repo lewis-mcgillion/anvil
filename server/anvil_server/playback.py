@@ -95,6 +95,46 @@ def order_events(events: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]
     identically on every run.
     """
     materialized = list(events)
+    ordered = _sequence_order(materialized)
+    return ordered if ordered is not None else _causal_order(materialized)
+
+
+def _sequence_order(events: list[Mapping[str, Any]]) -> list[Mapping[str, Any]] | None:
+    """The causal order of a valid one-stream recording, or ``None``.
+
+    Each event of a stream depends on the one before it, so one stream has
+    exactly one causal order, its sequence order, as long as every parent comes
+    earlier in it. That is checked here without building the dependency graph,
+    which cost a cold seek into a 10k-event recording tens of milliseconds
+    (#477). Anything else, including every invalid recording, returns ``None``
+    so :func:`_causal_order` orders it or raises its error.
+    """
+    try:
+        if not events:
+            return None
+        stream_id = str(events[0]["stream_id"])
+        if any(str(event["stream_id"]) != stream_id for event in events):
+            return None
+        ordered = sorted(events, key=lambda item: int(item["sequence"]))
+        first = int(ordered[0]["sequence"])
+        seen: set[str] = set()
+        for offset, event in enumerate(ordered):
+            if int(event["sequence"]) != first + offset:
+                return None
+            for parent in event.get("parent_event_ids") or ():
+                if str(parent) not in seen:
+                    return None
+            event_id = str(event["event_id"])
+            if event_id in seen:
+                return None
+            seen.add(event_id)
+    except (KeyError, OverflowError, TypeError, ValueError):
+        return None  # malformed: the causal sort raises what it always raised
+    return ordered
+
+
+def _causal_order(materialized: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Order any recording by causal parents and per-stream sequence."""
     by_id: dict[str, Mapping[str, Any]] = {}
     for event in materialized:
         event_id = str(event["event_id"])

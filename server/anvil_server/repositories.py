@@ -78,14 +78,31 @@ class EventRepository:
 
     async def list_for_run(self, project_id: UUID, run_id: UUID) -> list[dict]:
         async with project_connection(self.engine, project_id) as connection:
-            rows = (await connection.execute(text("""
+            result = await connection.execute(text("""
                 SELECT event_id, run_id, stream_id, sequence, event_type AS type,
                        occurred_at, trace_id, span_id, parent_event_ids,
                        invocation_id, payload
                 FROM events WHERE project_id = :project AND run_id = :run
                 ORDER BY stream_id, sequence
-            """), {"project": project_id, "run": run_id})).mappings().all()
-        return [{key: json_safe(value) for key, value in row.items()} for row in rows]
+            """), {"project": project_id, "run": run_id})
+            columns, rows = tuple(result.keys()), result.all()
+        # Only the uuid and timestamp columns hold driver types. The driver
+        # decodes the jsonb columns to JSON values already, and walking every
+        # payload value again cost a cold seek into a 10k-event recording tens
+        # of milliseconds and a copy of every payload (#477).
+        events = []
+        for row in rows:
+            event = dict(zip(columns, row))
+            for column in _DRIVER_TYPED_COLUMNS:
+                if event[column] is not None:
+                    event[column] = json_safe(event[column])
+            events.append(event)
+        return events
+
+
+#: The event columns read as UUID or datetime objects; every other column is
+#: already a JSON value.
+_DRIVER_TYPED_COLUMNS = ("event_id", "run_id", "stream_id", "occurred_at", "invocation_id")
 
 
 def json_safe(value):
