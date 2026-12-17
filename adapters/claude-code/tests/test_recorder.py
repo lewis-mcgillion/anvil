@@ -892,8 +892,9 @@ def test_a_malformed_version_is_not_uploaded(tmp_path, version):
     assert result["state"] == "capture_gap"
     [gap] = gaps(env)
     assert gap["detail"] == "unsupported Claude Code version"
-    # The local gap holds no transcript content, not even the version string.
-    assert version not in json.dumps(gap)
+    # The local gap holds no transcript content, not even the version string. Its
+    # timestamp is left out: "19.953" contains "9.9", which made this test flaky.
+    assert version not in json.dumps({k: v for k, v in gap.items() if k != "detected_at"})
 
 
 def test_missing_hook_evidence_becomes_a_gap_and_seals_incomplete(tmp_path):
