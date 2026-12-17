@@ -40,7 +40,8 @@ uv pip install --python .venv-casdk/bin/python --no-deps -e ./sdk/python -e adap
 
 The capture tests also need the Python capture SDK (`anvil`, the `sdk` extra),
 installed beside the lock as above. Without `claude-agent-sdk` the four SDK
-spike tests and the 22 capture tests skip. Without a `claude` binary the
+spike tests, the 22 capture tests and the 11 replay eligibility tests skip.
+Without a `claude` binary the
 seven CLI tests skip. A missing or unpinned CLI or SDK is the only reason a test
 skips. Neither needs provider credentials or network beyond `127.0.0.1`. Every
 CLI run and every SDK query is bounded at 180 seconds, so a stalled `claude`
