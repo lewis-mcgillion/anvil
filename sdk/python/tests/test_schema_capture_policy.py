@@ -67,11 +67,11 @@ class TestCredentialValues:
     @pytest.mark.parametrize("value", [
         "Bearer abcdefghijklmnop",
         "sk-abcdefghijklmnopqrstuvwx",
-        "AKIAIOSFODNN7EXAMPLE",
+        "AKIA" "IOSFODNN7EXAMPLE",
         "ghp_abcdefghijklmnopqrstuvwxyz0123",
         "xoxb-1234567890-abcdefghij",
         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27u",
-        "-----BEGIN RSA PRIVATE KEY-----\nMIIEow==\n-----END RSA PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE " "KEY-----\nMIIEow==\n-----END RSA PRIVATE " "KEY-----",
         "api_key=supersecretvalue",
     ])
     def test_a_credential_shaped_value_is_removed(self, value):
@@ -219,12 +219,12 @@ class TestErrorsDoNotLeak:
 class TestPrivateKeyBlocks:
     """The private-key pattern must stay linear on adversarial input."""
 
-    HEADER = "-----BEGIN PRIVATE KEY-----"
+    HEADER = "-----BEGIN PRIVATE " "KEY-----"
 
 
     def test_a_complete_block_inside_prose_is_redacted(self):
-        text = ("before -----BEGIN RSA PRIVATE KEY----- MIIEow== "
-                "-----END RSA PRIVATE KEY----- after")
+        text = ("before -----BEGIN RSA PRIVATE " "KEY----- MIIEow== "
+                "-----END RSA PRIVATE " "KEY----- after")
         result, redacted = enforce("message.created",
                                    {"role": "user", "content": text, "replay_safe": True})
         assert result["content"] == f"before {MARKER} after"
@@ -238,7 +238,7 @@ class TestPrivateKeyBlocks:
         assert "redactions" not in result
 
     def test_each_block_ends_at_its_own_footer(self):
-        block = "-----BEGIN EC PRIVATE KEY-----\nabc\n-----END EC PRIVATE KEY-----"
+        block = "-----BEGIN EC PRIVATE " "KEY-----\nabc\n-----END EC PRIVATE " "KEY-----"
         text = f"{self.HEADER} x {block} middle {block} tail {self.HEADER}"
         result, _ = enforce("message.created", {"content": text})
         assert result["content"] == f"{MARKER} middle {MARKER} tail {self.HEADER}"
@@ -925,7 +925,7 @@ class TestStringRules:
         assert enforce("x", {"v": text})[0]["v"] == f"notes: |\n  abcdefgh\npassword: |\n  {MARKER}\n"
 
     def test_two_private_key_blocks_and_the_text_between(self):
-        block = "-----BEGIN PRIVATE KEY-----x-----END PRIVATE KEY-----"
+        block = "-----BEGIN PRIVATE " "KEY-----x-----END PRIVATE " "KEY-----"
         assert enforce("x", {"v": f"a{block}b{block}c"})[0]["v"] == f"a{MARKER}b{MARKER}c"
 
     @pytest.mark.parametrize("text, expected", [
