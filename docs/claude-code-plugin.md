@@ -486,9 +486,9 @@ The file has:
   holding any of:
   - a line over 500 characters;
   - a line whose runs of spaces and tabs, each 2 or more screen columns wide
-    (a tab counted as 8), add up to 64 or more columns. A single space between
-    words is ordinary text and never counts, which could push the
-    rest of the line out of sight in an editor that does not wrap;
+    (a tab counted as 8), add up to 64 or more columns, which could push the
+    rest of the line out of sight in an editor that does not wrap. A single
+    space between words is ordinary text and never counts;
   - a run of 64 or more hexadecimal digits, upper or lower case. A recording's
     own digests are not flagged: a value of exactly 64 lower-case hex digits
     under a key named `sha256` or ending in `_sha256`;
