@@ -1,101 +1,10 @@
-"""Pure completeness and safe replay-eligibility checks."""
+"""Pure completeness and safe replay-eligibility checks.
 
-import hashlib
-import json
-from collections import Counter, defaultdict
+The seal lives in ``anvil_schema.sealing``, so that a recorder sealing a run
+without a server seals it with the same code. This module is the server's
+name for it.
+"""
 
+from anvil_schema.sealing import IncompleteCapture, seal
 
-class IncompleteCapture(ValueError):
-    pass
-
-
-_REQUESTS = {"tool.requested": "tool", "model.requested": "model"}
-_RESOLUTIONS = {"tool.completed": "tool", "tool.failed": "tool",
-                "model.completed": "model", "model.failed": "model"}
-
-
-def _invocations_resolved(events: list[dict]) -> bool:
-    """Whether every request is resolved by a later event of its own kind.
-
-    Counting requests against resolutions of any kind let a tool call that
-    only a model completion answered, or a completion stored before its
-    request, seal as complete. Events are walked in stream order, so a
-    resolution must follow the request it answers.
-    """
-    pending: Counter = Counter()
-    for event in sorted(events, key=lambda item: (str(item["stream_id"]), item["sequence"])):
-        kind = _REQUESTS.get(event["type"]) or _RESOLUTIONS.get(event["type"])
-        if kind is None:
-            continue
-        key = (event.get("invocation_id"), kind)
-        if key[0] is None:
-            return False
-        if event["type"] in _REQUESTS:
-            pending[key] += 1
-        elif pending[key] == 0:
-            return False
-        else:
-            pending[key] -= 1
-    return not +pending
-
-
-def seal(run_id: str, project_id: str, events: list[dict], streams: list[dict],
-         gaps: list[dict], acknowledge_incomplete: bool = False,
-         schema_version: str = "1") -> dict:
-    if schema_version not in {"1", "2"}:
-        raise ValueError("Unsupported manifest schema version")
-    if schema_version == "2" and any("content_hash" not in event for event in events):
-        raise ValueError("Manifest schema version 2 requires every event content hash")
-    issues = []
-    terminals = {stream["stream_id"]: stream["terminal"] for stream in streams}
-    if not terminals or not all(terminals.values()):
-        issues.append("stream missing terminal")
-    by_id = {event["event_id"]: event for event in events}
-    if len(by_id) != len(events):
-        issues.append("duplicate event identity")
-    by_stream = defaultdict(list)
-    for event in events:
-        if not terminals.get(event["stream_id"]):
-            issues.append("event belongs to unknown or incomplete stream")
-        by_stream[event["stream_id"]].append(event["sequence"])
-        if any(parent not in by_id for parent in event.get("parent_event_ids", [])):
-            issues.append("missing causal parent")
-    for sequences in by_stream.values():
-        ordered = sorted(sequences)
-        if (ordered[0] != 0 or len(set(ordered)) != len(ordered) or
-                any(right != left + 1 for left, right in zip(ordered, ordered[1:]))):
-            issues.append("sequence gap or duplicate")
-
-    visiting, visited = set(), set()
-
-    def visit(event_id):
-        if event_id in visiting:
-            return True
-        if event_id in visited or event_id not in by_id:
-            return False
-        visiting.add(event_id)
-        if any(visit(parent) for parent in by_id[event_id].get("parent_event_ids", [])):
-            return True
-        visiting.remove(event_id)
-        visited.add(event_id)
-        return False
-
-    if any(visit(event_id) for event_id in by_id):
-        issues.append("causal cycle")
-    if not _invocations_resolved(events):
-        issues.append("unmatched or ambiguous invocation")
-    if gaps:
-        issues.append("capture gap")
-    if any(event["type"] == "capture.gap" for event in events):
-        issues.append("capture gap")
-    if issues and not acknowledge_incomplete:
-        raise IncompleteCapture(issues[0])
-    event_types = {event["type"] for event in events}
-    outcome = "failed" if "run.failed" in event_types else "succeeded" if "run.completed" in event_types else "unknown"
-    payload = json.dumps(events, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-    return {"schema_version": schema_version, "run_id": run_id, "project_id": project_id,
-            "capture_completeness": "sealed_incomplete" if issues else "sealed_complete",
-            "execution_outcome": outcome,
-            "replay_eligibility": "eligible" if not issues and all(event.get("replay_safe") is True for event in events) else "ineligible",
-            "event_count": len(events), "stream_count": len(streams), "capture_gaps": gaps,
-            "payload_sha256": hashlib.sha256(payload).hexdigest()}
+__all__ = ["IncompleteCapture", "seal"]

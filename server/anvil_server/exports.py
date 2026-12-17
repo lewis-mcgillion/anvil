@@ -6,7 +6,9 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from .bundles import export_bundle, import_bundle, validate_recording_archive
+from anvil_schema.recording import recording_archive
+
+from .bundles import import_bundle, validate_recording_archive
 from .database import project_connection
 from .events import stored_event
 from .identifiers import new_uuid7
@@ -35,14 +37,12 @@ async def _archive(connection, project_id: UUID, recording_id: UUID,
         SELECT name, content FROM artifacts WHERE project_id = :project AND run_id = :run
         ORDER BY id
     """), {"project": project_id, "run": recording["run_id"]})).mappings().all() if include_artifacts else []
-    payload = {"schema_version": "1", "run_id": str(recording["run_id"]),
-               "manifest": recording["manifest"], "manifest_sha256": recording["sha256_hash"],
-               "events": [stored_event(event) for event in events]}
-    payload["events_sha256"] = hashlib.sha256(json.dumps(
-        payload["events"], sort_keys=True, separators=(",", ":"),
-        ensure_ascii=False).encode()).hexdigest()
-    archive = export_bundle(str(recording_id), {artifact["name"]: bytes(artifact["content"])
-                                                for artifact in artifacts}, payload)
+    # The archive format is shared with recorders that seal without a server
+    # (anvil_schema.recording).
+    archive = recording_archive(str(recording_id), str(recording["run_id"]), recording["manifest"],
+                                [stored_event(event) for event in events],
+                                {artifact["name"]: bytes(artifact["content"]) for artifact in artifacts},
+                                manifest_digest=recording["sha256_hash"])
     manifest, _ = import_bundle(archive)
     if include_artifacts or not manifest["recording"]["manifest"].get("artifacts"):
         validate_recording_archive(archive)

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
-import math
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -13,8 +11,9 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from anvil_schema.recording import content_hash, enforced, require_storable
+
 from .database import project_connection
-from .policy import enforce
 from .quota import CaptureLimits, charge_open_bytes, claim_in_flight_slot
 
 MAX_BATCH_EVENTS = 500
@@ -61,29 +60,6 @@ class Event(BaseModel):
         return payload
 
 
-def require_storable(value: object) -> None:
-    """Reject what PostgreSQL text and jsonb can never store.
-
-    A NUL character in any string or key, or a non-finite number, would fail
-    the insert; refusing it here makes it a 400 the client will not retry.
-    Iterative, so deeply nested input cannot exhaust the recursion limit.
-    """
-    pending = [value]
-    while pending:
-        item = pending.pop()
-        if isinstance(item, str):
-            if "\x00" in item:
-                raise ValueError("NUL characters cannot be stored")
-        elif isinstance(item, float):
-            if not math.isfinite(item):
-                raise ValueError("Non-finite numbers cannot be stored")
-        elif isinstance(item, dict):
-            pending.extend(item.keys())
-            pending.extend(item.values())
-        elif isinstance(item, (list, tuple)):
-            pending.extend(item)
-
-
 class Conflict(ValueError):
     pass
 
@@ -108,8 +84,8 @@ class PayloadTooLarge(ValueError):
 
 
 def event_hash(event: Event) -> bytes:
-    payload = event.model_dump(mode="json", exclude_none=True)
-    return hashlib.sha256(json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode()).digest()
+    """The event's content hash (``anvil_schema.recording.content_hash``)."""
+    return content_hash(event.model_dump(mode="json", exclude_none=True))
 
 
 def stored_event(row) -> dict:
@@ -167,20 +143,12 @@ def apply_policy(events: list[Event]) -> list[Event]:
     recording's identity attests to what was actually stored rather than to
     bytes the server deliberately discarded.
     """
-    enforced = []
+    result = []
     for event in events:
-        payload, redacted = enforce(event.type, event.payload)
-        # The schema and the SDK put the flag in the payload. The legacy
-        # top-level field only counts when the payload does not carry one.
-        declared = event.payload.get("replay_safe")
-        declared_safe = declared is True if declared is not None else event.replay_safe
-        enforced.append(event.model_copy(update={
-            "payload": payload,
-            # Combined, never granted: replaying a redacted placeholder would
-            # fabricate evidence of an exchange that never happened.
-            "replay_safe": declared_safe and not redacted,
-        }))
-    return enforced
+        # Shared with recorders that seal without a server (anvil_schema.recording).
+        payload, replay_safe = enforced(event.type, event.payload, event.replay_safe)
+        result.append(event.model_copy(update={"payload": payload, "replay_safe": replay_safe}))
+    return result
 
 
 async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
