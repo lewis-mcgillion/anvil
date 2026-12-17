@@ -356,13 +356,39 @@ MUTMUT_TRAMPOLINE_IMPORTS = {
 }
 
 
+# Every replay module sits directly in this package, so its relative imports resolve
+# against it. Only the targets the replay files already import are admitted.
+REPLAY_PACKAGE = "anvil_server.replay"
+REPLAY_ALLOWED_RELATIVE_IMPORTS = {
+    "anvil_server.canonical",
+    "anvil_server.replay.fixtures",
+    "anvil_server.replay.registry",
+}
+
+
+def resolve_relative_import(node):
+    """The absolute modules a relative `from` import in a replay module loads."""
+    parts = REPLAY_PACKAGE.split(".")
+    if node.level - 1 >= len(parts):
+        return ["." * node.level + (node.module or "")]
+    base = ".".join(parts[:len(parts) - (node.level - 1)])
+    if node.module:
+        return [base + "." + node.module]
+    # `from .. import routes` loads the submodule anvil_server.routes.
+    return [base + "." + alias.name for alias in node.names]
+
+
 def replay_disallowed_imports(source, *, under_mutmut):
-    """The absolute imports in `source` outside REPLAY_ALLOWED_IMPORTS."""
+    """The imports in `source` outside REPLAY_ALLOWED_IMPORTS and, for relative
+    imports, outside REPLAY_ALLOWED_RELATIVE_IMPORTS once resolved."""
     found = []
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
             found += [alias.name for alias in node.names if alias.name not in REPLAY_ALLOWED_IMPORTS]
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module not in REPLAY_ALLOWED_IMPORTS:
+        elif isinstance(node, ast.ImportFrom) and node.level > 0:
+            found += [module for module in resolve_relative_import(node)
+                      if module not in REPLAY_ALLOWED_RELATIVE_IMPORTS]
+        elif isinstance(node, ast.ImportFrom) and node.module not in REPLAY_ALLOWED_IMPORTS:
             names = frozenset((alias.name, alias.asname) for alias in node.names)
             if not (under_mutmut and node.module == "mutmut.mutation.trampoline"
                     and names in MUTMUT_TRAMPOLINE_IMPORTS):
@@ -403,6 +429,33 @@ def test_replay_import_check_admits_only_mutmut_instrumentation_under_mutmut():
         ("import mutmut.mutation.trampoline\n", "mutmut.mutation.trampoline"),
     ]:
         assert replay_disallowed_imports(MUTMUT_IMPORTS + source, under_mutmut=True) == [name]
+
+
+@pytest.mark.parametrize("under_mutmut", [False, True])
+@pytest.mark.parametrize("source,name", [
+    ("from ..runner import run\n", "anvil_server.runner"),
+    ("from .. import routes\n", "anvil_server.routes"),
+    ("from .. import canonical, routes\n", "anvil_server.routes"),
+    ("from ..anything import x\n", "anvil_server.anything"),
+    ("from ..replay.runner import run\n", "anvil_server.replay.runner"),
+    ("from .runner import run\n", "anvil_server.replay.runner"),
+    ("from . import runner\n", "anvil_server.replay.runner"),
+    ("from ...anvil_server import routes\n", "...anvil_server"),
+    ("def load():\n    from ..runner import run\n", "anvil_server.runner"),
+])
+def test_replay_import_check_resolves_relative_imports(tmp_path, source, name, under_mutmut):
+    planted = tmp_path / "planted.py"
+    planted.write_text(MUTMUT_IMPORTS + source if under_mutmut else source)
+    assert replay_disallowed_imports(planted.read_text(), under_mutmut=under_mutmut) == [name]
+
+
+def test_replay_import_check_admits_only_listed_relative_imports():
+    used = ("from ..canonical import CanonicalizationError, canonical_bytes\n"
+            "from .fixtures import Fixture, FixtureSession, ReplayError, _request\n"
+            "from .registry import AgentEnvironment, EnvironmentRegistry\n"
+            "from . import fixtures, registry\n")
+    assert replay_disallowed_imports(used, under_mutmut=False) == []
+    assert replay_disallowed_imports(MUTMUT_IMPORTS + used, under_mutmut=True) == []
 
 
 def test_manifest_pins_response_and_branch():
