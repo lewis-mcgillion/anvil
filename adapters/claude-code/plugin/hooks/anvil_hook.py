@@ -1,8 +1,10 @@
 """Claude Code command hook entry point for the Anvil session recorder.
 
-Claude Code runs this for every hook event the plugin registers. It never
-prints and always exits 0, so Claude Code behaves the same whether or not
-recording works. ``--upload BUFFER`` runs the detached uploader instead.
+Claude Code runs this for every hook event the plugin registers. It always
+exits 0 and prints nothing, so Claude Code behaves the same whether or not
+recording works. The one exception is an ``/anvil-flag`` prompt, which its
+``UserPromptSubmit`` hook records and blocks with a printed decision.
+``--upload BUFFER`` runs the detached uploader instead.
 """
 
 import os

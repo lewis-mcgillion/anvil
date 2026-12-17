@@ -154,6 +154,13 @@ runs by descending `id`. `limit` defaults to 100 and is capped at 500 for runs,
 run events and divergences, and at 1000 for projects. A value outside that
 range returns `400 invalid_request`.
 
+`GET /runs` (and `GET /projects/{project_id}/runs`) filters by
+`execution_state`, `capture_state` and `checkpoint_label`. `checkpoint_label`
+keeps only runs with at least one `state.checkpoint` event whose payload
+`label` equals it, such as `claude_code.flag` for Claude Code sessions flagged
+with `/anvil-flag` ([claude-code-plugin.md](claude-code-plugin.md#flag-a-session-as-failed)).
+It is 1 to 256 characters; anything else returns `400 invalid_request`.
+
 `GET /runs/{run_id}/watch` returns `text/event-stream` and requires
 `project_id`. Frames are ordered by server receipt time, then `event_id`. Each
 frame uses the immutable capture `event_id` as its SSE `id`, the event type as

@@ -20,11 +20,13 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -157,6 +159,44 @@ class Sandbox:
         return subprocess.run([self.binary, *args], cwd=cwd or self.root, env=self.env(),
                               capture_output=True, text=True, timeout=RUN_TIMEOUT,
                               stdin=subprocess.DEVNULL)
+
+    def conversation(self, *prompts: str, env: dict[str, str] | None = None) -> tuple[int, list[list[dict]]]:
+        """One session that takes ``prompts`` in turn, each sent once the last has its result.
+
+        Claude Code reads user messages from stdin as stream-json, so this is
+        one session (one ``SessionStart`` and ``SessionEnd``), as typing the
+        prompts one after another would be.
+        """
+        with open(self.root / "conversation.stderr", "w") as stderr:
+            process = subprocess.Popen(
+                [self.binary, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+                 "--verbose", "--model", MODEL, "--allowedTools", TOOLS],
+                cwd=self.work, env=env or self.env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=stderr, text=True)
+            lines: queue.Queue = queue.Queue()
+            threading.Thread(target=lambda: [lines.put(line) for line in process.stdout] + [lines.put(None)],
+                             daemon=True).start()
+            turns: list[list[dict]] = []
+            try:
+                for text in prompts:
+                    process.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}})
+                                        + "\n")
+                    process.stdin.flush()
+                    turn: list[dict] = []
+                    while not turn or turn[-1].get("type") != "result":
+                        line = lines.get(timeout=RUN_TIMEOUT)
+                        if line is None:
+                            pytest.fail("claude exited mid-conversation: "
+                                        + (self.root / "conversation.stderr").read_text()[-2000:])
+                        if line.strip():
+                            turn.append(json.loads(line))
+                    turns.append(turn)
+                process.stdin.close()
+                return process.wait(timeout=RUN_TIMEOUT), turns
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
 
     def install(self) -> None:
         """Add a local marketplace inside the config dir and install from it."""
@@ -478,4 +518,80 @@ def test_disabled_plugin_records_nothing_and_leaves_claude_code_unchanged(claude
     assert box.behavior(done, events) == expected
     assert anvil.requests == [] and anvil.runs == {}
     assert not (box.data() / "sessions").exists() and not (box.data() / "results").exists()
+    box.assert_local_only()
+
+
+def test_flags_are_recorded_in_order_and_never_reach_the_model(claude_cli, tmp_path):
+    key = "anvil-marker-key-" + "0346"
+    with LocalAnvil(key) as anvil:
+        with Sandbox(tmp_path, claude_cli, anvil.url, key) as box:
+            box.install()
+            planted = box.secrets["DB_PASSWORD"]
+            code, turns = box.conversation(
+                "go", '/anvil-flag "broke the migration"', f"/anvil-flag leaked DB_PASSWORD={planted}",
+                "again")
+            result = box.wait_result()
+            requests = list(box.model.requests)
+
+    assert code == 0
+    answers = [turn[-1]["result"] for turn in turns]
+    assert answers[0] == answers[3] == FINAL_TEXT
+    # Each flag is confirmed in place of a model turn.
+    assert "Anvil flag recorded: broke the migration" in answers[1]
+    assert "Anvil flag recorded: leaked DB_PASSWORD=" in answers[2]
+    assert all(turn[-1]["subtype"] == "success" for turn in turns)
+    assert not [event for turn in turns[1:3] for event in turn if event.get("type") == "assistant"]
+    # Nothing about either flag reached the model: four requests for the
+    # scripted tool steps, one for "again", and no flag text in any of them.
+    assert len([r for r in requests if r.get("tools")]) == 5
+    sent_to_model = json.dumps(requests)
+    assert "anvil-flag" not in sent_to_model and "broke the migration" not in sent_to_model
+
+    assert result["state"] == "seal_requested" and not result["acknowledged_incomplete"]
+    [run_id] = anvil.runs
+    assert anvil.runs[run_id]["status"] == "sealed_complete"
+    stored = anvil.events(run_id)
+    # Both flags sit after the first prompt's last reply and before "again", in order.
+    order = [(event["type"], event["payload"].get("label") or event["payload"].get("role"))
+             for event in stored]
+    first_flag = order.index(("state.checkpoint", "claude_code.flag"))
+    assert order[first_flag - 1] == ("message.created", "assistant")
+    assert order[first_flag:first_flag + 3] == [
+        ("state.checkpoint", "claude_code.flag"), ("state.checkpoint", "claude_code.flag"),
+        ("message.created", "user")]
+    assert stored[first_flag - 1]["payload"]["content"]["content"] == [{"type": "text", "text": FINAL_TEXT}]
+    assert stored[first_flag + 2]["payload"]["content"] == "again"
+    flags = [stored[first_flag]["payload"], stored[first_flag + 1]["payload"]]
+    assert [flag["state"]["reason"] for flag in flags] == [
+        "broke the migration", "leaked DB_PASSWORD=[REDACTED]"]
+    assert flags[1]["redactions"] == ["/state/reason"]
+    last_reply = stored[first_flag - 1]["payload"]["content"]["message_id"]
+    assert {(flag["state"]["last_message_id"], flag["state"]["last_tool_use_id"]) for flag in flags} == {
+        (last_reply, "toolu_scripted_3")}
+    assert flags[0]["state"]["flagged_at"] <= flags[1]["state"]["flagged_at"]
+    # The flag prompts are not recorded as conversation either.
+    assert [p["content"] for p in payloads(stored, "message.created") if p["role"] == "user"] == ["go", "again"]
+    assert planted.encode() not in b"".join(anvil.bodies)
+    box.assert_local_only()
+
+
+def test_flagging_without_a_configured_recorder_says_so_and_does_not_fail(claude_cli, tmp_path):
+    key = "anvil-unconfigured-key-0346"
+    with Sandbox(tmp_path, claude_cli, f"http://127.0.0.1:{_closed_port()}/v1", key) as box:
+        box.install()
+        env = box.env()
+        del env["ANVIL_URL"]
+        done = subprocess.run(
+            [box.binary, "-p", "--output-format", "stream-json", "--verbose", "--model", MODEL,
+             "--", "/anvil-flag broke the migration"],
+            cwd=box.work, env=env, capture_output=True, text=True, timeout=RUN_TIMEOUT,
+            stdin=subprocess.DEVNULL)
+        requests = list(box.model.requests)
+
+    events = [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert events[-1]["subtype"] == "success"
+    assert "Anvil recorder is not configured, so nothing was recorded." in events[-1]["result"]
+    assert requests == []
+    assert not box.data().exists()
     box.assert_local_only()
