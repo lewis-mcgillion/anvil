@@ -203,7 +203,8 @@ async def test_checkpoint_label_filter_lists_runs_with_that_checkpoint_and_only_
         unfiltered = await client.get(url, params={"limit": 1, "cursor": cursor}, headers=headers)
         assert unfiltered.status_code == 400
         assert unfiltered.json()["code"] == "invalid_request"
-        for bad in ("", "x" * 257):
+        # A NUL byte passes a length check but Postgres rejects it in text, which was a 500.
+        for bad in ("", "x" * 257, "claude_code\x00flag"):
             refused = await client.get(url, params={"checkpoint_label": bad}, headers=headers)
             assert refused.status_code == 400
             assert refused.json()["code"] == "invalid_request"

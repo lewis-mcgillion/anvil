@@ -228,7 +228,7 @@ async def list_project_runs(request: Request, project_id: UUID, limit: int = 100
         "running", "succeeded", "failed", "cancelled", "unknown"}) or (
             capture_state is not None and capture_state not in {
                 "open", "sealing", "sealed_complete", "sealed_incomplete"}) or (
-            checkpoint_label is not None and not 1 <= len(checkpoint_label) <= 256):
+            checkpoint_label is not None and (not 1 <= len(checkpoint_label) <= 256 or "\x00" in checkpoint_label)):
         return failure(request, 400, "invalid_request")
     secret = getattr(request.app.state, "cursor_secret", None)
     if not secret:
