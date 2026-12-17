@@ -1,0 +1,362 @@
+# Claude Code session recorder plugin
+
+`adapters/claude-code` holds `anvil-recorder`, a Claude Code plugin that records
+a Claude Code session into Anvil as one run: the conversation, every tool call
+with its input and output, and the file changes a replay needs to restore the
+working tree. The tests cover the built-in `Write`, `Edit` and `Bash` tools;
+MCP tools pass through the same hooks but are untested. The run is sealed when the session ends.
+
+It builds on the interception spike in [claude-agent-sdk.md](claude-agent-sdk.md):
+hooks see every tool call, the session transcript holds the conversation, and
+no hook sees a model request.
+
+| Component | Version |
+|---|---|
+| Plugin `anvil-recorder` (`anvil-claude-code`) | `0.1.0`, Apache-2.0 |
+| Claude Code CLI | `2.1.348` only (`anvil_claude_code.SUPPORTED_CLAUDE_CODE`) |
+| Anvil capture SDK (`anvil-schema`) | `1.0.0`, needed by the uploader |
+| Python for the hooks | 3.10 or newer, Linux or macOS (the buffer lock uses `fcntl`) |
+
+A session from any other Claude Code version is not uploaded. Hook payloads
+and transcripts are not a versioned contract, so the uploader records a local
+capture gap that says so instead of guessing.
+
+## Install from the local marketplace
+
+`adapters/claude-code` is a marketplace (`.claude-plugin/marketplace.json`,
+named `anvil`) with one plugin in `plugin/`:
+
+```sh
+claude plugin marketplace add ./adapters/claude-code
+claude plugin install anvil-recorder@anvil
+```
+
+Configure it in the environment Claude Code starts with. Without all three
+Anvil variables every hook returns at once and nothing is written:
+
+| Variable | Meaning |
+|---|---|
+| `ANVIL_URL` | Capture API base ending in `/v1`. HTTPS, or HTTP on loopback only |
+| `ANVIL_API_KEY` | A `capture:write` key |
+| `ANVIL_PROJECT_ID` | The project's UUIDv7 |
+| `ANVIL_RECORDER_PYTHON` | Interpreter for the hooks, default `python3`. It must import `anvil` (`pip install ./sdk/python`) |
+
+Claude Code passes its environment to every tool, so a `Bash` call can print
+`ANVIL_API_KEY`. The uploader adds the key itself to the redaction patterns.
+
+Disable or remove it with `claude plugin disable anvil-recorder@anvil` or
+`claude plugin uninstall anvil-recorder@anvil`. The plugin adds no hooks to
+`settings.json`; disabling it stops every hook, and the next session records
+nothing and sends nothing.
+
+## How a session is recorded
+
+The plugin registers command hooks for `SessionStart`, `PreToolUse`,
+`PostToolUse`, `PostToolUseFailure` and `SessionEnd`. Each hook appends its
+payload to a per-session buffer and returns. It prints nothing, returns no
+decision, and exits 0 whatever happens, so it cannot change what Claude Code
+does. `SessionStart` adds a manifest of the working tree (paths, sizes and
+SHA-256 digests, not contents; `.git` skipped; at most 5,000 files, 256 MiB and
+2 seconds) and the session transcript's current size. `PreToolUse` and `PostToolUse` for `Write`, `Edit`, `MultiEdit` and
+`NotebookEdit` add a snapshot of the edited file.
+
+At `SessionEnd` the hook renames the buffer into `uploading/` and starts a
+detached uploader, so Claude Code neither waits for Anvil nor runs into its
+`SessionEnd` hook time limit. The uploader:
+
+1. reads and deletes the buffer, and reads the session transcript from the
+   offset `SessionStart` recorded (see resumed sessions below);
+2. refuses an unsupported Claude Code version;
+3. plans the events in transcript order (below);
+4. creates a run (`adapter` `claude-code`) and emits the events through
+   `AnvilClient`, whose redaction policy scrubs each payload before it is
+   buffered or sent;
+5. calls `POST /v1/runs/{id}:seal`, acknowledging incompleteness only when
+   it recorded a gap or the SDK reported lost events;
+6. writes `results/<buffer>.json` with the run ID and outcome.
+
+| Event | From | Payload |
+|---|---|---|
+| `run.started` | uploader | `input`: session ID, Claude Code version, model, start source, end reason |
+| `state.checkpoint` `claude_code.working_tree.start` | `SessionStart` | The start manifest |
+| `message.created` `user` | transcript | The prompt. Meta entries (injected reminders) and tool results are skipped |
+| `message.created` `assistant` | transcript | One block per event, with the message ID and model |
+| `tool.requested` | `PreToolUse` | `tool_name`, `arguments` (the hook's `tool_input`) |
+| `tool.completed` | `PostToolUse` | Adds `result` (`tool_response`) and `duration_ms`. For edit tools, `originalFile` (the whole file, unbounded) is dropped; the `before` snapshot holds it, bounded |
+| `tool.failed` | `PostToolUseFailure`, or an `is_error` transcript result | The SDK replaces the error with a fixed marker |
+| `state.checkpoint` `claude_code.file_change` | edit hooks | `tool_use_id`, `path`, `before` and `after` snapshots, `complete` |
+| `state.checkpoint` `claude_code.working_tree.end` | uploader | The end manifest and `unattributed_changes` |
+| `capture.gap` | uploader | Evidence the hooks did not record, see below |
+| `run.completed` | SDK | `outcome: succeeded` once the session ended |
+
+A tool call's request, outcome and file change share one invocation, so
+sealing pairs them. Subagent (sidechain) transcript entries are not recorded.
+Hook records from inside a subagent (they carry `agent_id`) are left off the
+main thread, and the run gets one `capture.gap` saying subagent tool calls are
+not recorded. Files a subagent changed still show in `unattributed_changes`.
+
+A run holds only what happened after its own `SessionStart`; the earlier
+conversation and its tool calls stay in the earlier run.
+
+- A resumed session (`--resume`, `--continue`) keeps its session ID and
+  appends to the transcript of the session it resumes. The uploader reads
+  only the transcript entries written after the offset `SessionStart`
+  recorded. A transcript shorter than that offset (replaced or truncated) is
+  not uploaded; a local gap records it as unavailable.
+- A forked session (`--resume <id> --fork-session`, `SessionStart` source
+  `fork`) gets a new session ID and a new transcript. Claude Code writes that
+  transcript after `SessionStart`, starting with a copy of the conversation it
+  forked, and the copied entries keep their original timestamps. The uploader
+  drops the leading entries stamped before this session's `SessionStart`. The
+  copy ends at the first entry stamped at or after it, the first without a
+  timestamp, or the first that calls a tool this session's hooks recorded, so
+  a clock that went backwards cannot drop the session's own tool calls.
+  The same cut applies to every session. Only tool calls are protected: if
+  the clock steps backwards between `SessionStart` and the first prompt
+  (an NTP correction), the prompts and text-only replies stamped before
+  `SessionStart` and before the first hooked tool call are dropped, and no
+  gap records it.
+- A session killed before `SessionEnd` leaves its buffer in `sessions/`. When
+  a later `SessionStart` with the same session ID arrives (a resume), the hook
+  closes the dead session's buffer where the new session starts: it records
+  the transcript offset and working tree at that moment as the dead session's
+  end, hands that buffer to the uploader, and starts a fresh buffer. The dead
+  session becomes its own run, ending with a `capture.gap` saying it ended
+  without `SessionEnd`, so it is sealed incomplete. The resumed session is
+  recorded as above.
+- `SessionStart` with source `compact` fires inside a live session after
+  compaction. It neither closes the session nor starts a new run.
+
+A buffer that still holds more than one session start is not uploaded; a
+local gap says so. `run.started` takes the model from the tool hooks, or from
+the session's own replies when it made no tool calls.
+
+Every event the plugin plans carries `replay_safe: false`. Hook capture cannot
+prove a built-in tool had no other effect, and no hook can substitute a
+built-in tool during replay. Only the SDK's own `run.started` and
+`run.completed` carry its default. The sealed manifest is therefore always
+`replay_eligibility: ineligible`.
+
+### Restore data
+
+A snapshot is `{"path", "exists"}` for a missing file, adds `kind: "symlink"`
+and `target` for a link (never followed), and for a regular file adds `size`,
+`sha256`, `mode` and its UTF-8 `content` up to 64 KiB. A larger or binary file
+keeps its digest with `omitted: "size"` or `"binary"`. Paths are relative to
+the session's working directory; a path outside it is absolute and marked
+`outside_workspace`.
+
+To restore a file to its state before a call, write `before` back (or delete
+it when `exists` is false). To reproduce the call without running the tool,
+apply `after`. Changes no edit tool explains, such as a `Bash` command writing
+a file, appear in `unattributed_changes` with the expected digest
+(`{"sha256", "size"}`, or `null` for no regular file) and an end snapshot. A
+file no edit tool touched is expected as the start manifest lists it; a file
+an edit tool touched is expected as its last edit's `after` left it, so a
+`Bash` command that changes it later is reported too. Earlier content was never
+read, so only the end state can be restored: apply each `unattributed_changes`
+`after` once every edit has been applied.
+
+A checkpoint's `complete` says whether its snapshots restore what it
+describes byte for byte. The end checkpoint's `complete` is false when either
+manifest is partial or an end snapshot cannot restore the end manifest's file
+(its text is omitted as too large or binary, or it no longer matches the
+manifest's digest). A `claude_code.file_change` checkpoint's `complete` is
+false when its `before` or `after` snapshot is a regular file whose text is
+omitted, or neither a file nor a link (`kind: "other"`). Redaction makes any
+checkpoint incomplete: a redacted `content` holds `[REDACTED]`, is listed in
+the event's `redactions` and no longer restores byte for byte, even when what
+was redacted was not a secret (`const token = getTokenFromVault();` loses
+its right-hand side). Redaction also applies to paths: a file named like a
+credential (`token=abc123.txt`) is listed under a redacted path, which no
+longer says where the file goes, and two such files can collapse to the same
+path. So a checkpoint with any redaction under `/state` has `complete: false`.
+
+### Redaction
+
+The uploader allows `/input`, `/content`, `/arguments`, `/result`, `/state`,
+`/label` and `/detail` into capture, and the SDK scrubs credential-named keys
+and its built-in bearer, assignment and `sk-` patterns everywhere in them (see
+[sdk.md](sdk.md#privacy-before-buffering)). The plugin adds its own patterns:
+AWS access key IDs, GitHub and Slack tokens, JWTs, PEM private key blocks, the
+password in URL userinfo (the whole `user:password` or `:password` before `@`,
+so a password-only URL such as `redis://:pw@host` is covered), and the
+configured `ANVIL_API_KEY`. These are the plugin's own rules and are not the
+same as the server's [mandatory policy](capture-policy.md).
+
+The plugin also applies a named-credential rule to every string of every
+payload (`anvil_claude_code.redact`), before and after the SDK's patterns:
+
+- A name holds a credential when one of its parts (split on `_`, `-`, `.` and
+  case changes) is or ends with a credential word (`password`, `secret`,
+  `token`, `auth`, `apikey` ...) or a glued pair (`secretkey`, `privatekey`
+  ...). So `DB_PASSWORD`, `PGPASSWORD`, `AWS_SECRET_ACCESS_KEY`,
+  `client_secret`, `GITHUB_TOKEN` and `csrftoken` do; `tokenizer`, `author`
+  and `sort_key` do not.
+- In `name=value` and `name: value`, with the name bare or quoted, the value
+  is replaced and the name kept.
+- Three passes look for values in the same text: quoted assignments, unquoted
+  assignments, and a scan for a credential inside another value. Every value
+  any pass finds is replaced, so a later pass only adds to what an earlier one
+  found.
+- The scan takes only a credential name's value. After any other name it goes
+  on right after its `=` or `:`, so a credential inside that value is still
+  found: `https://h/me?access_token=...`, `redirect_uri=https://app/cb?client_secret=...`,
+  `#id_token=...`, `postgres://u@h/db?PGPASSWORD=...` and `env:DB_PASSWORD=...`.
+- A credential nested under another, on the same line or indented on the next,
+  is found too: `credentials: DB_PASSWORD="..."`, `Authorization: token="..."`,
+  `token=abc&password="..."`, and YAML such as `auth:` followed by an indented
+  `password: "..."` or `password: hunter2hunter`. The inner name can be replaced
+  as the outer name's value (`credentials: [REDACTED]"[REDACTED]"`).
+- A quoted value (`KEY="..."`, `KEY='...'`, `"name": "..."`) is replaced
+  whole, spaces included, and keeps its quotes.
+- An unquoted value runs to the next space, comma, semicolon or quote, and is
+  replaced only from 6 characters on, so a shorter one such as
+  `DB_PASSWORD=Ab1!x` is sent as it is. It includes `&` and `=`, so in a query
+  string the parameters after a credential go with it.
+- An HTTP auth scheme (`Basic`, `Bearer`, `Digest`, `Token` ...) after the
+  name is kept and the credential after it replaced:
+  `Authorization: Basic [REDACTED]`.
+- A YAML block scalar (`password: |` or `>`) loses every following line
+  indented deeper than its name, replaced by one `[REDACTED]` line.
+
+This covers tool output, tool arguments, file snapshots and manifests alike,
+in the uploader process before anything is sent. The server applies its own
+policy again. Credentials the plugin does not recognize are sent as they are:
+unquoted values under 6 characters, the part of an unquoted value after a
+space, comma or semicolon, names over 128 characters, and credentials not
+written as a name and value, such as `--password x` on a command line, an XML
+element, a `.netrc` line or JSON escaped inside a string. Also sent as they
+are, by choice, because matching them would redact far more that is not a
+credential:
+
+- abbreviations that are not credential words: `DB_PASS=`, `pw=` and `PWD=`
+  (`PWD` is almost always the working directory);
+- passwords glued to or following a short option: `mysql -p<password>`,
+  `sshpass -p <password>`;
+- separators other than ASCII `=` and `:`, such as the full-width colon `：`.
+
+Working-tree manifests are lists of `{"path", "sha256", "size"}`, not objects
+keyed by path, so a file named like a credential (`secrets.env`) keeps its
+digest instead of being scrubbed as a key.
+
+## Capture gaps and an unreachable Anvil
+
+The plugin never invents evidence. Inside a run, the uploader emits
+`capture.gap` (`reason: unknown`) when a transcript tool call has no hook
+record (this includes a call Claude Code refuses in input validation, before
+`PreToolUse` runs, such as a blocked `sleep 60` or a `Write` or `Edit` of a
+file not read since compaction: its `is_error` result is in the transcript,
+but the gap says `... call has no hook evidence` and the run is sealed
+incomplete), when a call has no recorded outcome, when an edit is missing its
+before or after snapshot, when `SessionStart` was not recorded, when a
+subagent made tool calls, when a session ended without `SessionEnd` (see
+resumed sessions above), or in place of an event the SDK refuses (the event
+schema or the redaction policy rejects its payload, for example a non-finite
+number). In the last case the run still ends and is sealed. The run is
+then sealed with `acknowledge_incomplete=true` and stays `sealed_incomplete`.
+Events over the 256 KiB event limit are dropped by the SDK, which reports its
+own gap.
+
+When Anvil cannot be reached, nothing about the session changes: the hooks
+never talk to Anvil, and the uploader runs after them. The uploader appends a
+record to `capture-gaps.jsonl` instead:
+
+```json
+{"format": "anvil-claude-code.local-gap.v1", "session_id": "...", "run_id": null,
+ "reason": "exporter_failure", "detail": "Anvil did not accept the session",
+ "detected_by": "sdk", "detected_at": "..."}
+```
+
+This is the plugin's own record, not a v1 capture gap
+(`schemas/v1/capture-gap.schema.json`): there is no stream or sequence to point
+into, and `run_id` is `null` when no run was created. `reason` and
+`detected_by` take the capture-gap schema's values.
+
+The same file records an unsupported version or a missing transcript
+(`unknown`), a seal Anvil did not accept (with the `run_id`), events the SDK
+could not deliver, and an uploader crash (`sdk_crash`). Details are fixed
+strings, never payload content or exception text. Gaps are not uploaded later.
+
+### Local files
+
+Everything lives under `$CLAUDE_PLUGIN_DATA/recorder`. Claude Code creates
+`CLAUDE_PLUGIN_DATA` readable by everyone, so the recorder keeps its own
+directory `0o700` and refuses one that is a symlink, belongs to another user
+or is open to group or others. Files are `0o600`.
+
+| Path | Holds |
+|---|---|
+| `sessions/<session>.jsonl` | Raw hook payloads and snapshots while the session runs. The same data Claude Code keeps in its transcript, plus edited files' text |
+| `uploading/<session>.<ns>.jsonl` | A buffer handed to the uploader, deleted once read |
+| `results/<session>.<ns>.json` | Run ID, outcome and gap count, no content |
+| `capture-gaps.jsonl` | Local capture gaps, no content |
+
+A session that ends without `SessionEnd` (Claude Code killed) leaves its buffer
+in `sessions/`. It is uploaded, with a capture gap, only when a session with
+the same ID starts again (a resume); until then it has no local gap record.
+
+## Tests
+
+```sh
+PYTHONPATH= .venv/bin/python -m pytest -q adapters/claude-code/tests
+```
+
+`tests/test_recorder.py` needs no Claude Code. It drives the hook code and the
+uploader against `tests/local_anvil.py`, a capture endpoint on 127.0.0.1 that
+keeps runs in memory but parses, scrubs and seals them with the server's own
+`Event`, `apply_policy`, `sealed_summary` and `seal`. Because stored events
+have already passed the server's policy, redaction is checked on
+`LocalAnvil.bodies`, the raw request bodies as the plugin sent them. One test
+plants a credential for each plugin pattern, the capture key and five named
+credentials in `Bash` output and an edited file, and another plants quoted,
+glued, auth-scheme, YAML block and password-only URL credentials; one test per
+shape plants a credential inside the value of a name that is not one (a URL
+query or fragment, `env:DB_PASSWORD=`), and timing tests feed the named rule
+about a megabyte of adversarial input each; a
+parametrized test removes each pattern, the key pattern and the named rule in
+turn and shows the matching credential then reaches the request bodies. Other
+tests cover a fork's copied history, a dead session closed by its resume
+(and its end tree, taken when the resume started), compaction (copied history
+is cut at the first `SessionStart`, not a compaction's), redacted paths and
+content, and a transcript shorter than its offset.
+
+`tests/test_plugin.py` drives the real `claude` 2.1.348 binary (`claude` on
+`PATH` or `ANVIL_CLAUDE_CLI`), and skips only when it is missing or another
+version. Each test validates the marketplace, adds it from inside a fresh
+`CLAUDE_CONFIG_DIR` and installs the plugin. The scripted model on 127.0.0.1
+calls `Write` (a file holding named credentials), `Edit` and `Bash` (which prints planted credentials, writes
+a file and appends to the edited one). Isolation is the spike's: no inherited environment, a fresh `HOME`,
+a dummy model key, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, and a refusing
+proxy whose every recorded attempt fails the test. The proxy only sees traffic
+that honours `HTTPS_PROXY`; to rule out direct connections too, run the tests
+in a network namespace with only loopback, for example
+`unshare -n -r sh -c 'ip link set lo up; python -m pytest adapters/claude-code/tests'`.
+
+- Recording produces a `sealed_complete` run whose events, invocations, file
+  snapshots and working-tree manifests are checked one by one. No planted
+  credential, including named ones in the edited file, appears in any request
+  body the plugin sent. `Bash` appends to the edited file, and the end
+  checkpoint keeps that change.
+- Resuming the session with `--resume` records a second `sealed_complete` run
+  holding only the new prompt and answer, with no gap.
+- Forking it with `--resume <id> --fork-session` records a second
+  `sealed_complete` run under the fork's new session ID, holding only the
+  fork's prompt and answer, with no copied tool call and no gap.
+- With Anvil on a closed port, Claude Code's exit, result, every model request
+  and the final working tree equal a run without the plugin, and a
+  `exporter_failure` gap is recorded with no session content.
+- A disabled plugin records nothing, sends nothing to a reachable Anvil, and
+  leaves Claude Code's behavior equal to a run without it.
+
+`scripts/verify.sh` does not collect `adapters/`.
+
+## Not covered
+
+- Model requests and responses. No hook sees them; replay must substitute the
+  model endpoint as the spike describes. The undocumented `api-request*`
+  transcript records are not uploaded.
+- Subagents, background tasks and compaction are untested against the CLI.
+- Recording a session does not make it replayable. Built-in tools cannot be
+  substituted by hooks; a replay must disable them or run them in the isolated
+  runner, using the restore data to set up the working tree.

@@ -1,0 +1,10 @@
+{
+  "description": "Anvil session recorder. Every hook only records: it prints nothing and always exits 0.",
+  "hooks": {
+    "SessionStart": [{"hooks": [{"type": "command", "timeout": 10, "command": "\"${ANVIL_RECORDER_PYTHON:-python3}\" \"${CLAUDE_PLUGIN_ROOT}/hooks/anvil_hook.py\""}]}],
+    "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "timeout": 10, "command": "\"${ANVIL_RECORDER_PYTHON:-python3}\" \"${CLAUDE_PLUGIN_ROOT}/hooks/anvil_hook.py\""}]}],
+    "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "timeout": 10, "command": "\"${ANVIL_RECORDER_PYTHON:-python3}\" \"${CLAUDE_PLUGIN_ROOT}/hooks/anvil_hook.py\""}]}],
+    "PostToolUseFailure": [{"matcher": "*", "hooks": [{"type": "command", "timeout": 10, "command": "\"${ANVIL_RECORDER_PYTHON:-python3}\" \"${CLAUDE_PLUGIN_ROOT}/hooks/anvil_hook.py\""}]}],
+    "SessionEnd": [{"hooks": [{"type": "command", "timeout": 10, "command": "\"${ANVIL_RECORDER_PYTHON:-python3}\" \"${CLAUDE_PLUGIN_ROOT}/hooks/anvil_hook.py\""}]}]
+  }
+}
