@@ -10,6 +10,7 @@ __pycache__/
 /dist/
 /build/
 server/build/
+sdk/python/build/
 
 # Go build artifacts (the vendored module cache in vendor/ IS committed)
 /anvil-api

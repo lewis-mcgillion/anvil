@@ -12,7 +12,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Iterator, Literal, Mapping
 
-from anvil_schema import ValidationError, validate
+from anvil_schema import ValidationError
+from anvil_schema._validator import validate_event
 
 from ._exporter import Exporter, ExporterConfig, ExportStatus, encode
 from ._redaction import RedactionPolicy
@@ -188,8 +189,15 @@ class RunCapture:
         self, event_type: EventType, payload: dict[str, JSON],
         invocation: Invocation | None = None,
     ) -> None:
+        self._check_event(self._event(event_type, payload, 0, invocation))
+
+    @staticmethod
+    def _check_event(event: Event) -> None:
+        # Check the event as JSON, exactly as it will be encoded for export.
+        # Encoding a few KiB costs microseconds; the schema check against the
+        # event's own prepared branch is what keeps this cheap.
         try:
-            validate("event", encode(self._event(event_type, payload, 0, invocation)))
+            validate_event(json.loads(encode(event)))
         except ValidationError:
             raise CaptureError("capture payload violates frozen event schema v1") from None
 
@@ -241,9 +249,14 @@ class RunCapture:
         self, event_type: EventType, payload: dict[str, JSON],
         invocation: Invocation | None = None,
     ) -> str:
-        event = self._event(event_type, payload, self._sequence.next(), invocation)
+        return self._submit(self._event(event_type, payload, 0, invocation), stacklevel=4)
+
+    def _submit(self, event: Event, stacklevel: int = 3) -> str:
+        # The sequence is taken only once the event is known to be valid, so a
+        # refused event leaves no hole in the stream.
+        event["sequence"] = self._sequence.next()
         if not self.client._exporter.submit(event, self._sequence):
-            warnings.warn("capture event dropped; capture is incomplete", CaptureWarning, stacklevel=3)
+            warnings.warn("capture event dropped; capture is incomplete", CaptureWarning, stacklevel=stacklevel)
         return event["event_id"]
 
     def emit(
@@ -253,8 +266,11 @@ class RunCapture:
         if not self._started or self._ended:
             raise CaptureError("capture requires an active run")
         cleaned = self.client.redaction.apply(event_type, payload)
-        self._check_payload(event_type, cleaned, invocation)
-        return self._emit_clean(event_type, cleaned, invocation)
+        # One event is built, checked and then numbered and submitted, rather
+        # than a throwaway copy being built and checked first.
+        event = self._event(event_type, cleaned, 0, invocation)
+        self._check_event(event)
+        return self._submit(event)
 
     def invocation(self, *, parent_event_ids: tuple[str, ...] = ()) -> Invocation:
         """A scope for events that one ``with`` block cannot cover, such as a
