@@ -219,3 +219,64 @@ class TestNormalizationPolicy:
         value, evidence = policy.apply({"a/b": 1, "c~d": 2, "keep": 3})
         assert value == {"keep": 3}
         assert sorted(evidence.removed) == ["/a~1b", "/c~0d"]
+
+
+def test_member_order_is_worked_out_once_per_object_shape(monkeypatch):
+    """A projection holds thousands of objects with the same members; sort them once (#477)."""
+    import anvil_schema.canonical as shared
+
+    calls = []
+    sort_key = shared._sort_key
+
+    def counting_sort_key(key):
+        calls.append(key)
+        return sort_key(key)
+
+    monkeypatch.setattr(shared, "_sort_key", counting_sort_key)
+    monkeypatch.setattr(shared, "_MEMBER_ORDERS", {}, raising=False)
+    records = [{"status": "completed", "kind": "tool", "name": f"call {index}", "chunks": []}
+               for index in range(1000)]
+    text = canonicalize(records)
+    assert text.startswith('[{"chunks":[],"kind":"tool","name":"call 0","status":"completed"},')
+    assert len(calls) <= 4
+
+
+def test_a_known_object_shape_still_rejects_what_it_rejected(monkeypatch):
+    import anvil_schema.canonical as shared
+
+    monkeypatch.setattr(shared, "_MEMBER_ORDERS", {}, raising=False)
+    assert canonicalize([{"a": 1}, {"a": 2}]) == '[{"a":1},{"a":2}]'
+    for value in ({1: "a"}, {True: "a"}, [{"a": 1}, {1: "a"}], [{"a": 2**53}],
+                  [{"a": "\ud800"}], [{"a": float("nan")}]):
+        with pytest.raises(CanonicalizationError):
+            canonicalize(value)
+    document: dict = {"a": 1}
+    document["self"] = document
+    with pytest.raises(CanonicalizationError, match="Cycle"):
+        canonicalize([{"a": 1, "self": None}, document])
+
+
+def test_canonical_form_matches_an_independent_rfc8785_implementation():
+    import random
+    from collections import OrderedDict
+
+    import rfc8785
+
+    rng = random.Random(477)
+    keys = ["a", "b", "A", "\u00e4", "\uffff", "\U0001f600", "event_id", "chunks", "x\ny", 'q"', ""]
+
+    def value(depth):
+        roll = rng.random()
+        if depth > 3 or roll < 0.35:
+            return rng.choice([None, True, False, 0, -1, 7, 2**53 - 1, 0.5, -2.25, 1e21, 1e-7,
+                               "", "plain", "esc\\aped \"\t\u0001", "\u20ac\U0001f600"])
+        if roll < 0.65:
+            return [value(depth + 1) for _ in range(rng.randrange(4))]
+        members = {rng.choice(keys): value(depth + 1) for _ in range(rng.randrange(5))}
+        return OrderedDict(members) if roll < 0.7 else members
+
+    for _ in range(500):
+        document = value(0)
+        assert canonical_bytes(document) == rfc8785.dumps(document)
+    as_tuple = {"b": (1, 2), "a": [3]}
+    assert canonicalize(as_tuple) == '{"a":[3],"b":[1,2]}'
