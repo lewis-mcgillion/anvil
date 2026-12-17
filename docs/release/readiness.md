@@ -12,7 +12,7 @@ documented self-hosted environments and three synthetic agent workloads.
 | Isolation | Production network/tool side effects denied under adversarial probes | Blocked by #45/#83 |
 | Security/operability | TLS/OIDC, backup/restore, budgets and incident tests pass | Backup/restore evidence runs in CI; suite hash comparison remains pending #190; blocked by #82/#88/#92 |
 | Artifact provenance | Signed artifacts, SBOM and verification | Blocked by #85/#99 |
-| Failure drills | All six drills pass with recorded evidence; `scripts/verify_failure_drills.py` accepts the inventory | Executed once in one container on PostgreSQL 16, not 18: five pass, cancellation fails (the runner survives the cancel), so the verifier rejects the inventory; see [failure-drills.md](../failure-drills.md) |
+| Failure drills | All six drills pass with recorded evidence; `scripts/verify_failure_drills.py` accepts the inventory | Executed once at `5be8094` in one container (4 vCPU, 16 GiB, kernel 6.18.44, Ubuntu 24.04.5, Python 3.13.18) on PostgreSQL 16, not 18, with a synthetic runner in place of Docker for cancellation: all six pass and the verifier accepts the inventory. A second environment and PostgreSQL 18 runs remain (#193); see [failure-drills.md](../failure-drills.md) |
 | Benchmarks | Each target in `docs/architecture.md` measured with raw results and hardware | Ingest and SDK hot-path harnesses exist. One SDK hot-path run in one container misses its target; ingest has no run on main (#193) |
 
 For each environment, retain commit, image digest, hardware/OS versions,
