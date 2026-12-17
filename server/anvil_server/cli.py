@@ -23,7 +23,9 @@ run that succeeded (``--fail-on`` widens this to any new block, or turns it
 off). 2 means a recording could not be projected; nothing executes either way.
 
 ``anvil export claude-eval`` writes a ``claude plugin eval`` case for a recording
-archive: 1 is a usage error, 2 a recording the case format cannot express.
+archive: 1 is a usage error (including an option the export refuses, such as a
+reserved case name or ``--tools`` declarations that do not fit the recording),
+2 a recording the case format cannot express.
 
 ``anvil test run`` is the exception: it schedules a suite run on the server
 and exits with the suite's gate. 0 every case passed, 1 a case failed, 2 the
@@ -823,7 +825,7 @@ def claude_eval_command(
     case_name: str = typer.Option("recorded-session", "--case-name", help="Name of the case directory."),
 ) -> None:
     """Write a `claude plugin eval` regression case for a sealed recording."""
-    from .claude_eval import ClaudeEvalError, export_claude_eval, write_export
+    from .claude_eval import OPERATOR_INPUT_CODES, ClaudeEvalError, export_claude_eval, write_export
 
     try:
         archive = run.read_bytes()
@@ -832,7 +834,9 @@ def claude_eval_command(
     try:
         files = export_claude_eval(archive, tools=_tool_declarations(tools), case_name=case_name)
     except ClaudeEvalError as error:
-        raise CliError(f"{error.code}: {error}", EXIT_UNPROJECTABLE)
+        # The operator's options are a usage error; the same recording exports with others.
+        raise CliError(f"{error.code}: {error}",
+                       EXIT_USAGE if error.code in OPERATOR_INPUT_CODES else EXIT_UNPROJECTABLE)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise CliError(f"{out} exists and is not an empty directory", EXIT_USAGE)
     write_export(files, out)

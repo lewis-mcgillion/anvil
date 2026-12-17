@@ -16,8 +16,15 @@ and :data:`EXPORT_VERSION`: every file is written in a fixed order and form, wit
 no timestamp, so the same archive always yields the same bytes.
 
 A recording the format cannot express faithfully is refused with a
-:class:`ClaudeEvalError` naming why, never exported with a weaker check.
+:class:`ClaudeEvalError` naming why, never exported with a weaker check:
+every recorded argument value is matched exactly (key order aside) by the
+graders, and every file path exactly inside the case's working directory.
 Messages hold no recorded payload.
+
+The YAML is written by :func:`_yaml`, not a YAML library: Claude Code reads
+YAML 1.2 and ends front matter at the next ``---`` anywhere, so every string
+is quoted printable ASCII (escapes in double quotes for anything else), and
+front matter escapes ``-``.
 """
 
 from __future__ import annotations
@@ -29,8 +36,6 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-
-import yaml
 
 from .bundles import RecordingPolicyError, verify_importable_recording
 from .canonical import CanonicalizationError, canonical_bytes, tool_schema_digest
@@ -52,13 +57,31 @@ META_TOOLS = ("ToolSearch",)
 #: Gated tools ``claude plugin eval`` runs only when the operator grants them.
 GATED_BUILTINS = ("Edit", "Write")
 CASE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+#: Case directory names Claude Code does not run: ``results/`` holds reports and
+#: ``mocks/`` mock responders.
+RESERVED_CASE_NAMES = frozenset({"results", "mocks"})
+#: Refusals caused by the operator's options rather than the recording: the
+#: same recording exports with other options. The command exits 1 for these.
+OPERATOR_INPUT_CODES = frozenset({"INVALID_CASE_NAME", "INVALID_TOOLS", "TOOL_UNDECLARED",
+                                  "TOOL_SCHEMA_MISMATCH", "SERVER_NOT_RECORDED"})
 _SEGMENT = re.compile(r"[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*")
 _PATH_PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
 _EXPECT_KEY = re.compile(r"[A-Za-z0-9_-]{1,128}")
+#: Keys a JavaScript path lookup does not read as plain own properties.
+_EXPECT_UNSAFE = frozenset({"__proto__", "constructor", "prototype"})
 _SAFE_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ,._:/=+-")
 _JS_SPECIAL = frozenset("\\^$.*+?()[]{}|/")
 _JSON_STRING_BODY = r'(?:[^"\\]|\\.)*'
 _MAX_SAFE_INT = 2 ** 53 - 1
+#: A trace line that starts an assistant message whose first block is a tool
+#: call: Claude Code writes one trace line per content block.
+_TOOL_USE_LINE = ('\\n\\{"type":"assistant","message":\\{(?:"' + _JSON_STRING_BODY + '":(?:"' + _JSON_STRING_BODY
+                  + '"|null|true|false|-?[0-9][0-9.eE+-]*),)*"content":\\[\\{"type":"tool_use","id":"'
+                  + _JSON_STRING_BODY + '","name":')
+#: What ``String.prototype.trim`` removes besides what ``str.strip`` removes.
+_JS_TRIMMED = frozenset("\ufeff")
+_YAML_PLAIN_KEY = re.compile(r"[a-z_][a-z0-9_]*")
+_YAML_WORDS = frozenset({"y", "n", "yes", "no", "on", "off", "true", "false", "null"})
 
 
 class ClaudeEvalError(ValueError):
@@ -217,6 +240,10 @@ def _builtin_paths(calls: list[_Call]) -> tuple[list[tuple[str, bytes, int]], di
             # The CLI's file_exists grader sees only files the run created.
             final[relative] = exists
         (readable.add if exists else readable.discard)(relative)
+    paths = set(relative_of.values())
+    if any(path.endswith("/" + other) for path in paths for other in paths):
+        # A call's path is graded by its end, as the working directory is not known in advance.
+        _refuse("AMBIGUOUS_PATHS", "One recorded file path ends with another, so graders could not tell them apart")
     return sorted(scaffold), dict(sorted(final.items())), relative_of
 
 
@@ -230,8 +257,9 @@ def _mock_body(result: object) -> str:
             or blocks[0].get("type") != "text" or type(blocks[0].get("text")) is not str):
         _refuse("MCP_RESULT_UNSUPPORTED", "A fixed mock serves exactly one text block")
     text = blocks[0]["text"]
-    # The CLI trims a mock body, so surrounding whitespace cannot be served as recorded.
-    if not text or text != text.strip() or "\r" in text:
+    # The CLI trims a mock body as JavaScript trims, so surrounding whitespace
+    # (by Python's or JavaScript's rules) cannot be served as recorded.
+    if not text or text != text.strip() or text[0] in _JS_TRIMMED or text[-1] in _JS_TRIMMED or "\r" in text:
         _refuse("MCP_RESULT_UNSUPPORTED", "A recorded MCP result cannot be served byte for byte")
     return text
 
@@ -243,7 +271,8 @@ def _expect(value: object) -> object:
         guard = {}
         for key, item in items:
             # The CLI addresses nested values by dotted paths, so other keys cannot be stated.
-            if type(value) is dict and _EXPECT_KEY.fullmatch(key) is None:
+            # The graders check such values exactly; the guard is an early abort.
+            if type(value) is dict and (_EXPECT_KEY.fullmatch(key) is None or key in _EXPECT_UNSAFE):
                 continue
             nested = _expect(item)
             if nested is not None:
@@ -251,55 +280,176 @@ def _expect(value: object) -> object:
         return guard or None
     if type(value) is str or type(value) is bool or (type(value) is int and abs(value) <= _MAX_SAFE_INT):
         return value
-    return None  # null and floats: the CLI's guard cannot state them; the graders do.
+    return None  # null and floats: the guard compares text, so the graders check these.
 
 
 def _js_regex(text: str) -> str:
     return "".join("\\" + char if char in _JS_SPECIAL else char for char in text)
 
 
+def _check_arguments(value: object) -> None:
+    """Refuse a recorded value whose ``JSON.stringify`` text a case could not state exactly."""
+    if type(value) is int and abs(value) > _MAX_SAFE_INT:
+        # A JavaScript number cannot hold it, so the call's input is not the recorded value.
+        _refuse("ARGUMENT_UNSUPPORTED", "A recorded argument holds an integer beyond 2^53 - 1")
+    if type(value) is dict or type(value) is list:
+        for item in (value.values() if type(value) is dict else value):
+            _check_arguments(item)
+    try:
+        canonical_bytes(value)
+    except CanonicalizationError:
+        _refuse("ARGUMENT_UNSUPPORTED", "A recorded argument has no exact JSON form")
+
+
 def _json_text(value: object) -> str:
-    """``JSON.stringify`` of a scalar the way the CLI serializes a tool input."""
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    """``JSON.stringify`` of a value: RFC 8785 serializes scalars exactly as ECMAScript does."""
+    return canonical_bytes(value).decode()
 
 
-def _member_pattern(key: str, value: object, relative: str | None) -> str | None:
-    name = _js_regex(_json_text(key)) + ":"
-    if key == "file_path" and relative is not None:
-        # The case runs in its own working directory, so only the path inside it is fixed.
-        return name + '"' + _JSON_STRING_BODY + _js_regex("/" + _json_text(relative)[1:])
-    if (type(value) in (str, bool) or value is None
-            or (type(value) is int and abs(value) <= _MAX_SAFE_INT)):
-        return name + _js_regex(_json_text(value))
-    return None
+def _object_pattern(members: list[str]) -> str:
+    """An object holding exactly these members, in any order.
 
-
-def _input_match(arguments: dict, relative: str | None) -> str:
-    """A regex matching the call's serialized input whatever its key order: one lookahead per scalar member."""
-    members = [_member_pattern(key, value, relative) for key, value in sorted(arguments.items())]
-    return "^" + "".join(f"(?=[\\s\\S]*[{{,]{member}[,}}])" for member in members if member)
-
-
-def _keys(value: object) -> set[str]:
-    if type(value) is dict:
-        return set(value).union(*(_keys(item) for item in value.values()))
-    if type(value) is list:
-        return set().union(*(_keys(item) for item in value))
-    return set()
-
-
-def _unknown_keys(arguments: dict) -> str:
-    """A regex matching any object key, at any depth, the recorded arguments never used.
-
-    A ``"`` inside a JSON string is always escaped, so ``[{,]"...":`` matches keys only.
+    JSON text never repeats a key, so ``n`` members each matching one of ``n``
+    patterns with distinct keys are those members.
     """
-    known = "|".join(_js_regex(_json_text(key)[1:-1]) for key in sorted(_keys(arguments)))
-    return f'[{{,]"(?!(?:{known})":){_JSON_STRING_BODY}":' if known else f'[{{,]"{_JSON_STRING_BODY}":'
+    if not members:
+        return "\\{\\}"
+    return "\\{(?:,?(?:" + "|".join(members) + ")){" + str(len(members)) + "}\\}"
 
 
-def _yaml(document: object) -> bytes:
-    return yaml.safe_dump(document, sort_keys=False, allow_unicode=True, default_flow_style=False,
-                          width=2 ** 31 - 1).encode()
+def _value_pattern(value: object) -> str:
+    """A regex matching exactly ``JSON.stringify`` of ``value``, object keys in any order."""
+    if type(value) is dict:
+        return _object_pattern([_js_regex(_json_text(key)) + ":" + _value_pattern(item)
+                                for key, item in sorted(value.items())])
+    if type(value) is list:
+        return "\\[" + ",".join(_value_pattern(item) for item in value) + "\\]"
+    return _js_regex(_json_text(value))
+
+
+def _input_pattern(tool: str, arguments: dict, path: str | None) -> str:
+    """A regex matching exactly the call's serialized input.
+
+    ``path`` is a regex for a built-in call's ``file_path``: the case runs in
+    its own working directory, so the recorded one cannot be stated.
+    """
+    members = []
+    for key, value in sorted(arguments.items()):
+        if key == "file_path" and path is not None:
+            members.append('"file_path":"' + path + '"')
+        else:
+            members.append(_js_regex(_json_text(key)) + ":" + _value_pattern(value))
+    exact = _object_pattern(members)
+    if tool == "Edit" and "replace_all" not in arguments:
+        # Claude Code adds Edit's default before the call is graded.
+        return "(?:" + exact + "|" + _object_pattern(members + ['"replace_all":false']) + ")"
+    return exact
+
+
+def _input_match(tool: str, arguments: dict, relative: str | None) -> str:
+    """``input_match`` for one recorded call: its exact input, ``file_path`` by its path in the working directory."""
+    path = None if relative is None else _JSON_STRING_BODY + _js_regex("/" + relative)
+    return "^" + _input_pattern(tool, arguments, path) + "$"
+
+
+def _recorded_calls_pattern(calls: list[_Call], relative_of: dict[int, str]) -> str:
+    """A trace regex for every recorded call, in recorded order, with its exact input.
+
+    The trace's first line is the init event naming the working directory, so
+    a built-in call's ``file_path`` is matched as exactly that directory and the
+    recorded relative path. Each call is matched at its first occurrence after
+    the previous one (a lookahead and a backreference make that choice final,
+    which is correct for a subsequence and keeps matching linear). With the
+    count graders and ``no-unrecorded-tools``, the run made these calls and no
+    other: the files the session edited end as the recording left them.
+    """
+    pattern = '^\\{"type":"system","subtype":"init","cwd":"(' + _JSON_STRING_BODY + ')"'
+    for group, (index, call) in enumerate(enumerate(calls), start=2):
+        relative = relative_of.get(index)
+        path = None if relative is None else "\\1" + _js_regex("/" + relative)
+        line = (_TOOL_USE_LINE + _js_regex(_json_text(call.tool)) + ',"input":'
+                + _input_pattern(call.tool, call.arguments, path))
+        pattern += f"(?=([\\s\\S]*?{line}))\\{group}"
+    return pattern
+
+
+def _yaml_scalar(value: object, front_matter: bool) -> str:
+    if value is None:
+        return "null"
+    if type(value) is bool:
+        return "true" if value else "false"
+    if type(value) is int:
+        return str(value)
+    if type(value) is not str:
+        raise TypeError("only JSON scalars are written")
+    if all(0x20 <= ord(char) <= 0x7E for char in value) and not (front_matter and "-" in value):
+        # Single quotes need no escapes besides '' for ', so a regex stays readable.
+        return "'" + value.replace("'", "''") + "'"
+    out = []
+    for char in value:
+        code = ord(char)
+        if char in '"\\':
+            out.append("\\" + char)
+        elif char == "\n":
+            out.append("\\n")
+        elif char == "-" and front_matter:
+            # Claude Code ends front matter at the next "---", even inside a string.
+            out.append("\\x2d")
+        elif 0x20 <= code <= 0x7E:
+            out.append(char)
+        elif code <= 0xFF:
+            out.append(f"\\x{code:02x}")
+        elif code <= 0xFFFF:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(f"\\U{code:08x}")
+    return '"' + "".join(out) + '"'
+
+
+def _yaml_key(key: str, front_matter: bool) -> str:
+    if _YAML_PLAIN_KEY.fullmatch(key) and key not in _YAML_WORDS:
+        return key
+    return _yaml_scalar(key, front_matter)
+
+
+def _yaml_lines(value: object, indent: int, front_matter: bool) -> list[str]:
+    pad, lines = " " * indent, []
+    if type(value) is dict:
+        for key, item in value.items():
+            name = _yaml_key(key, front_matter)
+            if type(item) in (dict, list) and item:
+                lines += [f"{pad}{name}:", *_yaml_lines(item, indent + 2, front_matter)]
+            else:
+                lines.append(f"{pad}{name}: {_yaml_inline(item, front_matter)}")
+    else:
+        for item in value:
+            if type(item) in (dict, list) and item:
+                nested = _yaml_lines(item, indent + 2, front_matter)
+                lines += [f"{pad}- {nested[0][indent + 2:]}", *nested[1:]]
+            else:
+                lines.append(f"{pad}- {_yaml_inline(item, front_matter)}")
+    return lines
+
+
+def _yaml_inline(value: object, front_matter: bool) -> str:
+    if type(value) is dict:
+        return "{}"
+    if type(value) is list:
+        return "[]"
+    return _yaml_scalar(value, front_matter)
+
+
+def _yaml(document: dict, *, front_matter: bool = False) -> bytes:
+    """Block YAML that YAML 1.1 and YAML 1.2 readers resolve alike.
+
+    Every string is quoted: single-quoted when it is printable ASCII, else
+    double-quoted printable ASCII with escapes (``\\u2028``, ``\\x85`` and
+    ``\\ufeff`` included), so no reader sees a number, a boolean, a line break
+    or a document marker where a string was recorded.
+    Integers, booleans and null are written as JSON writes them, and keys are
+    plain only when no reader could resolve them to anything but a string.
+    """
+    return ("\n".join(_yaml_lines(document, 0, front_matter)) + "\n").encode()
 
 
 def _scaffold(files: list[tuple[str, bytes, int]], run_id: str) -> bytes:
@@ -357,8 +507,9 @@ def export_claude_eval(archive: bytes, *, tools: Mapping[str, object] | None = N
     :func:`anvil_server.mcp_fixtures.build_plan` takes them); a server given
     one gets ``mocks/<server>/_tools.json`` so the agent sees the real tool.
     """
-    if type(case_name) is not str or CASE_NAME.fullmatch(case_name) is None:
-        _refuse("INVALID_CASE_NAME", "Expected a lowercase case name of letters, digits and hyphens")
+    if type(case_name) is not str or CASE_NAME.fullmatch(case_name) is None or case_name in RESERVED_CASE_NAMES:
+        _refuse("INVALID_CASE_NAME", "Expected a lowercase case name of letters, digits and hyphens, "
+                                     "other than results and mocks")
     try:
         recording, events, _ = verify_importable_recording(archive)
     except RecordingPolicyError:
@@ -374,10 +525,7 @@ def export_claude_eval(archive: bytes, *, tools: Mapping[str, object] | None = N
 
     mcp: dict[str, dict[str, list[_McpCall]]] = {}
     for call in calls:
-        try:
-            canonical_bytes(call.arguments)
-        except CanonicalizationError:
-            _refuse("RECORDING_NOT_EXPORTABLE", "Recorded arguments have no canonical form")
+        _check_arguments(call.arguments)
         named = _mcp_name(call.tool)
         if named is None:
             if call.tool not in BUILTIN_TOOLS:
@@ -405,7 +553,8 @@ def export_claude_eval(archive: bytes, *, tools: Mapping[str, object] | None = N
             guard = _expect(first.arguments)
             if guard:
                 front["expect"] = guard
-            files[f"mocks/{server}/{name}.md"] = b"---\n" + _yaml(front) + b"---\n" + first.body.encode() + b"\n"
+            files[f"mocks/{server}/{name}.md"] = (b"---\n" + _yaml(front, front_matter=True) + b"---\n"
+                                                  + first.body.encode() + b"\n")
         if server in declared:
             files[f"mocks/{server}/_tools.json"] = canonical_bytes({"tools": declared[server]})
 
@@ -418,16 +567,14 @@ def export_claude_eval(archive: bytes, *, tools: Mapping[str, object] | None = N
         distinct.setdefault(key, [call, 0])[1] += 1
     for number, ((tool, _, relative), (call, times)) in enumerate(distinct.items(), start=1):
         graders.append({"type": "tool_used", "name": f"call-{number}-{tool}", "tool": tool,
-                        "input_match": _input_match(call.arguments, relative), "min": times, "max": times})
+                        "input_match": _input_match(tool, call.arguments, relative), "min": times, "max": times})
     for tool in order:
         graders.append({"type": "tool_used", "name": f"count-{tool}", "tool": tool,
                         "min": counts[tool], "max": counts[tool]})
-        if _mcp_name(tool) is not None:
-            recorded = mcp[_mcp_name(tool)[0]][_mcp_name(tool)[1]][0].arguments
-            graders.append({"type": "tool_used", "name": f"no-unrecorded-arguments-{tool}", "tool": tool,
-                            "input_match": _unknown_keys(recorded), "min": 0, "max": 0})
     for number, (before, after) in enumerate(zip(order, order[1:]), start=1):
         graders.append({"type": "tool_order", "name": f"order-{number}", "before": before, "after": after})
+    graders.append({"type": "regex", "name": "recorded-calls", "target": "trace",
+                    "pattern": _recorded_calls_pattern(calls, relative_of), "match": "contains"})
     for path, exists in final.items():
         if exists:
             graders.append({"type": "file_exists", "name": f"file-{path}", "path": path, "exists": True})

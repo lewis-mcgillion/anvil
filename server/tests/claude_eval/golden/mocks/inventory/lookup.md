@@ -1,6 +1,6 @@
 ---
-type: fixed
+type: 'fixed'
 expect:
-  sku: A
+  sku: 'A'
 ---
 {"available": true, "sku": "A"}

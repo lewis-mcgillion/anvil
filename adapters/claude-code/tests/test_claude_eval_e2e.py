@@ -50,8 +50,16 @@ class WorkspaceModel(ScriptedModel):
         return json.loads(json.dumps(content).replace("{cwd}", cwd))
 
 
-def recorded_steps() -> list[tuple[str, dict]]:
-    return steps(Path("{cwd}"))
+#: MCP arguments a YAML 1.1 writer and a YAML 1.2 reader disagree on, a value
+#: under a key the expect: guard cannot address, a nested null and a float.
+AWKWARD = {"sku": "1e3", "ref": "0o17", "sha": "1234e56", "sep": "x\u2028y\u2029z\x85", "bom": "\ufeffbom",
+           "note": "Heading\n---\nbody --- end", "on": "yes", "q": {"field.name": "x", "$gt": 5, "none": None},
+           "list": [1, "1", None, True], "price": 1.5}
+AWKWARD_RESULT = [{"type": "text", "text": "line one\n---\nline \u2028two 1e3 \U0001F600"}]
+
+
+def recorded_steps(lookup: dict | None = None) -> list[tuple[str, dict]]:
+    return steps(Path("{cwd}"), lookup)
 
 
 @pytest.fixture(scope="module")
@@ -80,6 +88,16 @@ def exported(tmp_path_factory) -> tuple[Path, list[str]]:
     write_export(files, target / "evals")
     grants = json.loads(files["recorded-session/anvil-export.json"])["allow_tools"]
     return target, grants
+
+
+@pytest.fixture(scope="module")
+def exported_awkward(tmp_path_factory) -> tuple[Path, list[str]]:
+    """The eval suite of a recording whose MCP call holds :data:`AWKWARD` and returns :data:`AWKWARD_RESULT`."""
+    root = tmp_path_factory.mktemp("awkward")
+    files = export_claude_eval(record(root / "recording", AWKWARD, AWKWARD_RESULT))
+    target = root / "target"
+    write_export(files, target / "evals")
+    return target, json.loads(files["recorded-session/anvil-export.json"])["allow_tools"]
 
 
 def run_eval(binary: str, target: Path, grants: list[str], scripted: list[tuple[str, dict]],
@@ -173,3 +191,45 @@ def test_the_case_passes_as_recorded_and_fails_on_a_regression(claude_cli, expor
     run = only_run(result)
     assert done.returncode == 1
     assert "no-unrecorded-tools" in failed(run)
+
+
+def test_built_in_calls_must_match_exactly_in_the_working_directory(claude_cli, exported, tmp_path):
+    target, grants = exported
+    steps_ = recorded_steps()
+    # An added replace_all, which changes what Edit does to a file with repeated matches.
+    replace_all = [*steps_[:2], ("Edit", {**steps_[2][1], "replace_all": True}), steps_[3]]
+    done, result, _ = run_eval(claude_cli, target, grants, replace_all, tmp_path / "replace-all")
+    run = only_run(result)
+    assert done.returncode == 1
+    assert {"call-3-Edit", "recorded-calls"} <= failed(run)
+    # The recorded Write, one directory down inside the working directory.
+    nested = [*steps_[:3], ("Write", {**steps_[3][1], "file_path": "{cwd}/sub/summary.txt"})]
+    done, result, _ = run_eval(claude_cli, target, grants, nested, tmp_path / "nested")
+    run = only_run(result)
+    assert done.returncode == 1
+    assert "recorded-calls" in failed(run)
+
+
+def test_values_yaml_readers_disagree_on_replay_exactly(claude_cli, exported_awkward, tmp_path):
+    target, grants = exported_awkward
+    done, result, model = run_eval(claude_cli, target, grants, recorded_steps(AWKWARD), tmp_path / "recorded")
+    run = only_run(result)
+    assert done.returncode == 0, json.dumps(run)[:3000] + done.stderr[-2000:]
+    assert run["error"] is None and not run.get("aborted")
+    assert all(grader["passed"] for grader in run["graders"])
+    served = [block for request in model.tool_requests() for message in request["messages"]
+              if isinstance(message.get("content"), list) for block in message["content"]
+              if block.get("type") == "tool_result" and block["tool_use_id"] == "toolu_scripted_1"]
+    assert served and all(block["content"] == AWKWARD_RESULT for block in served)
+
+    # Values expect: cannot state (a key it cannot address, a float, a nested
+    # null, an extra array element) are still checked exactly, by the graders.
+    for name, change in {"nested": {"q": {**AWKWARD["q"], "field.name": "DIFFERENT"}},
+                         "float": {"price": 99.25}, "null": {"q": {**AWKWARD["q"], "none": "x"}},
+                         "longer": {"list": [*AWKWARD["list"], 2]}}.items():
+        done, result, _ = run_eval(claude_cli, target, grants, recorded_steps({**AWKWARD, **change}),
+                                   tmp_path / name)
+        run = only_run(result)
+        assert done.returncode == 1, name
+        assert not run.get("aborted"), name
+        assert {"call-1-mcp__inventory__lookup", "recorded-calls"} <= failed(run), name

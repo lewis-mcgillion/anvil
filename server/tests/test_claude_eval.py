@@ -14,6 +14,7 @@ in the real ``claude plugin eval``.
 import hashlib
 import json
 import os
+import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -120,7 +121,7 @@ def test_golden_case_holds_the_recorded_prompt_and_deterministic_graders_only():
                                                              "regex"}
     assert all(grader.get("target") == "trace" for grader in case["graders"] if grader["type"] == "regex")
     mock = files["mocks/inventory/lookup.md"].decode()
-    assert mock == '---\ntype: fixed\nexpect:\n  sku: A\n---\n{"available": true, "sku": "A"}\n'
+    assert mock == "---\ntype: 'fixed'\nexpect:\n  sku: 'A'\n---\n{\"available\": true, \"sku\": \"A\"}\n"
     assert json.loads(files["mocks/inventory/_tools.json"]) == {"tools": [LOOKUP]}
     provenance = json.loads(files["recorded-session/anvil-export.json"])
     assert provenance["export_version"] == EXPORT_VERSION
@@ -317,3 +318,196 @@ def test_cli_exit_codes(tmp_path, capsys):
     assert cli.main(["export", "claude-eval", str(PINNED), "--out", str(tmp_path / "c")]) == 1
     assert cli.main(["export", "claude-eval", str(PINNED), "--out", str(tmp_path / "d"),
                      "--tools", "inventory"]) == 1
+
+
+# Every recorded value is checked exactly, or the recording is refused
+#
+# The helpers below stand in for Claude Code 2.1.351: ``input_match`` is tested
+# against ``JSON.stringify`` of the call's input, and a ``trace`` regex against
+# the run's trace, one JSON line per event, which starts with the init event
+# naming the case's working directory. The end-to-end test checks the same
+# graders in the real CLI.
+
+CWD = "/tmp/run/claude-eval-a1B2c3/home/cwd"
+
+
+def stringify(value) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def trace(calls, cwd: str = CWD) -> str:
+    lines = [{"type": "system", "subtype": "init", "cwd": cwd, "session_id": "s", "tools": ["Read"]}]
+    for number, (tool, arguments) in enumerate(calls, start=1):
+        lines.append({"type": "assistant", "message": {
+            "id": f"msg_{number}", "type": "message", "role": "assistant", "model": "m",
+            "content": [{"type": "tool_use", "id": f"toolu_{number}", "name": tool, "input": arguments}],
+            "stop_reason": None}, "parent_tool_use_id": None, "session_id": "s"})
+        lines.append({"type": "user", "message": {"role": "user", "content": [
+            {"tool_use_id": f"toolu_{number}", "type": "tool_result", "content": "ok"}]}})
+    return "".join(stringify(line) + "\n" for line in lines)
+
+
+def grader(files, name, case="recorded-session"):
+    case_yaml = yaml.safe_load(files[f"{case}/case.yaml"])
+    [found] = [item for item in case_yaml["graders"] if item["name"] == name]
+    return found
+
+
+def input_matches(item, arguments) -> bool:
+    return re.search(item["input_match"], stringify(arguments)) is not None
+
+
+def trace_passes(files, calls, cwd: str = CWD) -> bool:
+    item = grader(files, "recorded-calls")
+    assert item["type"] == "regex" and item["target"] == "trace" and item["match"] == "contains"
+    return re.search(item["pattern"], trace(calls, cwd)) is not None
+
+
+def with_lookup_arguments(arguments) -> bytes:
+    def change(events):
+        for event in of_type(events, "tool.requested", LOOKUP_TOOL) + of_type(events, "tool.completed",
+                                                                               LOOKUP_TOOL):
+            event["payload"]["arguments"] = arguments
+    return edited(change)
+
+
+LOOKUP_TOOL = "mcp__inventory__lookup"
+
+
+def recorded_calls(lookup=None) -> list[tuple[str, dict]]:
+    return [(LOOKUP_TOOL, {"sku": "A"} if lookup is None else lookup),
+            ("Read", {"file_path": f"{CWD}/notes.txt"}),
+            ("Edit", {"file_path": f"{CWD}/notes.txt", "old_string": "hello", "new_string": "hello world"}),
+            ("Write", {"file_path": f"{CWD}/summary.txt", "content": "SKU A is available\n"})]
+
+
+@pytest.mark.parametrize("recorded, regressions", [
+    # Keys the expect: guard cannot address by a dotted path.
+    ({"q": {"field.name": "x"}}, [{"q": {"field.name": "DIFFERENT"}}, {"q": {"field.name": "x", "y": 1}},
+                                  {"q": {}}, {"q": "x"}]),
+    ({"filter": {"$gt": 5}}, [{"filter": {"$gt": 6}}, {"filter": {"$gt": "5"}}, {"filter": {"$lt": 5}}]),
+    ({"@type": "t", "sku": "A"}, [{"@type": "u", "sku": "A"}, {"sku": "A"}]),
+    # Floats, nested nulls, types and array lengths.
+    ({"k": 1.5}, [{"k": 99.25}, {"k": "1.5"}, {"k": 15}]),
+    ({"q": {"a": None, "b": [1, "x"]}}, [{"q": {"a": "x", "b": [1, "x"]}}, {"q": {"a": None, "b": [1, "x", 2]}},
+                                         {"q": {"a": None, "b": ["1", "x"]}}, {"q": {"b": [1, "x"]}},
+                                         {"q": {"a": None, "b": [1, "x"]}, "r": None}]),
+    ({"n": 7, "flag": True, "none": None}, [{"n": "7", "flag": True, "none": None},
+                                            {"n": 7, "flag": "true", "none": None},
+                                            {"n": 7, "flag": True, "none": "null"}]),
+])
+def test_every_recorded_argument_value_is_checked_exactly(recorded, regressions):
+    files = export_claude_eval(with_lookup_arguments(recorded))
+    call = grader(files, f"call-1-{LOOKUP_TOOL}")
+    reordered = dict(reversed(list(recorded.items())))
+    assert input_matches(call, recorded) and input_matches(call, reordered)
+    for regression in regressions:
+        assert not input_matches(call, regression), regression
+    assert trace_passes(files, recorded_calls(recorded)) and trace_passes(files, recorded_calls(reordered))
+    for regression in regressions:
+        assert not trace_passes(files, recorded_calls(regression)), regression
+
+
+def front_matter(mock: bytes) -> str:
+    """The front matter as Claude Code 2.1.351 cuts it: up to the next ``---`` anywhere."""
+    text = mock.decode()
+    assert text.startswith("---\n")
+    return text[4:text.index("---", 4)]
+
+
+_QUOTED = r'(?:"(?:[ -!#-\[\]-~]|\\.)*"|\'(?:[ -&(-~]|\'\')*\')'
+_YAML_LINE = re.compile(rf'( *)(?:- )*(?:(?:[a-z_][a-z0-9_]*|{_QUOTED}):)?'
+                        rf'(?: ?(?:{_QUOTED}|-?[0-9]+|true|false|null|\{{\}}|\[\]))?')
+
+
+def test_yaml_is_unambiguous_for_a_yaml_1_2_reader():
+    recorded = {"sku": "1e3", "ref": "0o17", "sha": "1234e56", "sep": "x\u2028y", "para": "a\u2029b",
+                "nel": "a\x85b", "bom": "\ufeffz", "note": "A\n---\nB", "dash": "---", "yes": "on",
+                "null": "~", "n": 7, "t": True, "emoji": "\U0001F600 \u00e9", "tab": "a\tb"}
+
+    def change(events):
+        for event in of_type(events, "tool.requested", LOOKUP_TOOL) + of_type(events, "tool.completed",
+                                                                               LOOKUP_TOOL):
+            event["payload"]["arguments"] = recorded
+        of_type(events, "message.created")[0]["payload"]["content"] = "Look up 1e3\n---\nthen 0o17 \u2028 now"
+    files = export_claude_eval(edited(change))
+    mock = front_matter(files["mocks/inventory/lookup.md"])
+    assert yaml.safe_load(mock) == {"type": "fixed", "expect": recorded}
+    case = files["recorded-session/case.yaml"].decode()
+    assert yaml.safe_load(case)["execution"]["prompt"] == "Look up 1e3\n---\nthen 0o17 \u2028 now"
+    # Every string is quoted printable ASCII (with escapes in double quotes), and every
+    # other scalar is an integer, true, false or null, so a YAML 1.1 and a
+    # YAML 1.2 reader resolve each scalar the same way.
+    for text in (mock, case):
+        for line in text.splitlines():
+            assert _YAML_LINE.fullmatch(line), line
+
+
+def test_refuses_arguments_a_case_cannot_check_exactly():
+    # JavaScript cannot hold the integer, so the call's input would not be the recorded one.
+    refused(with_lookup_arguments({"sku": "A", "n": 2 ** 53}), "ARGUMENT_UNSUPPORTED")
+    refused(with_lookup_arguments({"q": [-(2 ** 53 + 1)]}), "ARGUMENT_UNSUPPORTED")
+
+    # Claude Code trims a mock's body as JavaScript trims, which includes a byte order mark.
+    def bom(events):
+        for event in of_type(events, "tool.completed", LOOKUP_TOOL):
+            event["payload"]["result"] = [{"type": "text", "text": "\ufeffok"}]
+    refused(edited(bom), "MCP_RESULT_UNSUPPORTED")
+
+
+def test_built_in_calls_are_checked_exactly_in_the_working_directory():
+    files = export_claude_eval(PINNED.read_bytes())
+    calls = recorded_calls()
+    assert trace_passes(files, calls)
+    # Claude Code adds Edit's default replace_all and may reorder the input.
+    read, edit, write = calls[1:]
+    normalized = ("Edit", {"replace_all": False, **edit[1]})
+    assert trace_passes(files, [calls[0], read, normalized, write])
+    assert input_matches(grader(files, "call-3-Edit"), normalized[1])
+    regressions = {
+        "replace_all": [calls[0], read, ("Edit", {**edit[1], "replace_all": True}), write],
+        "extra argument": [calls[0], read, edit, ("Write", {**write[1], "mode": "append"})],
+        "subdirectory": [calls[0], read, edit, ("Write", {**write[1], "file_path": f"{CWD}/sub/summary.txt"})],
+        "outside": [calls[0], read, edit, ("Write", {**write[1], "file_path": "/tmp/other/summary.txt"})],
+        "dot segment": [calls[0], ("Read", {"file_path": f"{CWD}/./notes.txt"}), edit, write],
+        "order": [calls[0], read, write, edit],
+        "missing": [calls[0], read, edit],
+    }
+    for name, regression in regressions.items():
+        assert not trace_passes(files, regression), name
+    assert not input_matches(grader(files, "call-3-Edit"), {**edit[1], "replace_all": True})
+    assert not input_matches(grader(files, "call-4-Write"), {**write[1], "mode": "append"})
+
+
+def test_refuses_file_paths_a_grader_could_not_tell_apart():
+    def nested(events):
+        for event in events:
+            payload = event["payload"]
+            if payload.get("tool_name") == "Write" and "arguments" in payload:
+                payload["arguments"]["file_path"] = payload["arguments"]["file_path"].replace(
+                    "summary.txt", "sub/notes.txt")
+            if payload.get("label") == "claude_code.file_change" and payload["state"]["path"] == "summary.txt":
+                payload["state"]["path"] = "sub/notes.txt"
+                payload["state"]["before"]["path"] = payload["state"]["after"]["path"] = "sub/notes.txt"
+    refused(edited(nested), "AMBIGUOUS_PATHS")
+
+
+@pytest.mark.parametrize("name", ["results", "mocks", "Bad_Name", "-x", ""])
+def test_refuses_case_names_claude_code_would_not_run(name):
+    refused(PINNED.read_bytes(), "INVALID_CASE_NAME", case_name=name)
+
+
+def test_cli_operator_input_errors_exit_1(tmp_path, capsys):
+    assert cli.main(["export", "claude-eval", str(PINNED), "--out", str(tmp_path / "a"),
+                     "--case-name", "Bad_Name"]) == 1
+    assert "INVALID_CASE_NAME" in capsys.readouterr().err
+    tools = tmp_path / "tools.json"
+    tools.write_text(json.dumps({"not": "a tools list"}))
+    assert cli.main(["export", "claude-eval", str(PINNED), "--out", str(tmp_path / "b"),
+                     "--tools", f"inventory={tools}"]) == 1
+    assert "INVALID_TOOLS" in capsys.readouterr().err
+    tools.write_text(json.dumps({"tools": [dict(LOOKUP, name="reserve")]}))
+    assert cli.main(["export", "claude-eval", str(PINNED), "--out", str(tmp_path / "c"),
+                     "--tools", f"inventory={tools}"]) == 1
+    assert "TOOL_UNDECLARED" in capsys.readouterr().err
+    assert not any((tmp_path / name).exists() for name in "abc")

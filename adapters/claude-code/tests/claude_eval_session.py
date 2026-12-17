@@ -42,18 +42,18 @@ LOOKUP_RESULT = [{"type": "text", "text": '{"available": true, "sku": "A"}'}]
 FINAL_TEXT = "Updated notes.txt and wrote summary.txt."
 
 
-def steps(work: Path) -> list[tuple[str, dict]]:
-    """The recorded tool calls, in order, with paths in ``work``."""
+def steps(work: Path, lookup: dict | None = None) -> list[tuple[str, dict]]:
+    """The recorded tool calls, in order, with paths in ``work``; ``lookup`` replaces the MCP call's arguments."""
     notes, summary = str(work / "notes.txt"), str(work / "summary.txt")
     return [
-        ("mcp__inventory__lookup", {"sku": "A"}),
+        ("mcp__inventory__lookup", {"sku": "A"} if lookup is None else lookup),
         ("Read", {"file_path": notes}),
         ("Edit", {"file_path": notes, "old_string": "hello", "new_string": "hello world"}),
         ("Write", {"file_path": summary, "content": "SKU A is available\n"}),
     ]
 
 
-def _apply(name: str, arguments: dict) -> object:
+def _apply(name: str, arguments: dict, result: list[dict]) -> object:
     """Do what the built-in tool did to the working tree and return its response."""
     path = Path(arguments.get("file_path", ""))
     if name == "Read":
@@ -66,18 +66,21 @@ def _apply(name: str, arguments: dict) -> object:
         existed = path.exists()
         path.write_text(arguments["content"])
         return {"type": "update" if existed else "create", "filePath": str(path)}
-    return LOOKUP_RESULT
+    return result
 
 
-def record(root: Path) -> bytes:
-    """Record the session under ``root`` and return its sealed recording archive."""
+def record(root: Path, lookup: dict | None = None, result: list[dict] | None = None) -> bytes:
+    """Record the session under ``root`` and return its sealed recording archive.
+
+    ``lookup`` and ``result`` replace the MCP call's recorded arguments and result.
+    """
     work, data = root / "work", root / "plugin-data"
     work.mkdir(parents=True)
     data.mkdir()
     (work / "notes.txt").write_text(START_NOTES)
     (work / "README.md").write_text("scratch project\n")
     transcript = root / "transcript.jsonl"
-    calls = steps(work)
+    calls = steps(work, lookup)
     entries = [{"type": "user", "version": SUPPORTED_CLAUDE_CODE, "sessionId": SESSION,
                 "message": {"role": "user", "content": PROMPT}}]
     for index, (name, arguments) in enumerate(calls, start=1):
@@ -105,7 +108,7 @@ def record(root: Path) -> bytes:
         transcript.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
         for index, (name, arguments) in enumerate(calls, start=1):
             hook("PreToolUse", tool_name=name, tool_input=arguments, tool_use_id=f"toolu_{index}")
-            response = _apply(name, arguments)
+            response = _apply(name, arguments, LOOKUP_RESULT if result is None else result)
             hook("PostToolUse", tool_name=name, tool_input=arguments, tool_use_id=f"toolu_{index}",
                  tool_response=response, duration_ms=1)
         buffer = hooks.data_dir(env) / "sessions" / f"{SESSION}.jsonl"
