@@ -12,8 +12,15 @@ Three sources, each passive:
 Every event goes through ``RunCapture.emit``, which applies the client's
 ``RedactionPolicy`` before the exporter, spool or transport sees it. The
 adapter keeps no tool or model payload after emitting it: what it retains per
-invocation is identifiers, tool names and logical paths. ``session`` and
-``result`` keep the init metadata and result summary.
+invocation is identifiers, tool names and logical paths, plus a tool call's
+argument digest and each MCP tool's schema digest. ``session`` and ``result``
+keep the init metadata and result summary.
+
+Payloads are ``replay_safe: false`` unless the adapter can prove a replay can
+substitute them (``replay.py``): the options disable every built-in tool
+(``tools=[]``), and the call is a model call that offered only MCP tools of
+the options' own servers, or a call to such a tool with its schema digest and
+a recorded result. The messages and checkpoints of such a run are safe too.
 
 A capture failure never changes the agent's run: it is recorded in
 ``errors`` and raised when ``instrument`` exits.
@@ -23,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import math
 import os
 import re
@@ -33,9 +41,11 @@ from typing import Any
 
 import claude_agent_sdk as sdk
 from anvil import Invocation, RunCapture
+from anvil_schema.canonical import canonical_bytes
 
 from . import Ineligible, check_version
 from .relay import ModelRelay
+from .replay import configured_servers, mcp_server, offered_tools, servable_result
 
 ROOT = "root"
 AGENT_TOOLS = frozenset({"Agent", "Task"})
@@ -92,6 +102,10 @@ class _Call:
     tool_use_id: str | None = None
     message_id: str | None = None
     status: str = "requested"
+    # Whether a replay can substitute this call; see ``replay.py``.
+    replay_safe: bool = False
+    # SHA-256 of a tool call's canonical arguments, never the arguments.
+    arguments_sha256: str | None = None
 
 
 class ClaudeCapture:
@@ -100,11 +114,22 @@ class ClaudeCapture:
     Use ``query()`` for ``claude_agent_sdk.query``. For ``ClaudeSDKClient``,
     enter ``instrument(options)``, construct the client with the returned
     options, and pass every received message to ``observe()``.
+
+    ``model_chunks=False`` records no ``model.chunk`` events; the assembled
+    response is still recorded. The capture SDK always omits chunk bodies, so
+    a chunk event is never replay-safe and a run that has one never seals
+    replay-eligible.
     """
 
-    def __init__(self, run: RunCapture) -> None:
+    def __init__(self, run: RunCapture, *, model_chunks: bool = True) -> None:
         check_version()
         self._run = run
+        self._model_chunks = model_chunks
+        # Set by ``instrument``: the MCP servers a replay can substitute, and
+        # whether the options disable every built-in tool.
+        self._servers: frozenset[str] = frozenset()
+        self._builtins_off = False
+        self._digests: dict[str, str | None] = {}
         self._lock = threading.RLock()
         self._calls: dict[str, _Call] = {}
         self._tools: dict[str, str] = {}
@@ -145,6 +170,11 @@ class ClaudeCapture:
         if any(env.get(name) not in (None, "", "0", "false") for name in _PROVIDER_ROUTES):
             raise Ineligible("model calls routed to a cloud provider bypass the capture relay")
         upstream = env.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
+        # ``tools=[]`` is the only configuration that offers the model no
+        # built-in tool; anything else leaves every payload replay-unsafe.
+        self._servers = configured_servers(options.mcp_servers)
+        self._builtins_off = options.tools == []
+        self._digests = {}
         relay = ModelRelay(upstream, self._begin_model, self._relay_failed).start()
         self._active, self._closing, self.relay_url = True, None, relay.url
         cancelled = False
@@ -162,6 +192,11 @@ class ClaudeCapture:
             self._close_open("cancelled" if cancelled else "abandoned")
             relay.close()
             self._active = False
+            if self.errors:
+                # Whatever the caller does with the exception, the run keeps
+                # an unsafe event, so a capture with a hole never seals eligible.
+                self._guard("capture", self._emit, "state.checkpoint", {
+                    "label": "claude-agent-sdk.capture_failed", "state": {"errors": len(self.errors)}})
         if self.errors:
             raise Ineligible("capture failed: " + "; ".join(self.errors))
 
@@ -177,7 +212,8 @@ class ClaudeCapture:
             self._user(message)
         elif isinstance(message, sdk.ResultMessage):
             self.result = {key: json_value(getattr(message, key)) for key in _RESULT_KEYS}
-            self._emit("state.checkpoint", {"label": "claude-agent-sdk.result", "state": self.result})
+            self._emit("state.checkpoint", {"label": "claude-agent-sdk.result", "state": self.result},
+                       replay_safe=self._replayable)
         elif isinstance(message, sdk.SystemMessage):
             self._system(message)
 
@@ -213,12 +249,20 @@ class ClaudeCapture:
 
     # -- emission ------------------------------------------------------------
 
-    def _emit(self, kind: str, payload: dict[str, Any], invocation: Invocation | None = None) -> None:
-        # Never claim replay eligibility: Claude Code runs built-in tools itself
-        # and no hook can substitute them (docs/claude-agent-sdk.md), so these
-        # recordings must not become fixtures that a replay trusts.
+    @property
+    def _replayable(self) -> bool:
+        """Whether this run can be replay-safe at all: built-in tools are off."""
+        return self._builtins_off
+
+    def _emit(self, kind: str, payload: dict[str, Any], invocation: Invocation | None = None,
+              *, replay_safe: bool = False) -> None:
+        # Unsafe unless the caller proved otherwise: Claude Code runs built-in
+        # tools itself and no hook can substitute them (docs/claude-agent-sdk.md),
+        # so only calls inside the substitution boundary may become fixtures.
+        # The capture SDK still clears the flag for any payload it redacts.
         with self._lock:
-            self._run.emit(kind, {**payload, "replay_safe": False}, invocation=invocation)  # type: ignore[arg-type]
+            self._run.emit(kind, {**payload, "replay_safe": replay_safe},  # type: ignore[arg-type]
+                           invocation=invocation)
 
     def _guard(self, action: str, function, *args) -> bool:
         """Run capture work from a thread or hook; record, never raise, failures.
@@ -234,12 +278,13 @@ class ClaudeCapture:
     def _open(self, call: _Call) -> None:
         self._calls[call.invocation.invocation_id] = call
 
-    def _finish(self, call: _Call, kind: str, payload: dict[str, Any], status: str) -> None:
+    def _finish(self, call: _Call, kind: str, payload: dict[str, Any], status: str,
+                *, replay_safe: bool = False) -> None:
         with self._lock:
             if call.status != "requested":
                 return
             call.status = status
-            self._emit(kind, payload, call.invocation)
+            self._emit(kind, payload, call.invocation, replay_safe=replay_safe)
 
     def _close_open(self, status: str) -> None:
         with self._lock:
@@ -281,7 +326,8 @@ class ClaudeCapture:
 
     async def _prompt_hook(self, data: dict, tool_use_id: str | None, context: Any) -> dict:
         self._guard("UserPromptSubmit", lambda: self._emit(
-            "message.created", {"role": "user", "content": json_value(data.get("prompt"))}))
+            "message.created", {"role": "user", "content": json_value(data.get("prompt"))},
+            replay_safe=self._replayable))
         return {}
 
     async def _pre_tool_hook(self, data: dict, tool_use_id: str | None, context: Any) -> dict:
@@ -300,15 +346,26 @@ class ClaudeCapture:
         use_id, name = data["tool_use_id"], data["tool_name"]
         # Built before the invocation opens: an unrecordable payload must not
         # leave an open call whose ending would precede any tool.requested.
-        payload = {"tool_name": name, "arguments": json_value(data.get("tool_input"))}
+        arguments = json_value(data.get("tool_input"))
+        payload: dict[str, Any] = {"tool_name": name, "arguments": arguments}
         with self._lock:
             if use_id in self._tools:
                 raise Ineligible("a tool_use_id was requested twice; causal identity is ambiguous")
+            # The digest of the schema the model was offered for this MCP tool,
+            # recorded whenever it is known. A call is substitutable only with
+            # one, and with arguments the fixture server can match (an MCP
+            # ``arguments`` object).
+            digest = self._digests.get(name) if mcp_server(name, self._servers) else None
+            if digest is not None:
+                payload["arguments_schema_digest"] = digest
+            arguments_sha256 = _sha256(arguments)
             call = _Call("tool", self._run.invocation(), data.get("agent_id"), _segment(name, use_id),
-                         name=name, tool_use_id=use_id)
+                         name=name, tool_use_id=use_id, arguments_sha256=arguments_sha256,
+                         replay_safe=(self._replayable and digest is not None
+                                      and isinstance(arguments, dict) and arguments_sha256 is not None))
             self._open(call)
             self._tools[use_id] = call.invocation.invocation_id
-            self._emit("tool.requested", payload, call.invocation)
+            self._emit("tool.requested", payload, call.invocation, replay_safe=call.replay_safe)
 
     def _pending_tool(self, use_id: str) -> _Call:
         with self._lock:
@@ -323,11 +380,15 @@ class ClaudeCapture:
         if call.name in AGENT_TOOLS and isinstance(response, dict) and isinstance(response.get("agentId"), str):
             with self._lock:
                 self._agents.setdefault(response["agentId"], data["tool_use_id"])
-        payload = {"tool_name": call.name, "arguments": json_value(data.get("tool_input")),
-                   "result": response}
+        arguments = json_value(data.get("tool_input"))
+        payload = {"tool_name": call.name, "arguments": arguments, "result": response}
         if type(data.get("duration_ms")) is int and data["duration_ms"] >= 0:
             payload["duration_ms"] = data["duration_ms"]
-        self._finish(call, "tool.completed", payload, "completed")
+        # A replay serves the result for the arguments the call was requested
+        # with; a hook or permission callback that changed them breaks that.
+        safe = (call.replay_safe and servable_result(response)
+                and _sha256(arguments) == call.arguments_sha256)
+        self._finish(call, "tool.completed", payload, "completed", replay_safe=safe)
 
     def _tool_failed(self, data: dict) -> None:
         call = self._pending_tool(data["tool_use_id"])
@@ -359,7 +420,7 @@ class ClaudeCapture:
             "message_id": message.message_id, "parent_tool_use_id": message.parent_tool_use_id,
             "stop_reason": message.stop_reason, "error": message.error,
             "usage": json_value(message.usage),
-        }}, self._scope(message.parent_tool_use_id))
+        }}, self._scope(message.parent_tool_use_id), replay_safe=self._replayable)
 
     def _user(self, message: sdk.UserMessage) -> None:
         blocks = message.content if isinstance(message.content, list) else []
@@ -367,7 +428,7 @@ class ClaudeCapture:
         self._emit("message.created", {
             "role": "tool" if results else "user",
             "content": {"blocks": json_value(message.content), "parent_tool_use_id": message.parent_tool_use_id},
-        }, self._scope(message.parent_tool_use_id))
+        }, self._scope(message.parent_tool_use_id), replay_safe=self._replayable)
         # A tool result without a Post hook (a denied or blocked call) ends the
         # pending invocation; the CLI answers each Post hook before it sends
         # the result message, so a hooked completion is never preempted.
@@ -385,7 +446,12 @@ class ClaudeCapture:
         data = message.data
         if message.subtype == "init":
             self.session = {key: json_value(data[key]) for key in _SESSION_KEYS if key in data}
-            self._emit("state.checkpoint", {"label": "claude-agent-sdk.session", "state": self.session})
+            # The tools Claude Code loaded: all must be substitutable MCP tools.
+            tools = self.session.get("tools")
+            safe = self._replayable and isinstance(tools, list) and all(
+                mcp_server(tool, self._servers) for tool in tools)
+            self._emit("state.checkpoint", {"label": "claude-agent-sdk.session", "state": self.session},
+                       replay_safe=safe)
         elif message.subtype == "task_started" and isinstance(data.get("task_id"), str) \
                 and isinstance(data.get("tool_use_id"), str):
             with self._lock:
@@ -417,6 +483,7 @@ class _ModelCall:
         failure: Exception | None = None
         try:
             payload = {"model": model, "provider": "anthropic", "request": json_value(body)}
+            safe, digests = offered_tools(body, capture._servers)
         except Exception as exc:  # noqa: BLE001 - raised below, once the call is accounted for
             failure = exc
         with capture._lock:
@@ -429,8 +496,13 @@ class _ModelCall:
                 call.status = "failed"
             capture._open(call)
             if call.status == "requested":
+                # A tool offered with two different schemas has no digest.
+                for name, digest in digests.items():
+                    if capture._digests.setdefault(name, digest) != digest:
+                        capture._digests[name] = None
+                call.replay_safe = safe and capture._replayable
                 try:
-                    capture._emit("model.requested", payload, call.invocation)
+                    capture._emit("model.requested", payload, call.invocation, replay_safe=call.replay_safe)
                 except Exception:
                     call.status = "failed"
                     raise
@@ -464,7 +536,7 @@ class _ModelCall:
                     call.message_id = message_id
                     capture._relayed.add(message_id)
         index, self._index = self._index, self._index + 1
-        if call.status == "requested":
+        if call.status == "requested" and capture._model_chunks:
             payload = {"chunk_index": index, "chunk": json_value(event)}
             with capture._lock:
                 if call.status == "requested":
@@ -484,7 +556,7 @@ class _ModelCall:
         if isinstance(usage, dict) and all(type(usage.get(k)) is int and usage[k] >= 0
                                            for k in ("input_tokens", "output_tokens")):
             payload["usage"] = {"input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"]}
-        capture._finish(call, "model.completed", payload, "completed")
+        capture._finish(call, "model.completed", payload, "completed", replay_safe=call.replay_safe)
 
     def failed(self, code: str) -> None:
         self._record("model.failed", self._failed, code)
@@ -494,6 +566,14 @@ class _ModelCall:
         self._capture._finish(call, "model.failed", {
             "model": call.name or "unknown", "error": {"type": code, "message": ""},
         }, "cancelled" if code == "cancelled" else "failed")
+
+
+def _sha256(value: Any) -> str | None:
+    """The digest of a value's canonical JSON, or ``None`` if it has none."""
+    try:
+        return hashlib.sha256(canonical_bytes(value)).hexdigest()
+    except (ValueError, RecursionError):
+        return None
 
 
 def _is_cancellation(exc: BaseException) -> bool:

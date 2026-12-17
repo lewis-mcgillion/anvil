@@ -172,16 +172,59 @@ also raises `Ineligible` when an assistant message never passed through the
 relay, which happens if settings override `ANTHROPIC_BASE_URL`.
 
 Redaction and replay. The adapter keeps no tool or model payload after emitting
-it. It retains identifiers, tool and model names and paths, plus
+it. It retains identifiers, tool and model names and paths, a tool call's
+argument digest, each MCP tool's schema digest, plus
 `capture.session` and `capture.result`: unredacted copies of the session
 metadata keys from the `init` message and the result summary (subtype, turns,
 stop reason, duration, cost, usage), which hold no tool output or prompt.
-Every payload it emits sets `replay_safe: false`: Claude Code runs built-in
-tools itself and no hook can substitute them (see
-[Substitution boundaries](#substitution-boundaries)), so this capture must not become a fixture that a replay trusts. Chunk bodies and
-error detail are always omitted by the capture SDK. Content is omitted unless
+Payloads are `replay_safe: false` unless the adapter can prove that a replay
+substitutes the call (see [Replay eligibility](#replay-eligibility)): Claude
+Code runs built-in tools itself and no hook can substitute them (see
+[Substitution boundaries](#substitution-boundaries)). Chunk bodies and
+error detail are always omitted by the capture SDK, so chunk and failure
+events are never replay-safe. Content is omitted unless
 the policy allows its pointer, and allowed content is scrubbed by the policy's
-patterns, as `docs/sdk.md` describes.
+patterns, as `docs/sdk.md` describes. Either clears `replay_safe`.
+
+### Replay eligibility
+
+A capture seals replay-eligible only when every payload is `replay_safe`, and
+the adapter marks one safe only inside the substitution boundary that
+`anvil_server.mcp_fixtures` and `replay_sdk_options` implement: the model
+endpoint and the MCP servers the agent's own options configure. The decision is
+in `anvil_claude_agent_sdk.replay`:
+
+| Event | `replay_safe: true` only when |
+|---|---|
+| any | the options set `tools=[]`, which offers the model no built-in tool. With any other `tools`, every payload is unsafe, even in a run that never called a built-in tool, because a replayed response could |
+| `model.requested`, `model.completed` | every tool the request offers is `mcp__<server>__<tool>` of exactly one server named in `options.mcp_servers` (a mapping, plain names), with an `input_schema` object, and the request asks the provider to call no MCP server itself (`mcp_servers`) |
+| `tool.requested` | the tool is such an MCP tool, the model was offered it under one schema only, and its arguments are a JSON object. The payload carries `arguments_schema_digest`, which is recorded for every call of such a tool whether or not built-in tools are off |
+| `tool.completed` | its request was safe, the result is a non-empty list of MCP content blocks (served back unchanged), and the arguments equal the requested ones |
+| `state.checkpoint` `claude-agent-sdk.session` | every tool in the `init` message is such an MCP tool |
+| `message.created`, the result checkpoint | the first row holds |
+| `model.chunk`, `*.failed`, a call ended from its tool result message (a denied call) | never |
+
+`arguments_schema_digest` is `anvil_schema.canonical.tool_schema_digest`: the
+lowercase hex SHA-256 of the RFC 8785 form of the tool's `inputSchema`. It is
+the one definition: the fixture server's `schema_digest` is `sha256:` and this
+value, and the server's canonical form (`anvil_server.canonical`) is the same
+module. The adapter digests the `input_schema` Claude Code offered the model,
+which Claude Code 2.1.350 passes through from the server's `inputSchema`
+unchanged (including `$schema`, `additionalProperties` and defaults, checked
+for an in-process and a stdio server). A replay against a server that declares
+another schema refuses the call as `schema_changed`.
+
+Every chunk event is unsafe, so a replay-eligible capture also needs
+`ClaudeCapture(run, model_chunks=False)`, which records the assembled
+`model.completed` response without `model.chunk` events, and a redaction
+policy that allows every payload pointer the run uses (`/content`,
+`/arguments`, `/result`, `/request`, `/response`, `/state`, `/label`). A
+redaction anywhere makes the run ineligible, and so does a capture failure:
+`instrument` then emits an unsafe `claude-agent-sdk.capture_failed`
+checkpoint before it raises `Ineligible`. The server applies its own policy at
+ingest and refuses to generate fixtures from an archive holding a value it
+would redact. Subagents run through the built-in `Agent` tool, so a run with
+subagents is never eligible.
 
 Rejected configurations raise `Ineligible`: an unverified SDK or bundled CLI
 version, any `cli_path` (even one naming the bundled binary), and Bedrock,
@@ -240,6 +283,20 @@ The conformance tests (`tests/test_capture.py`, sample agent in
   is reported, closing the
   relay aborts an upstream call still waiting for headers, and an upstream
   connection that completes after close is closed before a request is sent.
+
+`tests/test_replay_eligibility.py` pins the replay decision: unit tests for
+`anvil_claude_agent_sdk.replay`, and captured runs of the MCP-only sample
+agent in `tests/capture_driver.py` (every payload safe with `tools=[]`, chunk
+events unsafe, the digest equal to the server's declared schema's), of the
+same agent with built-in tools available, of a run that calls the built-in
+`Read`, and of a denied MCP call. `tests/test_claude_capture_replay.py` at the
+repository root captures the sample agent with the pinned SDK, stores the
+events through the server's `apply_policy`, seals and exports them, generates
+a fixture server and replays the run through `replay_sdk_options` under the
+isolation above, with the production server as a network canary; a run that
+calls `Read` seals ineligible and the generator refuses it. Like
+`tests/test_mcp_fixture_replay.py`, it needs `ANVIL_CLAUDE_AGENT_SDK_PYTHON`
+and skips in CI.
 
 ## What is capturable
 

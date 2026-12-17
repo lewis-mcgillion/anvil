@@ -96,8 +96,11 @@ digits, so `apiKey2` and `new_password1` count too, and plurals count
 (`api_keys`, `refresh_tokens`, `secrets`, `cookies`). The exception is `tokens`
 as a usage count: it is kept when it is the first word or every word before it
 is a usage word such as `max`, `input`, `output`, `total`, `prompt`,
-`completion`, `reasoning` or `cached`, so `max_tokens`, `input_tokens` and
-`cache_read_input_tokens` are kept while `access_tokens` is scrubbed. Words that
+`completion`, `reasoning`, `cached`, `budget`, `thinking` or `ephemeral`, so
+`max_tokens`, `input_tokens`, `cache_read_input_tokens`, `budget_tokens` and
+`thinking_tokens` are kept while `access_tokens` is scrubbed. Numbers before it
+are skipped, and so is a one-letter unit straight after a number, so
+`ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens` are kept too. Words that
 merely contain a credential word are not credentials, so `tokenizer`,
 `secretary` and `passwordless` are kept. A key whose
 last word says it describes a credential rather than holds one (`count(s)`,
@@ -292,6 +295,17 @@ into package resources, so installed validation needs no source checkout.
 Source installations use authoritative repository schemas.
 `requirements.lock` records the direct pinned validator dependency, not a
 transitive resolver lock.
+
+`anvil_schema.canonical` is Anvil's one RFC 8785 canonical JSON
+implementation, standard library only. The server re-exports it as
+`anvil_server.canonical`. `tool_schema_digest(input_schema)` is the
+`arguments_schema_digest` of an MCP tool: the lowercase hex SHA-256 of the
+canonical form of its `inputSchema` object. Capture adapters record it on
+`tool.requested`, and the MCP fixture server matches a replayed call against
+it (`docs/recorded-reexecution.md`). It raises `TypeError` for anything but an
+object and `CanonicalizationError` for a schema with no canonical form
+(non-finite or out-of-range numbers, non-string keys, unpaired surrogates,
+cycles).
 
 ```sh
 uv venv sdk/python/.venv --python 3.12

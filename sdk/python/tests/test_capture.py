@@ -907,7 +907,8 @@ def test_redaction_keeps_token_counts_and_credential_metadata(key: str) -> None:
 @pytest.mark.parametrize("key", [
     "api_keys", "apiKeys", "access_tokens", "refresh_tokens", "client_secrets", "secrets",
     "passwords", "cookies", "auth_tokens", "accessTokens", "private_keys", "set_cookies",
-    "github_tokens2", "passphrases", "tokens_secret",
+    "github_tokens2", "passphrases", "tokens_secret", "budget_access_tokens", "h_tokens",
+    "ephemeral_1h_access_tokens", "5m_refresh_tokens", "thinking_auth_tokens",
 ])
 def test_redaction_scrubs_plural_credential_keys(key: str) -> None:
     payload = RedactionPolicy(allow=("/request",)).apply(
@@ -921,7 +922,8 @@ def test_redaction_scrubs_plural_credential_keys(key: str) -> None:
     "tokens", "max_tokens", "input_tokens", "output_tokens", "total_tokens", "prompt_tokens",
     "completion_tokens", "reasoning_tokens", "cached_tokens", "cache_read_input_tokens",
     "cache_creation_input_tokens", "maxTokens", "max_output_tokens", "max_completion_tokens",
-    "output_tokens_details",
+    "output_tokens_details", "budget_tokens", "thinking_tokens", "ephemeral_5m_input_tokens",
+    "ephemeral_1h_input_tokens",
 ])
 def test_redaction_keeps_plural_token_usage_keys(key: str) -> None:
     payload = RedactionPolicy(allow=("/request",)).apply(
@@ -929,6 +931,23 @@ def test_redaction_keeps_plural_token_usage_keys(key: str) -> None:
     )
     assert payload["request"] == {key: 7}
     assert payload["redactions"] == []
+
+
+def test_redaction_keeps_claude_code_usage_and_thinking_budget() -> None:
+    """Claude Code sends a thinking budget and reports cache usage by lifetime.
+
+    Redacting these counts made every Claude Agent SDK capture replay-ineligible.
+    """
+    policy = RedactionPolicy(allow=("/request", "/state", "/label"))
+    request = policy.apply("model.requested", {"model": "m", "request": {
+        "thinking": {"type": "enabled", "budget_tokens": 31999}, "max_tokens": 32000}})
+    assert request["request"]["thinking"] == {"type": "enabled", "budget_tokens": 31999}
+    state = {"usage": {"cache_creation": {"ephemeral_1h_input_tokens": 0, "ephemeral_5m_input_tokens": 4},
+                       "output_tokens_details": {"thinking_tokens": 2}}}
+    checkpoint = policy.apply("state.checkpoint", {"label": "l", "state": state})
+    assert checkpoint["state"] == state
+    assert request["redactions"] == checkpoint["redactions"] == []
+    assert request["replay_safe"] is checkpoint["replay_safe"] is True
 
 
 class FailingOnceTransport(RecordingTransport):

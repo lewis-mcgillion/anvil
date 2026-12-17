@@ -46,7 +46,9 @@ _SENSITIVE = {
 # one plural that usually does not is `tokens` in a usage count (`max_tokens`,
 # `input_tokens`, `cache_read_input_tokens`): `tokens` is kept only when it is
 # the first word or every word before it is a usage word, so `access_tokens`
-# and `github_tokens` are still scrubbed.
+# and `github_tokens` are still scrubbed. Numbers before it are skipped, and so
+# is a one-letter unit straight after a number, so Anthropic's cache usage by
+# lifetime (`ephemeral_5m_input_tokens`, `ephemeral_1h_input_tokens`) is kept.
 _CREDENTIAL_WORDS = frozenset({
     "authorization", "auth", "token", "secret", "password", "passwd",
     "passphrase", "credential", "credentials", "cookie", "apikey", "bearer",
@@ -62,7 +64,7 @@ _USAGE_WORDS = frozenset({
     "read", "creation", "prompt", "completion", "reasoning", "candidates", "audio",
     "text", "image", "num", "n", "used", "remaining", "thoughts", "tool", "use",
     "context", "response", "request", "generated", "accepted", "rejected",
-    "prediction", "billed",
+    "prediction", "billed", "budget", "thinking", "ephemeral",
 })
 _CREDENTIAL_PAIRS = frozenset({
     ("api", "key"), ("private", "key"), ("secret", "key"), ("session", "key"),
@@ -78,10 +80,16 @@ _WORD_BREAK = re.compile(
 _WORDS = re.compile(r"[A-Za-z0-9]+")
 
 
+def _described(words: list[str]) -> list[str]:
+    """The words left once numbers, and one-letter units after a number (`5m`), are dropped."""
+    return [word for position, word in enumerate(words)
+            if not word.isdigit() and not (len(word) == 1 and position and words[position - 1].isdigit())]
+
+
 def _singular(words: list[str], index: int) -> str:
     word = words[index]
     if word == "tokens":
-        if all(earlier in _USAGE_WORDS for earlier in words[:index] if not earlier.isdigit()):
+        if all(earlier in _USAGE_WORDS for earlier in _described(words[:index])):
             return word
         return "token"
     return _SINGULAR.get(word, word)

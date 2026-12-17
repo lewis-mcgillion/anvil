@@ -445,6 +445,50 @@ def test_the_package_root_never_shadows_the_standard_library(tmp_path):
     assert json.loads(done.stdout.splitlines()[0])["result"] == recorded_result("A")
 
 
+def test_the_stdio_server_digests_schemas_with_the_generators_shared_definition(tmp_path):
+    """The schema digest has one definition, ``anvil_schema.canonical``. The
+    boot loads that module from the directory the generator used, never an
+    ``anvil_schema`` installed elsewhere, and without the package's
+    ``jsonschema`` validators, so serving stays standard-library only."""
+    from pathlib import Path
+
+    import anvil_server
+    import anvil_schema.canonical
+
+    root = tmp_path / "site-packages"
+    root.mkdir()
+    (root / "anvil_server").symlink_to(Path(anvil_server.__file__).resolve().parent)
+    for shadow in ("anvil_schema", "jsonschema"):
+        (root / shadow).mkdir()
+        (root / shadow / "__init__.py").write_text(f"raise SystemExit('loaded a foreign {shadow}')\n")
+    generated = generate_mcp_fixture_server(recording([lookup("A")]), server_name="inventory",
+                                            tools=TOOLS, directory=tmp_path)
+    args = list(generated.config["args"])
+    assert str(Path(anvil_schema.canonical.__file__).resolve().parent) in args
+    package_root = str(Path(anvil_server.__file__).resolve().parent.parent)
+    args[args.index(package_root)] = str(root)
+    done = subprocess.run([generated.config["command"], *args], input=_rpc(
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+         "params": {"name": "lookup", "arguments": {"sku": "A"}}},
+    ), capture_output=True, text=True, timeout=60, env={"PYTHONPATH": str(root)}, cwd=tmp_path)
+    assert done.returncode == 0, done.stderr
+    assert "foreign" not in done.stderr
+    assert json.loads(done.stdout.splitlines()[0])["result"] == recorded_result("A")
+
+
+def test_schema_digest_is_the_shared_capture_definition():
+    """Capture adapters record ``arguments_schema_digest`` with the same function."""
+    from anvil_schema import canonical as shared
+
+    from anvil_server import canonical
+    from anvil_server.replay.mcp import schema_digest
+
+    for tool in TOOLS:
+        assert schema_digest(tool["inputSchema"]) == "sha256:" + shared.tool_schema_digest(tool["inputSchema"])
+    assert canonical.CanonicalizationError is shared.CanonicalizationError
+    assert canonical.canonical_bytes is shared.canonical_bytes
+
+
 def test_stdio_server_refuses_to_start_when_the_plan_on_disk_changed(tmp_path):
     generated = generate_mcp_fixture_server(recording([lookup("A")]), server_name="inventory",
                                             tools=TOOLS, directory=tmp_path)
