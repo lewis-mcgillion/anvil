@@ -15,7 +15,7 @@ no hook sees a model request.
 |---|---|
 | Plugin `anvil-recorder` (`anvil-claude-code`) | `0.1.0`, Apache-2.0 |
 | Claude Code CLI | Verified: `2.1.348`, `2.1.349`, `2.1.350`, `2.1.351` (`anvil_claude_code.VERIFIED_CLAUDE_CODE`). Newer versions are recorded with a gap, older ones are not uploaded |
-| Anvil capture SDK (`anvil-schema`) | `1.0.0`, needed by the uploader |
+| Anvil capture SDK (`anvil-schema`) | `1.1.0` or newer, needed by the uploader (local mode imports `anvil_schema.recording`, new in 1.1.0) |
 | Python for the hooks | 3.10 or newer, Linux or macOS (the buffer lock uses `fcntl`) |
 
 ## Claude Code versions
@@ -125,7 +125,30 @@ archive downloaded from a server.
 - The file is written to a `0o600` temporary file in the same folder, flushed
   to disk, then hard-linked to its name, so a reader never sees half a run,
   an existing file is never overwritten, and a failed write (a full disk)
-  leaves nothing behind. The temporary file is always removed.
+  leaves nothing behind, even across a crash. The temporary file is always
+  removed.
+- On a filesystem without hard links (FAT, exFAT, some SMB and FUSE mounts:
+  `link` fails with `EPERM`, `EOPNOTSUPP`, `EXDEV` or `ENOSYS`), the run's
+  name is instead created empty with `O_CREAT | O_EXCL` and the complete
+  temporary file is renamed over it. An existing run is still never replaced
+  and a reader still never sees part of a run, but the name exists, empty,
+  from the moment it is claimed until the rename. A failed write removes it;
+  a crash in that moment can leave the empty file, which is not a readable
+  run (`flagged` and the verification tooling skip or refuse it).
+- A run is held to the server's per-run storage limit, 64 MiB of stored
+  payload measured as the server measures it, and to what one recording
+  archive can hold (55 MiB of event data). A batch past either is refused, as
+  the server refuses it with `413`, the rest of the session is lost, and the
+  run seals `sealed_incomplete` with the events before it, as on the server.
+  The archive limit is local only: a server seals a run past it but cannot
+  export it as an archive. The server's limit on a project's unsealed bytes
+  (1 GiB by default) is larger than the run limit, so it cannot bind for the
+  one run a local recorder holds.
+- Payload numbers are sealed as the server reads them back from its `jsonb`
+  column, because that is what the server's seal and archive hash: a float
+  written with an exponent and no fractional digits (`1e+20`, any float of
+  magnitude 1e16 or more) becomes an integer, and `-0.0` becomes `0.0`
+  (`anvil_schema.recording.jsonb_value`). Every other value is unchanged.
 - The folder is created `0o700`. An existing folder that is a symlink, belongs
   to another user or is open to group or others is refused, as the plugin's
   data directory is, and so is a relative path. A refused folder, or an
@@ -148,8 +171,12 @@ archive downloaded from a server.
 When both the server variables and `ANVIL_RECORDER_DIR` are set, each session
 is recorded to both: sealed to the folder and uploaded, from one plan and one
 redaction policy (which includes `ANVIL_API_KEY`), as two runs with their own
-IDs. One failing does not stop the other. `results/<buffer>.json` then holds
-the server run's result with the local run's under `local`.
+IDs. One failing does not stop the other: any error in one destination,
+expected or not (a malformed `ANVIL_URL`, an `anvil-schema` too old for local
+mode), becomes that destination's capture gap, recorded in
+`capture-gaps.jsonl`, and the other still runs. `results/<buffer>.json` then
+holds the server run's result, or its gap, with the local run's result, or its
+gap, under `local`.
 
 ### Sharing the sealing code
 
@@ -168,7 +195,8 @@ and `recording.stored_document` render an event as that model and the event
 store do, for a recorder that has neither; `server/tests/test_shared_recording.py`
 pins that both renderings, and the hashes over them, are the server's. Nothing
 in the REST API, the event schema or the archive format changed; the SDK
-package gains three modules.
+package gains three modules, so `anvil-schema` is 1.1.0 and the plugin's `sdk`
+extra requires `anvil-schema>=1.1.0`.
 
 ### Flagged local runs
 
@@ -592,13 +620,18 @@ in a network namespace with only loopback, for example
 
 `tests/test_local_mode.py` needs no Claude Code and refuses every socket
 connection (an attempt fails the test). It covers the writer (the run appears
-by a link from a complete `0o600` temporary file; an existing run is never
-overwritten; a full disk leaves no file; a shared or linked folder is
-refused), local mode end to end through the hook code and the uploader, the
-same comparison with the server as above, a newer unverified version sealed
-incomplete, an unreachable server that still leaves the local run, refused
-folders, relative paths and project IDs recorded as local gaps, what an
-import would store, and listing flagged local runs.
+by a link from a complete `0o600` temporary file, or without hard links by a
+rename over an exclusive placeholder; an existing run is never overwritten; a
+full disk leaves no file; a shared or linked folder is refused), local mode
+end to end through the hook code and the uploader, the same comparison with
+the server as above, a newer unverified version sealed incomplete, an
+unreachable server that still leaves the local run, an unexpected error in
+either destination that leaves the other's run and result, a session past the
+run or archive size limit sealed as a partial `sealed_incomplete` run,
+refused folders, relative paths and project IDs recorded as local gaps, what
+an import would store, and listing flagged local runs.
+`server/tests/test_shared_recording.py` pins the `jsonb` number rendering, and
+its Postgres test checks it against a real database's read-back.
 
 `scripts/verify.sh` does not collect `adapters/`.
 

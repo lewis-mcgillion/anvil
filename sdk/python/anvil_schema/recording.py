@@ -41,7 +41,7 @@ from .sealing import seal
 __all__ = [
     "MAX_ARTIFACT", "MAX_BUNDLE", "MAX_FILES", "REPRODUCIBLE_ZIP_TIME", "TERMINAL_TYPES",
     "content_hash", "enforce_event", "enforced", "event_document", "export_bundle",
-    "manifest_sha256", "recording_archive", "require_storable", "seal_recording",
+    "jsonb_value", "manifest_sha256", "recording_archive", "require_storable", "seal_recording",
     "sealed_summary", "stored_document", "validate_artifact_name",
 ]
 
@@ -181,10 +181,49 @@ def enforce_event(document: Mapping[str, Any]) -> dict[str, Any]:
     return {**document, "payload": payload, "replay_safe": replay_safe}
 
 
+def _jsonb_number(number: float) -> int | float:
+    text = repr(number)  # What json.dumps writes, and PostgreSQL parses.
+    if number == 0:
+        return 0.0  # numeric has no negative zero: -0.0 is stored, and read, as 0.0.
+    mantissa, _, exponent = text.partition("e")
+    if not exponent:
+        return number
+    whole, _, fraction = mantissa.partition(".")
+    if len(fraction) > int(exponent):
+        # Read back as plain decimal digits (1e-07 as 0.0000001): the same float.
+        return number
+    # No digits after the point (numeric's display scale is 0): read back as an integer.
+    return int(whole + fraction) * 10 ** (int(exponent) - len(fraction))
+
+
+def jsonb_value(value: Any) -> Any:
+    """``value`` as the server reads it back after storing it in a PostgreSQL ``jsonb`` column.
+
+    The server writes a payload with ``json.dumps`` and reads it with
+    ``json.loads`` of ``jsonb``'s text form, and its seal and archive hash what
+    it read. ``jsonb`` stores each number as ``numeric``, which keeps the
+    digits and the count of digits after the point, so only two kinds of
+    float change: one whose ``repr`` has an exponent and no digits after the
+    point once scaled (``1e+20``, ``1.5e+16``, every float of magnitude 1e16
+    or more) comes back as an integer, and ``-0.0`` comes back as ``0.0``.
+    Every other value comes back equal and renders the same. Strings, keys,
+    booleans, integers and nesting are unchanged; ``jsonb``'s key order does
+    not matter because hashes and archives sort keys.
+    """
+    if isinstance(value, float):
+        return _jsonb_number(value)
+    if isinstance(value, dict):
+        return {key: jsonb_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [jsonb_value(item) for item in value]
+    return value
+
+
 def stored_document(document: Mapping[str, Any]) -> dict[str, Any]:
     """An event as the event store renders a stored row (``anvil_server.events.stored_event``).
 
-    This is the form recording archives hold: every field present, times in UTC.
+    This is the form recording archives hold: every field present, times in
+    UTC, and the payload as ``jsonb`` reads it back (``jsonb_value``).
     """
     return {"event_id": document["event_id"], "run_id": document["run_id"],
             "stream_id": document["stream_id"], "sequence": document["sequence"],
@@ -192,7 +231,7 @@ def stored_document(document: Mapping[str, Any]) -> dict[str, Any]:
             "occurred_at": _moment(document["occurred_at"]).astimezone(timezone.utc).isoformat(),
             "trace_id": document.get("trace_id"), "span_id": document.get("span_id"),
             "parent_event_ids": list(document.get("parent_event_ids", [])),
-            "invocation_id": document.get("invocation_id"), "payload": document["payload"],
+            "invocation_id": document.get("invocation_id"), "payload": jsonb_value(document["payload"]),
             "replay_safe": document["replay_safe"]}
 
 

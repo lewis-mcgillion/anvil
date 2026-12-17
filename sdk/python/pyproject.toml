@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "anvil-schema"
-version = "1.0.0"
+version = "1.1.0"
 description = "Typed Anvil capture SDK and frozen v1 JSON Schema validators"
 readme = { text = "Capture-only Python SDK. See docs/sdk.md and schemas/README.md in the Anvil repository.", content-type = "text/plain" }
 requires-python = ">=3.10"

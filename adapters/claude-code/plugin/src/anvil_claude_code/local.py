@@ -11,9 +11,12 @@ archive, the format ``GET .../recordings/{id}/archive`` returns, so the
 existing verification, export and import tooling reads it unchanged.
 
 Nothing here opens a socket. Each run is one file, ``<run_id>.anvil``,
-written to a temporary file in the same folder and linked into place, so a
+written to a temporary file in the same folder and linked into place (or,
+without hard links, renamed over an exclusively created placeholder), so a
 reader never sees half a run and an existing run is never replaced. The
-folder is ``0o700`` and the file ``0o600``.
+folder is ``0o700`` and the file ``0o600``. A run is held to the server's
+per-run storage limit and to what one recording archive can hold: past
+either, the rest of the session is refused, and the run seals incomplete.
 
 ``flagged_runs`` lists the local runs that hold ``/anvil-flag`` checkpoints;
 ``python -m anvil_claude_code.local flagged DIR`` prints them.
@@ -21,6 +24,7 @@ folder is ``0o700`` and the file ``0o600``.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -42,6 +46,23 @@ SUFFIX = ".anvil"
 #: The server's ingest limits (``anvil_server.events``).
 MAX_BATCH_EVENTS = 500
 MAX_EVENT_BYTES = 256 * 1024
+#: The server's per-run storage limit: the bytes of every stored payload,
+#: measured as ``accept_batch`` measures them. A batch that would pass it is
+#: refused with 413, as the server refuses it, so the run seals incomplete.
+MAX_RUN_BYTES = 64 * 1024 * 1024
+#: The server's default capture limit on bytes held by a project's unsealed
+#: runs (``anvil_server.quota.CaptureLimits``). Here the only unsealed run is
+#: the one being captured, and this is larger than ``MAX_RUN_BYTES``, so it
+#: never binds and is not checked. The server's other capture limit, concurrent
+#: batches per project, is a throttle the SDK retries, with nothing to count here.
+MAX_OPEN_BYTES = 1024 * 1024 * 1024
+#: The most event data a local run can hold: a recording archive's
+#: ``recording.json`` may be at most ``MAX_BUNDLE - MAX_ARTIFACT`` bytes, less
+#: room for its manifest and digests. A server run past this seals, but its
+#: archive cannot be exported; a local run is its archive, so batches past it
+#: are refused as the run limit refuses them, and the run seals incomplete.
+RECORDING_ROOM = 1024 * 1024
+MAX_RECORDING_BYTES = 56 * 1024 * 1024 - RECORDING_ROOM
 FLAG_LABEL = "claude_code.flag"
 _RUNS = re.compile(r"/projects/([0-9a-f-]{36})/runs")
 _BATCH = re.compile(r"/runs/([0-9a-f-]{36})/events:batch\?project_id=([0-9a-f-]{36})")
@@ -55,6 +76,19 @@ def _response(status: int, body: Mapping[str, Any]):
     from anvil import Response
 
     return Response(status, {"content-type": "application/json"}, json.dumps(body).encode())
+
+
+def _charged(document: Mapping[str, Any]) -> int:
+    """The bytes the server charges an event against the run's storage limit."""
+    return len(json.dumps(document["payload"], separators=(",", ":")).encode())
+
+
+def _archived(document: Mapping[str, Any]) -> int:
+    """The bytes an event adds to its recording archive's ``recording.json``."""
+    from anvil_schema.recording import stored_document
+
+    return len(json.dumps(stored_document(document), sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=False).encode()) + 1
 
 
 class LocalStore:
@@ -87,7 +121,8 @@ class LocalStore:
         if project_id != self.project_id:
             return _response(404, {"code": "not_found"})
         run_id, stream_id = uuid7(), uuid7()
-        self.runs[run_id] = {"stream_id": stream_id, "events": [], "hashes": {}}
+        self.runs[run_id] = {"stream_id": stream_id, "events": [], "hashes": {}, "bytes": 0,
+                             "recording": 0}
         return _response(201, {"id": run_id, "stream_id": stream_id, "capture_status": "open"})
 
     def _ingest(self, run_id: str, body: bytes):
@@ -126,6 +161,14 @@ class LocalStore:
         for offset, (document, _) in enumerate(fresh):
             if document["sequence"] != expected + offset:
                 return _response(409, {"code": "conflict"})
+        # Limits, as accept_batch applies them: the whole batch or none of it.
+        charged = sum(_charged(document) for document, _ in fresh)
+        archived = sum(_archived(document) for document, _ in fresh)
+        if (run["bytes"] + charged > MAX_RUN_BYTES
+                or run["recording"] + archived > MAX_RECORDING_BYTES):
+            return _response(413, {"code": "payload_too_large"})
+        run["bytes"] += charged
+        run["recording"] += archived
         for document, digest in fresh:
             run["events"].append(document)
             run["hashes"][document["event_id"]] = digest
@@ -173,13 +216,35 @@ def project_id(env: Mapping[str, str]) -> str:
     return check_uuid7(env.get("ANVIL_PROJECT_ID") or LOCAL_PROJECT_ID)
 
 
+#: What ``link`` fails with on a filesystem without hard links (FAT, exFAT, some
+#: SMB and FUSE mounts), rather than because the name exists.
+NO_HARD_LINKS = frozenset({errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.ENOSYS})
+
+
+def _write_all(descriptor: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(descriptor, view):]
+    os.fsync(descriptor)
+
+
 def write_run(directory: Path, run_id: str, data: bytes) -> Path:
     """Write one run as ``<run_id>.anvil``, atomically, never over an existing file.
 
-    The bytes go to a ``0o600`` temporary file in the same folder, which is
-    flushed to disk and then hard-linked to the run's name: the link fails if
-    that name exists, and either the whole run appears or nothing does. The
-    temporary name is removed whatever happens, so a full disk leaves nothing.
+    The bytes go to a ``0o600`` temporary file in the same folder and are
+    flushed to disk. Then, where the filesystem has hard links, the temporary
+    file is linked to the run's name: the link fails if that name exists, and
+    the run appears whole or not at all, even across a crash.
+
+    Where it has none (``link`` fails with one of ``NO_HARD_LINKS``), the run's
+    name is first created empty with ``O_CREAT | O_EXCL``, which fails if it
+    exists, and the temporary file is then renamed over that placeholder. A
+    reader still never sees part of a run and an existing run is never
+    replaced, but the name exists, empty, from the moment it is claimed until
+    the rename; a crash in between leaves that empty file, which is not a
+    readable run. On any error the placeholder is removed.
+
+    The temporary name is removed whatever happens, so a full disk leaves nothing.
     """
     from anvil._types import check_uuid7
 
@@ -189,15 +254,20 @@ def write_run(directory: Path, run_id: str, data: bytes) -> Path:
     descriptor, temporary = tempfile.mkstemp(prefix=f".{run_id}.", suffix=".tmp", dir=directory)
     try:
         try:
-            view = memoryview(data)
-            while view:
-                view = view[os.write(descriptor, view):]
-            os.fsync(descriptor)
+            _write_all(descriptor, data)
         finally:
             os.close(descriptor)
-        os.link(temporary, final)
+        try:
+            os.link(temporary, final)
+        except OSError as error:
+            if error.errno not in NO_HARD_LINKS:
+                raise
+            _claim_and_rename(temporary, final)
     finally:
-        os.unlink(temporary)
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass  # Renamed into place.
     try:
         folder = os.open(directory, os.O_RDONLY)
     except OSError:
@@ -209,6 +279,17 @@ def write_run(directory: Path, run_id: str, data: bytes) -> Path:
     finally:
         os.close(folder)
     return final
+
+
+def _claim_and_rename(temporary: str, final: Path) -> None:
+    """Without hard links: claim ``final`` exclusively, then rename the complete file over it."""
+    placeholder = os.open(final, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    os.close(placeholder)
+    try:
+        os.replace(temporary, final)
+    except BaseException:
+        os.unlink(final)
+        raise
 
 
 def read_recording(path: Path) -> dict[str, Any]:

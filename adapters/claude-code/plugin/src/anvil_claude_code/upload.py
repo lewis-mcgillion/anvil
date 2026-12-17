@@ -638,12 +638,25 @@ def upload(records: list[dict[str, Any]], env: Mapping[str, str]) -> dict[str, A
         return targets[0][1](prepared, env, policy)
     results: dict[str, dict[str, Any]] = {}
     for name, record in targets:
+        # Each destination fails on its own: any error in one, expected or not,
+        # becomes that destination's gap, and the other still runs and keeps
+        # its result.
         try:
             results[name] = record(prepared, env, policy)
         except Unrecordable as failure:
-            results[name] = {"run_id": failure.run_id, "state": "capture_gap", "capture_gap": local_gap(
-                data_dir(env), prepared["session"], failure.reason, failure.detail, failure.run_id)}
+            failed = (failure.reason, failure.detail, failure.run_id)
+        except Exception:
+            failed = ("sdk_crash", CRASHED[name], None)
+        else:
+            continue
+        reason, detail, run_id = failed
+        results[name] = {"run_id": run_id, "state": "capture_gap", "capture_gap": local_gap(
+            data_dir(env), prepared["session"], reason, detail, run_id)}
     return {**results["server"], "local": results["local"]}
+
+
+#: The gap detail for an unexpected error in one destination when both are configured.
+CRASHED = {"local": "sealing the session locally failed", "server": "the upload to Anvil failed"}
 
 
 def local_gap(data: Path, session: str | None, reason: str, detail: str,

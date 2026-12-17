@@ -86,7 +86,12 @@ moved so that a recorder without a server (the Claude Code plugin's local
 mode) seals runs with the same code. `anvil_server.policy`,
 `anvil_server.sealing` and `anvil_server.bundles` re-export the same names.
 This is additive: no REST, event schema, manifest or archive format changed,
-and every hash is computed as before.
+and every hash is computed as before. Because the package's public API grows,
+`anvil-schema` goes from 1.0.0 to 1.1.0, a minor version, and the Claude Code
+plugin's `sdk` extra requires `anvil-schema>=1.1.0`. `anvil_schema.recording`
+also gains `jsonb_value`, which renders a payload as PostgreSQL `jsonb` reads
+it back; `stored_document` applies it, so a recorder without a server hashes
+what the server's seal hashes.
 
 Anvil's public contracts are:
 

@@ -245,6 +245,169 @@ def test_a_run_that_cannot_be_sealed_locally_is_a_local_gap(tmp_path, no_network
     assert not Path(tmp_path / "runs").exists() or list(Path(tmp_path / "runs").iterdir()) == []
 
 
+def test_an_unexpected_server_error_keeps_the_local_run_in_the_result(tmp_path, no_network):
+    # A URL the SDK refuses (plain HTTP to a remote host) raises ValueError
+    # from the server destination after the local run was written.
+    env = local_config(tmp_path, ANVIL_URL="http://example.com/v1", ANVIL_API_KEY=KEY,
+                       ANVIL_PROJECT_ID=PROJECT)
+    result = upload_buffer(record_session(tmp_path, env), env)
+    [path] = runs(env)
+    assert result["state"] == "capture_gap" and result["run_id"] is None
+    assert result["capture_gap"]["reason"] == "sdk_crash"
+    assert result["local"]["state"] == "sealed" and result["local"]["path"] == str(path)
+    assert read(path)[0]["manifest"]["capture_completeness"] == "sealed_complete"
+    assert [(g["reason"], g["detail"]) for g in gaps(env)] == [
+        ("sdk_crash", "the upload to Anvil failed")]
+    saved = json.loads((hooks.data_dir(env) / "results" / f"{SESSION}.1.json").read_text())
+    assert saved == result
+
+
+def test_an_unexpected_local_error_still_uploads_to_the_server(tmp_path, monkeypatch):
+    # An older anvil-schema without anvil_schema.recording fails inside the
+    # local seal, which runs first. The server upload must still run.
+    def missing(self, run_id, acknowledge_incomplete):
+        raise ImportError("No module named 'anvil_schema.recording'")
+
+    monkeypatch.setattr(local.LocalStore, "seal", missing)
+    with LocalAnvil(KEY) as anvil:
+        env = local_config(tmp_path, ANVIL_URL=anvil.url, ANVIL_API_KEY=KEY, ANVIL_PROJECT_ID=PROJECT)
+        result = upload_buffer(record_session(tmp_path, env), env)
+    [run_id] = anvil.runs
+    assert result["state"] == "seal_requested" and result["run_id"] == run_id
+    assert anvil.runs[run_id]["status"] == "sealed_complete"
+    assert result["local"]["state"] == "capture_gap"
+    assert result["local"]["capture_gap"]["reason"] == "sdk_crash"
+    assert not Path(env["ANVIL_RECORDER_DIR"]).exists() or runs(env) == []
+    assert [(g["reason"], g["detail"]) for g in gaps(env)] == [
+        ("sdk_crash", "sealing the session locally failed")]
+
+
+# --- size limits ------------------------------------------------------------
+
+
+def stored_bytes(events: list[dict]) -> list[int]:
+    """What the server charges each event against ``MAX_RUN_BYTES`` (``accept_batch``)."""
+    return [len(json.dumps(event["payload"], separators=(",", ":")).encode()) for event in events]
+
+
+def test_the_local_limits_are_the_servers():
+    from anvil_server.bundles import MAX_ARTIFACT, MAX_BUNDLE
+    from anvil_server.events import MAX_BATCH_EVENTS, MAX_EVENT_BYTES, MAX_RUN_BYTES
+    from anvil_server.quota import CaptureLimits
+
+    assert local.MAX_RUN_BYTES == MAX_RUN_BYTES
+    assert local.MAX_EVENT_BYTES == MAX_EVENT_BYTES and local.MAX_BATCH_EVENTS == MAX_BATCH_EVENTS
+    # One run cannot reach the server's limit on a project's unsealed bytes
+    # before its own run limit, so local mode need not count it.
+    assert local.MAX_OPEN_BYTES == CaptureLimits().max_open_bytes > local.MAX_RUN_BYTES
+    assert local.MAX_RECORDING_BYTES + local.RECORDING_ROOM == MAX_BUNDLE - MAX_ARTIFACT
+
+
+@pytest.mark.parametrize("limit", ["MAX_RUN_BYTES", "MAX_RECORDING_BYTES"])
+def test_a_session_past_a_size_limit_seals_as_a_partial_run(tmp_path, monkeypatch, no_network, limit):
+    import anvil
+
+    # One event per batch, so where the limit falls does not depend on how the
+    # SDK's worker happens to batch (a large session spans many batches).
+    client = anvil.AnvilClient
+    monkeypatch.setattr(anvil, "AnvilClient", lambda *args, **kwargs: client(
+        *args, exporter=anvil.ExporterConfig(batch_events=1), **kwargs))
+    # Two sessions alike to the byte, in folders whose names are as long.
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    whole = local_config(tmp_path / "a")
+    upload_buffer(record_session(tmp_path / "a", whole), whole)
+    [complete] = runs(whole)
+    _, everything = read(complete)
+    # Room for the first five events and half the sixth: the batches after
+    # them are refused, as the server refuses them, and the run seals incomplete.
+    sizes = ([local._archived(event) for event in everything] if limit == "MAX_RECORDING_BYTES"
+             else stored_bytes(everything))
+    room = sum(sizes[:5]) + sizes[5] // 2
+    monkeypatch.setattr(local, limit, room)
+    env = local_config(tmp_path / "b")
+    result = upload_buffer(record_session(tmp_path / "b", env), env)
+    [path] = runs(env)
+    recording, events = read(path)
+    assert result["state"] == "sealed" and result["lost_events"]
+    assert result["acknowledged_incomplete"] and result["capture_completeness"] == "sealed_incomplete"
+    assert recording["manifest"]["capture_completeness"] == "sealed_incomplete"
+    assert recording["manifest"]["execution_outcome"] == "unknown"
+    assert [e["type"] for e in events] == [e["type"] for e in everything[:5]]
+    if limit == "MAX_RUN_BYTES":
+        assert sum(stored_bytes(events)) <= room
+    assert [g["reason"] for g in gaps(env)] == ["exporter_failure"]
+
+
+# --- hard links -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("code", [errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOSYS])
+def test_the_writer_falls_back_when_hard_links_are_unsupported(tmp_path, monkeypatch, code):
+    def unsupported(source, destination, *args, **kwargs):
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(local.os, "link", unsupported)
+    folder = tmp_path / "runs"
+    path = local.write_run(folder, RUN, b"z" * 100_000)
+    assert path == folder / f"{RUN}.anvil" and path.read_bytes() == b"z" * 100_000
+    assert private(path) and [p.name for p in folder.iterdir()] == [path.name]
+    # Still never over an existing run.
+    with pytest.raises(FileExistsError):
+        local.write_run(folder, RUN, b"second")
+    assert path.read_bytes() == b"z" * 100_000 and [p.name for p in folder.iterdir()] == [path.name]
+
+
+def test_the_fallback_writer_never_shows_a_partial_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(local.os, "link", lambda *a, **k: (_ for _ in ()).throw(
+        OSError(errno.EPERM, "Operation not permitted")))
+    folder = tmp_path / "runs"
+    seen = {}
+    replace = os.replace
+
+    def watch(source, destination, *args, **kwargs):
+        # The run's name holds nothing but an empty placeholder until the
+        # complete bytes are renamed over it.
+        seen["final"] = Path(destination).read_bytes()
+        seen["source"] = Path(source).read_bytes()
+        return replace(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(local.os, "replace", watch)
+    path = local.write_run(folder, RUN, b"w" * 100_000)
+    assert seen == {"final": b"", "source": b"w" * 100_000}
+    assert path.read_bytes() == b"w" * 100_000 and private(path)
+
+
+def test_a_failed_rename_without_hard_links_leaves_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(local.os, "link", lambda *a, **k: (_ for _ in ()).throw(
+        OSError(errno.EXDEV, "Invalid cross-device link")))
+    monkeypatch.setattr(local.os, "replace", lambda *a, **k: (_ for _ in ()).throw(
+        OSError(errno.EIO, "Input/output error")))
+    folder = tmp_path / "runs"
+    with pytest.raises(OSError) as raised:
+        local.write_run(folder, RUN, b"v" * 1000)
+    assert raised.value.errno == errno.EIO
+    assert list(folder.iterdir()) == []
+
+
+def test_a_full_disk_leaves_no_partial_run_without_hard_links(tmp_path, monkeypatch):
+    monkeypatch.setattr(local.os, "link", lambda *a, **k: (_ for _ in ()).throw(
+        OSError(errno.ENOTSUP, "Operation not supported")))
+    folder = tmp_path / "runs"
+    folder.mkdir(mode=0o700)
+    write = os.write
+
+    def full(descriptor, data):
+        write(descriptor, bytes(data)[:10])
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(local.os, "write", full)
+    with pytest.raises(OSError) as raised:
+        local.write_run(folder, RUN, b"y" * 100_000)
+    assert raised.value.errno == errno.ENOSPC
+    assert list(folder.iterdir()) == []
+
+
 # --- flagged runs -----------------------------------------------------------
 
 

@@ -285,7 +285,7 @@ accepted it, and may never be given it.
 
 ## Compatibility, packaging and verification
 
-The distribution name/version (`anvil-schema` 1.0.0) and SDK
+The distribution name (`anvil-schema`, at 1.1.0 since it gained the recording modules) and SDK
 `anvil.__version__` (0.1.0) are preserved; the previously unshipped `anvil`
 namespace is now included. Python 3.10 remains the minimum supported interpreter.
 REST `/v1` and event `schema_version="1"` are unchanged. Other constructor
