@@ -18,6 +18,10 @@
 - [Claude Code session recorder plugin](claude-code-plugin.md) — install the
   `anvil-recorder` plugin from a local marketplace, what it records (tool calls
   and file restore data), redaction, and capture gaps when Anvil is unreachable.
+- [`claude plugin eval` regression cases](claude-plugin-eval.md) — `anvil export
+  claude-eval`: a recorded session as a `claude plugin eval` case with fixed MCP
+  mocks and a file restore scaffold, the command to run it in CI, exit codes,
+  and what the case format cannot express.
 - [Threat model](threat-model.md) — assets, adversaries, trust boundaries,
   threat scenarios (untrusted code, malicious recordings, secret leakage,
   tenant isolation) and operational rules for errors, cancellation and

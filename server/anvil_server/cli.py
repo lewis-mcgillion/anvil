@@ -22,6 +22,9 @@ Code  Meaning
 run that succeeded (``--fail-on`` widens this to any new block, or turns it
 off). 2 means a recording could not be projected; nothing executes either way.
 
+``anvil export claude-eval`` writes a ``claude plugin eval`` case for a recording
+archive: 1 is a usage error, 2 a recording the case format cannot express.
+
 ``anvil test run`` is the exception: it schedules a suite run on the server
 and exits with the suite's gate. 0 every case passed, 1 a case failed, 2 the
 suite or command line is invalid, 3 infrastructure or API error, 4
@@ -786,6 +789,63 @@ def policy_replay_command(
                else result["summary"]["newly_blocked"] if fail_on == "any-block" else 0)
     if blocked:
         raise typer.Exit(EXIT_POLICY_GATE)
+
+
+export_app = typer.Typer(
+    help="Export a sealed recording for another tool. Nothing executes.",
+    no_args_is_help=True,
+)
+app.add_typer(export_app, name="export")
+
+
+def _tool_declarations(values: list[str]) -> dict[str, Any]:
+    """``--tools SERVER=FILE`` options: each FILE a saved ``tools/list`` response or a tool list."""
+    declared: dict[str, Any] = {}
+    for value in values:
+        server, separator, path = value.partition("=")
+        if not separator or not server or not path or server in declared:
+            raise CliError("--tools takes SERVER=FILE, once per server", EXIT_USAGE)
+        try:
+            document = json.loads(pathlib.Path(path).read_bytes())
+        except OSError as error:
+            raise CliError(f"Cannot read {path}: {error.strerror or error}", EXIT_USAGE)
+        except (ValueError, RecursionError):
+            raise CliError(f"{path} is not valid JSON", EXIT_USAGE)
+        declared[server] = document.get("tools") if isinstance(document, dict) else document
+    return declared
+
+
+@export_app.command("claude-eval")
+def claude_eval_command(
+    run: pathlib.Path = typer.Argument(..., help="The run's recording archive (.anvil)."),
+    out: pathlib.Path = typer.Option(..., "--out", help="Eval directory to write; missing or empty."),
+    tools: list[str] = typer.Option([], "--tools", help="SERVER=FILE: the MCP server's tools/list response."),
+    case_name: str = typer.Option("recorded-session", "--case-name", help="Name of the case directory."),
+) -> None:
+    """Write a `claude plugin eval` regression case for a sealed recording."""
+    from .claude_eval import ClaudeEvalError, export_claude_eval, write_export
+
+    try:
+        archive = run.read_bytes()
+    except OSError as error:
+        raise CliError(f"Cannot read {run}: {error.strerror or error}", EXIT_USAGE)
+    try:
+        files = export_claude_eval(archive, tools=_tool_declarations(tools), case_name=case_name)
+    except ClaudeEvalError as error:
+        raise CliError(f"{error.code}: {error}", EXIT_UNPROJECTABLE)
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise CliError(f"{out} exists and is not an empty directory", EXIT_USAGE)
+    write_export(files, out)
+    provenance = json.loads(files[f"{case_name}/anvil-export.json"])
+    command = ["claude", "plugin", "eval", "<plugin dir>", "--eval-dir", "<eval dir below it>",
+               "--trust-plugin", "--no-publish", "--mocks", "record", "--ablation", "none"]
+    if provenance["scaffold"]:
+        command.append("--scaffold")
+    if provenance["allow_tools"]:
+        command += ["--allow-tools", *provenance["allow_tools"]]
+    _emit({"out": str(out), "files": sorted(files), "run_id": provenance["run_id"],
+           "export_version": provenance["export_version"], "claude_code": provenance["claude_code"],
+           "command": command})
 
 
 def _click_modules() -> tuple[Any, ...]:
