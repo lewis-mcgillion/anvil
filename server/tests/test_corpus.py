@@ -1071,3 +1071,34 @@ def test_review_states_the_deny_list_is_an_aid_and_names_its_gaps(secrets_patter
     assert "aids" in header and "your review is the control" in header
     for gap in ("look-alike letters", "base64", "URL encoding", "split across fields"):
         assert gap in header, gap
+
+
+@pytest.mark.parametrize("deny, value", [
+    ("Acme Corp", "Acme\nCorp"),
+    ("Acme Corp", "Acme\tCorp"),
+    ("Acme Corp", "Acme  Corp"),
+    ("Acme  Corp", "acme corp"),
+])
+def test_a_multi_word_deny_entry_matches_any_whitespace_between_words(deny, value):
+    assert deny_hits(deny, value), (deny, value)
+
+
+@pytest.mark.parametrize("pad", ["\t" * 60, "\t" * 400, " " * 470, " \t" * 40])
+def test_text_pushed_off_screen_by_whitespace_is_flagged_unreadable(pad):
+    # A row of the review that looks blank in an editor that does not wrap lines.
+    assert corpus._opaque("ok\n" + pad + "Falcon codename payroll\nend")
+
+
+def test_ordinary_indentation_is_not_flagged_unreadable():
+    code = "def f():\n" + "".join(" " * (4 * depth) + "x = 1\n" for depth in range(1, 9))
+    assert not corpus._opaque(code)
+    assert not corpus._opaque("a\tb\tc\n1\t2\t3\n")
+
+
+def test_a_tab_is_never_written_raw_in_the_review(secrets_pattern):
+    value = "ok\n\tindented with a tab\nend"
+    content = {"recording_id": "r", "recording": {"result": value}}
+    text = corpus.render_review(content, secrets=secrets_pattern, deny=corpus.DenyList())
+    assert "\t" not in text
+    assert "\\t" in text
+    assert corpus.parse_review(text)[0] == content

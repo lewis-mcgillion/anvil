@@ -485,6 +485,9 @@ The file has:
 - **Unreadable content**: every field (its value or any key on its path)
   holding any of:
   - a line over 500 characters;
+  - a run of spaces and tabs 64 or more screen columns wide (a tab counted
+    as 8), which could push the rest of a line out of sight in an editor that
+    does not wrap;
   - a run of 64 or more hexadecimal digits, upper or lower case. A recording's
     own digests are not flagged: a value of exactly 64 lower-case hex digits
     under a key named `sha256` or ending in `_sha256`;
@@ -522,7 +525,8 @@ The file has:
   back the exact text. Characters that could hide or reorder text are shown as
   `\u` escapes, and a value holding one is shown as JSON, never behind the
   gutter: every character in Unicode categories
-  Cc, Cf, Co, Cn, Cs, Zl and Zp (controls, bidirectional overrides, zero-width
+  Cc, Cf, Co, Cn, Cs, Zl and Zp (controls, a tab included; only the newline
+  that splits a value into lines is kept, bidirectional overrides, zero-width
   and other format characters, private-use and unassigned code points, line
   and paragraph separators), every space but U+0020, the variation selectors
   (U+FE00 to U+FE0F, U+E0100 to U+E01EF), the Hangul fillers (U+115F, U+1160,
@@ -575,7 +579,9 @@ refused (`deny_list_unavailable`), never treated as empty.
 
 Entries and every string scanned are compared after NFKC normalisation and case
 folding, so `Nestlé` matches its decomposed (NFD, as macOS paths record it)
-spelling and `acme` matches fullwidth `Ａｃｍｅ`. Each string is also scanned
+spelling and `acme` matches fullwidth `Ａｃｍｅ`. Any run of whitespace compares as one
+space, so `Acme Corp` also matches `Acme` and `Corp` split by a newline, a tab
+or two spaces. Each string is also scanned
 with JSON escapes decoded (`Nestl\u00e9` inside a tool result that is itself
 JSON), percent-decoded, HTML-unescaped (up to three levels of these
 together), with invisible characters removed, and with combining marks

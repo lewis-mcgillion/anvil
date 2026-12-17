@@ -185,6 +185,13 @@ def secret_pattern(repository: Path) -> re.Pattern[str]:
         raise CorpusRefused("secret_scan_unavailable", "the secret-scan pattern does not compile as grep reads it")
 
 
+_SPACES = re.compile(r"\s+")
+#: A whitespace run this many screen columns wide (a tab counted as 8) can push
+#: the rest of a review line out of sight in an editor that does not wrap.
+OPAQUE_GAP = 64
+_GAP = re.compile(r"[ \t]+")
+
+
 def _hidden(character: str) -> bool:
     """A character that renders as nothing, as blank, or reorders what is around it."""
     category = unicodedata.category(character)
@@ -194,7 +201,9 @@ def _hidden(character: str) -> bool:
 
 def _fold(text: str) -> str:
     """NFKC with case folding, the form deny entries and scanned text are compared in."""
-    return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", text).casefold())
+    folded = unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", text).casefold())
+    # Any run of whitespace compares as one space, so "Acme Corp" matches "Acme\nCorp".
+    return _SPACES.sub(" ", folded)
 
 
 def _mark(character: str) -> bool:
@@ -557,7 +566,7 @@ def _code(text: str) -> str:
 
 def _as_text_block(value: Any, marks: bool = False) -> bool:
     return (isinstance(value, str) and "\n" in value
-            and all(character in "\n\t" or not _hidden(character) for character in value)
+            and all(character == "\n" or not _hidden(character) for character in value)
             and (not marks or _visible(value, marks=True) == value))
 
 
@@ -582,6 +591,8 @@ def _gutter(text_lines: list[str]) -> list[str]:
 def _opaque(text: str) -> bool:
     """Content a reviewer cannot practically read; see the Unreadable content section."""
     if any(len(line) > OPAQUE_LINE for line in text.split("\n")):
+        return True
+    if any(run.count(" ") + 8 * run.count("\t") >= OPAQUE_GAP for run in _GAP.findall(text)):
         return True
     if _HEX_RUN.search(text):
         return True
@@ -740,7 +751,8 @@ def render_review(content: dict, *, secrets: re.Pattern[str], deny: DenyList) ->
         "",
         f"## Unreadable content ({len(findings.opaque)})",
         "",
-        f"Fields with a line over {OPAQUE_LINE} characters, 64 or more hex digits in a row,",
+        f"Fields with a line over {OPAQUE_LINE} characters, a run of whitespace {OPAQUE_GAP} or more columns wide,",
+        "64 or more hex digits in a row,",
         "a base64-like run (on one line or wrapped over lines), or a JWT-shaped value:",
         "neither you nor the secret scan can read them as they are: review by hand, decoded.",
         "`add` refuses the run unless `--allow-opaque RUN_ID` names it.",
