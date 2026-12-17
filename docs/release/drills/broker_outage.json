@@ -1,0 +1,75 @@
+{
+  "drill": "broker_outage",
+  "duration_seconds": 0.024,
+  "environment": {
+    "command": "PYTHONPATH=server:sdk/python ANVIL_TEST_DATABASE_URL=<runtime role, PostgreSQL 16 on localhost:5433> ANVIL_DRILL_EVIDENCE_DIR=<dir> [drill env] python -m pytest -q -p no:cacheprovider server/tests/test_broker_outage_drill.py::test_refused_provider_is_metered_once_per_dispatch_without_fallback",
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+    "cpu_count": 4,
+    "kernel": "6.18.44-fc-v2771",
+    "memory": "16473152 kB",
+    "os": "Ubuntu 24.04.5 LTS",
+    "python": "3.13.18",
+    "recorded_at": "2026-12-17T09:48:24+00:00"
+  },
+  "evidence_path": "docs/release/drills/broker_outage.json",
+  "observations": {
+    "connections_tried": [
+      [
+        "203.0.113.10",
+        443
+      ],
+      [
+        "203.0.113.10",
+        443
+      ]
+    ],
+    "over_budget": {
+      "connection_attempts": 2,
+      "ledger": {
+        "input_tokens": 36,
+        "micro_usd": 0,
+        "model_calls": 2,
+        "output_tokens": 0
+      }
+    },
+    "refused_dispatches": [
+      {
+        "connection_attempts": 1,
+        "error": "Model provider transport failed",
+        "ledger": {
+          "input_tokens": 18,
+          "micro_usd": 0,
+          "model_calls": 1,
+          "output_tokens": 0
+        }
+      },
+      {
+        "connection_attempts": 2,
+        "error": "Model provider transport failed",
+        "ledger": {
+          "input_tokens": 36,
+          "micro_usd": 0,
+          "model_calls": 2,
+          "output_tokens": 0
+        }
+      }
+    ],
+    "scope": "broker_policy.dispatch_operator_profile in process; no job dispatches through the broker because live re-execution is rejected at the API",
+    "unapproved": {
+      "connection_attempts": 0,
+      "error": "Live inference requires explicit approved opt-in",
+      "ledger": {
+        "input_tokens": 0,
+        "micro_usd": 0,
+        "model_calls": 0,
+        "output_tokens": 0
+      }
+    }
+  },
+  "orphan_runners": 0,
+  "passed": true,
+  "peak_memory_bytes": 109608960,
+  "platform": "Linux-6.18.44-fc-v2771-x86_64-with-glibc2.39; Intel(R) Xeon(R) Processor @ 2.30GHz; 4 CPUs",
+  "revision": "c9e911c479e2e47c51d21f7270cb5d29f007f7bd",
+  "test": "server/tests/test_broker_outage_drill.py::test_refused_provider_is_metered_once_per_dispatch_without_fallback"
+}

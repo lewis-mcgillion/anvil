@@ -1,0 +1,44 @@
+{
+  "drill": "high_load",
+  "duration_seconds": 10.234,
+  "environment": {
+    "command": "PYTHONPATH=server:sdk/python ANVIL_TEST_DATABASE_URL=<runtime role, PostgreSQL 16 on localhost:5433> ANVIL_DRILL_EVIDENCE_DIR=<dir> [drill env] python -m pytest -q -p no:cacheprovider server/tests/test_postgres_failure_drills.py::test_capture_overload_throttles_with_retry_after_and_bounded_memory",
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+    "cpu_count": 4,
+    "kernel": "6.18.44-fc-v2771",
+    "memory": "16473152 kB",
+    "os": "Ubuntu 24.04.5 LTS",
+    "python": "3.13.18",
+    "recorded_at": "2026-12-17T09:48:20+00:00"
+  },
+  "evidence_path": "docs/release/drills/high_load.json",
+  "observations": {
+    "accepted": 10000,
+    "achieved_events_per_second": 1070.0,
+    "batches": 100,
+    "elapsed_seconds": 9.346,
+    "lanes": 8,
+    "latency_from_due_ms": {
+      "max": 8283.9078,
+      "p50": 3323.4402,
+      "p95": 7780.4805
+    },
+    "postgres": "16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)",
+    "process_rss_bytes": {
+      "before": 113324032,
+      "max": 129585152
+    },
+    "retry_after_seconds": {
+      "1": 30
+    },
+    "scheduled_seconds": 2,
+    "target_events_per_second": 5000,
+    "throttled": 30
+  },
+  "orphan_runners": 0,
+  "passed": true,
+  "peak_memory_bytes": 129110016,
+  "platform": "Linux-6.18.44-fc-v2771-x86_64-with-glibc2.39; Intel(R) Xeon(R) Processor @ 2.30GHz; 4 CPUs",
+  "revision": "c9e911c479e2e47c51d21f7270cb5d29f007f7bd",
+  "test": "server/tests/test_postgres_failure_drills.py::test_capture_overload_throttles_with_retry_after_and_bounded_memory"
+}

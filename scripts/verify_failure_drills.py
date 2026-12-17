@@ -57,9 +57,9 @@ def verify_record(record: object, root: Path = ROOT) -> None:
             or not record["platform"] or type(record.get("orphan_runners")) is not int
             or record["orphan_runners"] != 0 or type(record.get("peak_memory_bytes")) is not int
             or record["peak_memory_bytes"] <= 0):
-        raise ValueError("Resilience drill lacks passing, bounded evidence")
+        raise ValueError(f"{record['drill']}: resilience drill lacks passing, bounded evidence")
     if not _safe(record.get("evidence_path")) or not record["evidence_path"].endswith(".json"):
-        raise ValueError("Resilience drill evidence path is unsafe")
+        raise ValueError(f"{record['drill']}: resilience drill evidence path is unsafe")
     verify_test(record["drill"], record.get("test"), root)
 
 

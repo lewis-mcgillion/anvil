@@ -1,0 +1,369 @@
+[
+  {
+    "drill": "database_outage",
+    "duration_seconds": 0.634,
+    "environment": {
+      "command": "PYTHONPATH=server:sdk/python ANVIL_TEST_DATABASE_URL=<runtime role, PostgreSQL 16 on localhost:5433> ANVIL_DRILL_EVIDENCE_DIR=<dir> [drill env] python -m pytest -q -p no:cacheprovider server/tests/test_postgres_failure_drills.py::test_database_outage_fails_explicitly_and_recovers",
+      "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+      "cpu_count": 4,
+      "kernel": "6.18.44-fc-v2771",
+      "memory": "16473152 kB",
+      "os": "Ubuntu 24.04.5 LTS",
+      "python": "3.13.18",
+      "recorded_at": "2026-12-17T09:48:08+00:00"
+    },
+    "evidence_path": "docs/release/drills/database_outage.json",
+    "observations": {
+      "after_recovery": {
+        "capture_status": "open",
+        "events": 20,
+        "recordings": 0
+      },
+      "during_outage": {
+        "ingest": {
+          "code": "not_ready",
+          "status": 503
+        },
+        "ready": {
+          "code": "not_ready",
+          "status": 503
+        },
+        "seal": {
+          "code": "not_ready",
+          "status": 503
+        }
+      },
+      "postgres": "16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)",
+      "restart_to_accepted_seconds": 0.167,
+      "retry": {
+        "body": {
+          "accepted": 10,
+          "duplicates": 0
+        },
+        "status": 200
+      }
+    },
+    "orphan_runners": 0,
+    "passed": true,
+    "peak_memory_bytes": 118562816,
+    "platform": "Linux-6.18.44-fc-v2771-x86_64-with-glibc2.39; Intel(R) Xeon(R) Processor @ 2.30GHz; 4 CPUs",
+    "revision": "c9e911c479e2e47c51d21f7270cb5d29f007f7bd",
+    "test": "server/tests/test_postgres_failure_drills.py::test_database_outage_fails_explicitly_and_recovers"
+  },
+  {
+    "drill": "disk_full",
+    "duration_seconds": 4.655,
+    "environment": {
+      "command": "PYTHONPATH=server:sdk/python ANVIL_TEST_DATABASE_URL=<runtime role, PostgreSQL 16 on localhost:5433> ANVIL_DRILL_EVIDENCE_DIR=<dir> [drill env] python -m pytest -q -p no:cacheprovider server/tests/test_postgres_failure_drills.py::test_disk_full_fails_explicitly_without_a_corrupt_manifest_and_recovers",
+      "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+      "cpu_count": 4,
+      "kernel": "6.18.44-fc-v2771",
+      "memory": "16473152 kB",
+      "os": "Ubuntu 24.04.5 LTS",
+      "python": "3.13.18",
+      "recorded_at": "2026-12-17T09:48:06+00:00"
+    },
+    "evidence_path": "docs/release/drills/disk_full.json",
+    "observations": {
+      "after_free": {
+        "completed_status": 200,
+        "seal": {
+          "job": {
+            "attempts": 1,
+            "error": null,
+            "outcome": "succeeded",
+            "status": "succeeded"
+          },
+          "job_id": "01a28366-db48-723d-b2c6-bd3fea250c40",
+          "request": {
+            "status": 202
+          }
+        },
+        "stored": {
+          "capture_status": "sealed_complete",
+          "events": 111,
+          "recordings": 1
+        }
+      },
+      "during_full_disk": {
+        "ingest": {
+          "code": "internal",
+          "status": 500
+        },
+        "queued_seal": {
+          "after_free": {
+            "job": {
+              "attempts": 1,
+              "error": null,
+              "outcome": "succeeded",
+              "status": "succeeded"
+            },
+            "job_id": "01a28366-db6a-77c8-8eb9-6351878bd981",
+            "request": {
+              "status": 202
+            }
+          },
+          "job": {
+            "attempts": 1,
+            "error": "unexpected OperationalError",
+            "outcome": "failed",
+            "status": "failed"
+          },
+          "job_id": "01a28366-cb6c-7d07-89f6-3f4e2e698ae2",
+          "stored": {
+            "capture_status": "open",
+            "events": 101,
+            "recordings": 0
+          }
+        },
+        "ready": {
+          "code": null,
+          "status": 200
+        },
+        "server_log_names_disk_full": true,
+        "stored": {
+          "capture_status": "open",
+          "events": 10,
+          "recordings": 0
+        }
+      },
+      "fill": {
+        "error": "could not extend file \"pg_tblspc/17026/PG_16_202307071/5/17188\"",
+        "filler_bytes": 132759552,
+        "sqlstate": "53100",
+        "tablespace_directory": "/var/tmp/anvil-drill-capped5433"
+      },
+      "freed_to_accepted_seconds": 0.058,
+      "postgres": "16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)",
+      "process_rss_bytes": {
+        "before": 117583872,
+        "while_full": 120651776
+      },
+      "retry": {
+        "body": {
+          "accepted": 100,
+          "duplicates": 0
+        },
+        "status": 200
+      }
+    },
+    "orphan_runners": 0,
+    "passed": true,
+    "peak_memory_bytes": 122511360,
+    "platform": "Linux-6.18.44-fc-v2771-x86_64-with-glibc2.39; Intel(R) Xeon(R) Processor @ 2.30GHz; 4 CPUs",
+    "revision": "c9e911c479e2e47c51d21f7270cb5d29f007f7bd",
+    "test": "server/tests/test_postgres_failure_drills.py::test_disk_full_fails_explicitly_without_a_corrupt_manifest_and_recovers"
+  },
+  {
+    "drill": "worker_crash",
+    "duration_seconds": 1.055,
+    "environment": {
+      "command": "PYTHONPATH=server:sdk/python ANVIL_TEST_DATABASE_URL=<runtime role, PostgreSQL 16 on localhost:5433> ANVIL_DRILL_EVIDENCE_DIR=<dir> [drill env] python -m pytest -q -p no:cacheprovider server/tests/test_postgres_job_queue.py::test_killed_seal_worker_restart_seals_once",
+      "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+      "cpu_count": 4,
+      "kernel": "6.18.44-fc-v2771",
+      "memory": "16473152 kB",
+      "os": "Ubuntu 24.04.5 LTS",
+      "python": "3.13.18",
+      "recorded_at": "2026-12-17T09:48:23+00:00"
+    },
+    "evidence_path": "docs/release/drills/worker_crash.json",
+    "observations": {
+      "job_attempts": 2,
+      "lease_expiry_backdated": true,
+      "postgres": "16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)",
+      "recordings": 1,
+      "restart_to_sealed_seconds": 0.494,
+      "stale_lease_completion": "rejected"
+    },
+    "orphan_runners": 0,
+    "passed": true,
+    "peak_memory_bytes": 108843008,
+    "platform": "Linux-6.18.44-fc-v2771-x86_64-with-glibc2.39; Intel(R) Xeon(R) Processor @ 2.30GHz; 4 CPUs",
+    "revision": "c9e911c479e2e47c51d21f7270cb5d29f007f7bd",
+    "test": "server/tests/test_postgres_job_queue.py::test_killed_seal_worker_restart_seals_once"
+  },
+  {
+    "drill": "broker_outage",
+    "duration_seconds": 0.024,
+    "environment": {
+      "command": "PYTHONPATH=server:sdk/python ANVIL_TEST_DATABASE_URL=<runtime role, PostgreSQL 16 on localhost:5433> ANVIL_DRILL_EVIDENCE_DIR=<dir> [drill env] python -m pytest -q -p no:cacheprovider server/tests/test_broker_outage_drill.py::test_refused_provider_is_metered_once_per_dispatch_without_fallback",
+      "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+      "cpu_count": 4,
+      "kernel": "6.18.44-fc-v2771",
+      "memory": "16473152 kB",
+      "os": "Ubuntu 24.04.5 LTS",
+      "python": "3.13.18",
+      "recorded_at": "2026-12-17T09:48:24+00:00"
+    },
+    "evidence_path": "docs/release/drills/broker_outage.json",
+    "observations": {
+      "connections_tried": [
+        [
+          "203.0.113.10",
+          443
+        ],
+        [
+          "203.0.113.10",
+          443
+        ]
+      ],
+      "over_budget": {
+        "connection_attempts": 2,
+        "ledger": {
+          "input_tokens": 36,
+          "micro_usd": 0,
+          "model_calls": 2,
+          "output_tokens": 0
+        }
+      },
+      "refused_dispatches": [
+        {
+          "connection_attempts": 1,
+          "error": "Model provider transport failed",
+          "ledger": {
+            "input_tokens": 18,
+            "micro_usd": 0,
+            "model_calls": 1,
+            "output_tokens": 0
+          }
+        },
+        {
+          "connection_attempts": 2,
+          "error": "Model provider transport failed",
+          "ledger": {
+            "input_tokens": 36,
+            "micro_usd": 0,
+            "model_calls": 2,
+            "output_tokens": 0
+          }
+        }
+      ],
+      "scope": "broker_policy.dispatch_operator_profile in process; no job dispatches through the broker because live re-execution is rejected at the API",
+      "unapproved": {
+        "connection_attempts": 0,
+        "error": "Live inference requires explicit approved opt-in",
+        "ledger": {
+          "input_tokens": 0,
+          "micro_usd": 0,
+          "model_calls": 0,
+          "output_tokens": 0
+        }
+      }
+    },
+    "orphan_runners": 0,
+    "passed": true,
+    "peak_memory_bytes": 109608960,
+    "platform": "Linux-6.18.44-fc-v2771-x86_64-with-glibc2.39; Intel(R) Xeon(R) Processor @ 2.30GHz; 4 CPUs",
+    "revision": "c9e911c479e2e47c51d21f7270cb5d29f007f7bd",
+    "test": "server/tests/test_broker_outage_drill.py::test_refused_provider_is_metered_once_per_dispatch_without_fallback"
+  },
+  {
+    "drill": "high_load",
+    "duration_seconds": 10.234,
+    "environment": {
+      "command": "PYTHONPATH=server:sdk/python ANVIL_TEST_DATABASE_URL=<runtime role, PostgreSQL 16 on localhost:5433> ANVIL_DRILL_EVIDENCE_DIR=<dir> [drill env] python -m pytest -q -p no:cacheprovider server/tests/test_postgres_failure_drills.py::test_capture_overload_throttles_with_retry_after_and_bounded_memory",
+      "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+      "cpu_count": 4,
+      "kernel": "6.18.44-fc-v2771",
+      "memory": "16473152 kB",
+      "os": "Ubuntu 24.04.5 LTS",
+      "python": "3.13.18",
+      "recorded_at": "2026-12-17T09:48:20+00:00"
+    },
+    "evidence_path": "docs/release/drills/high_load.json",
+    "observations": {
+      "accepted": 10000,
+      "achieved_events_per_second": 1070.0,
+      "batches": 100,
+      "elapsed_seconds": 9.346,
+      "lanes": 8,
+      "latency_from_due_ms": {
+        "max": 8283.9078,
+        "p50": 3323.4402,
+        "p95": 7780.4805
+      },
+      "postgres": "16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)",
+      "process_rss_bytes": {
+        "before": 113324032,
+        "max": 129585152
+      },
+      "retry_after_seconds": {
+        "1": 30
+      },
+      "scheduled_seconds": 2,
+      "target_events_per_second": 5000,
+      "throttled": 30
+    },
+    "orphan_runners": 0,
+    "passed": true,
+    "peak_memory_bytes": 129110016,
+    "platform": "Linux-6.18.44-fc-v2771-x86_64-with-glibc2.39; Intel(R) Xeon(R) Processor @ 2.30GHz; 4 CPUs",
+    "revision": "c9e911c479e2e47c51d21f7270cb5d29f007f7bd",
+    "test": "server/tests/test_postgres_failure_drills.py::test_capture_overload_throttles_with_retry_after_and_bounded_memory"
+  },
+  {
+    "drill": "cancellation",
+    "duration_seconds": 30.341,
+    "environment": {
+      "command": "PYTHONPATH=server:sdk/python ANVIL_TEST_DATABASE_URL=<runtime role, PostgreSQL 16 on localhost:5433> ANVIL_DRILL_EVIDENCE_DIR=<dir> [drill env] python -m pytest -q -p no:cacheprovider server/tests/test_postgres_failure_drills.py::test_cancelled_reexecution_stops_its_runner_and_reclaims_the_socket",
+      "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+      "cpu_count": 4,
+      "kernel": "6.18.44-fc-v2771",
+      "memory": "16473152 kB",
+      "os": "Ubuntu 24.04.5 LTS",
+      "python": "3.13.18",
+      "recorded_at": "2026-12-17T09:48:56+00:00"
+    },
+    "evidence_path": "docs/release/drills/cancellation.json",
+    "observations": {
+      "attempt_outcomes": [],
+      "cancel_response": {
+        "body": {
+          "attempts": 1,
+          "created_at": "2026-12-17T09:48:26.273378+00:00",
+          "id": "01a28367-2b20-7875-9107-e7093a6e3409",
+          "kind": "reexecution",
+          "outcome": "none",
+          "status": "cancelling"
+        },
+        "status": 200
+      },
+      "cancel_to_runner_exit_seconds": null,
+      "container_runtime": "none: synthetic runner process in place of docker run",
+      "job": {
+        "attempts": 1,
+        "error": null,
+        "outcome": "none",
+        "status": "cancelling"
+      },
+      "observed_seconds_after_cancel": 30.017,
+      "postgres": "16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)",
+      "runner_alive": true,
+      "runner_errors": [],
+      "runner_waiting": {
+        "model_response": {
+          "tool_call": {
+            "arguments": {
+              "sku": "ABC-123"
+            },
+            "name": "inventory.lookup"
+          }
+        },
+        "socket_directories": 1
+      },
+      "socket_directories": [
+        "anvil-runner-01a283672b2e72a7a01932f0191505ac"
+      ],
+      "tool_alive": true,
+      "wall_time_budget_seconds": 120,
+      "worker_finished": false
+    },
+    "orphan_runners": 1,
+    "passed": false,
+    "peak_memory_bytes": 115716096,
+    "platform": "Linux-6.18.44-fc-v2771-x86_64-with-glibc2.39; Intel(R) Xeon(R) Processor @ 2.30GHz; 4 CPUs",
+    "revision": "c9e911c479e2e47c51d21f7270cb5d29f007f7bd",
+    "test": "server/tests/test_postgres_failure_drills.py::test_cancelled_reexecution_stops_its_runner_and_reclaims_the_socket"
+  }
+]

@@ -47,6 +47,15 @@ class FailureDrillTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify_drills(values, self.root)
 
+    def test_rejection_names_the_drill_that_failed_or_is_unbounded(self):
+        for change in ({"passed": False}, {"orphan_runners": 1}, {"peak_memory_bytes": 0}):
+            values = records()
+            cancellation = next(value for value in values if value["drill"] == "cancellation")
+            cancellation.update(change)
+            with self.assertRaises(ValueError) as raised:
+                verify_drills(values, self.root)
+            self.assertTrue(str(raised.exception).startswith("cancellation: "), raised.exception)
+
     def test_drill_naming_a_test_that_never_injects_the_failure_is_rejected(self):
         for test in ("test_drills.py::test_unrelated",
                      "test_drills.py::test_worker_crash",
@@ -67,9 +76,13 @@ class FailureDrillTests(unittest.TestCase):
             evidence = json.loads((ROOT / record["evidence_path"]).read_text())
             self.assertEqual(evidence, record)
         missing = sorted(REQUIRED - {record["drill"] for record in recorded})
-        if not missing:
+        failed = [record["drill"] for record in recorded if record["passed"] is not True]
+        if not missing and not failed:
             verify_drills(recorded)
             return
+        # An incomplete or failing inventory is recorded as it is; the verifier
+        # must reject it, naming the first failed drill or the missing ones.
         with self.assertRaises(ValueError) as raised:
             verify_drills(recorded)
-        self.assertEqual(str(raised.exception), f"Missing resilience drills: {', '.join(missing)}")
+        expected = (f"{failed[0]}: " if failed else f"Missing resilience drills: {', '.join(missing)}")
+        self.assertTrue(str(raised.exception).startswith(expected), raised.exception)
