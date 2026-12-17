@@ -96,11 +96,14 @@ digits, so `apiKey2` and `new_password1` count too, and plurals count
 (`api_keys`, `refresh_tokens`, `secrets`, `cookies`). The exception is `tokens`
 as a usage count: it is kept when it is the first word or every word before it
 is a usage word such as `max`, `input`, `output`, `total`, `prompt`,
-`completion`, `reasoning`, `cached`, `budget`, `thinking` or `ephemeral`, so
-`max_tokens`, `input_tokens`, `cache_read_input_tokens`, `budget_tokens` and
-`thinking_tokens` are kept while `access_tokens` is scrubbed. Numbers before it
-are skipped, and so is a one-letter unit straight after a number, so
-`ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens` are kept too. Words that
+`completion`, `reasoning` or `cached`, so `max_tokens`, `input_tokens` and
+`cache_read_input_tokens` are kept while `access_tokens` is scrubbed. Numbers
+before it are skipped. Three Anthropic usage keys are kept as well, each only in
+its exact shape: `budget_tokens`, `thinking_tokens` and cache usage by lifetime,
+`ephemeral_<digits><s|m|h|d>_input_tokens` (`ephemeral_5m_input_tokens`,
+`ephemeral_1h_input_tokens`). Ephemeral tokens are a credential, so
+`ephemeral_tokens` and `cached_ephemeral_tokens` are scrubbed, as are
+`max_thinking_tokens`, `1p_tokens` and `max_5m_tokens`. Words that
 merely contain a credential word are not credentials, so `tokenizer`,
 `secretary` and `passwordless` are kept. A key whose
 last word says it describes a credential rather than holds one (`count(s)`,

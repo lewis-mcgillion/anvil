@@ -445,9 +445,15 @@ or a lifetime such as `5m` as a credential, so every Claude Code capture held
 a redaction and could never seal replay-eligible. This changes default
 redaction behavior, which this policy lists as breaking, and is made
 deliberately: the rule's stated intent is to keep usage counts, and the
-change only keeps these four shapes. `budget`, `thinking` and `ephemeral` join
-the usage words, and a one-letter unit straight after a number is skipped like
-the number. Keys that name a credential are still scrubbed
+change only keeps these shapes, each exactly (in any spelling the key rule
+already splits the same way, such as `budgetTokens`): `budget_tokens`,
+`thinking_tokens` and `ephemeral_<digits><s|m|h|d>_input_tokens`. `budget`,
+`thinking` and `ephemeral` do not become usage words, so
+`max_thinking_tokens` is still scrubbed as before; ephemeral tokens are a
+credential, so `ephemeral_tokens`, `ephemeralTokens`, `cached_ephemeral_tokens`
+and `ephemeral_5m_output_tokens` are still scrubbed; and a unit after a number
+is not skipped anywhere else, so `1p_tokens` and `max_5m_tokens` are still
+scrubbed. Keys that name a credential are still scrubbed too
 (`budget_access_tokens`, `ephemeral_1h_access_tokens`, `5m_refresh_tokens`).
 The server's mandatory policy never redacted these keys. Events captured
 before keep their `[REDACTED]` values and `replay_safe: false`.

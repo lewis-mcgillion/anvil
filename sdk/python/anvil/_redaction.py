@@ -46,9 +46,15 @@ _SENSITIVE = {
 # one plural that usually does not is `tokens` in a usage count (`max_tokens`,
 # `input_tokens`, `cache_read_input_tokens`): `tokens` is kept only when it is
 # the first word or every word before it is a usage word, so `access_tokens`
-# and `github_tokens` are still scrubbed. Numbers before it are skipped, and so
-# is a one-letter unit straight after a number, so Anthropic's cache usage by
-# lifetime (`ephemeral_5m_input_tokens`, `ephemeral_1h_input_tokens`) is kept.
+# and `github_tokens` are still scrubbed. Numbers before it are skipped.
+#
+# Three Anthropic usage shapes are kept as well, each exactly: a Messages
+# request's `budget_tokens`, `thinking_tokens`, and cache usage by lifetime
+# `ephemeral_<digits><s|m|h|d>_input_tokens` (`ephemeral_5m_input_tokens`,
+# `ephemeral_1h_input_tokens`). None of these words is a usage word anywhere
+# else: ephemeral tokens are a credential (`ephemeral_tokens` and
+# `cached_ephemeral_tokens` are scrubbed), and a unit after a number is not
+# skipped anywhere else (`1p_tokens`, `max_5m_tokens` are scrubbed).
 _CREDENTIAL_WORDS = frozenset({
     "authorization", "auth", "token", "secret", "password", "passwd",
     "passphrase", "credential", "credentials", "cookie", "apikey", "bearer",
@@ -64,8 +70,9 @@ _USAGE_WORDS = frozenset({
     "read", "creation", "prompt", "completion", "reasoning", "candidates", "audio",
     "text", "image", "num", "n", "used", "remaining", "thoughts", "tool", "use",
     "context", "response", "request", "generated", "accepted", "rejected",
-    "prediction", "billed", "budget", "thinking", "ephemeral",
+    "prediction", "billed",
 })
+_UNITS = frozenset({"s", "m", "h", "d"})
 _CREDENTIAL_PAIRS = frozenset({
     ("api", "key"), ("private", "key"), ("secret", "key"), ("session", "key"),
     ("access", "key"), ("signing", "key"), ("encryption", "key"), ("set", "cookie"),
@@ -80,17 +87,21 @@ _WORD_BREAK = re.compile(
 _WORDS = re.compile(r"[A-Za-z0-9]+")
 
 
-def _described(words: list[str]) -> list[str]:
-    """The words left once numbers, and one-letter units after a number (`5m`), are dropped."""
-    return [word for position, word in enumerate(words)
-            if not word.isdigit() and not (len(word) == 1 and position and words[position - 1].isdigit())]
+def _is_anthropic_usage(words: list[str]) -> bool:
+    """The words before `tokens` in `budget_tokens`, `thinking_tokens` or `ephemeral_5m_input_tokens`."""
+    if words in (["budget"], ["thinking"]):
+        return True
+    return (len(words) == 4 and words[0] == "ephemeral" and words[1].isdigit()
+            and words[2] in _UNITS and words[3] == "input")
 
 
 def _singular(words: list[str], index: int) -> str:
     word = words[index]
     if word == "tokens":
-        if all(earlier in _USAGE_WORDS for earlier in _described(words[:index])):
-            return word
+        earlier = words[:index]
+        if (all(other in _USAGE_WORDS for other in earlier if not other.isdigit())
+                or _is_anthropic_usage(earlier)):
+            return "tokens"
         return "token"
     return _SINGULAR.get(word, word)
 

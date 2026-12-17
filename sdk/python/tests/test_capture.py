@@ -909,6 +909,10 @@ def test_redaction_keeps_token_counts_and_credential_metadata(key: str) -> None:
     "passwords", "cookies", "auth_tokens", "accessTokens", "private_keys", "set_cookies",
     "github_tokens2", "passphrases", "tokens_secret", "budget_access_tokens", "h_tokens",
     "ephemeral_1h_access_tokens", "5m_refresh_tokens", "thinking_auth_tokens",
+    "ephemeral_tokens", "ephemeralTokens", "cached_ephemeral_tokens", "ephemeral_token",
+    "remaining_ephemeral_tokens", "ephemeral_input_tokens", "ephemeral_5m_tokens",
+    "ephemeral_5m_output_tokens", "cache_ephemeral_5m_input_tokens", "1p_tokens", "max_5m_tokens",
+    "max_thinking_tokens", "budget_access_tokens2", "ephemeral_5x_input_tokens",
 ])
 def test_redaction_scrubs_plural_credential_keys(key: str) -> None:
     payload = RedactionPolicy(allow=("/request",)).apply(
@@ -923,7 +927,8 @@ def test_redaction_scrubs_plural_credential_keys(key: str) -> None:
     "completion_tokens", "reasoning_tokens", "cached_tokens", "cache_read_input_tokens",
     "cache_creation_input_tokens", "maxTokens", "max_output_tokens", "max_completion_tokens",
     "output_tokens_details", "budget_tokens", "thinking_tokens", "ephemeral_5m_input_tokens",
-    "ephemeral_1h_input_tokens",
+    "ephemeral_1h_input_tokens", "budgetTokens", "thinkingTokens", "ephemeral5mInputTokens",
+    "ephemeral_30s_input_tokens",
 ])
 def test_redaction_keeps_plural_token_usage_keys(key: str) -> None:
     payload = RedactionPolicy(allow=("/request",)).apply(

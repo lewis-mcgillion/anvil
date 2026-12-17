@@ -449,30 +449,56 @@ def test_the_stdio_server_digests_schemas_with_the_generators_shared_definition(
     """The schema digest has one definition, ``anvil_schema.canonical``. The
     boot loads that module from the directory the generator used, never an
     ``anvil_schema`` installed elsewhere, and without the package's
-    ``jsonschema`` validators, so serving stays standard-library only."""
+    ``__init__`` or its ``jsonschema`` validators, so serving stays
+    standard-library only.
+
+    The shared directory handed to the boot is a copy whose ``__init__`` and
+    a sibling ``jsonschema`` refuse to load, so a boot that imported the
+    package normally from there fails. The boot also runs under a wrapper
+    that reports, at exit, whether ``jsonschema`` was imported and whether
+    ``anvil_schema`` is a normally imported package, so a boot that imported
+    them from anywhere on the default path fails too."""
+    import shutil
     from pathlib import Path
 
     import anvil_server
     import anvil_schema.canonical
 
-    root = tmp_path / "site-packages"
-    root.mkdir()
+    def poisoned(directory, *names):
+        directory.mkdir()
+        for name in names:
+            (directory / name).mkdir()
+            (directory / name / "__init__.py").write_text(f"raise SystemExit('loaded a foreign {name}')\n")
+        return directory
+
+    root = poisoned(tmp_path / "site-packages", "anvil_schema", "jsonschema")
     (root / "anvil_server").symlink_to(Path(anvil_server.__file__).resolve().parent)
-    for shadow in ("anvil_schema", "jsonschema"):
-        (root / shadow).mkdir()
-        (root / shadow / "__init__.py").write_text(f"raise SystemExit('loaded a foreign {shadow}')\n")
+    shared_parent = poisoned(tmp_path / "shared", "anvil_schema", "jsonschema")
+    shutil.copy(anvil_schema.canonical.__file__, shared_parent / "anvil_schema" / "canonical.py")
     generated = generate_mcp_fixture_server(recording([lookup("A")]), server_name="inventory",
                                             tools=TOOLS, directory=tmp_path)
     args = list(generated.config["args"])
-    assert str(Path(anvil_schema.canonical.__file__).resolve().parent) in args
+    shared = str(Path(anvil_schema.canonical.__file__).resolve().parent)
     package_root = str(Path(anvil_server.__file__).resolve().parent.parent)
+    assert args[:2] == ["-I", "-c"] and shared in args and package_root in args
     args[args.index(package_root)] = str(root)
+    args[args.index(shared)] = str(shared_parent / "anvil_schema")
+    args[2] = (
+        "import atexit,sys\n"
+        "def report():\n"
+        "    loaded=sorted(n for n in sys.modules if n.split('.')[0]=='jsonschema')\n"
+        "    package=getattr(sys.modules.get('anvil_schema'),'__file__',None)\n"
+        "    sys.stderr.write('BOOT-MODULES jsonschema=%r anvil_schema_init=%r\\n' % (loaded, package))\n"
+        "atexit.register(report)\n"
+        f"exec(compile({args[2]!r}, '<boot>', 'exec'))\n"
+    )
     done = subprocess.run([generated.config["command"], *args], input=_rpc(
         {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
          "params": {"name": "lookup", "arguments": {"sku": "A"}}},
-    ), capture_output=True, text=True, timeout=60, env={"PYTHONPATH": str(root)}, cwd=tmp_path)
+    ), capture_output=True, text=True, timeout=60, env={"PYTHONPATH": str(root)}, cwd=shared_parent)
     assert done.returncode == 0, done.stderr
     assert "foreign" not in done.stderr
+    assert "BOOT-MODULES jsonschema=[] anvil_schema_init=None" in done.stderr, done.stderr
     assert json.loads(done.stdout.splitlines()[0])["result"] == recorded_result("A")
 
 
