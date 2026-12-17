@@ -242,7 +242,8 @@ curl -H "Authorization: Bearer $ANVIL_READ_KEY" \
 `checkpoint_label` returns the runs with at least one checkpoint carrying that
 label, and only those (see [api-contract.md](api-contract.md#pagination-and-event-notifications)).
 Local recorder storage (`ANVIL_RECORDER_DIR`) does not exist yet; listing
-flagged sessions stored locally is left for when it does.
+flagged sessions stored locally is left for when it does. To commit a flagged
+run to a corpus, see [Add a recorded session to a corpus](#add-a-recorded-session-to-a-corpus).
 
 ### Restore data
 
@@ -404,6 +405,131 @@ or is open to group or others. Files are `0o600`.
 A session that ends without `SessionEnd` (Claude Code killed) leaves its buffer
 in `sessions/`. It is uploaded, with a capture gap, only when a session with
 the same ID starts again (a resume); until then it has no local gap record.
+
+## Add a recorded session to a corpus
+
+A corpus committed to this repository, such as the sessions behind the
+regression-case benchmark (#348) or the policy-replay demo (#354), must hold no
+employer data and no real secrets. A recorded run reaches one only after you
+have read everything that would be committed and approved it, in two steps.
+Nothing is exported until the second step, and only with an approval naming
+the run and its content hash.
+
+```sh
+anvil corpus review <run> --out ~/anvil-reviews
+# read ~/anvil-reviews/<run_id>.review.md
+anvil corpus add <run> --review ~/anvil-reviews --corpus fixtures/corpus/v1 \
+  --approve <run_id>:<content_sha256>
+```
+
+`<run>` is any of:
+
+- a `.anvil` recording archive: a server's archive download
+  (`GET /v1/projects/{project_id}/recordings/{recording_id}/archive`), a
+  completed export job's archive, or a run sealed by local recorder storage;
+- a run ID in local recorder storage (local mode, #465, which writes each
+  run as `<run_id>.anvil` in the archive format above), read from
+  `<run_id>.anvil` in `--recorder-dir` or `ANVIL_RECORDER_DIR`;
+- a run ID on a server, with `--api <base URL> --project <project id>` and a
+  `runs:read` token in `ANVIL_TOKEN` (or `--token`). The CLI reads the run's
+  `recording_id` and downloads that archive. It only reads.
+
+Either command first verifies the archive as the server verifies one
+(`anvil_server.bundles.validate_recording_archive`: manifest, event and seal
+hashes), and refuses (`invalid_recording`) an archive that does not verify, a
+run with artifacts, or a run whose ID is not the one asked for.
+
+### The review file
+
+`anvil corpus review` writes `<out>/<run_id>.review.md` (mode `0o600`) and
+prints the approval to give. The file holds the run's content, so keep it
+outside the repository. It has:
+
+- the run, recording and capture state, and the content SHA-256: the SHA-256
+  of the RFC 8785 canonical JSON of what the entry would hold;
+- **Secret-scan matches**: every field that matches the repository secret scan,
+  the `pattern` that `scripts/verify.sh` greps every tracked file for. The CLI
+  reads that pattern from `scripts/verify.sh` itself (found above the current
+  folder for review and above `--corpus` for add, or given with `--repo`), so
+  the two cannot drift apart;
+- **Deny-list matches**, see below;
+- **Redactions**: every field holding `[REDACTED]`, or under a pointer its
+  event's payload lists in `redactions`;
+- a summary of the files touched (the paths tool calls and file-change
+  checkpoints name), hosts (from URLs and email addresses), absolute paths and
+  email addresses mentioned anywhere;
+- **Everything that would be committed**: one entry for every JSON leaf of the
+  entry's content, grouped by event, each with its location as a JSON array of
+  keys and indexes, its marks (`[redacted]`, `[secret-scan]`, `[deny-list]`)
+  and its JSON value, or for multi-line text the text itself in a fenced block.
+  Characters that could hide or reorder text (controls, bidirectional
+  overrides, zero-width and other invisible characters, non-ASCII spaces) are
+  shown as `\u` escapes and never in a fenced block;
+- the `anvil corpus add` command with the `--approve RUN_ID:CONTENT_SHA256` to
+  give.
+
+### Approval
+
+`anvil corpus add` refuses, exits 4 and writes nothing, with one of these
+codes on stderr:
+
+| Code | When |
+|---|---|
+| `not_approved` | No `--approve`, or one that is not `RUN_ID:CONTENT_SHA256` for this run |
+| `not_reviewed` | No `<run_id>.review.md` in `--review` |
+| `changed_since_review` | The run's content hash is not the approved hash, the review file does not show content with that hash, or a review of the run as it is now (with the current deny list) is not byte for byte the review file |
+| `secret_scan_match` | A field matches the secret scan, or the entry as it would be written does, approval included |
+| `deny_list_match` | A field matches the deny list, or the entry as it would be written mentions a denied word, approval included |
+| `no_approver` | Neither `--approver` nor a git author (`GIT_AUTHOR_NAME` and `GIT_AUTHOR_EMAIL`, or `user.name` and `user.email` from git config) |
+| `already_in_corpus` | `<corpus>/<run_id>` exists. Published entries are never edited |
+| `invalid_recording` | The archive does not verify, as above |
+
+The entry's content is parsed back out of the review file you approved, not
+taken from the run: `add` writes only what the review showed, and a field the
+review did not show cannot be exported. The parsed content must hash to the
+approved hash, which must be the run's current hash.
+
+The approver is `--approver`, or else the git author, as `Name <email>`. No
+other source of a name or email address is read. The entry records it, the
+time of approval (UTC) and the SHA-256 of the approved review file.
+
+### The deny list
+
+`.anvil-corpus-deny` at the repository root (or `--deny <file>`) lists one
+entry a line; blank lines and lines starting with `#` are skipped. An entry
+holding `/`, `*`, `?` or `[` is a path glob (`fnmatch`, where `*` also matches
+`/`), matched against every file touched and path mentioned: `**/clients/*`.
+Any other entry is a word, matched case-insensitively anywhere in any string or
+key: an employer or client name. Review marks and lists every match, and add
+refuses the run. The file names what must not be published, so `.gitignore`
+keeps it out of the repository.
+
+### Corpus entries
+
+`add` writes a new folder `<corpus>/<run_id>/` (staged under a temporary name
+in the corpus folder, then renamed) holding `recording.json` and
+`manifest.json`; see [fixtures/corpus/v1/README.md](../fixtures/corpus/v1/README.md).
+`recording.json` holds the approval and the content, which is the archive's
+recording document unchanged with its recording ID, so its manifest and event
+hashes still verify. `manifest.json` carries the SHA-256 of `recording.json`'s
+RFC 8785 canonical JSON, as `fixtures/conformance/v1/manifest.json` does.
+
+`anvil corpus verify <corpus folder>` checks every entry: its files, its
+canonical hash, its content hash and approval, that its content rebuilds into
+an archive that verifies, and the secret scan over every file.
+`server/tests/test_corpus.py` verifies `fixtures/corpus/v1` in
+`scripts/verify.sh`, whose secret scan also covers it.
+
+The tests cover each refusal, the deny list (words, globs, a word added after
+review, a word in the approver), the review escaping hidden characters and
+marking redactions, and the review and export equivalence: for 400 seeded
+random documents and the pinned recorded session, parsing the review gives back
+exactly the content, and every exported leaf is a line of the review. The
+end-to-end test takes the session pinned in `server/tests/claude_eval/recording.anvil`
+(recorded by this plugin's hooks and uploader) through `review` and `add`,
+verifies the entry, and runs the secrets step of `scripts/verify.sh`, unchanged,
+over the corpus folder. Another fetches the run from a stand-in server on
+127.0.0.1.
 
 ## Tests
 

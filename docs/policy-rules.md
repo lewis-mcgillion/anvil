@@ -139,6 +139,11 @@ pinned recording, pair of policies and evaluator version.
 corpus, and for recordings of each fail-closed path (`cases` in its
 `index.json`).
 
+A corpus of real recorded sessions for policy replay (#354) is built with
+`anvil corpus review` and `anvil corpus add`: every run is reviewed and
+approved before it is committed, and must pass the repository secret scan and
+a deny list. See [Add a recorded session to a corpus](claude-code-plugin.md#add-a-recorded-session-to-a-corpus).
+
 ## API and CLI
 
 `POST /v1/projects/{project_id}/policy-replays` (scope `runs:read`) evaluates

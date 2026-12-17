@@ -21,6 +21,10 @@ was verified against Claude Code **2.1.351** (`SUPPORTED_CLAUDE_CODE`). It is
 not a versioned contract of Claude Code, so another version may read it
 differently; the end-to-end test skips on any other version.
 
+Recorded sessions committed to this repository, such as the failed sessions
+whose generated cases the test-power benchmark (#348) measures, go through
+review and approval first: see [Add a recorded session to a corpus](claude-code-plugin.md#add-a-recorded-session-to-a-corpus).
+
 ## Export a recording
 
 ```sh
