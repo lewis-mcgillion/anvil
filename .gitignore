@@ -31,3 +31,7 @@ coverage.out
 
 # Corpus deny list: names an employer or client, so it is never committed
 .anvil-corpus-deny
+
+# Corpus review files: they hold a whole unapproved run
+*.review.txt
+*.review.md

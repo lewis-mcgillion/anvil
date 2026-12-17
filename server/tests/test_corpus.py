@@ -11,6 +11,7 @@ matches the repository secret scan itself.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import http.server
@@ -22,6 +23,7 @@ import re
 import shutil
 import subprocess
 import threading
+import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -148,7 +150,7 @@ def add(ws, source: str, *extra: str, approve: str | None = None) -> SimpleNames
 
 
 def approval_of(ws, run_id: str) -> str:
-    text = (ws.reviews / f"{run_id}.review.md").read_text()
+    text = (ws.reviews / f"{run_id}.review.txt").read_text()
     match = re.search(r"--approve (\S+:[0-9a-f]{64})", text)
     assert match, "the review names the approval to give"
     return match.group(1)
@@ -337,7 +339,7 @@ def test_add_refuses_a_review_file_edited_after_review(workspace):
     review(workspace, str(source))
     run_id = run_id_of(PINNED.read_bytes())
     approval = approval_of(workspace, run_id)
-    path = workspace.reviews / f"{run_id}.review.md"
+    path = workspace.reviews / f"{run_id}.review.txt"
     path.write_text(path.read_text().replace("hello world", "hello there"))
     result = add(workspace, str(source), "--approver", APPROVER, approve=approval)
     assert result.returncode == corpus.EXIT_REFUSED
@@ -349,7 +351,7 @@ def test_add_refuses_a_run_with_a_secret_scan_match(workspace):
     data = edited(with_bash_output(f"cloned with {PLANTED}"))
     source = write_archive(workspace.root / "runs", data)
     assert review(workspace, str(source)).returncode == 0
-    text = (workspace.reviews / f"{run_id_of(data)}.review.md").read_text()
+    text = (workspace.reviews / f"{run_id_of(data)}.review.txt").read_text()
     assert "## Secret-scan matches (1)" in text
     assert "[secret-scan]" in text
     result = add(workspace, str(source), "--approver", APPROVER, approve=approval_of(workspace, run_id_of(data)))
@@ -367,7 +369,7 @@ def test_add_refuses_a_run_with_a_deny_list_word_or_path(workspace):
         data = edited(with_bash_output(output))
         source = write_archive(workspace.root / "runs", data)
         assert review(workspace, str(source)).returncode == 0
-        text = (workspace.reviews / f"{run_id_of(data)}.review.md").read_text()
+        text = (workspace.reviews / f"{run_id_of(data)}.review.txt").read_text()
         assert "## Deny-list matches (1)" in text
         assert "[deny-list]" in text
         result = add(workspace, str(source), "--approver", APPROVER,
@@ -482,7 +484,7 @@ def test_review_reads_a_run_id_from_local_recorder_storage(workspace, monkeypatc
     run_id = run_id_of(PINNED.read_bytes())
     result = review(workspace, run_id)
     assert result.returncode == 0, result.stderr
-    assert (workspace.reviews / f"{run_id}.review.md").is_file()
+    assert (workspace.reviews / f"{run_id}.review.txt").is_file()
 
 
 def test_review_refuses_an_unknown_run_id(workspace, monkeypatch):
@@ -561,7 +563,7 @@ def test_recorded_session_to_approved_corpus_entry(workspace):
 
     reviewed = review(workspace, str(source))
     assert reviewed.returncode == 0, reviewed.stderr
-    review_file = workspace.reviews / f"{run_id}.review.md"
+    review_file = workspace.reviews / f"{run_id}.review.txt"
     text = review_file.read_text()
     approval = approval_of(workspace, run_id)
     assert approval in reviewed.stdout
@@ -622,3 +624,220 @@ def test_verify_corpus_refuses_a_changed_entry(workspace):
 
 def test_the_committed_corpus_verifies():
     corpus.verify_corpus(ROOT / "fixtures" / "corpus" / "v1")
+
+
+# Review fixes (#472): deny-list matching, plain-text review, unreadable content
+
+
+def content_with(*values, files=()) -> dict:
+    """Content whose single event holds ``values`` in free text and ``files`` in a checkpoint."""
+    return {"recording_id": "0199b167-0000-7000-8000-000000000001",
+            "recording": {"run_id": "0199b167-0000-7000-8000-000000000002", "events": [
+                {"type": "tool.started", "payload": {"input": {"command": list(values)},
+                                                     "state": {"files": [{"path": path} for path in files]}}}]}}
+
+
+def deny_hits(deny: str, *values, files=()) -> list:
+    findings = corpus.inspect(content_with(*values, files=files), secrets=corpus.secret_pattern(ROOT),
+                              deny=corpus.DenyList.parse(deny))
+    return findings.deny
+
+
+@pytest.mark.parametrize("deny, values, files", [
+    ("**/clients/*", (), ("clients/plan.md",)),
+    ("**/clients/*", ("cat clients/plan.md",), ()),
+    ("**/clients/*", ('cat "clients/plan.md" | head',), ()),
+    ("**/clients/*", ("less 'work/clients/plan.md'",), ()),
+    ("**/clients/*", ("--file=clients/plan.md",), ()),
+    ("*.internal", ("curl https://db.internal/api",), ()),
+    ("*.internal", ("https://db.internal:5432/api",), ()),
+    ("*.internal", ("ssh deploy@db.internal",), ()),
+    ("acme-corp/", ("ls /srv/acme-corp/x",), ()),
+    ("acme-corp/", (), ("/srv/acme-corp",)),
+    ("/srv/acme-corp", ("cd /srv/acme-corp/x && ls",), ()),
+    ("work/acme", ("see ./work/acme/notes.txt",), ()),
+    ("work/acme", ("C:\\Users\\me\\work\\acme\\notes.txt",), ()),
+    ("Client Files/*", (), ("Client Files/plan.md",)),
+    ("**/Client Files/*", (), ("/Users/a/Client Files/plan.md",)),
+    ("**/clients/*", (), ("CLIENTS/Plan.md",)),
+])
+def test_deny_globs_match_every_path_like_value(deny, values, files):
+    assert deny_hits(deny, *values, files=files), (deny, values, files)
+
+
+@pytest.mark.parametrize("deny, values, files", [
+    ("**/clients/*", ("cat notes.txt",), ("notes.txt",)),
+    ("*.internal", ("https://db.example.org/internal",), ()),
+    ("acme-corp/", ("ls /srv/acme-corporate/x",), ()),
+])
+def test_deny_globs_do_not_match_unrelated_paths(deny, values, files):
+    assert deny_hits(deny, *values, files=files) == []
+
+
+def test_add_refuses_a_deny_glob_matching_the_working_tree_checkpoint(workspace):
+    # The pinned session's first checkpoint lists the relative path notes.txt.
+    (workspace.repo / ".anvil-corpus-deny").write_text("**/notes.*\n")
+    data = PINNED.read_bytes()
+    source = write_archive(workspace.root / "runs", data)
+    assert review(workspace, str(source)).returncode == 0
+    text = (workspace.reviews / f"{run_id_of(data)}.review.txt").read_text()
+    assert "## Deny-list matches (0)" not in text
+    result = add(workspace, str(source), "--approver", APPROVER, approve=approval_of(workspace, run_id_of(data)))
+    assert result.returncode == corpus.EXIT_REFUSED
+    assert "deny_list_match" in result.stderr
+    assert_nothing_exported(workspace)
+
+
+@pytest.mark.parametrize("deny, value", [
+    ("Nestlé", "/Users/a/Nestle\u0301/plan.md"),
+    ("Nestlé", json.dumps({"org": "Nestlé"})),
+    ("Nestlé", json.dumps(json.dumps({"org": "Nestlé"}))),
+    ("Nestle\u0301", "work for Nestlé"),
+    ("acme", "Ａｃｍｅ Corp"),
+    ("Ａｃｍｅ", "acme corp"),
+    ("acme", "Ac\u200bme Corp"),
+    ("acme", "%41cme"),
+    ("**/nestlé/*", "/srv/Nestle\u0301/plan.md"),
+])
+def test_deny_words_and_globs_are_normalised(deny, value):
+    assert deny_hits(deny, value), (deny, value)
+
+
+def test_deny_word_in_a_key_or_the_written_entry_is_normalised():
+    deny = corpus.DenyList.parse("Nestlé\n")
+    assert deny.word_hits('{"org": "Nestl\\u00e9"}')
+    assert deny.word_hits("ＮＥＳＴＬＥ\u0301")
+
+
+def test_review_is_plain_text_and_shows_html_a_renderer_would_hide(workspace):
+    hidden = "ok <!-- Acme Corp Q3 layoffs list --> done <details><summary>x</summary>secret plan</details>"
+    data = edited(with_bash_output(hidden))
+    source = write_archive(workspace.root / "runs", data)
+    run_id = run_id_of(data)
+    assert review(workspace, str(source)).returncode == 0
+    assert not (workspace.reviews / f"{run_id}.review.md").exists()
+    text = (workspace.reviews / f"{run_id}.review.txt").read_text()
+    assert "<!-- Acme Corp Q3 layoffs list -->" in text
+    assert "<details><summary>x</summary>secret plan</details>" in text
+    assert "Markdown" not in text.split(corpus.CONTENT_HEADING)[0] or "not Markdown" in text
+
+
+INVISIBLE_SAMPLES = (
+    [chr(code) for code in range(0x110000)
+     if unicodedata.category(chr(code)) in ("Cf", "Cc", "Zl", "Zp") and chr(code) not in "\n"]
+    + ["\ue000", "\uf8ff", "\U000f0000", "\U0010fffd",            # Co
+       "\u0378", "\U0010ffff", "\ufdd0",                          # Cn
+       *map(chr, range(0xFE00, 0xFE10)), *map(chr, range(0xE0100, 0xE01F0)),  # variation selectors
+       "\u3164", "\u2800", "\u115f", "\u1160", "\uffa0", "\u034f", "\u00a0", "\u3000"])
+
+
+def test_review_escapes_every_invisible_and_format_character(secrets_pattern):
+    value = "A" + "".join(INVISIBLE_SAMPLES) + "Z"
+    content = {"recording_id": "r", "recording": {"note": value, "text": "line\n" + value}}
+    text = corpus.render_review(content, secrets=secrets_pattern, deny=corpus.DenyList())
+    present = sorted({f"U+{ord(character):04X}" for character in text if character in set(INVISIBLE_SAMPLES)})
+    assert present == []
+    assert corpus.parse_review(text)[0] == content
+
+
+def test_review_flags_unreadable_content_and_add_refuses_it(workspace):
+    blob = base64.b64encode(bytes(range(256)) * 4).decode()
+    for output in (f"payload {blob}", "x" * 5000):
+        data = edited(with_bash_output(output))
+        run_id = run_id_of(data)
+        source = write_archive(workspace.root / "runs", data)
+        assert review(workspace, str(source)).returncode == 0
+        text = (workspace.reviews / f"{run_id}.review.txt").read_text()
+        assert "## Unreadable content (1)" in text
+        assert "review by hand" in text
+        assert "[opaque]" in text
+        approval = approval_of(workspace, run_id)
+        refused = add(workspace, str(source), "--approver", APPROVER, approve=approval)
+        assert refused.returncode == corpus.EXIT_REFUSED
+        assert "opaque_content" in refused.stderr
+        other = add(workspace, str(source), "--approver", APPROVER, "--allow-opaque", str(new_uuid7()),
+                    approve=approval)
+        assert other.returncode == corpus.EXIT_REFUSED
+        assert_nothing_exported(workspace)
+        allowed = add(workspace, str(source), "--approver", APPROVER, "--allow-opaque", run_id, approve=approval)
+        assert allowed.returncode == 0, allowed.stderr
+        shutil.rmtree(workspace.corpus)
+
+
+def test_the_pinned_session_has_no_unreadable_content(secrets_pattern):
+    content = corpus.load_content(PINNED.read_bytes())
+    assert corpus.inspect(content, secrets=secrets_pattern, deny=corpus.DenyList()).opaque == []
+
+
+def test_a_dangling_default_deny_list_refuses(tmp_path):
+    (tmp_path / corpus.DENY_FILE).symlink_to(tmp_path / "unmounted" / "deny")
+    with pytest.raises(corpus.CorpusRefused) as error:
+        corpus.load_deny(None, tmp_path)
+    assert error.value.code == "deny_list_unavailable"
+
+
+def test_a_concurrent_add_of_the_same_run_is_already_in_corpus(tmp_path, monkeypatch):
+    run_id = str(new_uuid7())
+    rename = os.rename
+
+    def racing(source, target):
+        Path(target).mkdir()
+        (Path(target) / "recording.json").write_text("{}")
+        rename(source, target)
+
+    monkeypatch.setattr(corpus.os, "rename", racing)
+    with pytest.raises(corpus.CorpusRefused) as error:
+        corpus.write_entry(tmp_path / "corpus", run_id, {"recording.json": b"{}\n", "manifest.json": b"{}\n"})
+    assert error.value.code == "already_in_corpus"
+    assert (tmp_path / "corpus" / run_id / "recording.json").read_text() == "{}"
+    assert [path.name for path in (tmp_path / "corpus").iterdir()] == [run_id]
+
+
+def test_review_file_is_private_and_never_follows_a_symlink(workspace):
+    source = write_archive(workspace.root / "runs", PINNED.read_bytes())
+    run_id = run_id_of(PINNED.read_bytes())
+    workspace.reviews.mkdir()
+    target = workspace.reviews / f"{run_id}.review.txt"
+    target.write_text("old")
+    target.chmod(0o644)
+    assert review(workspace, str(source)).returncode == 0
+    assert target.stat().st_mode & 0o777 == 0o600
+    target.unlink()
+    elsewhere = workspace.root / "elsewhere.txt"
+    elsewhere.write_text("untouched")
+    target.symlink_to(elsewhere)
+    assert review(workspace, str(source)).returncode != 0
+    assert elsewhere.read_text() == "untouched"
+
+
+def test_review_files_are_ignored_by_git():
+    for name in ("x.review.txt", "reviews/x.review.txt", ".anvil-corpus-deny"):
+        assert subprocess.run(["git", "check-ignore", "-q", "--no-index", name], cwd=ROOT).returncode == 0, name
+
+
+def test_secret_scan_is_found_in_the_packages_own_repository(tmp_path):
+    other = tmp_path / "other"
+    (other / "scripts").mkdir(parents=True)
+    (other / "scripts" / "verify.sh").write_text("pattern='x'\n")
+    assert corpus.package_repository() == ROOT
+    from anvil_server.cli import _repository
+    assert _repository(None, other) == ROOT
+
+
+def test_a_secret_pattern_python_would_read_differently_refuses(tmp_path):
+    (tmp_path / "scripts").mkdir()
+    for pattern in ("key-[[:alnum:]]{20}", "x[[:space:]]y", "[[.a.]]", "[[=a=]]"):
+        (tmp_path / "scripts" / "verify.sh").write_text(f"pattern='{pattern}'\n")
+        with pytest.raises(corpus.CorpusRefused) as error:
+            corpus.secret_pattern(tmp_path)
+        assert error.value.code == "secret_scan_unavailable", pattern
+
+
+def test_secret_pattern_matches_what_grep_matches(secrets_pattern):
+    pattern = secrets_pattern.pattern
+    samples = [PLANTED, "ghp_" + "a1B2" * 9, "gho_" + "a" * 35, "AKIA" + "ABCDEFGH12345678",
+               "akia" + "abcdefgh12345678", "-----BEGIN RSA " + "PRIVATE KEY-----", "-----BEGIN PUBLIC KEY-----",
+               "sk-ant-api03-" + "x" * 40, "sk-ant-api03-" + "x" * 39, "nothing here", "github_pat_short"]
+    for sample in samples:
+        grep = subprocess.run(["grep", "-Eq", "--", pattern], input=sample + "\n", text=True).returncode == 0
+        assert grep == bool(secrets_pattern.search(sample)), sample

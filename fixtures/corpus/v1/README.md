@@ -8,7 +8,8 @@ Entries are added only by `anvil corpus add`, never by hand.
 Each entry is a folder named by its run ID, holding two files:
 
 - `recording.json`: `corpus_entry_version`, `fixture_id` (the run ID),
-  `content_sha256`, `approval` (`approver`, `approved_at`, `content_sha256`
+  `content_sha256`, `approval` (`approver`, published here with its name and
+  email address, `approved_at`, `content_sha256`
   and `review_sha256`, the SHA-256 of the review file that was approved) and
   `content`. `content` is the run's recording ID and its recording document,
   unchanged from the archive, so it rebuilds into an archive whose manifest and

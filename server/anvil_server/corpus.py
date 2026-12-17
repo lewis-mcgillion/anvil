@@ -3,10 +3,11 @@
 A corpus in this repository must hold no employer data and no real secrets, so
 a sealed run reaches it in two steps:
 
-``anvil corpus review`` renders the run as a review file: every field the
-export would hold, one line (or one fenced block) per JSON leaf, with
-redactions, secret-scan matches and deny-list matches marked, and a summary of
-files touched, hosts, paths and email addresses mentioned.
+``anvil corpus review`` renders the run as a plain-text review file: every
+field the export would hold, one line (or one fenced block) per JSON leaf, with
+redactions, secret-scan matches, deny-list matches and unreadable content
+marked, and a summary of files touched, hosts, paths and email addresses
+mentioned.
 
 ``anvil corpus add`` exports nothing unless the user approves with
 ``--approve RUN_ID:CONTENT_SHA256``. It renders the review again from the run
@@ -26,8 +27,11 @@ outside the corpus and review folders.
 
 from __future__ import annotations
 
+import errno
 import fnmatch
+import functools
 import hashlib
+import html
 import json
 import os
 import re
@@ -35,6 +39,8 @@ import shutil
 import subprocess
 import tempfile
 import unicodedata
+import urllib.parse
+import warnings
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,6 +58,10 @@ ENTRY_VERSION = "1"
 ENTRY_FILE = "recording.json"
 MANIFEST_FILE = "manifest.json"
 DENY_FILE = ".anvil-corpus-deny"
+#: The review file's suffix. It is plain text, never Markdown: a Markdown
+#: preview hides inline HTML such as ``<!-- -->`` or ``<details>``, and the
+#: reviewer must see every character that would be committed.
+REVIEW_SUFFIX = ".review.txt"
 SECRET_SCAN = Path("scripts") / "verify.sh"
 CONTENT_HEADING = "## Everything that would be committed"
 APPROVAL_HEADING = "## Approval"
@@ -67,6 +77,25 @@ _PATH = re.compile(r"(?<![\w/:.~-])((?:~|\.{1,2})?/[\w.@+-]+(?:/[\w.@+-]+)+|[A-Z
 _FILE_KEYS = frozenset({"path", "file_path", "filePath", "notebook_path"})
 _UNSET = object()
 _HIDDEN = frozenset({"Cc", "Cf", "Cn", "Co", "Cs", "Zl", "Zp"})
+#: Characters outside those categories that render as nothing or as blank:
+#: variation selectors, fillers, the combining grapheme joiner, the Khmer
+#: inherent vowels, the Mongolian free variation selectors and the blank
+#: Braille pattern. Non-ASCII spaces (``Zs``) are escaped as well.
+_INVISIBLE = frozenset([0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, *range(0x180B, 0x1810), 0x2800, 0x3164,
+                        0xFFA0, *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0)])
+#: A value line longer than this, or a base64-like run at least this long,
+#: is content a reviewer cannot practically read.
+OPAQUE_LINE = 500
+_BLOB = re.compile(r"[A-Za-z0-9+/_-]{100,}")
+_JSON_ESCAPE = re.compile(r'\\(u[0-9a-fA-F]{4}|["\\/bfnrt])')
+_ESCAPED = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+_TOKEN_SPLIT = re.compile(r"[\s\"'`]+")
+_PART_SPLIT = re.compile(r"[=,;|&()<>\[\]{}@:]+")
+_GLOB_CHARS = frozenset("*?[")
+#: Path candidates longer than this are not matched whole (their tokens are).
+_MAX_PIECE = 4096
+#: POSIX bracket expressions, which grep -E reads and Python's re does not.
+_POSIX_BRACKET = re.compile(r"\[([:.=])[^\]]*\1\]")
 
 
 class CorpusRefused(Exception):
@@ -85,7 +114,11 @@ def _now() -> str:
 
 
 def find_repository(start: Path) -> Path | None:
-    """The nearest directory at or above ``start`` holding ``scripts/verify.sh``."""
+    """The nearest directory at or above ``start`` holding ``scripts/verify.sh``.
+
+    Used only from this package's own folder (:func:`package_repository`):
+    the nearest ``verify.sh`` above an arbitrary folder may be another project's.
+    """
     path = Path(os.path.abspath(start))
     for candidate in (path, *path.parents):
         if (candidate / SECRET_SCAN).is_file():
@@ -93,8 +126,28 @@ def find_repository(start: Path) -> Path | None:
     return None
 
 
+def package_repository() -> Path | None:
+    """The repository this package was loaded from, if it holds ``scripts/verify.sh``.
+
+    The secret scan must be this repository's, not whatever ``verify.sh`` is
+    nearest to the current folder, so without ``--repo`` the CLI uses only
+    this. An installed package has no repository, and the CLI then needs
+    ``--repo``.
+    """
+    here = Path(__file__).resolve()
+    root = find_repository(here.parent)
+    # Only the checkout holding this very file: server/anvil_server/corpus.py.
+    return root if root is not None and root == here.parents[2] else None
+
+
 def secret_pattern(repository: Path) -> re.Pattern[str]:
-    """The credential pattern ``scripts/verify.sh`` scans every tracked file for."""
+    """The credential pattern ``scripts/verify.sh`` scans every tracked file for.
+
+    The pattern is a POSIX extended regular expression that grep reads. A
+    pattern Python's ``re`` would read differently (a POSIX bracket expression
+    such as ``[[:alnum:]]``, or anything ``re`` warns about) is refused rather
+    than compiled into a scan that silently matches something else.
+    """
     try:
         script = (Path(repository) / SECRET_SCAN).read_text()
     except (OSError, UnicodeDecodeError):
@@ -104,20 +157,120 @@ def secret_pattern(repository: Path) -> re.Pattern[str]:
     if len(found) != 1:
         raise CorpusRefused("secret_scan_unavailable",
                             f"{SECRET_SCAN} does not set exactly one secret-scan pattern")
+    if _POSIX_BRACKET.search(found[0]):
+        raise CorpusRefused("secret_scan_unavailable", "the secret-scan pattern uses a POSIX bracket "
+                                                       "expression, which Python reads differently from grep")
     try:
-        return re.compile(found[0])
-    except re.error:
-        raise CorpusRefused("secret_scan_unavailable", "the secret-scan pattern does not compile")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            return re.compile(found[0])
+    except (re.error, Warning):
+        raise CorpusRefused("secret_scan_unavailable", "the secret-scan pattern does not compile as grep reads it")
+
+
+def _hidden(character: str) -> bool:
+    """A character that renders as nothing, as blank, or reorders what is around it."""
+    category = unicodedata.category(character)
+    return (category in _HIDDEN or (category == "Zs" and character != " ")
+            or ord(character) in _INVISIBLE)
+
+
+def _fold(text: str) -> str:
+    """NFKC with case folding, the form deny entries and scanned text are compared in."""
+    return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", text).casefold())
+
+
+def _json_unescape(text: str) -> str:
+    def one(match: re.Match[str]) -> str:
+        escape = match.group(1)
+        return chr(int(escape[1:], 16)) if escape[0] == "u" else _ESCAPED[escape]
+    decoded = _JSON_ESCAPE.sub(one, text)
+    # Escaped surrogate pairs decode to two halves: join them.
+    return decoded.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
+
+
+def _cached(function):
+    """Cache ``function`` for strings short enough to be keys and paths, not for large values."""
+    cached = functools.lru_cache(maxsize=4096)(function)
+
+    @functools.wraps(function)
+    def wrapper(text: str):
+        return cached(text) if len(text) <= _MAX_PIECE else function(text)
+    return wrapper
+
+
+@_cached
+def _forms(text: str) -> tuple[str, ...]:
+    """``text`` as scanned: also JSON-unescaped, percent-decoded and HTML-unescaped
+    (up to three levels deep), each also without invisible characters, all folded."""
+    seen = {text}
+    frontier = [text]
+    for _ in range(3):
+        decoded = []
+        for form in frontier:
+            for decode in (_json_unescape, urllib.parse.unquote, html.unescape):
+                result = decode(form)
+                if result not in seen:
+                    seen.add(result)
+                    decoded.append(result)
+        frontier = decoded
+    folded = set()
+    for form in seen:
+        folded.add(_fold(form))
+        stripped = "".join(character for character in form if not _hidden(character))
+        folded.add(_fold(stripped))
+    return tuple(sorted(folded))
+
+
+@_cached
+def _path_candidates(text: str) -> frozenset[str]:
+    """Every path-like value ``text`` holds, folded: the whole text and each of
+    its lines (so a file field with spaces is one path), each token (split on
+    whitespace and quotes, then on shell and option separators), every path
+    suffix of each, ``\\`` read as ``/``, and the host and host-and-path of
+    each URL. Pieces longer than ``_MAX_PIECE`` are skipped; their tokens are not.
+    """
+    candidates: set[str] = set()
+    for form in _forms(text):
+        pieces = {form.strip(), *(line.strip() for line in form.splitlines())}
+        for token in _TOKEN_SPLIT.split(form):
+            pieces.add(token)
+            pieces.update(_PART_SPLIT.split(token))
+        for match in _URL_HOST.finditer(form):
+            host = match.group(1)
+            pieces.add(host)
+            rest = _TOKEN_SPLIT.split(form[match.end():], maxsplit=1)[0]
+            pieces.add(host + re.sub(r"^:[0-9]*", "", rest).split("?")[0].split("#")[0])
+        for piece in pieces:
+            if not piece or len(piece) > _MAX_PIECE:
+                continue
+            for variant in {piece, piece.replace("\\", "/"), piece.strip(".,:;!?()<>[]{}")}:
+                if not variant:
+                    continue
+                candidates.add(variant)
+                for index, character in enumerate(variant):
+                    if character == "/":
+                        candidates.add(variant[index:])
+                        if variant[index + 1:]:
+                            candidates.add(variant[index + 1:])
+    return frozenset(candidates)
 
 
 @dataclass(frozen=True)
 class DenyList:
     """``.anvil-corpus-deny``: one entry a line, ``#`` comments.
 
-    An entry holding ``/``, ``*``, ``?`` or ``[`` is a path glob, matched with
-    :func:`fnmatch.fnmatchcase` (``*`` crosses ``/``) against every file and
-    path the run mentions. Any other entry is a word, matched case-insensitively
-    anywhere in any string or key.
+    Entries and every scanned string are compared after NFKC normalisation and
+    case folding, and strings are also scanned JSON-unescaped, percent-decoded,
+    HTML-unescaped and without invisible characters.
+
+    An entry holding ``*``, ``?`` or ``[`` is a path glob, matched with
+    :func:`fnmatch.fnmatchcase` (``*`` crosses ``/``) against every path-like
+    value in every string and key: the whole string, each token, every path
+    suffix of each token, and the host of each URL. A leading ``**/`` also
+    matches no folder at all. An entry holding ``/`` but no wildcard is a path,
+    matching any path that has it as a prefix or as consecutive segments. Any
+    other entry is a word, matched anywhere in any string or key.
     """
 
     words: tuple[str, ...] = ()
@@ -133,21 +286,51 @@ class DenyList:
             if any(character in entry for character in "/*?["):
                 globs.append(entry)
             else:
-                words.append(entry.casefold())
+                words.append(_fold(entry))
         return cls(tuple(words), tuple(globs))
 
-    def word_hits(self, text: str) -> list[str]:
-        folded = text.casefold()
-        return [word for word in self.words if word in folded]
+    @functools.cached_property
+    def _folded_words(self) -> tuple[tuple[str, frozenset[str]], ...]:
+        return tuple((word, frozenset(_forms(word))) for word in self.words)
 
-    def glob_hits(self, path: str) -> list[str]:
-        return [pattern for pattern in self.globs if fnmatch.fnmatchcase(path, pattern)]
+    @functools.cached_property
+    def _matchers(self) -> tuple[tuple[str, Any], ...]:
+        matchers = []
+        for entry in self.globs:
+            pattern = _fold(entry).replace("\\", "/")
+            if not _GLOB_CHARS & set(pattern):
+                segment = pattern.strip("/")
+                matchers.append((entry, lambda candidate, segment=segment: (
+                    candidate.lstrip("/") == segment or candidate.lstrip("/").startswith(segment + "/"))))
+                continue
+            variants = {pattern, pattern.lstrip("/")}
+            for variant in list(variants):
+                while variant.startswith("**/"):
+                    variant = variant[3:]
+                    variants.add(variant)
+            variants |= {variant.replace("/**/", "/") for variant in variants}
+            compiled = [re.compile(fnmatch.translate(variant)) for variant in variants if variant]
+            matchers.append((entry, lambda candidate, compiled=compiled: any(
+                regex.match(candidate) for regex in compiled)))
+        return tuple(matchers)
+
+    def word_hits(self, text: str) -> list[str]:
+        forms = _forms(text)
+        return [word for word, spellings in self._folded_words
+                if any(spelling in form for spelling in spellings for form in forms)]
+
+    def glob_hits(self, text: str) -> list[str]:
+        if not self.globs:
+            return []
+        candidates = _path_candidates(text)
+        return [entry for entry, matches in self._matchers if any(matches(candidate) for candidate in candidates)]
 
 
 def load_deny(path: Path | None, repository: Path) -> DenyList:
     """``path`` when given (it must exist), else ``.anvil-corpus-deny`` at the repository root."""
     candidate = path if path is not None else Path(repository) / DENY_FILE
-    if path is None and not candidate.exists():
+    # A dangling symlink is a deny list that cannot be read, not a missing one.
+    if path is None and not candidate.exists() and not candidate.is_symlink():
         return DenyList()
     try:
         return DenyList.parse(candidate.read_text())
@@ -206,8 +389,7 @@ def _visible(text: str) -> str:
     """
     out = []
     for character in text:
-        category = unicodedata.category(character)
-        if category in _HIDDEN or (category == "Zs" and character != " "):
+        if _hidden(character):
             code = ord(character)
             if code > 0xFFFF:
                 code -= 0x10000
@@ -238,9 +420,20 @@ def _code(text: str) -> str:
 
 def _as_text_block(value: Any) -> bool:
     return (isinstance(value, str) and "\n" in value
-            and all(character in "\n\t" or unicodedata.category(character) not in _HIDDEN
-                    and not (unicodedata.category(character) == "Zs" and character != " ")
-                    for character in value))
+            and all(character in "\n\t" or not _hidden(character) for character in value))
+
+
+def _opaque(text: str) -> bool:
+    """Content a reviewer cannot practically read: a very long line, or a base64-like blob."""
+    if any(len(line) > OPAQUE_LINE for line in text.split("\n")):
+        return True
+    for candidate in (text, re.sub(r"\r?\n", "", text)):
+        for match in _BLOB.finditer(candidate):
+            run = match.group(0)
+            if (any(c.isupper() for c in run) and any(c.islower() for c in run)
+                    and any(c.isdigit() for c in run)):
+                return True
+    return False
 
 
 # Findings
@@ -255,6 +448,7 @@ class Findings:
     hosts: set[str] = field(default_factory=set)
     paths: set[str] = field(default_factory=set)
     emails: set[str] = field(default_factory=set)
+    opaque: list[tuple] = field(default_factory=list)
     flags: dict[tuple, list[str]] = field(default_factory=dict)
 
 
@@ -295,11 +489,12 @@ def inspect(content: dict, *, secrets: re.Pattern[str], deny: DenyList) -> Findi
         if matches:
             flags.append("secret-scan")
             findings.secrets.append((path, matches[0][:6] + "..."))
-        mentioned: list[str] = []
+        if any(_opaque(text) for text in strings):
+            flags.append("opaque")
+            findings.opaque.append(path)
         if isinstance(value, str):
             if path and path[-1] in _FILE_KEYS and path[:2] == ("recording", "events"):
                 findings.files.add(value)
-                mentioned.append(value)
             for match in _URL_HOST.finditer(value):
                 findings.hosts.add(match.group(1).lower())
             for match in _EMAIL.finditer(value):
@@ -307,9 +502,8 @@ def inspect(content: dict, *, secrets: re.Pattern[str], deny: DenyList) -> Findi
                 findings.hosts.add(match.group(1).lower())
             for match in _PATH.finditer(value):
                 findings.paths.add(match.group(1))
-                mentioned.append(match.group(1))
         hits = [word for text in strings for word in deny.word_hits(text)]
-        hits += [pattern for candidate in mentioned for pattern in deny.glob_hits(candidate)]
+        hits += [pattern for text in strings for pattern in deny.glob_hits(text)]
         if hits:
             flags.append("deny-list")
             findings.deny.append((path, hits[0]))
@@ -339,7 +533,8 @@ def render_review(content: dict, *, secrets: re.Pattern[str], deny: DenyList) ->
         "",
         "This file shows every field `anvil corpus add` would commit for this run, and",
         "nothing is committed that is not shown here. It holds the run's content: keep it",
-        "out of the repository.",
+        "out of the repository. It is plain text, not Markdown: read it in a text editor",
+        "or pager, never a Markdown preview.",
         "",
         f"- Run: {_code(run_id)}",
         f"- Recording: {_code(str(content.get('recording_id')))}",
@@ -357,6 +552,13 @@ def render_review(content: dict, *, secrets: re.Pattern[str], deny: DenyList) ->
         f"Fields mentioning a word or path in `{DENY_FILE}`. `add` refuses the run.",
         "",
         *([f"- {render_path(path)}: {_code(term)}" for path, term in findings.deny] or ["- none"]),
+        "",
+        f"## Unreadable content ({len(findings.opaque)})",
+        "",
+        f"Fields with a line over {OPAQUE_LINE} characters or a base64-like blob: review by hand.",
+        "`add` refuses the run unless `--allow-opaque RUN_ID` names it.",
+        "",
+        *([f"- {render_path(path)}" for path in findings.opaque] or ["- none"]),
         "",
         f"## Redactions ({len(findings.redacted)})",
         "",
@@ -386,7 +588,9 @@ def render_review(content: dict, *, secrets: re.Pattern[str], deny: DenyList) ->
         "",
         "> One entry per field: its location as a JSON array of keys and indexes, its",
         "> marks, then its JSON value, or its text in a fenced block. Characters that",
-        "> could hide text are shown as `\\u` escapes.",
+        "> could hide text (every control, format, private-use, unassigned and",
+        "> line or paragraph separator character, non-ASCII spaces, variation",
+        "> selectors and blank fillers) are shown as `\\u` escapes.",
     ]
     group: Any = _UNSET
     for path, value in _leaves(content):
@@ -568,7 +772,8 @@ def _pretty(value: Any) -> bytes:
 
 
 def build_entry(archive: bytes, *, approval: str | None, review: bytes | None,
-                secrets: re.Pattern[str], deny: DenyList, approver: str | None) -> tuple[str, dict[str, bytes]]:
+                secrets: re.Pattern[str], deny: DenyList, approver: str | None,
+                allow_opaque: str | None = None) -> tuple[str, dict[str, bytes]]:
     """The corpus entry files for an approved run, or :class:`CorpusRefused`."""
     content = load_content(archive)
     run_id = content["recording"]["run_id"]
@@ -597,6 +802,10 @@ def build_entry(archive: bytes, *, approval: str | None, review: bytes | None,
     if findings.deny:
         raise CorpusRefused("deny_list_match", f"{len(findings.deny)} fields match the deny list; "
                                                "see the review")
+    if findings.opaque and allow_opaque != run_id:
+        raise CorpusRefused("opaque_content", f"{len(findings.opaque)} fields hold content too long or "
+                                              "opaque to read; review them by hand, then pass "
+                                              "--allow-opaque RUN_ID")
     if text != render_review(content, secrets=secrets, deny=deny):
         raise CorpusRefused("changed_since_review", "the review file differs from a review of the run "
                                                     "as it is now; review it again")
@@ -634,7 +843,13 @@ def write_entry(corpus: Path, run_id: str, files: dict[str, bytes]) -> Path:
         os.chmod(staging, 0o755)
         if target.exists() or target.is_symlink():
             raise CorpusRefused("already_in_corpus", "the run is already in the corpus")
-        os.rename(staging, target)
+        try:
+            os.rename(staging, target)
+        except OSError as error:
+            # A concurrent add renamed its entry into place first.
+            if error.errno in (errno.EEXIST, errno.ENOTEMPTY) or target.exists() or target.is_symlink():
+                raise CorpusRefused("already_in_corpus", "the run is already in the corpus")
+            raise
     finally:
         if staging.exists():
             shutil.rmtree(staging)

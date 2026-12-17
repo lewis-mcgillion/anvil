@@ -417,7 +417,7 @@ the run and its content hash.
 
 ```sh
 anvil corpus review <run> --out ~/anvil-reviews
-# read ~/anvil-reviews/<run_id>.review.md
+# read ~/anvil-reviews/<run_id>.review.txt in a text editor or pager
 anvil corpus add <run> --review ~/anvil-reviews --corpus fixtures/corpus/v1 \
   --approve <run_id>:<content_sha256>
 ```
@@ -441,18 +441,35 @@ run with artifacts, or a run whose ID is not the one asked for.
 
 ### The review file
 
-`anvil corpus review` writes `<out>/<run_id>.review.md` (mode `0o600`) and
-prints the approval to give. The file holds the run's content, so keep it
-outside the repository. It has:
+`anvil corpus review` writes `<out>/<run_id>.review.txt` and prints the
+approval to give. The file holds the run's content, so keep it outside the
+repository; `.gitignore` ignores `*.review.txt` in case it lands inside. It is
+always written with mode `0o600`, also over an earlier review, and never
+through a symlink or into anything but a regular file.
+
+The review is plain text, not Markdown. Read it in a text editor or a pager,
+never in a Markdown preview: a preview hides inline HTML such as `<!-- -->`
+comments and collapses `<details>`, and `add` would still commit what it hid.
+The file has:
 
 - the run, recording and capture state, and the content SHA-256: the SHA-256
   of the RFC 8785 canonical JSON of what the entry would hold;
 - **Secret-scan matches**: every field that matches the repository secret scan,
   the `pattern` that `scripts/verify.sh` greps every tracked file for. The CLI
-  reads that pattern from `scripts/verify.sh` itself (found above the current
-  folder for review and above `--corpus` for add, or given with `--repo`), so
-  the two cannot drift apart;
+  reads that pattern from `scripts/verify.sh` itself, so the two cannot drift
+  apart. The script is the one in the Anvil checkout the CLI runs from, or the
+  one under `--repo`; never the nearest `verify.sh` above the current folder,
+  which may be another project's. An installed CLI with no checkout needs
+  `--repo`. A pattern Python's `re` would read differently from `grep -E` (a
+  POSIX bracket expression such as `[[:alnum:]]`, or one `re` warns about) is
+  refused (`secret_scan_unavailable`) rather than silently scanned for
+  something else;
 - **Deny-list matches**, see below;
+- **Unreadable content**: every field with a line over 500 characters, or a
+  base64-like run of 100 or more letters, digits, `+`, `/`, `-` or `_` mixing
+  upper case, lower case and digits (newlines ignored). Neither you nor the
+  secret scan can practically read such content: review it by hand. `add`
+  refuses the run unless `--allow-opaque <run_id>` names it;
 - **Redactions**: every field holding `[REDACTED]`, or under a pointer its
   event's payload lists in `redactions`;
 - a summary of the files touched (the paths tool calls and file-change
@@ -460,11 +477,16 @@ outside the repository. It has:
   email addresses mentioned anywhere;
 - **Everything that would be committed**: one entry for every JSON leaf of the
   entry's content, grouped by event, each with its location as a JSON array of
-  keys and indexes, its marks (`[redacted]`, `[secret-scan]`, `[deny-list]`)
-  and its JSON value, or for multi-line text the text itself in a fenced block.
-  Characters that could hide or reorder text (controls, bidirectional
-  overrides, zero-width and other invisible characters, non-ASCII spaces) are
-  shown as `\u` escapes and never in a fenced block;
+  keys and indexes, its marks (`[redacted]`, `[secret-scan]`, `[deny-list]`,
+  `[opaque]`) and its JSON value, or for multi-line text the text itself in a
+  fenced block. Characters that could hide or reorder text are shown as `\u`
+  escapes and never in a fenced block: every character in Unicode categories
+  Cc, Cf, Co, Cn, Cs, Zl and Zp (controls, bidirectional overrides, zero-width
+  and other format characters, private-use and unassigned code points, line
+  and paragraph separators), every space but U+0020, the variation selectors
+  (U+FE00 to U+FE0F, U+E0100 to U+E01EF), the Hangul fillers (U+115F, U+1160,
+  U+3164, U+FFA0), U+034F, U+17B4, U+17B5, U+180B to U+180F and the blank
+  Braille pattern U+2800;
 - the `anvil corpus add` command with the `--approve RUN_ID:CONTENT_SHA256` to
   give.
 
@@ -476,12 +498,13 @@ codes on stderr:
 | Code | When |
 |---|---|
 | `not_approved` | No `--approve`, or one that is not `RUN_ID:CONTENT_SHA256` for this run |
-| `not_reviewed` | No `<run_id>.review.md` in `--review` |
+| `not_reviewed` | No `<run_id>.review.txt` in `--review` |
 | `changed_since_review` | The run's content hash is not the approved hash, the review file does not show content with that hash, or a review of the run as it is now (with the current deny list) is not byte for byte the review file |
 | `secret_scan_match` | A field matches the secret scan, or the entry as it would be written does, approval included |
 | `deny_list_match` | A field matches the deny list, or the entry as it would be written mentions a denied word, approval included |
+| `opaque_content` | The review flags unreadable content and `--allow-opaque` does not name the run |
 | `no_approver` | Neither `--approver` nor a git author (`GIT_AUTHOR_NAME` and `GIT_AUTHOR_EMAIL`, or `user.name` and `user.email` from git config) |
-| `already_in_corpus` | `<corpus>/<run_id>` exists. Published entries are never edited |
+| `already_in_corpus` | `<corpus>/<run_id>` exists, also when a concurrent `add` of the same run got there first. Published entries are never edited |
 | `invalid_recording` | The archive does not verify, as above |
 
 The entry's content is parsed back out of the review file you approved, not
@@ -493,15 +516,42 @@ The approver is `--approver`, or else the git author, as `Name <email>`. No
 other source of a name or email address is read. The entry records it, the
 time of approval (UTC) and the SHA-256 of the approved review file.
 
+The approver's name and email address are committed to the corpus, a public
+fixture in a public repository, and stay in its history. A work email may
+itself name your employer. If you do not want them published, pass a
+pseudonymous `--approver`, for example `--approver "reviewer-1 <reviewer-1@users.noreply.example>"`.
+Put your employer's domain in the deny list: `add` refuses an entry whose
+approval mentions a denied word.
+
 ### The deny list
 
 `.anvil-corpus-deny` at the repository root (or `--deny <file>`) lists one
-entry a line; blank lines and lines starting with `#` are skipped. An entry
-holding `/`, `*`, `?` or `[` is a path glob (`fnmatch`, where `*` also matches
-`/`), matched against every file touched and path mentioned: `**/clients/*`.
-Any other entry is a word, matched case-insensitively anywhere in any string or
-key: an employer or client name. Review marks and lists every match, and add
-refuses the run. The file names what must not be published, so `.gitignore`
+entry a line; blank lines and lines starting with `#` are skipped. A default
+deny file that exists but cannot be read, a dangling symlink included, is
+refused (`deny_list_unavailable`), never treated as empty.
+
+Entries and every string scanned are compared after NFKC normalisation and case
+folding, so `Nestlé` matches its decomposed (NFD, as macOS paths record it)
+spelling and `acme` matches fullwidth `Ａｃｍｅ`. Each string is also scanned
+with JSON escapes decoded (`Nestl\u00e9` inside a tool result that is itself
+JSON), percent-decoded, HTML-unescaped, and with invisible characters removed.
+
+- An entry holding `*`, `?` or `[` is a path glob (`fnmatch`, where `*` also
+  matches `/`), matched against every path-like value in every string and key:
+  the whole string (so a file field with spaces matches), each token split on
+  whitespace, quotes and shell or option separators (`cat "clients/plan.md"`,
+  `--file=clients/plan.md`), every path suffix of each token, `\` read as `/`,
+  and the host of each URL. A leading `**/` also matches no folder, so
+  `**/clients/*` matches the relative `clients/plan.md` a working-tree
+  checkpoint lists, and `*.internal` matches `https://db.internal/api`.
+- An entry holding `/` but no wildcard is a path: it matches any path with it
+  as a prefix or as whole consecutive segments. `acme-corp/` matches
+  `/srv/acme-corp/x` but not `/srv/acme-corporate/x`.
+- Any other entry is a word, matched anywhere in any string or key: an
+  employer or client name.
+
+Review marks and lists every match, and add refuses the run. Matching errs
+towards refusing. The file names what must not be published, so `.gitignore`
 keeps it out of the repository.
 
 ### Corpus entries
@@ -520,9 +570,12 @@ an archive that verifies, and the secret scan over every file.
 `server/tests/test_corpus.py` verifies `fixtures/corpus/v1` in
 `scripts/verify.sh`, whose secret scan also covers it.
 
-The tests cover each refusal, the deny list (words, globs, a word added after
-review, a word in the approver), the review escaping hidden characters and
-marking redactions, and the review and export equivalence: for 400 seeded
+The tests cover each refusal, the deny list (words, globs against relative,
+quoted, spaced and URL paths, normalised and escaped spellings, a word added
+after review, a word in the approver), the review being plain text that shows
+`<!-- -->` and `<details>` content, escaping every invisible character and
+flagging unreadable content, marking redactions, a concurrent add,
+the review file's permissions, and the review and export equivalence: for 400 seeded
 random documents and the pinned recorded session, parsing the review gives back
 exactly the content, and every exported leaf is a line of the review. The
 end-to-end test takes the session pinned in `server/tests/claude_eval/recording.anvil`

@@ -868,6 +868,7 @@ _CORPUS_API = typer.Option(None, "--api", help="Base URL of the Anvil API, to fe
 _CORPUS_PROJECT = typer.Option(None, "--project", help="Project id, required with --api.")
 _REPO = typer.Option(None, "--repo", help="Repository whose scripts/verify.sh secret scan applies.")
 _DENY = typer.Option(None, "--deny", help="Deny list. Defaults to .anvil-corpus-deny at the repository root.")
+_REPO_HELP = "pass --repo with the Anvil checkout whose scripts/verify.sh secret scan applies"
 
 
 def _corpus_archive(run: str, recorder_dir: pathlib.Path | None, api: str | None,
@@ -938,11 +939,16 @@ def _corpus_content(run: str, archive: bytes):
 
 
 def _repository(repo: pathlib.Path | None, start: pathlib.Path) -> pathlib.Path:
-    from .corpus import SECRET_SCAN, find_repository
+    """``--repo``, else the checkout this package runs from; never the nearest ``verify.sh``.
 
-    found = repo if repo is not None else find_repository(start)
+    ``start`` is ignored: a ``scripts/verify.sh`` above the current folder may
+    belong to another project.
+    """
+    from .corpus import SECRET_SCAN, package_repository
+
+    found = repo if repo is not None else package_repository()
     if found is None or not (found / SECRET_SCAN).is_file():
-        raise CliError(f"Cannot find the repository secret scan ({SECRET_SCAN}); pass --repo",
+        raise CliError(f"Cannot find the repository secret scan ({SECRET_SCAN}); {_REPO_HELP}",
                        EXIT_USAGE)
     return found
 
@@ -976,7 +982,9 @@ def corpus_review_command(
     deny: pathlib.Path = _DENY,
 ) -> None:
     """Write a review of everything `anvil corpus add` would commit for a sealed run."""
-    from .corpus import content_hash, inspect, load_deny, render_review, secret_pattern
+    import stat
+
+    from .corpus import REVIEW_SUFFIX, content_hash, inspect, load_deny, render_review, secret_pattern
 
     root = _repository(repo, pathlib.Path.cwd())
     secrets, deny_list = secret_pattern(root), load_deny(deny, root)
@@ -986,15 +994,25 @@ def corpus_review_command(
     findings = inspect(content, secrets=secrets, deny=deny_list)
     run_id, digest = content["recording"]["run_id"], content_hash(content)
     out.mkdir(parents=True, exist_ok=True)
-    target = out / f"{run_id}.review.md"
-    descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    target = out / f"{run_id}{REVIEW_SUFFIX}"
+    # Never through a symlink, never into anything but a regular file, and
+    # private even when an earlier review left the file with other permissions.
+    try:
+        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as error:
+        raise CliError(f"Cannot write {target}: {error.strerror or error}", EXIT_USAGE)
     with os.fdopen(descriptor, "wb") as handle:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise CliError(f"Cannot write {target}: not a regular file", EXIT_USAGE)
+        os.fchmod(descriptor, 0o600)
+        os.ftruncate(descriptor, 0)
         handle.write(text.encode())
+    opaque = (f" --allow-opaque {run_id}" if findings.opaque else "")
     _emit({"review": str(target), "run_id": run_id, "content_sha256": digest,
            "secret_scan_matches": len(findings.secrets), "deny_list_matches": len(findings.deny),
-           "redactions": len(findings.redacted),
+           "redactions": len(findings.redacted), "unreadable": len(findings.opaque),
            "approve": f"anvil corpus add {run} --review {out} --corpus <corpus folder> "
-                      f"--approve {run_id}:{digest}"})
+                      f"--approve {run_id}:{digest}{opaque}"})
 
 
 @corpus_app.command("add")
@@ -1004,7 +1022,11 @@ def corpus_add_command(
     review: pathlib.Path = typer.Option(..., "--review", help="The folder `anvil corpus review` wrote to."),
     corpus_dir: pathlib.Path = typer.Option(..., "--corpus", help="Corpus folder, for example fixtures/corpus/v1."),
     approve: str = typer.Option(None, "--approve", help="RUN_ID:CONTENT_SHA256, from the review file."),
-    approver: str = typer.Option(None, "--approver", help="Who approves. Defaults to the git author."),
+    approver: str = typer.Option(None, "--approver", help="Who approves, committed publicly with the entry. "
+                                                          "Defaults to the git author."),
+    allow_opaque: str = typer.Option(None, "--allow-opaque", metavar="RUN_ID",
+                                     help="Export a run whose review flags unreadable content, after "
+                                          "reviewing it by hand. Must name the run."),
     recorder_dir: pathlib.Path = _RECORDER_DIR,
     api: str = _CORPUS_API,
     project: str = _CORPUS_PROJECT,
@@ -1014,7 +1036,7 @@ def corpus_add_command(
     deny: pathlib.Path = _DENY,
 ) -> None:
     """Export an approved, reviewed run to the corpus. Exports nothing without --approve."""
-    from .corpus import build_entry, git_author, load_deny, secret_pattern, write_entry
+    from .corpus import REVIEW_SUFFIX, build_entry, git_author, load_deny, secret_pattern, write_entry
 
     root = _repository(repo, corpus_dir)
     secrets, deny_list = secret_pattern(root), load_deny(deny, root)
@@ -1022,7 +1044,7 @@ def corpus_add_command(
         raise CliError("--approver must be one line of printable text", EXIT_USAGE)
     archive = _corpus_archive(run, recorder_dir, api, project, _token_or_env(token), timeout)
     run_id = _corpus_content(run, archive)["recording"]["run_id"]
-    review_file = review / f"{run_id}.review.md"
+    review_file = review / f"{run_id}{REVIEW_SUFFIX}"
     try:
         review_bytes = review_file.read_bytes() if review_file.is_file() else None
     except OSError as error:
@@ -1032,7 +1054,7 @@ def corpus_add_command(
         existing = existing.parent
     who = approver if approver is not None else git_author(existing)
     run_id, files = build_entry(archive, approval=approve, review=review_bytes,
-                                secrets=secrets, deny=deny_list, approver=who)
+                                secrets=secrets, deny=deny_list, approver=who, allow_opaque=allow_opaque)
     target = write_entry(corpus_dir, run_id, files)
     _emit({"entry": str(target), "run_id": run_id, "files": sorted(files)})
 
