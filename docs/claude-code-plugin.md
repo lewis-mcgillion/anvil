@@ -3,7 +3,8 @@
 `adapters/claude-code` holds `anvil-recorder`, a Claude Code plugin that records
 a Claude Code session into Anvil as one run: the conversation, every tool call
 with its input and output, and the file changes a replay needs to restore the
-working tree. The tests cover the built-in `Write`, `Edit` and `Bash` tools;
+working tree, uploaded to an Anvil server or sealed to a folder on disk
+([local mode](#local-mode-seal-sessions-to-a-folder)). The tests cover the built-in `Write`, `Edit` and `Bash` tools;
 MCP tools pass through the same hooks but are untested. The run is sealed when the session ends.
 
 It builds on the interception spike in [claude-agent-sdk.md](claude-agent-sdk.md):
@@ -14,7 +15,7 @@ no hook sees a model request.
 |---|---|
 | Plugin `anvil-recorder` (`anvil-claude-code`) | `0.1.0`, Apache-2.0 |
 | Claude Code CLI | Verified: `2.1.348`, `2.1.349`, `2.1.350`, `2.1.351` (`anvil_claude_code.VERIFIED_CLAUDE_CODE`). Newer versions are recorded with a gap, older ones are not uploaded |
-| Anvil capture SDK (`anvil-schema`) | `1.0.0`, needed by the uploader |
+| Anvil capture SDK (`anvil-schema`) | `1.1.0` or newer, needed by the uploader (local mode imports `anvil_schema.recording`, new in 1.1.0) |
 | Python for the hooks | 3.10 or newer, Linux or macOS (the buffer lock uses `fcntl`) |
 
 ## Claude Code versions
@@ -74,17 +75,142 @@ claude plugin install anvil-recorder@anvil
 ```
 
 Configure it in the environment Claude Code starts with. Without all three
-Anvil variables every hook returns at once and nothing is written:
+Anvil server variables, or `ANVIL_RECORDER_DIR`, every hook returns at once
+and nothing is written:
 
 | Variable | Meaning |
 |---|---|
 | `ANVIL_URL` | Capture API base ending in `/v1`. HTTPS, or HTTP on loopback only |
 | `ANVIL_API_KEY` | A `capture:write` key |
-| `ANVIL_PROJECT_ID` | The project's UUIDv7 |
+| `ANVIL_PROJECT_ID` | The project's UUIDv7. In local mode alone, the project the run is sealed under (see [local mode](#local-mode-seal-sessions-to-a-folder)) |
+| `ANVIL_RECORDER_DIR` | An absolute path: seal each session to this folder (see [local mode](#local-mode-seal-sessions-to-a-folder)) |
 | `ANVIL_RECORDER_PYTHON` | Interpreter for the hooks, default `python3`. It must import `anvil` (`pip install ./sdk/python`) |
 
 Claude Code passes its environment to every tool, so a `Bash` call can print
 `ANVIL_API_KEY`. The uploader adds the key itself to the redaction patterns.
+
+## Local mode: seal sessions to a folder
+
+With `ANVIL_RECORDER_DIR` set and the three server variables not all set, the
+recorder needs no Anvil server. The uploader seals each session as one run in
+that folder instead of calling the API, and nothing is sent over the network:
+the SDK's transport is an in-process store (`anvil_claude_code.local.LocalStore`)
+that never opens a socket. Recordings stay on your machine until you choose
+to share them, by copying the file or importing it into a server.
+
+```sh
+export ANVIL_RECORDER_DIR="$HOME/anvil-runs"
+claude
+```
+
+Each run is one file, `<run_id>.anvil`: a recording archive in exactly the
+format `GET /v1/projects/{project_id}/recordings/{recording_id}/archive`
+returns. The session is planned and redacted as it is for a server (the same
+plan, the same plugin and SDK policy), and the store does what the server does
+with each event: it applies the server's mandatory capture policy, hashes each
+event and seals the run, with the server's own code (below). So a run sealed
+locally holds the same events and payloads, and the same manifest, as the same
+session sealed by a server, apart from its identifiers (run, stream, event,
+invocation, trace and span IDs, which each recording assigns for itself) and
+timestamps. Its hashes verify with the existing tooling:
+
+```python
+from anvil_server.bundles import verify_importable_recording
+recording, events, artifacts = verify_importable_recording(open(path, "rb").read())
+```
+
+`anvil export claude-eval <run_id>.anvil --out ...` reads it as it reads an
+archive downloaded from a server.
+
+- The file is written to a `0o600` temporary file in the same folder, flushed
+  to disk, then hard-linked to its name, so a reader never sees half a run,
+  an existing file is never overwritten, and a failed write (a full disk)
+  leaves nothing behind, even across a crash. The temporary file is always
+  removed.
+- On a filesystem without hard links (FAT, exFAT, some SMB and FUSE mounts:
+  `link` fails with `EPERM`, `EOPNOTSUPP`, `EXDEV` or `ENOSYS`), the run's
+  name is instead created empty with `O_CREAT | O_EXCL` and the complete
+  temporary file is renamed over it. An existing run is still never replaced
+  and a reader still never sees part of a run, but the name exists, empty,
+  from the moment it is claimed until the rename. A failed write removes it;
+  a crash in that moment can leave the empty file, which is not a readable
+  run (`flagged` and the verification tooling skip or refuse it).
+- A run is held to the server's per-run storage limit, 64 MiB of stored
+  payload measured as the server measures it, and to what one recording
+  archive can hold (55 MiB of event data). A batch past either is refused, as
+  the server refuses it with `413`, the rest of the session is lost, and the
+  run seals `sealed_incomplete` with the events before it, as on the server.
+  The archive limit is local only: a server seals a run past it but cannot
+  export it as an archive. The server's limit on a project's unsealed bytes
+  (1 GiB by default) is larger than the run limit, so it cannot bind for the
+  one run a local recorder holds.
+- Payload numbers are sealed as the server reads them back from its `jsonb`
+  column, because that is what the server's seal and archive hash: a float
+  written with an exponent and no fractional digits (`1e+20`, any float of
+  magnitude 1e16 or more) becomes an integer, and `-0.0` becomes `0.0`
+  (`anvil_schema.recording.jsonb_value`). Every other value is unchanged.
+- The folder is created `0o700`. An existing folder that is a symlink, belongs
+  to another user or is open to group or others is refused, as the plugin's
+  data directory is, and so is a relative path. A refused folder, or an
+  `ANVIL_PROJECT_ID` that is not a UUIDv7, records a local capture gap and
+  writes nothing.
+- A recording names its project in its sealed manifest, and the server imports
+  it only into that project. The run is sealed under `ANVIL_PROJECT_ID` when
+  set, otherwise under the fixed placeholder
+  `00000000-0000-7000-8000-000000000000`
+  (`anvil_claude_code.local.LOCAL_PROJECT_ID`). To import runs into a project
+  later, set `ANVIL_PROJECT_ID` to that project while recording: changing the
+  project afterwards would change the manifest and its hash.
+- `POST /v1/projects/{project_id}/imports:verified` verifies a local run as
+  it verifies any archive, and stores its events, manifest and digests as
+  they are. That route accepts only `sealed_complete`, replay-eligible
+  recordings, and a Claude Code recording is never replay-eligible (see
+  below), so today it answers `409` for these runs, as it does for an archive
+  of the same session exported from a server.
+
+When both the server variables and `ANVIL_RECORDER_DIR` are set, each session
+is recorded to both: sealed to the folder and uploaded, from one plan and one
+redaction policy (which includes `ANVIL_API_KEY`), as two runs with their own
+IDs. One failing does not stop the other: any error in one destination,
+expected or not (a malformed `ANVIL_URL`, an `anvil-schema` too old for local
+mode), becomes that destination's capture gap, recorded in
+`capture-gaps.jsonl`, and the other still runs. `results/<buffer>.json` then
+holds the server run's result, or its gap, with the local run's result, or its
+gap, under `local`.
+
+### Sharing the sealing code
+
+The plugin's uploader imports the capture SDK (`anvil-schema`), not the
+server. So the pure parts of the server's recording path live in the SDK
+package, and the server imports them from there:
+
+| `anvil_schema` module | Server name | What |
+|---|---|---|
+| `capture_policy` | `anvil_server.policy` | The mandatory capture policy, moved unchanged |
+| `sealing` | `anvil_server.sealing` | `seal`, moved unchanged |
+| `recording` | `anvil_server.events`, `bundles`, `capture`, `exports` | The policy step, the content hash, the per-event summary, the manifest and its digest, and the archive writer |
+
+The server still parses events with its own model. `recording.event_document`
+and `recording.stored_document` render an event as that model and the event
+store do, for a recorder that has neither; `server/tests/test_shared_recording.py`
+pins that both renderings, and the hashes over them, are the server's. Nothing
+in the REST API, the event schema or the archive format changed; the SDK
+package gains three modules, so `anvil-schema` is 1.1.0 and the plugin's `sdk`
+extra requires `anvil-schema>=1.1.0`.
+
+### Flagged local runs
+
+```sh
+PYTHONPATH=adapters/claude-code/plugin/src python3 -m anvil_claude_code.local flagged "$ANVIL_RECORDER_DIR"
+```
+
+prints one JSON object per local run holding at least one `claude_code.flag`
+checkpoint (see [below](#flag-a-session-as-failed)): `run_id`, `path`,
+`session_id` and `flags`, each flag's checkpoint state in order. It reads the
+archives without verifying them and skips any file that is not a readable
+run. `anvil_claude_code.local.flagged_runs(path)` returns the same list.
+
+## Disable or remove
 
 Disable or remove it with `claude plugin disable anvil-recorder@anvil` or
 `claude plugin uninstall anvil-recorder@anvil`. The plugin adds no hooks to
@@ -119,7 +245,9 @@ detached uploader, so Claude Code neither waits for Anvil nor runs into its
    `AnvilClient`, whose redaction policy scrubs each payload before it is
    buffered or sent;
 5. calls `POST /v1/runs/{id}:seal`, acknowledging incompleteness only when
-   it recorded a gap or the SDK reported lost events;
+   it recorded a gap or the SDK reported lost events (in local mode, seals the
+   run itself and writes it to `ANVIL_RECORDER_DIR`, see
+   [local mode](#local-mode-seal-sessions-to-a-folder));
 6. writes `results/<buffer>.json` with the run ID and outcome.
 
 | Event | From | Payload |
@@ -224,8 +352,8 @@ kept, in the order they were given. The reason is a payload string like any
 other and is redacted the same way: `leaked DB_PASSWORD=...` is uploaded as
 `leaked DB_PASSWORD=[REDACTED]`.
 
-When the recorder is not configured (any of the three Anvil variables or
-`CLAUDE_PLUGIN_DATA` missing) the command still never reaches the model; the
+When the recorder is not configured (neither all three Anvil server
+variables nor `ANVIL_RECORDER_DIR`, or `CLAUDE_PLUGIN_DATA` missing) the command still never reaches the model; the
 reply is `Anvil recorder is not configured, so nothing was recorded.`, and
 Claude Code carries on. A flag with no reason, or one the hook cannot write,
 says nothing was recorded the same way. If the hook cannot run at all (its
@@ -241,9 +369,10 @@ curl -H "Authorization: Bearer $ANVIL_READ_KEY" \
 
 `checkpoint_label` returns the runs with at least one checkpoint carrying that
 label, and only those (see [api-contract.md](api-contract.md#pagination-and-event-notifications)).
-Local recorder storage (`ANVIL_RECORDER_DIR`) does not exist yet; listing
-flagged sessions stored locally is left for when it does. To commit a flagged
-run to a corpus, see [Add a recorded session to a corpus](#add-a-recorded-session-to-a-corpus).
+Runs sealed locally are listed with
+`python3 -m anvil_claude_code.local flagged "$ANVIL_RECORDER_DIR"` (see
+[flagged local runs](#flagged-local-runs)). To commit a flagged run to a
+corpus, see [Add a recorded session to a corpus](#add-a-recorded-session-to-a-corpus).
 
 ### Restore data
 
@@ -399,8 +528,10 @@ or is open to group or others. Files are `0o600`.
 |---|---|
 | `sessions/<session>.jsonl` | Raw hook payloads, snapshots and `/anvil-flag` reasons while the session runs. The same data Claude Code keeps in its transcript, plus edited files' text |
 | `uploading/<session>.<ns>.jsonl` | A buffer handed to the uploader, deleted once read |
-| `results/<session>.<ns>.json` | Run ID, outcome and gap count, no content |
+| `results/<session>.<ns>.json` | Run ID, outcome and gap count, no content; in local mode also the run's path |
 | `capture-gaps.jsonl` | Local capture gaps, no content |
+
+In local mode the sealed runs are in `ANVIL_RECORDER_DIR`, not here.
 
 A session that ends without `SessionEnd` (Claude Code killed) leaves its buffer
 in `sessions/`. It is uploaded, with a capture gap, only when a session with
@@ -729,10 +860,33 @@ in a network namespace with only loopback, for example
   prompt, the second with its credential redacted.
 - `/anvil-flag` with the recorder unconfigured replies that nothing was
   recorded, exits 0, and makes no model request.
+- With only `ANVIL_RECORDER_DIR` set (no Anvil server at all), the session is
+  sealed to one `0o600` `<run_id>.anvil` file in a `0o700` folder, which
+  `verify_importable_recording` accepts as a `sealed_complete` recording with
+  the session's events and no planted credential.
+- With both the server variables and `ANVIL_RECORDER_DIR` set, the run on disk
+  and the run `LocalAnvil` sealed hold equal events, payloads included, once
+  identifiers and timestamps are mapped, and resealing the mapped events with
+  the server's code gives the server's manifest, `payload_sha256` included.
+
+`tests/test_local_mode.py` needs no Claude Code and refuses every socket
+connection (an attempt fails the test). It covers the writer (the run appears
+by a link from a complete `0o600` temporary file, or without hard links by a
+rename over an exclusive placeholder; an existing run is never overwritten; a
+full disk leaves no file; a shared or linked folder is refused), local mode
+end to end through the hook code and the uploader, the same comparison with
+the server as above, a newer unverified version sealed incomplete, an
+unreachable server that still leaves the local run, an unexpected error in
+either destination that leaves the other's run and result, a session past the
+run or archive size limit sealed as a partial `sealed_incomplete` run,
+refused folders, relative paths and project IDs recorded as local gaps, what
+an import would store, and listing flagged local runs.
+`server/tests/test_shared_recording.py` pins the `jsonb` number rendering, and
+its Postgres test checks it against a real database's read-back.
 
 `scripts/verify.sh` does not collect `adapters/`.
 
-Recorded verification: all five end-to-end tests passed for each of `2.1.348`,
+Recorded verification: all nine end-to-end tests passed for each of `2.1.348`,
 `2.1.349`, `2.1.350` and `2.1.351` (the newest published version on
 2026-12-17), each installed into a throwaway npm prefix, run under
 `unshare -n -r` with only loopback up, a fresh `HOME` and

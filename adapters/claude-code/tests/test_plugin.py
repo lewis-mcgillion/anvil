@@ -34,6 +34,7 @@ import pytest
 
 from anvil_claude_code import VERIFIED_CLAUDE_CODE
 from local_anvil import PROJECT, LocalAnvil
+from local_runs import assert_same_run, private, read
 from scripted_model import FINAL_TEXT, RefusingProxy, ScriptedModel
 
 PACKAGE = Path(__file__).resolve().parents[1]
@@ -113,8 +114,9 @@ def _closed_port() -> int:
 class Sandbox:
     """Fresh directories, a scripted model, a refusing proxy and Anvil config."""
 
-    def __init__(self, root: Path, binary: str, anvil_url: str, api_key: str) -> None:
-        self.root, self.binary = root, binary
+    def __init__(self, root: Path, binary: str, anvil_url: str | None, api_key: str,
+                 recorder_dir: Path | None = None) -> None:
+        self.root, self.binary, self.recorder_dir = root, binary, recorder_dir
         self.home, self.config, self.work = root / "home", root / "config", root / "work"
         for path in (self.home, self.config, self.work):
             path.mkdir(parents=True)
@@ -147,12 +149,13 @@ class Sandbox:
             "NO_PROXY": "127.0.0.1",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             "DISABLE_AUTOUPDATER": "1",
-            # The recorder's configuration and the interpreter its hooks use.
-            "ANVIL_URL": self.anvil_url,
-            "ANVIL_API_KEY": self.api_key,
-            "ANVIL_PROJECT_ID": PROJECT,
+            # The interpreter the recorder's hooks use, and its configuration:
+            # an Anvil server, a local recorder folder, or both.
             "ANVIL_RECORDER_PYTHON": sys.executable,
             "PYTHONPATH": str(REPO / "sdk" / "python"),
+            **({"ANVIL_URL": self.anvil_url, "ANVIL_API_KEY": self.api_key, "ANVIL_PROJECT_ID": PROJECT}
+               if self.anvil_url is not None else {}),
+            **({"ANVIL_RECORDER_DIR": str(self.recorder_dir)} if self.recorder_dir is not None else {}),
         }
 
     def claude(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
@@ -594,4 +597,67 @@ def test_flagging_without_a_configured_recorder_says_so_and_does_not_fail(claude
     assert "Anvil recorder is not configured, so nothing was recorded." in events[-1]["result"]
     assert requests == []
     assert not box.data().exists()
+    box.assert_local_only()
+
+
+def test_local_mode_seals_the_session_to_disk_and_sends_nothing(claude_cli, claude_version, tmp_path):
+    key = "anvil-local-key-" + "0465"
+    runs = tmp_path / "runs"
+    with Sandbox(tmp_path, claude_cli, None, key, recorder_dir=runs) as box:
+        box.install()
+        done, events = box.session()
+        assert done.returncode == 0, done.stderr[-2000:]
+        result = box.wait_result()
+
+    assert events[-1]["result"] == FINAL_TEXT
+    assert result["state"] == "sealed" and not result["acknowledged_incomplete"]
+    [path] = runs.iterdir()
+    assert result["path"] == str(path) and path.name == f"{result['run_id']}.anvil"
+    assert private(path) and private(runs)
+    # The server's import verification accepts it: integrity, reseal, policy.
+    recording, stored = read(path)
+    manifest = recording["manifest"]
+    assert manifest["capture_completeness"] == "sealed_complete"
+    assert manifest["execution_outcome"] == "succeeded" and manifest["capture_gaps"] == []
+    assert manifest["event_count"] == len(stored) == result["events"]
+    started = stored[0]["payload"]
+    assert started["adapter"] == "claude-code"
+    assert started["input"]["claude_code_version"] == claude_version
+    assert started["input"]["session_id"] == events[-1]["session_id"]
+    kinds = [event["type"] for event in stored]
+    assert kinds[-1] == "run.completed" and "capture.gap" not in kinds
+    assert [p["tool_name"] for p in payloads(stored, "tool.completed")] == ["Write", "Edit", "Bash"]
+    [end] = checkpoint(stored, "claude_code.working_tree.end")
+    assert [f["path"] for f in end["files"]] == ["README.md", "build.txt", "notes.txt", "secrets.env"]
+    text = json.dumps(recording)
+    for name, value in box.secrets.items():
+        if name != "anvil_key":  # No server, so no capture key is configured or printed.
+            assert value not in text, f"{name} canary was sealed to disk"
+    data = box.data()
+    assert not (data / "capture-gaps.jsonl").exists()
+    assert not list((data / "sessions").glob("*")) and not list((data / "uploading").glob("*"))
+    box.assert_local_only()
+
+
+def test_one_session_sealed_locally_and_by_anvil_is_the_same_run(claude_cli, tmp_path):
+    key = "anvil-both-key-" + "0465"
+    runs = tmp_path / "runs"
+    with LocalAnvil(key) as anvil:
+        with Sandbox(tmp_path, claude_cli, anvil.url, key, recorder_dir=runs) as box:
+            box.install()
+            done, events = box.session()
+            assert done.returncode == 0, done.stderr[-2000:]
+            result = box.wait_result()
+
+    [run_id] = anvil.runs
+    [path] = runs.iterdir()
+    assert result["state"] == "seal_requested" and result["run_id"] == run_id
+    assert result["local"]["state"] == "sealed" and result["local"]["path"] == str(path)
+    assert anvil.runs[run_id]["status"] == "sealed_complete"
+    # Equal events, payloads included, once identifiers and times are mapped,
+    # and the server's seal over them is the server's manifest.
+    recording = assert_same_run(path, anvil.events(run_id), anvil.runs[run_id]["manifest"])
+    text = json.dumps(recording)
+    for name, value in box.secrets.items():
+        assert value not in text, f"{name} canary was sealed to disk"
     box.assert_local_only()

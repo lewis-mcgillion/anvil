@@ -1,0 +1,946 @@
+"""The mandatory capture policy (``anvil_schema.capture_policy``).
+
+The server applies this policy on every write path, and a recorder sealing a
+run without a server (the Claude Code plugin's local mode) applies it too.
+These cases are the pure ``enforce`` cases of the server's
+``server/tests/test_capture_policy.py``, run here against the package itself,
+plus direct cases for the helpers. The server's batch path and its
+linear-time checks stay in the server suite.
+
+The canary is a single recognisable string. Every test asserts it is absent
+from whatever surface is under examination, so a regression shows up as the
+secret itself appearing somewhere, which is the failure that actually matters.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from anvil_schema.capture_policy import (CREDENTIAL_PAIRS, CREDENTIAL_SUFFIXES, CREDENTIAL_WORDS,
+                                         MARKER, MAX_DEPTH, PolicyError, enforce, is_credential_key)
+
+CANARY = "sk-canary0123456789abcdefghij"
+
+
+class TestCredentialKeys:
+    """A credential-named key is removed whatever its value looks like."""
+
+    @pytest.mark.parametrize("key", [
+        "authorization", "Authorization", "api_key", "apiKey", "API-KEY",
+        "access_token", "refresh_token", "id_token", "client_secret", "secret",
+        "password", "passwd", "passphrase", "private_key", "session_key",
+        "cookie", "Set-Cookie", "credential", "bearer",
+    ])
+    def test_a_credential_named_field_never_survives(self, key):
+        result, redacted = enforce("tool.requested", {"arguments": {key: CANARY}})
+        assert CANARY not in json.dumps(result)
+        assert result["arguments"][key] == MARKER
+        assert redacted == [f"/arguments/{key}"]
+
+    def test_a_redacted_field_is_replaced_not_dropped(self):
+        # Dropping it would make a removed credential indistinguishable from
+        # one that was never sent, which hides a real policy violation.
+        result, _ = enforce("tool.requested", {"arguments": {"api_key": CANARY}})
+        assert "api_key" in result["arguments"]
+
+    def test_an_innocent_field_is_untouched(self):
+        result, redacted = enforce("tool.requested",
+                                   {"tool_name": "lookup", "arguments": {"sku": "ABC"}})
+        assert result["arguments"]["sku"] == "ABC"
+        assert redacted == []
+
+    @pytest.mark.parametrize("key", ["tokenizer", "sort_key", "keyboard",
+                                     "secretariat", "cookbook", "authority"])
+    def test_a_key_that_merely_contains_a_credential_word_is_kept(self, key):
+        # A false positive silently destroys real evidence, and nobody finds
+        # out until they need the data, so matching is word-aware.
+        result, redacted = enforce("tool.requested", {"arguments": {key: "value"}})
+        assert result["arguments"][key] == "value"
+        assert redacted == []
+
+
+class TestCredentialValues:
+    """A credential-shaped value is removed even under an innocent key."""
+
+    @pytest.mark.parametrize("value", [
+        "Bearer abcdefghijklmnop",
+        "sk-abcdefghijklmnopqrstuvwx",
+        "AKIA" "IOSFODNN7EXAMPLE",
+        "ghp_abcdefghijklmnopqrstuvwxyz0123",
+        "xoxb-1234567890-abcdefghij",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27u",
+        "-----BEGIN RSA PRIVATE " "KEY-----\nMIIEow==\n-----END RSA PRIVATE " "KEY-----",
+        "api_key=supersecretvalue",
+    ])
+    def test_a_credential_shaped_value_is_removed(self, value):
+        result, redacted = enforce("tool.requested", {"arguments": {"note": value}})
+        assert value not in json.dumps(result)
+        assert redacted == ["/arguments/note"]
+
+    def test_a_credential_inside_prose_is_removed_without_losing_the_prose(self):
+        text = f"retrying with Bearer {'a' * 20} after a timeout"
+        result, _ = enforce("tool.requested", {"arguments": {"note": text}})
+        assert "a" * 20 not in result["arguments"]["note"]
+        assert result["arguments"]["note"].startswith("retrying with ")
+        assert result["arguments"]["note"].endswith(" after a timeout")
+
+    def test_ordinary_text_is_not_mangled(self):
+        prose = "looked up SKU ABC and returned 3 results"
+        result, redacted = enforce("tool.requested", {"arguments": {"note": prose}})
+        assert result["arguments"]["note"] == prose and redacted == []
+
+
+class TestStructures:
+    def test_credentials_are_found_at_any_depth(self):
+        payload = {"arguments": {"a": [{"b": {"headers": {"authorization": CANARY}}}]}}
+        result, redacted = enforce("tool.requested", payload)
+        assert CANARY not in json.dumps(result)
+        assert redacted == ["/arguments/a/0/b/headers/authorization"]
+
+    def test_pointers_escape_reserved_characters(self):
+        result, redacted = enforce("tool.requested", {"arguments": {"a/b~c": {"token": CANARY}}})
+        assert redacted == ["/arguments/a~1b~0c/token"]
+        assert CANARY not in json.dumps(result)
+
+    def test_excessive_nesting_is_refused(self):
+        payload: dict = {"arguments": {}}
+        node = payload["arguments"]
+        for _ in range(80):
+            node["next"] = {}
+            node = node["next"]
+        with pytest.raises(PolicyError):
+            enforce("tool.requested", payload)
+
+    def test_the_callers_payload_is_never_mutated(self):
+        # A rejected batch must not leave a half-scrubbed object behind.
+        payload = {"arguments": {"api_key": CANARY}}
+        enforce("tool.requested", payload)
+        assert payload["arguments"]["api_key"] == CANARY
+
+    def test_non_string_keys_are_refused(self):
+        with pytest.raises(PolicyError):
+            enforce("tool.requested", {"arguments": {1: "value"}})
+
+
+class TestReplayEligibility:
+    """Redacting removes replay eligibility, because the evidence is gone."""
+
+    def test_server_redaction_marks_the_payload_unsafe(self):
+        result, _ = enforce("tool.requested",
+                            {"arguments": {"api_key": CANARY}, "replay_safe": True})
+        assert result["replay_safe"] is False
+
+    def test_an_untouched_payload_keeps_its_declared_eligibility(self):
+        result, _ = enforce("tool.requested",
+                            {"arguments": {"sku": "ABC"}, "replay_safe": True})
+        assert result["replay_safe"] is True
+
+    def test_the_policy_can_never_grant_eligibility(self):
+        result, _ = enforce("tool.requested",
+                            {"arguments": {"sku": "ABC"}, "replay_safe": False})
+        assert result["replay_safe"] is False
+
+    def test_client_declared_redactions_are_preserved(self):
+        # The server cannot observe what was removed before export, and must
+        # not drop that fact from the record.
+        result, _ = enforce("tool.requested",
+                            {"arguments": {"api_key": CANARY}, "redactions": ["/result"]})
+        assert result["redactions"] == ["/arguments/api_key", "/result"]
+
+    def test_a_malformed_redaction_list_is_refused(self):
+        with pytest.raises(PolicyError):
+            enforce("tool.requested", {"arguments": {}, "redactions": "/result"})
+
+
+class TestDeclaredRedactions:
+    """Declared redactions are JSON pointers, never a side channel for data."""
+
+    SECRET = "sk-live-AAAAAAAAAAAAAAAAAAAA"
+
+    @pytest.mark.parametrize("declared", [
+        [SECRET],
+        [f"/{SECRET}"],
+        ["/messages/0", f"/note/{SECRET}"],
+        ["/headers/Bearer abcdefghijklmnop"],
+        [{"a": 1}],
+        [1, "x"],
+        [None],
+        [["/a"]],
+        ["messages/0"],
+        [""],
+        ["/bad~2escape"],
+        ["/trailing~"],
+    ])
+    def test_a_declared_entry_that_is_not_a_clean_pointer_is_refused(self, declared):
+        with pytest.raises(PolicyError) as raised:
+            enforce("message.created", {"content": "hi", "redactions": declared})
+        assert "sk-" not in str(raised.value)
+        assert "Bearer" not in str(raised.value)
+
+    def test_a_secret_declared_as_a_redaction_is_refused_without_quoting_it(self):
+        with pytest.raises(PolicyError) as raised:
+            enforce("message.created", {"redactions": [self.SECRET]})
+        assert "sk-live-" not in str(raised.value)
+
+
+    def test_a_valid_declared_pointer_is_kept(self):
+        result, redacted = enforce("message.created",
+                                   {"content": "hi", "redactions": ["/messages/0/content"]})
+        assert result["redactions"] == ["/messages/0/content"]
+        assert redacted == []
+
+    def test_escaped_and_credential_named_pointers_are_kept(self):
+        declared = ["/a~1b/c~0d", "/arguments/api_key"]
+        result, _ = enforce("tool.requested", {"arguments": {}, "redactions": declared})
+        assert result["redactions"] == sorted(declared)
+
+    def test_declared_pointers_merge_with_the_servers_own(self):
+        result, redacted = enforce("message.created", {
+            "redactions": ["/messages/0/content"], "note": self.SECRET})
+        assert result["redactions"] == ["/messages/0/content", "/note"]
+        assert result["note"] == MARKER
+        assert redacted == ["/note"]
+
+
+
+
+
+class TestErrorsDoNotLeak:
+    def test_a_policy_error_never_quotes_the_payload(self):
+        # An error that quotes what it rejected leaks the exact secret the
+        # policy exists to remove, into logs and into the client's response.
+        with pytest.raises(PolicyError) as raised:
+            enforce("tool.requested", {"arguments": {"api_key": CANARY}, "redactions": CANARY})
+        assert CANARY not in str(raised.value)
+
+
+class TestPrivateKeyBlocks:
+    """The private-key pattern must stay linear on adversarial input."""
+
+    HEADER = "-----BEGIN PRIVATE " "KEY-----"
+
+
+    def test_a_complete_block_inside_prose_is_redacted(self):
+        text = ("before -----BEGIN RSA PRIVATE " "KEY----- MIIEow== "
+                "-----END RSA PRIVATE " "KEY----- after")
+        result, redacted = enforce("message.created",
+                                   {"role": "user", "content": text, "replay_safe": True})
+        assert result["content"] == f"before {MARKER} after"
+        assert "/content" in result["redactions"] and redacted == ["/content"]
+        assert result["replay_safe"] is False
+
+    def test_a_lone_unterminated_header_is_left_alone(self):
+        text = f"{self.HEADER} hello"
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+        assert "redactions" not in result
+
+    def test_each_block_ends_at_its_own_footer(self):
+        block = "-----BEGIN EC PRIVATE " "KEY-----\nabc\n-----END EC PRIVATE " "KEY-----"
+        text = f"{self.HEADER} x {block} middle {block} tail {self.HEADER}"
+        result, _ = enforce("message.created", {"content": text})
+        assert result["content"] == f"{MARKER} middle {MARKER} tail {self.HEADER}"
+
+
+class TestDocumentedCredentialShapes:
+    """#278: credential shapes the policy documents but used to let through."""
+
+    def test_assignments_with_a_credential_word_anywhere_in_the_name(self):
+        payload = {"env": "client_secret=abc123def456 AWS_SECRET_ACCESS_KEY=abcdefghijkl",
+                   "replay_safe": True}
+        result, redacted = enforce("tool.requested", payload)
+        assert "abc123def456" not in result["env"] and "abcdefghijkl" not in result["env"]
+        assert f"client_secret={MARKER}" in result["env"]
+        assert f"AWS_SECRET_ACCESS_KEY={MARKER}" in result["env"]
+        assert redacted == ["/env"] and result["redactions"] == ["/env"]
+        assert result["replay_safe"] is False
+
+    @pytest.mark.parametrize("arguments, secret", [
+        ('{"password": "hunter2hunter2"}', "hunter2hunter2"),
+        ('{"api_key":"zzzz9999yyyy"}', "zzzz9999yyyy"),
+        ('{"auth": {"clientSecret": "s3cr3tvalue"}}', "s3cr3tvalue"),
+    ])
+    def test_a_json_encoded_credential_inside_a_string(self, arguments, secret):
+        result, redacted = enforce("tool.requested", {"arguments": arguments})
+        assert secret not in result["arguments"]
+        assert MARKER in result["arguments"]
+        assert isinstance(result["arguments"], str)
+        assert redacted == ["/arguments"]
+
+    def test_the_redacted_string_keeps_its_shape(self):
+        result, _ = enforce("tool.requested", {"a": '{"password": "hunter2hunter2", "n": 1}',
+                                                "b": "user=bob password: hunter2hunter2 x"})
+        assert result["a"] == f'{{"password": "{MARKER}", "n": 1}}'
+        assert result["b"] == f"user=bob password: {MARKER} x"
+
+    def test_a_credential_named_header_pair_loses_its_value_but_keeps_its_name(self):
+        payload = {"headers": [{"name": "X-Api-Key", "value": "abcd1234efgh"}]}
+        result, redacted = enforce("tool.requested", payload)
+        assert result["headers"][0] == {"name": "X-Api-Key", "value": MARKER}
+        assert redacted == ["/headers/0/value"]
+        assert result["redactions"] == ["/headers/0/value"]
+
+    def test_a_credential_named_pair_at_the_payload_root(self):
+        result, redacted = enforce("tool.requested", {"name": "Authorization", "value": "x" * 12})
+        assert result["value"] == MARKER and result["name"] == "Authorization"
+        assert redacted == ["/value"]
+
+    @pytest.mark.parametrize("name", ["Content-Type", "Accept", "X-Request-ID"])
+    def test_an_innocent_header_pair_is_untouched(self, name):
+        payload = {"headers": [{"name": name, "value": "application/json"}]}
+        result, redacted = enforce("tool.requested", payload)
+        assert result == payload and redacted == []
+
+    def test_the_password_in_url_userinfo(self):
+        result, redacted = enforce("tool.requested",
+                                   {"url": "https://admin:s3cretpw99@db.internal/x"})
+        assert "s3cretpw99" not in result["url"]
+        assert result["url"].endswith("@db.internal/x")
+        assert result["url"].startswith("https://admin:")
+        assert redacted == ["/url"]
+
+    @pytest.mark.parametrize("url", [
+        "https://db.internal:5432/x?user=admin",
+        "https://admin@db.internal/x",
+        "mailto:someone@example.com",
+    ])
+    def test_a_url_without_a_password_is_untouched(self, url):
+        result, redacted = enforce("tool.requested", {"url": url})
+        assert result["url"] == url and redacted == []
+
+    def test_innocent_names_stay_as_they_are(self):
+        payload = {"tokenizer": "bpe", "sort_key": "a",
+                   "cfg": "tokenizer=bpe-large-v2 sort_key=created_at_desc",
+                   "replay_safe": True}
+        result, redacted = enforce("tool.requested", payload)
+        assert result == payload and redacted == []
+
+
+
+class TestMoreCredentialShapes:
+    """#446: quoted values, glued names, Basic auth and YAML block scalars."""
+
+    @pytest.mark.parametrize("text, kept, secret", [
+        ('export AWS_SECRET_ACCESS_KEY="wJalrXUtnFEMIK7MDENG"', "export AWS_SECRET_ACCESS_KEY=",
+         "wJalrXUtnFEMIK7MDENG"),
+        ('DB_PASSWORD="correct horse battery staple"', "DB_PASSWORD=", "correct horse"),
+        ("API_TOKEN='tok-1234567890'", "API_TOKEN=", "tok-1234567890"),
+        ('password: "hunter2hunter2"', "password: ", "hunter2hunter2"),
+        ("client_secret = 'abc def ghi'", "client_secret = ", "abc def ghi"),
+    ])
+    def test_a_quoted_value_after_a_credential_name(self, text, kept, secret):
+        result, redacted = enforce("tool.requested", {"cmd": text, "replay_safe": True})
+        assert secret not in result["cmd"]
+        assert result["cmd"].startswith(kept)
+        assert MARKER in result["cmd"]
+        assert redacted == ["/cmd"] and result["replay_safe"] is False
+
+    def test_the_quotes_and_the_rest_of_the_line_are_kept(self):
+        result, _ = enforce("tool.requested",
+                            {"cmd": "A_TOKEN='abcdefgh' B_PASSWORD=\"ijklmnop\" ./run.sh"})
+        assert result["cmd"] == f"A_TOKEN='{MARKER}' B_PASSWORD=\"{MARKER}\" ./run.sh"
+
+    @pytest.mark.parametrize("text", [
+        'tokenizer="bpe-large-v2"', "sort_key='created_at_desc'",
+        'max_tokens="409600"', 'model: "claude-opus-5"', 'password: "short"',
+    ])
+    def test_a_quoted_value_after_an_innocent_or_short_value_is_kept(self, text):
+        result, redacted = enforce("tool.requested", {"cmd": text})
+        assert result["cmd"] == text and redacted == []
+
+    @pytest.mark.parametrize("text, kept", [
+        ("PGPASSWORD=s3cretpw99 psql -h db", "PGPASSWORD="),
+        ("MYSQLPASSWD=s3cretpw99", "MYSQLPASSWD="),
+        ("GITHUBTOKEN=abcdefgh1234", "GITHUBTOKEN="),
+        ("APPSECRET: abcdefgh1234", "APPSECRET: "),
+        ('PGPASSWORD="s3cret pw99"', "PGPASSWORD="),
+    ])
+    def test_a_credential_word_glued_to_the_end_of_a_name(self, text, kept):
+        result, redacted = enforce("tool.requested", {"env": text})
+        assert "s3cret" not in result["env"] and "abcdefgh1234" not in result["env"]
+        assert result["env"].startswith(kept + ("\"" if '"' in text else "") + MARKER)
+        assert redacted == ["/env"]
+
+    def test_a_glued_credential_key_is_redacted_too(self):
+        result, redacted = enforce("tool.requested", {"env": {"PGPASSWORD": "s3cretpw99"}})
+        assert result["env"]["PGPASSWORD"] == MARKER and redacted == ["/env/PGPASSWORD"]
+
+    @pytest.mark.parametrize("name", [
+        "max_tokens", "tokenizer", "tokens", "maxtokens", "num_tokens", "sort_key",
+        "secretariat", "passwordless", "tokenize", "secrets_manager_region",
+    ])
+    def test_a_name_that_only_contains_a_credential_word_is_kept(self, name):
+        payload = {"cfg": f"{name}=abcdefgh1234", name: "abcdefgh1234"}
+        result, redacted = enforce("tool.requested", payload)
+        assert result == payload and redacted == []
+
+    @pytest.mark.parametrize("text, kept", [
+        ("Authorization: Basic dXNlcjpwYXNzd29yZA==", "Authorization: Basic "),
+        ("curl -H 'authorization: basic dXNlcjpwYXNzd29yZA==' x", "curl -H 'authorization: basic "),
+        ("Proxy-Authorization: Basic dXNlcjpwYXNzd29yZA== next", "Proxy-Authorization: Basic "),
+    ])
+    def test_basic_authorization_credentials(self, text, kept):
+        result, redacted = enforce("tool.requested", {"log": text})
+        assert "dXNlcjpwYXNzd29yZA" not in result["log"]
+        assert result["log"].startswith(kept + MARKER)
+        assert redacted == ["/log"]
+
+    @pytest.mark.parametrize("text", [
+        "Basic information about the account",
+        "the basic authorization model is described below",
+        "WWW-Authenticate: Basic realm=example",
+    ])
+    def test_the_word_basic_on_its_own_is_kept(self, text):
+        result, redacted = enforce("tool.requested", {"log": text})
+        assert result["log"] == text and redacted == []
+
+    @pytest.mark.parametrize("indicator", ["|", ">", "|-", ">+", "|2"])
+    def test_a_yaml_block_scalar_under_a_credential_name(self, indicator):
+        text = (f"db:\n  host: db.internal\n  password: {indicator}\n"
+                "    correct horse\n\n    battery staple\n  port: 5432\n")
+        result, redacted = enforce("tool.requested", {"config": text})
+        assert "horse" not in result["config"] and "staple" not in result["config"]
+        assert result["config"] == (f"db:\n  host: db.internal\n  password: {indicator}\n"
+                                    f"    {MARKER}\n  port: 5432\n")
+        assert redacted == ["/config"]
+
+    def test_a_yaml_block_at_the_end_of_the_string(self):
+        result, _ = enforce("tool.requested", {"config": "client_secret: |\n  abcdefgh\n  ijkl"})
+        assert result["config"] == f"client_secret: |\n  {MARKER}"
+
+    @pytest.mark.parametrize("text", [
+        "description: |\n  a long multi-line\n  description\n",
+        "tokenizer: >\n  bpe-large-v2\n",
+        "password: |\n  short\nnext: 1\n",
+        "password: |\nnot_indented: value\n",
+    ])
+    def test_an_innocent_short_or_empty_yaml_block_is_kept(self, text):
+        result, redacted = enforce("tool.requested", {"config": text})
+        assert result["config"] == text and redacted == []
+
+
+
+class TestCredentialShapeBoundaries:
+    """#447 review: YAML list items, Basic across lines, and each floor pinned."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("users:\n  - password: |\n      supersecretvalue\n    role: admin\n    name: bob\n",
+         f"users:\n  - password: |\n      {MARKER}\n    role: admin\n    name: bob\n"),
+        ("apps:\n  - client_secret: >\n      abcdefghijkl\n    scope: read\n  - name: other\n",
+         f"apps:\n  - client_secret: >\n      {MARKER}\n    scope: read\n  - name: other\n"),
+        ("- password: |-\n    supersecretvalue\n  role: admin\n",
+         f"- password: |-\n    {MARKER}\n  role: admin\n"),
+    ])
+    def test_a_yaml_list_item_block_ends_at_the_key_column(self, text, expected):
+        result, redacted = enforce("tool.requested", {"config": text})
+        assert result["config"] == expected and redacted == ["/config"]
+
+    def test_a_yaml_block_in_a_nested_map_keeps_its_siblings(self):
+        text = ("a:\n  b:\n    password: |\n      supersecretvalue\n"
+                "    user: bob\n  c: 1\nd: 2\n")
+        result, _ = enforce("tool.requested", {"config": text})
+        assert result["config"] == ("a:\n  b:\n    password: |\n      "
+                                    f"{MARKER}\n    user: bob\n  c: 1\nd: 2\n")
+
+    def test_a_yaml_block_header_with_a_comment(self):
+        result, _ = enforce("tool.requested",
+                            {"config": "password: |  # database\n  supersecretvalue\nport: 1\n"})
+        assert result["config"] == f"password: |  # database\n  {MARKER}\nport: 1\n"
+
+    def test_a_walked_yaml_block_is_not_scanned_again(self):
+        text = "password: |\n  api_token: |\n    abcdefghijkl\nport: 1\n"
+        result, _ = enforce("tool.requested", {"config": text})
+        assert result["config"] == f"password: |\n  {MARKER}\nport: 1\n"
+
+    @pytest.mark.parametrize("text, redacted_expected", [
+        ("password: |\n  ab\n  cd\n", False),
+        ("password: |\n      ab\n\n      cd\n", False),
+        ("password: |\n  abc\n  def\n", True),
+        ("password: |\n  abcdef\n", True),
+        ("password: |\n  abcde\n", False),
+    ])
+    def test_the_yaml_floor_counts_value_characters_only(self, text, redacted_expected):
+        result, redacted = enforce("tool.requested", {"config": text})
+        assert (redacted == ["/config"]) is redacted_expected
+        assert (result["config"] != text) is redacted_expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ('password: "abcdef"', f'password: "{MARKER}"'),
+        ('password: "abcde"', 'password: "abcde"'),
+        ("password: 'abcdef'", f"password: '{MARKER}'"),
+    ])
+    def test_the_quoted_value_floor_is_six_characters(self, text, expected):
+        result, _ = enforce("tool.requested", {"cmd": text})
+        assert result["cmd"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("Authorization: Basic dXNl", f"Authorization: Basic {MARKER}"),
+        ("Authorization: Basic dXN", "Authorization: Basic dXN"),
+    ])
+    def test_the_basic_floor_is_four_characters(self, text, expected):
+        result, _ = enforce("tool.requested", {"log": text})
+        assert result["log"] == expected
+
+    def test_a_quoted_basic_value_after_a_quoted_name(self):
+        # A Python dict repr: no other rule matches a single-quoted name, so
+        # only the optional quote before `Basic` removes this credential.
+        text = "{'Authorization': 'Basic dXNlcjpwYXNz'}"
+        result, _ = enforce("tool.requested", {"log": text})
+        assert result["log"] == f"{{'Authorization': 'Basic {MARKER}'}}"
+
+    @pytest.mark.parametrize("text", [
+        "Authorization: Basic\nContent-Type: application/json",
+        "Authorization: basic\nUsername: alice",
+        "Authorization: Basic\r\nContent-Type: application/json",
+    ])
+    def test_basic_does_not_reach_the_next_line(self, text):
+        result, redacted = enforce("tool.requested", {"log": text})
+        assert result["log"] == text and redacted == []
+
+    def test_basic_followed_by_a_tab_is_redacted(self):
+        result, _ = enforce("tool.requested", {"log": "Authorization: Basic\tdXNlcjpwYXNz\nX: y"})
+        assert result["log"] == f"Authorization: Basic\t{MARKER}\nX: y"
+
+
+
+class TestShieldedCredentials:
+    """#448: a non-credential assignment's value must not hide a credential."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("curl https://h/p?access_token=SECRETVALUE123&x=1",
+         f"curl https://h/p?access_token={MARKER}&x=1"),
+        ("env: DB_PASSWORD=SECRETVALUE123", f"env: DB_PASSWORD={MARKER}"),
+        ("see https://h/cb?client_secret=SECRETVALUE123",
+         f"see https://h/cb?client_secret={MARKER}"),
+        ("GET /cb?refresh_token=SECRETVALUE123", f"GET /cb?refresh_token={MARKER}"),
+        ("redirect:https://h/#id_token=SECRETVALUE123", f"redirect:https://h/#id_token={MARKER}"),
+    ])
+    def test_a_credential_inside_an_innocent_value_is_redacted(self, text, expected):
+        result, redacted = enforce("tool.requested", {"log": text, "replay_safe": True})
+        assert result["log"] == expected
+        assert redacted == ["/log"] and result["replay_safe"] is False
+
+    def test_only_the_credential_parameters_of_a_query_string_are_redacted(self):
+        text = ("https://h/cb?code=abcdef123&state=xyz987654&refresh_token=SECRETVALUE123"
+                "&scope=openid+profile&id_token=OTHERSECRET99&page=2")
+        result, _ = enforce("tool.requested", {"url": text})
+        assert result["url"] == (f"https://h/cb?code=abcdef123&state=xyz987654"
+                                 f"&refresh_token={MARKER}&scope=openid+profile"
+                                 f"&id_token={MARKER}&page=2")
+
+    @pytest.mark.parametrize("text, expected", [
+        ("x=y=DB_PASSWORD=SECRETVALUE123", f"x=y=DB_PASSWORD={MARKER}"),
+        ("cmd: env API_TOKEN=SECRETVALUE123 run", f"cmd: env API_TOKEN={MARKER} run"),
+        ("args=--url=https://h/?api_key=SECRETVALUE123",
+         f"args=--url=https://h/?api_key={MARKER}"),
+        ("a='DB_PASSWORD=\"SECRETVALUE123\"'", f"a='DB_PASSWORD=\"{MARKER}\"'"),
+    ])
+    def test_a_credential_nested_in_an_assignment_chain_is_redacted(self, text, expected):
+        result, _ = enforce("tool.requested", {"log": text})
+        assert result["log"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        # A credential that the plain assignment rule finds keeps its whole
+        # value, `&` and all: `&x=1` may be part of the password.
+        ("password=abcdefgh&x=1", f"password={MARKER}"),
+        ("password=abc&defghij", f"password={MARKER}"),
+        ("password=abcdefgh&&x", f"password={MARKER}"),
+        ("password=abcdefgh& x=1", f"password={MARKER} x=1"),
+        # Inside an innocent value, a query parameter's value ends at the
+        # `&` that starts the next parameter, unless too little is left.
+        ("see https://h/p?password=abcdefgh&x=1", f"see https://h/p?password={MARKER}&x=1"),
+        ("see https://h/p?password=abc&defghij", f"see https://h/p?password={MARKER}"),
+        ("see https://h/login?password=12345&user=bob", f"see https://h/login?password={MARKER}"),
+        # Outside a query string, `&name=` stays in the value.
+        ("env: DB_PASSWORD=pA5xyz&w0rd=Zx9q7", f"env: DB_PASSWORD={MARKER}"),
+    ])
+    def test_an_ampersand_ends_a_value_only_between_hidden_query_parameters(self, text, expected):
+        result, _ = enforce("tool.requested", {"log": text})
+        assert result["log"] == expected
+
+    @pytest.mark.parametrize("text", [
+        "https://h/search?q=tokenizer&sort_key=created_at_desc&page=2",
+        "https://db.internal:5432/x?user=admin&sslmode=require",
+        "env: TOKENIZER=bpe-large-v2 SORT_KEY=created_at_desc",
+        "x=y=z=tokenizer=bpe-large-v2",
+        "https://h/p?max_tokens=4096&auth=none",
+    ])
+    def test_innocent_query_strings_and_chains_are_kept(self, text):
+        result, redacted = enforce("tool.requested", {"log": text})
+        assert result["log"] == text and redacted == []
+
+    def test_url_userinfo_with_a_credential_named_user_keeps_the_host(self):
+        text = "https://oauth2accesstoken:ya29secretvalue@gcr.io/v2/x"
+        result, _ = enforce("tool.requested", {"url": text})
+        assert result["url"] == f"https://oauth2accesstoken:{MARKER}@gcr.io/v2/x"
+
+
+
+
+class TestRedactionKeepsEverythingMainRedacted:
+    """#449 review: finding hidden credentials must not lose any that the
+    plain assignment rules already removed."""
+
+    @pytest.mark.parametrize("text, secret", [
+        ('credentials: DB_PASSWORD="correct horse battery staple"', "correct horse battery staple"),
+        ("secret: API_TOKEN='abc def ghi jkl'", "abc def ghi jkl"),
+        ('auth: password="hunter2 hunter2"', "hunter2 hunter2"),
+        ('Authorization: password="quoted secret"', "quoted secret"),
+    ])
+    def test_a_quoted_value_after_a_bare_credential_value_is_redacted(self, text, secret):
+        result, redacted = enforce("tool.requested", {"log": text})
+        assert secret not in result["log"] and redacted == ["/log"]
+
+    @pytest.mark.parametrize("text, expected", [
+        ("redis://password='correct horse battery'", f"redis://password='{MARKER}'"),
+        ("postgres://token: SECRETVALUE123", f"postgres://token: {MARKER}"),
+        (" ://api_key: SECRETVALUE123", f" ://api_key: {MARKER}"),
+        ("\u00e9://DB_PASSWORD:SECRETVALUE123", f"\u00e9://DB_PASSWORD:{MARKER}"),
+        ("url= ://api_key=SECRETVALUE123", f"url= ://api_key={MARKER}"),
+        ("redis://token=SECRETVALUE123/0", f"redis://token={MARKER}"),
+    ])
+    def test_a_credential_name_straight_after_a_scheme_is_judged(self, text, expected):
+        result, _ = enforce("tool.requested", {"log": text})
+        assert result["log"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("export DB_PASSWORD=pA5&w0rd=Zx9q7", f"export DB_PASSWORD={MARKER}"),
+        ("?password=12345&user=bob", f"?password={MARKER}"),
+        ("'token:abc12&page=2", f"'token:{MARKER}"),
+        ("access_token=SECRETVALUE123&page=2", f"access_token={MARKER}"),
+    ])
+    def test_a_password_holding_an_ampersand_parameter_is_redacted_whole(self, text, expected):
+        result, _ = enforce("tool.requested", {"log": text})
+        assert result["log"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("env: password=abc:token=defghijk", f"env: password={MARKER}"),
+        ("env: password=abcdef&token=ghijklmn", f"env: password={MARKER}"),
+        ("env: DB_PASSWORD=x=api_key=abcdefgh", f"env: DB_PASSWORD={MARKER}"),
+    ])
+    def test_a_name_inside_a_credential_value_is_replaced_with_it(self, text, expected):
+        result, _ = enforce("tool.requested", {"log": text})
+        assert result["log"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("https://bob:token=abcdefgh@host/x", f"https://bob:{MARKER}@host/x"),
+        ("env: https://oauth2accesstoken:ya29secretvalue@gcr.io/v2/x",
+         f"env: https://oauth2accesstoken:{MARKER}@gcr.io/v2/x"),
+        ("redis://token:abcdefgh@cache:6379/0", f"redis://token:{MARKER}@cache:6379/0"),
+    ])
+    def test_url_userinfo_keeps_its_host(self, text, expected):
+        result, _ = enforce("tool.requested", {"log": text})
+        assert result["log"] == expected
+
+
+class TestCredentialKeyRule:
+    """``is_credential_key`` directly: words, glued suffixes and word pairs."""
+
+    @pytest.mark.parametrize("key", sorted(CREDENTIAL_WORDS))
+    def test_every_credential_word_is_a_credential_name(self, key):
+        assert is_credential_key(key) is True
+        assert is_credential_key(key.upper()) is True
+        assert is_credential_key(f"x_{key}") is True
+
+    @pytest.mark.parametrize("pair", sorted(CREDENTIAL_PAIRS))
+    def test_every_word_pair_is_a_credential_name_in_each_spelling(self, pair):
+        left, right = pair.split()
+        for spelling in (f"{left}_{right}", f"{left}-{right}", f"{left}{right.capitalize()}",
+                         f"{left.upper()}_{right.upper()}", f"my {left} {right} here"):
+            assert is_credential_key(spelling) is True, spelling
+
+    @pytest.mark.parametrize("pair", sorted(
+        pair for pair in CREDENTIAL_PAIRS
+        if not any(word in CREDENTIAL_WORDS or word.endswith(CREDENTIAL_SUFFIXES)
+                   for word in pair.split())))
+    def test_a_pair_split_by_another_word_is_not(self, pair):
+        # Pairs with a word that is a credential on its own are left out.
+        left, right = pair.split()
+        assert is_credential_key(f"{left}_other_{right}") is False
+        assert is_credential_key(f"{right}_{left}") is False
+
+    @pytest.mark.parametrize("suffix", CREDENTIAL_SUFFIXES)
+    def test_a_word_ending_in_a_suffix_is_a_credential_name(self, suffix):
+        assert is_credential_key(f"PG{suffix.upper()}") is True
+        assert is_credential_key(f"pg{suffix}") is True
+
+    @pytest.mark.parametrize("key", [
+        "", "key", "monkey", "oauth", "sort_key", "tokenizer", "max_tokens", "passwordless",
+        "secretariat", "keyboard", "authority", "cookbook", "api", "private", "session",
+        "Content-Type", "x-request-id", "123", "_", "set", "access",
+    ])
+    def test_ordinary_names_are_not(self, key):
+        assert is_credential_key(key) is False
+
+    def test_camel_case_is_split_into_words(self):
+        assert is_credential_key("apiKey") is True
+        assert is_credential_key("privateKey") is True
+        assert is_credential_key("setCookie") is True
+        assert is_credential_key("XApiKey") is False  # one word: `xapi` then `key`
+        assert is_credential_key("x2ApiKey") is True
+        assert is_credential_key("x2Api3Key") is False  # `api3` is not `api`
+
+
+class TestEnforceShape:
+    """What ``enforce`` returns, field by field."""
+
+    def test_nothing_redacted_adds_no_bookkeeping(self):
+        payload = {"tool_name": "t", "arguments": {"n": 1, "f": 1.5, "b": True, "z": None}}
+        result, redacted = enforce("tool.requested", payload)
+        assert result == payload and result is not payload
+        assert redacted == [] and "redactions" not in result and "replay_safe" not in result
+
+    def test_redaction_without_a_declared_flag_marks_the_payload_unsafe(self):
+        result, redacted = enforce("tool.requested", {"api_key": CANARY})
+        assert result == {"api_key": MARKER, "redactions": ["/api_key"], "replay_safe": False}
+        assert redacted == ["/api_key"]
+
+    def test_a_declared_flag_is_coerced_to_a_boolean(self):
+        result, _ = enforce("tool.requested", {"a": "b", "replay_safe": 1})
+        assert result["replay_safe"] is True
+        result, _ = enforce("tool.requested", {"a": "b", "replay_safe": 0})
+        assert result["replay_safe"] is False
+
+    def test_a_declared_empty_redaction_list_is_dropped(self):
+        result, redacted = enforce("tool.requested", {"a": "b", "redactions": []})
+        assert result == {"a": "b"} and redacted == []
+
+    def test_declared_none_redactions_are_treated_as_absent(self):
+        result, _ = enforce("tool.requested", {"a": "b", "redactions": None})
+        assert result == {"a": "b"}
+
+    def test_a_declared_null_flag_is_dropped(self):
+        result, _ = enforce("tool.requested", {"a": "b", "replay_safe": None})
+        assert result == {"a": "b"}
+        result, _ = enforce("tool.requested", {"api_key": "x", "replay_safe": None})
+        assert result["replay_safe"] is False
+
+    def test_redacted_pointers_are_sorted_and_unique(self):
+        payload = {"z": {"token": "x"}, "a": {"password": "y"}, "m": [CANARY, CANARY]}
+        result, redacted = enforce("tool.requested", payload)
+        assert redacted == ["/a/password", "/m/0", "/m/1", "/z/token"]
+        assert result["redactions"] == redacted
+        result, _ = enforce("tool.requested", {**payload, "redactions": ["/z/token", "/b"]})
+        assert result["redactions"] == ["/a/password", "/b", "/m/0", "/m/1", "/z/token"]
+
+    def test_list_items_and_non_strings_are_scrubbed_in_place(self):
+        payload = {"items": [1, None, True, 2.5, CANARY, {"secret": 3}, ["x", CANARY]]}
+        result, redacted = enforce("tool.requested", payload)
+        assert result["items"] == [1, None, True, 2.5, MARKER, {"secret": MARKER}, ["x", MARKER]]
+        assert redacted == ["/items/4", "/items/5/secret", "/items/6/1"]
+
+    def test_a_root_credential_key_is_replaced_whatever_its_value(self):
+        result, redacted = enforce("tool.requested", {"token": {"nested": [1, 2]}, "n": 1})
+        assert result["token"] == MARKER and result["n"] == 1
+        assert redacted == ["/token"]
+
+    def test_a_nested_credential_key_is_replaced_whatever_its_value(self):
+        result, redacted = enforce("tool.requested", {"a": {"password": {"deep": CANARY}}})
+        assert result["a"]["password"] == MARKER and redacted == ["/a/password"]
+
+    def test_a_root_non_string_key_is_refused(self):
+        with pytest.raises(PolicyError, match="^payload object keys must be strings$"):
+            enforce("tool.requested", {1: "value"})
+
+    def test_a_nested_non_string_key_is_refused(self):
+        with pytest.raises(PolicyError, match="^payload object keys must be strings$"):
+            enforce("tool.requested", {"a": {"b": {2: "x"}}})
+
+    @pytest.mark.parametrize("key, pointer", [
+        ("a/b", "/a~1b"), ("a~b", "/a~0b"), ("~/", "/~0~1"), ("~1", "/~01"), ("plain", "/plain"),
+    ])
+    def test_pointer_tokens_escape_tilde_before_slash(self, key, pointer):
+        _, redacted = enforce("tool.requested", {key: CANARY})
+        assert redacted == [pointer]
+        _, nested = enforce("tool.requested", {"x": {key: CANARY}})
+        assert nested == ["/x" + pointer]
+
+    def test_a_header_pair_needs_a_string_name_and_a_value(self):
+        for pair in ({"name": "Authorization"}, {"name": 1, "value": CANARY[3:]},
+                     {"name": None, "value": "x" * 12}):
+            result, redacted = enforce("tool.requested", {"h": pair})
+            assert result["h"] == pair and redacted == []
+        result, redacted = enforce("tool.requested", {"h": {"name": "Cookie", "value": 7}})
+        assert result["h"] == {"name": "Cookie", "value": MARKER} and redacted == ["/h/value"]
+
+    def test_an_innocent_root_header_pair_keeps_its_value(self):
+        payload = {"name": "Accept", "value": "application/json"}
+        assert enforce("tool.requested", payload) == (payload, [])
+
+
+class TestNestingLimit:
+    """``MAX_DEPTH`` is the deepest a value may sit below a root field."""
+
+    @staticmethod
+    def nested(levels: int, leaf):
+        node = leaf
+        for _ in range(levels):
+            node = {"n": node}
+        return {"root": node}
+
+    def test_the_limit_itself_is_accepted(self):
+        payload = self.nested(MAX_DEPTH, "leaf")
+        result, _ = enforce("tool.requested", payload)
+        assert result == payload
+
+    def test_one_level_past_the_limit_is_refused(self):
+        with pytest.raises(PolicyError, match="^payload exceeds maximum nesting depth$"):
+            enforce("tool.requested", self.nested(MAX_DEPTH + 1, "leaf"))
+
+    def test_lists_count_towards_the_limit(self):
+        node = "leaf"
+        for _ in range(MAX_DEPTH + 1):
+            node = [node]
+        with pytest.raises(PolicyError, match="^payload exceeds maximum nesting depth$"):
+            enforce("tool.requested", {"root": node})
+        node = "leaf"
+        for _ in range(MAX_DEPTH):
+            node = [node]
+        assert enforce("tool.requested", {"root": node})[0] == {"root": node}
+
+
+class TestDeclaredRedactionErrors:
+    def test_a_non_list_is_refused_with_the_pointer_message(self):
+        with pytest.raises(PolicyError, match="^redactions must be a list of JSON pointers$"):
+            enforce("tool.requested", {"redactions": {"/a": 1}})
+
+    def test_a_non_pointer_entry_is_refused_with_the_pointer_message(self):
+        with pytest.raises(PolicyError, match="^redactions must be a list of JSON pointers$"):
+            enforce("tool.requested", {"redactions": ["/a", "b"]})
+
+    def test_a_credential_shaped_pointer_is_refused_with_its_own_message(self):
+        with pytest.raises(PolicyError,
+                           match="^redactions must not contain credential-shaped values$"):
+            enforce("tool.requested", {"redactions": ["/x/api_key=abcdefghijk"]})
+
+    @pytest.mark.parametrize("pointer", ["/", "//", "/a/b", "/~0", "/~1", "/a~0b~1c", "/0/1"])
+    def test_well_formed_pointers_are_kept(self, pointer):
+        result, _ = enforce("tool.requested", {"redactions": [pointer]})
+        assert result["redactions"] == [pointer]
+
+
+class TestStringRules:
+    """Exact outputs for each rule in ``_redact_values``, one at a time."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("Bearer abcdefgh", MARKER),
+        ("bearer   abcdefgh==", MARKER),
+        ("Bearer abcdefg", "Bearer abcdefg"),
+        ("sk-" + "a" * 16, MARKER),
+        ("sk-" + "a" * 15, "sk-" + "a" * 15),
+        ("AKIA" + "A" * 16, MARKER),
+        ("ASIA" + "7" * 16, MARKER),
+        ("AKIA" + "A" * 15, "AKIA" + "A" * 15),
+        ("gho_" + "a" * 16, MARKER),
+        ("ghx_" + "a" * 16, "ghx_" + "a" * 16),
+        ("xoxp-" + "a" * 10, MARKER),
+        ("xoxp-" + "a" * 9, "xoxp-" + "a" * 9),
+        ("eyJ" + "a" * 8 + "." + "b" * 8 + "." + "c" * 8, MARKER),
+        ("eyJ" + "a" * 7 + "." + "b" * 8 + "." + "c" * 8, "eyJ" + "a" * 7 + "." + "b" * 8 + "." + "c" * 8),
+    ])
+    def test_credential_value_patterns(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ('"token": "abcdef"', f'"token": "{MARKER}"'),
+        ('"token":"a\\"bcdef"', f'"token":"{MARKER}"'),
+        ('"tokenizer": "abcdef"', '"tokenizer": "abcdef"'),
+        ('"token": "a"', f'"token": "{MARKER}"'),
+        ("token=abcdef", f"token={MARKER}"),
+        ("token=abcde", "token=abcde"),
+        ("token = abcdef, next", f"token = {MARKER}, next"),
+        ("token: abcdef;x", f"token: {MARKER};x"),
+        ("xtoken=abcdef", f"xtoken={MARKER}"),
+        ("a.token=abcdef", f"a.token={MARKER}"),
+        ("token='abcdef'", f"token='{MARKER}'"),
+        ('token="abcdef"', f'token="{MARKER}"'),
+        ("token='abc\ndef'", "token='abc\ndef'"),
+    ])
+    def test_assignment_rules(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("https://u:p@h", f"https://u:{MARKER}@h"),
+        ("postgresql+psycopg://user:pa ss@h", "postgresql+psycopg://user:pa ss@h"),
+        ("git+ssh://u:secretvalue@h/r", f"git+ssh://u:{MARKER}@h/r"),
+        ("1https://u:pw@h", "1https://u:pw@h"),
+        ("https://:pw@h", f"https://:{MARKER}@h"),
+    ])
+    def test_url_password_rule(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("Authorization=Basic dXNlcjpw", f"Authorization=Basic {MARKER}"),
+        ('authorization: "Basic dXNlcjpw==', f'authorization: "Basic {MARKER}'),
+        ("Authorization:Basic  dXNlcjpw=", f"Authorization:Basic  {MARKER}"),
+        ("Authorization: Basic dXNlcjpw=== x", f"Authorization: Basic {MARKER}= x"),
+        ("WWW-Authenticate: Basic dXNlcjpw", "WWW-Authenticate: Basic dXNlcjpw"),
+    ])
+    def test_basic_authorization_rule(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected
+
+    def test_a_crlf_yaml_block_keeps_its_line_endings(self):
+        text = "password: |\r\n  abcdefgh\r\nport: 1\r\n"
+        assert enforce("x", {"v": text})[0]["v"] == f"password: |\r\n  {MARKER}\r\nport: 1\r\n"
+
+    def test_a_yaml_header_without_a_line_break_is_left_alone(self):
+        assert enforce("x", {"v": "password: |"})[0]["v"] == "password: |"
+
+    def test_yaml_trailing_blank_lines_stay_outside_the_block(self):
+        text = "password: |\n  abcdefgh\n\n\nport: 1\n"
+        assert enforce("x", {"v": text})[0]["v"] == f"password: |\n  {MARKER}\n\n\nport: 1\n"
+
+    def test_yaml_content_indent_is_the_first_lines(self):
+        text = "password: >\n\t\tabc\n    defgh\nx: 1\n"
+        assert enforce("x", {"v": text})[0]["v"] == f"password: >\n\t\t{MARKER}\nx: 1\n"
+
+    @pytest.mark.parametrize("text, redacted_expected", [
+        # Only line breaks end a line: other trailing characters are value.
+        ("password: |\n  abcdeX\n", True),
+        ("password: |\n  abcde\n  \x0c\n", True),
+        # Only spaces and tabs indent: a form feed is value, not indentation,
+        # so this line is not indented past the name and ends the block.
+        ("password: |\n\x0cabcdefgh\n", False),
+        # Indentation is spaces and tabs only: every other character counts.
+        ("password: |\n  Xabcde\n", True),
+    ])
+    def test_yaml_lines_split_on_line_breaks_and_indent_on_blanks(self, text, redacted_expected):
+        result, redacted = enforce("x", {"v": text})
+        assert (redacted == ["/v"]) is redacted_expected
+        assert (result["v"] != text) is redacted_expected
+
+    def test_two_yaml_blocks_are_both_redacted(self):
+        text = "password: |\n  abcdefgh\ntoken: |\n  ijklmnop\nx: 1\n"
+        assert enforce("x", {"v": text})[0]["v"] == (
+            f"password: |\n  {MARKER}\ntoken: |\n  {MARKER}\nx: 1\n")
+
+    def test_a_short_credential_block_before_a_long_one(self):
+        text = "password: |\n  ab\ntoken: |\n  abcdefgh\n"
+        assert enforce("x", {"v": text})[0]["v"] == f"password: |\n  ab\ntoken: |\n  {MARKER}\n"
+
+    def test_an_innocent_yaml_block_before_a_credential_block(self):
+        text = "notes: |\n  abcdefgh\npassword: |\n  ijklmnop\n"
+        assert enforce("x", {"v": text})[0]["v"] == f"notes: |\n  abcdefgh\npassword: |\n  {MARKER}\n"
+
+    def test_two_private_key_blocks_and_the_text_between(self):
+        block = "-----BEGIN PRIVATE " "KEY-----x-----END PRIVATE " "KEY-----"
+        assert enforce("x", {"v": f"a{block}b{block}c"})[0]["v"] == f"a{MARKER}b{MARKER}c"
+
+    @pytest.mark.parametrize("text, expected", [
+        ("env: token=abcdefgh", f"env: token={MARKER}"),
+        ("env: token='abcdefgh' tail", f"env: token='{MARKER}' tail"),
+        ('env: token="abcdefgh" tail', f'env: token="{MARKER}" tail'),
+        ("env: token=abc", "env: token=abc"),
+        ("env: token=", "env: token="),
+        ("u=https://x/?a=b#token=abcdefgh&c=d", f"u=https://x/?a=b#token={MARKER}&c=d"),
+        ("u=s://token=abcdefgh@host", f"u=s://token={MARKER}@host"),
+        ("u=s://token=abc@defgh", f"u=s://token={MARKER}"),
+        ("u=s://token=abcdefgh", f"u=s://token={MARKER}"),
+        ("e: a=b token=abcdefgh c=d token=ijklmnop", f"e: a=b token={MARKER} c=d token={MARKER}"),
+        # A credential name with no value does not end the scan.
+        ("e: token=; u=https://h/?password=abcdefgh", f"e: token=; u=https://h/?password={MARKER}"),
+    ])
+    def test_hidden_assignment_rule(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected

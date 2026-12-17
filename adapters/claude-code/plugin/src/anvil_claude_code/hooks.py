@@ -47,6 +47,8 @@ _FLAG_COMMAND = re.compile(r"/(?:anvil-recorder:)?anvil-flag(?:\s+(.*))?", re.DO
 MAX_FLAG_REASON = 4000
 FLAG_USAGE = "Usage: /anvil-flag <reason>; nothing was recorded."
 CONFIG = ("ANVIL_URL", "ANVIL_API_KEY", "ANVIL_PROJECT_ID")
+#: Seal sessions to this folder instead of, or as well as, uploading them.
+RECORDER_DIR = "ANVIL_RECORDER_DIR"
 MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
 _SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
@@ -55,9 +57,19 @@ class Unsafe(OSError):
     """The data directory exists but is not private to this user."""
 
 
+def server_configured(env: Mapping[str, str]) -> bool:
+    """Whether sessions are uploaded: all three Anvil server variables are set."""
+    return all(env.get(name) for name in CONFIG)
+
+
+def local_configured(env: Mapping[str, str]) -> bool:
+    """Whether sessions are sealed to a local folder: ``ANVIL_RECORDER_DIR`` is set."""
+    return bool(env.get(RECORDER_DIR))
+
+
 def configured(env: Mapping[str, str]) -> bool:
-    """Recording is on only when Anvil and a plugin data directory are configured."""
-    return all(env.get(name) for name in CONFIG) and bool(env.get("CLAUDE_PLUGIN_DATA"))
+    """Recording is on when a server or a local folder, and a plugin data directory, are configured."""
+    return (server_configured(env) or local_configured(env)) and bool(env.get("CLAUDE_PLUGIN_DATA"))
 
 
 def private_dir(path: Path) -> Path:
