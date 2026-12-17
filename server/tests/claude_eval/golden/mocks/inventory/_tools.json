@@ -1,0 +1,1 @@
+{"tools":[{"description":"Look up stock for a SKU.","inputSchema":{"properties":{"sku":{"type":"string"}},"required":["sku"],"type":"object"},"name":"lookup"}]}

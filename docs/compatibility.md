@@ -353,6 +353,111 @@ has `event_id` and `reason`; an ambiguous resolution also carries the
 `tool_name` it recorded, which may be null); a client must read an incomplete
 report as unknown, not as "no change".
 
+## Server redaction of more credential forms
+
+The server's mandatory capture policy now removes credentials it used to store
+in cleartext: quoted values after a credential name (`DB_PASSWORD="…"`,
+`API_TOKEN='…'`), names with the credential word glued on (`PGPASSWORD=…`, and
+payload keys such as `PGPASSWORD`), `Authorization: Basic …`, and YAML block
+scalars under a credential name (`password: |`). This changes default
+redaction behavior, which this policy lists as breaking, and is made
+deliberately because a stored credential is a defect, not a contract. Values
+under 6 characters are still kept. Events captured from now on that hold these
+forms are stored with `[REDACTED]` and lose replay eligibility, as other
+redacted events already do. Stored events are not rewritten.
+
+Verified import applies the same policy and refuses with `400 invalid_request`
+any archive that it would redact (`import_verified_recording`). An archive
+exported before this change that holds one of these forms, such as
+`PGPASSWORD=…` or `TOKEN="…"` inside a string, can therefore no longer be
+imported. No published fixture or canonical hash changes. See
+[capture-policy.md](capture-policy.md#what-it-removes).
+
+## Server redaction inside innocent assignments
+
+The server's mandatory capture policy used to read `NAME=value` and
+`NAME: value` assignments in passes that skipped over every value they
+matched, so an innocent name hid the credentials in its value:
+`https://h/p?access_token=…`, `env: DB_PASSWORD=…` and
+`see https://h/cb?client_secret=…` were stored in cleartext. Those passes are
+unchanged, and a last scan over their output now judges every name, including
+names inside another assignment's value and query parameters, and redacts
+those credentials. The scan only adds redactions: nothing the policy removed
+before is kept now. A credential it finds in a query parameter ends at the
+`&` that starts the next parameter, so
+`https://h/cb?access_token=…&page=2` becomes
+`https://h/cb?access_token=[REDACTED]&page=2`, and one straight after `://`
+ends at `@`. This changes default redaction behavior, which this policy
+lists as breaking, and is made deliberately because a stored credential is a
+defect, not a contract. Events captured from now on that hold these forms are
+stored with `[REDACTED]` and lose replay eligibility. Stored events are not
+rewritten.
+
+Verified import applies the same policy and refuses with `400 invalid_request`
+any archive that it would redact (`import_verified_recording`). An archive
+exported before this change that holds a credential inside an innocent value,
+such as `https://h/p?access_token=…`, can therefore no longer be imported. No
+published fixture or canonical hash changes. See
+[capture-policy.md](capture-policy.md#what-it-removes).
+
+## Replay-safe Claude Agent SDK captures
+
+The Claude Agent SDK adapter (`anvil-claude-agent-sdk` 0.1.0) used to set
+`replay_safe: false` on every payload. It now sets `replay_safe: true` on the
+payloads of a run it can prove a replay substitutes: built-in tools disabled
+with `tools=[]`, and only model calls and calls to MCP tools of the options'
+own servers (see
+[claude-agent-sdk.md](claude-agent-sdk.md#replay-eligibility)). Every other
+run keeps `replay_safe: false` everywhere, as before. Such a run can now seal
+`replay_eligibility: eligible`, which the MCP fixture generator and
+re-execution accept. The flag and `replay_eligibility` are existing fields with
+an unchanged meaning, so this changes what the adapter claims, not the
+contract, and consumers that already trust only `eligible` recordings need no
+change. Recordings sealed before keep their manifests.
+
+`tool.requested` payloads from the adapter now carry `arguments_schema_digest`
+for calls to MCP tools of the servers in `options.mcp_servers`, whether or not
+built-in tools are off. The field has always been optional in event
+`schema_version` `"1"`, so no schema version changes. A comparison between a
+capture made before this change and one made after reports a `tool_identity`
+difference at `/arguments_schema_digest` for those calls, and differences in
+`replay_safe`; the comparison is right that the recordings differ.
+`ClaudeCapture(run, model_chunks=False)` is a new option that records no
+`model.chunk` events; the default records them as before.
+
+The digest has one definition, `anvil_schema.canonical.tool_schema_digest`
+(SHA-256 of the RFC 8785 `inputSchema`), which `anvil_server.replay.mcp`
+now calls instead of computing its own. Its value is unchanged, so no fixture
+plan, fixture manifest or published fixture hash changes. The RFC 8785
+implementation moved from `anvil_server.canonical` to
+`anvil_schema.canonical` and is re-exported unchanged, including
+`CanonicalizationError`. A generated MCP fixture server configuration has one
+more argument, the `anvil_schema` directory its boot binds; configurations
+are written per replay and never stored, so none in use goes stale.
+
+## Python SDK keeps Anthropic usage counts
+
+The Python capture SDK no longer redacts `budget_tokens` (a Messages request's
+thinking budget), `thinking_tokens` or the cache usage counts
+`ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens`. They are integer
+counts, but the credential-key rule read `tokens` after `budget`, `thinking`
+or a lifetime such as `5m` as a credential, so every Claude Code capture held
+a redaction and could never seal replay-eligible. This changes default
+redaction behavior, which this policy lists as breaking, and is made
+deliberately: the rule's stated intent is to keep usage counts, and the
+change only keeps these shapes, each exactly (in any spelling the key rule
+already splits the same way, such as `budgetTokens`): `budget_tokens`,
+`thinking_tokens` and `ephemeral_<digits><s|m|h|d>_input_tokens`. `budget`,
+`thinking` and `ephemeral` do not become usage words, so
+`max_thinking_tokens` is still scrubbed as before; ephemeral tokens are a
+credential, so `ephemeral_tokens`, `ephemeralTokens`, `cached_ephemeral_tokens`
+and `ephemeral_5m_output_tokens` are still scrubbed; and a unit after a number
+is not skipped anywhere else, so `1p_tokens` and `max_5m_tokens` are still
+scrubbed. Keys that name a credential are still scrubbed too
+(`budget_access_tokens`, `ephemeral_1h_access_tokens`, `5m_refresh_tokens`).
+The server's mandatory policy never redacted these keys. Events captured
+before keep their `[REDACTED]` values and `replay_safe: false`.
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one

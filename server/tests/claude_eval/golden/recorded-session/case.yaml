@@ -1,0 +1,89 @@
+schema_version: '1.0'
+name: 'recorded-session'
+runs: 1
+context:
+  scaffold_script: 'scaffold.sh'
+execution:
+  prompt: 'Check stock for SKU A, then update notes.txt and write summary.txt.'
+  max_turns: 12
+  allowed_tools:
+    - 'Edit'
+    - 'Read'
+    - 'Write'
+    - 'mcp__inventory__lookup'
+graders:
+  - type: 'tool_used'
+    name: 'call-1-mcp__inventory__lookup'
+    tool: 'mcp__inventory__lookup'
+    input_match: '^\{(?:,?(?:"sku":"A")){1}\}$'
+    min: 1
+    max: 1
+  - type: 'tool_used'
+    name: 'call-2-Read'
+    tool: 'Read'
+    input_match: '^\{(?:,?(?:"file_path":"(?:[^"\\]|\\.)*\/notes\.txt")){1}\}$'
+    min: 1
+    max: 1
+  - type: 'tool_used'
+    name: 'call-3-Edit'
+    tool: 'Edit'
+    input_match: '^(?:\{(?:,?(?:"file_path":"(?:[^"\\]|\\.)*\/notes\.txt"|"new_string":"hello world"|"old_string":"hello")){3}\}|\{(?:,?(?:"file_path":"(?:[^"\\]|\\.)*\/notes\.txt"|"new_string":"hello world"|"old_string":"hello"|"replace_all":false)){4}\})$'
+    min: 1
+    max: 1
+  - type: 'tool_used'
+    name: 'call-4-Write'
+    tool: 'Write'
+    input_match: '^\{(?:,?(?:"content":"SKU A is available\\n"|"file_path":"(?:[^"\\]|\\.)*\/summary\.txt")){2}\}$'
+    min: 1
+    max: 1
+  - type: 'tool_used'
+    name: 'count-mcp__inventory__lookup'
+    tool: 'mcp__inventory__lookup'
+    min: 1
+    max: 1
+  - type: 'tool_used'
+    name: 'count-Read'
+    tool: 'Read'
+    min: 1
+    max: 1
+  - type: 'tool_used'
+    name: 'count-Edit'
+    tool: 'Edit'
+    min: 1
+    max: 1
+  - type: 'tool_used'
+    name: 'count-Write'
+    tool: 'Write'
+    min: 1
+    max: 1
+  - type: 'tool_order'
+    name: 'order-1'
+    before: 'mcp__inventory__lookup'
+    after: 'Read'
+  - type: 'tool_order'
+    name: 'order-2'
+    before: 'Read'
+    after: 'Edit'
+  - type: 'tool_order'
+    name: 'order-3'
+    before: 'Edit'
+    after: 'Write'
+  - type: 'regex'
+    name: 'recorded-calls'
+    target: 'trace'
+    pattern: '^\{"type":"system","subtype":"init","cwd":"((?:[^"\\]|\\.)*)"(?=([\s\S]*?\n\{"type":"assistant","message":\{(?:"(?:[^"\\]|\\.)*":(?:"(?:[^"\\]|\\.)*"|null|true|false|-?[0-9][0-9.eE+-]*),)*"content":\[\{"type":"tool_use","id":"(?:[^"\\]|\\.)*","name":"mcp__inventory__lookup","input":\{(?:,?(?:"sku":"A")){1}\}))\2(?=([\s\S]*?\n\{"type":"assistant","message":\{(?:"(?:[^"\\]|\\.)*":(?:"(?:[^"\\]|\\.)*"|null|true|false|-?[0-9][0-9.eE+-]*),)*"content":\[\{"type":"tool_use","id":"(?:[^"\\]|\\.)*","name":"Read","input":\{(?:,?(?:"file_path":"\1\/notes\.txt")){1}\}))\3(?=([\s\S]*?\n\{"type":"assistant","message":\{(?:"(?:[^"\\]|\\.)*":(?:"(?:[^"\\]|\\.)*"|null|true|false|-?[0-9][0-9.eE+-]*),)*"content":\[\{"type":"tool_use","id":"(?:[^"\\]|\\.)*","name":"Edit","input":(?:\{(?:,?(?:"file_path":"\1\/notes\.txt"|"new_string":"hello world"|"old_string":"hello")){3}\}|\{(?:,?(?:"file_path":"\1\/notes\.txt"|"new_string":"hello world"|"old_string":"hello"|"replace_all":false)){4}\})))\4(?=([\s\S]*?\n\{"type":"assistant","message":\{(?:"(?:[^"\\]|\\.)*":(?:"(?:[^"\\]|\\.)*"|null|true|false|-?[0-9][0-9.eE+-]*),)*"content":\[\{"type":"tool_use","id":"(?:[^"\\]|\\.)*","name":"Write","input":\{(?:,?(?:"content":"SKU A is available\\n"|"file_path":"\1\/summary\.txt")){2}\}))\5'
+    match: 'contains'
+  - type: 'file_exists'
+    name: 'file-summary.txt'
+    path: 'summary.txt'
+    exists: true
+  - type: 'regex'
+    name: 'no-unrecorded-tools'
+    target: 'trace'
+    pattern: '"type":"tool_use","id":"(?:[^"\\]|\\.)*","name":"(?!(?:Edit|Read|ToolSearch|Write|mcp__inventory__lookup)")'
+    match: 'not_contains'
+  - type: 'regex'
+    name: 'no-tool-errors'
+    target: 'trace'
+    pattern: '"is_error":true'
+    match: 'not_contains'

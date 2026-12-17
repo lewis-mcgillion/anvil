@@ -1,0 +1,14 @@
+{
+  "name": "anvil",
+  "owner": {"name": "Anvil contributors"},
+  "metadata": {"description": "Anvil plugins for Claude Code"},
+  "plugins": [
+    {
+      "name": "anvil-recorder",
+      "source": "./plugin",
+      "description": "Record Claude Code sessions into Anvil, including built-in tool calls and file restore data",
+      "version": "0.1.0",
+      "license": "Apache-2.0"
+    }
+  ]
+}

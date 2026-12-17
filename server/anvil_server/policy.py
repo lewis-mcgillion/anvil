@@ -46,6 +46,13 @@ CREDENTIAL_PAIRS = frozenset({
     "api key", "private key", "secret key", "session key", "access key",
     "signing key", "encryption key", "set cookie",
 })
+# Environment variables often glue a prefix onto the credential word with no
+# separator, as in `PGPASSWORD` or `MYSQLPASSWD`. A word that *ends* in one of
+# these is a credential name too. The list is short on purpose: these words do
+# not end ordinary words, so `tokenizer`, `max_tokens`, `secretariat` and
+# `passwordless` are kept. `key` and `auth` are not here, because `monkey` and
+# `oauth` end in them without naming a credential.
+CREDENTIAL_SUFFIXES = ("password", "passwd", "secret", "token")
 _WORD_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _WORDS = re.compile(r"[A-Za-z0-9]+")
 
@@ -53,7 +60,7 @@ _WORDS = re.compile(r"[A-Za-z0-9]+")
 def is_credential_key(key: str) -> bool:
     """Whether a payload key names a credential."""
     words = [word.lower() for word in _WORDS.findall(_WORD_BREAK.sub(" ", key))]
-    if any(word in CREDENTIAL_WORDS for word in words):
+    if any(word in CREDENTIAL_WORDS or word.endswith(CREDENTIAL_SUFFIXES) for word in words):
         return True
     return any(f"{left} {right}" in CREDENTIAL_PAIRS
                for left, right in zip(words, words[1:]))
@@ -84,14 +91,57 @@ _NAME = r"[A-Za-z0-9_.-]{1,128}"
 # `"name": "value"`, as in a JSON document carried inside a string.
 _QUOTED_ASSIGNMENT = re.compile(
     rf'"(?P<name>{_NAME})"(?P<sep>\s{{0,16}}:\s{{0,16}})"(?P<value>(?:[^"\\]|\\.){{1,4096}})"')
+# `name="value"` or `name: 'value'`, as in shell exports and YAML. A quoted
+# value may hold spaces but not its own quote or a line break: honouring
+# backslash escapes would let one opening quote scan past every later one, so
+# each start could cost the full 4096 steps. Without them a value ends at the
+# next quote of its kind, and the values a scan tries never overlap.
+_QUOTED_VALUE_ASSIGNMENT = re.compile(
+    rf"(?<![A-Za-z0-9_.-])(?P<name>{_NAME})(?P<sep>\s{{0,16}}[:=]\s{{0,16}})"
+    r"(?:\"(?P<double>[^\"\n]{6,4096})\"|'(?P<single>[^'\n]{6,4096})')")
 # `name=value` or `name: value`, as in environment dumps, logs and configs.
 _BARE_ASSIGNMENT = re.compile(
     rf"(?<![A-Za-z0-9_.-])(?P<name>{_NAME})(?P<sep>\s{{0,16}}[:=]\s{{0,16}})"
     r"(?P<value>[^\s,;\"']{6,4096})")
+# The two rules above skip over every value they match, credential or not, so
+# an innocent name hides what its value holds: `https:` swallows
+# `//h/p?access_token=...` and `env:` swallows `DB_PASSWORD=...`. A last scan
+# over their output finds those. It reads each name and its separator first,
+# and a value only after a credential name, so an innocent name consumes
+# nothing past its separator. It runs after the other rules and only ever
+# replaces more text, so it never keeps what they removed.
+_ASSIGNMENT_HEAD = re.compile(
+    rf"(?<![A-Za-z0-9_.-])(?P<name>{_NAME})(?P<sep>\s{{0,16}}[:=]\s{{0,16}})")
+_QUOTED_VALUE = re.compile(r"\"(?P<double>[^\"\n]{6,4096})\"|'(?P<single>[^'\n]{6,4096})'")
+_BARE_VALUE = re.compile(r"[^\s,;\"']{6,4096}")
+# A query parameter's value (its name follows `?`, `&` or `#`) ends at an `&`
+# that starts another parameter, so `?code=...&refresh_token=...&page=2`
+# keeps `page=2`. A value straight after `://` is URL userinfo and ends at
+# `@`, so the host is kept. When fewer than 6 characters come before the stop,
+# the whole bare value is replaced instead: the stop may be part of the
+# password.
+_QUERY_VALUE = re.compile(rf"(?:[^\s,;\"'&]|&(?!{_NAME}=)){{6,4096}}")
+_USERINFO_VALUE = re.compile(r"[^\s,;\"'@]{6,4096}")
 # The password in URL userinfo: `scheme://user:password@host`.
 _URL_PASSWORD = re.compile(
     r"(?<![A-Za-z0-9+.-])(?P<prefix>[A-Za-z][A-Za-z0-9+.-]{0,31}://[^/\s:@]{0,256}:)"
     r"(?P<password>[^/\s@]{1,256})@")
+# `Authorization: Basic <base64>`. `Basic` is an ordinary English word, so
+# unlike `Bearer` it is only a credential straight after an Authorization
+# name (which also covers `Proxy-Authorization`). The scheme is kept. The gap
+# after `Basic` is spaces and tabs only, so a bare `Authorization: Basic` at the
+# end of a line never reaches into the next line.
+_BASIC_AUTHORIZATION = re.compile(
+    r"(?i)(?P<prefix>\bauthorization[\"']?\s{0,16}[:=]\s{0,16}[\"']?basic[ \t]{1,16})"
+    r"[A-Za-z0-9+/]{4,4096}={0,2}")
+# The header line of a YAML block scalar, `name: |` or `name: >-`, whose value
+# is the lines below it indented past the name's column. For a list item
+# (`- name: |`) that column is after the dash, not before it. The header is
+# matched here and the lines are walked in `_redact_yaml_blocks`, without a
+# regex.
+_YAML_BLOCK_HEADER = re.compile(
+    rf"(?m)^(?P<indent>[ \t]{{0,64}}(?:-[ \t]{{1,16}})?)(?P<name>{_NAME})[ \t]{{0,16}}:[ \t]{{0,16}}"
+    r"[|>][1-9+-]{0,2}[ \t]{0,64}(?:#[^\r\n]{0,1024})?\r?$\n?")
 
 
 def _redact_named(match: re.Match[str]) -> str:
@@ -100,6 +150,107 @@ def _redact_named(match: re.Match[str]) -> str:
     quote = '"' if match[0].startswith('"') else ""
     value = f'"{MARKER}"' if quote else MARKER
     return f'{quote}{match["name"]}{quote}{match["sep"]}{value}'
+
+
+def _redact_quoted_value(match: re.Match[str]) -> str:
+    if not is_credential_key(match["name"]):
+        return match[0]
+    quote = '"' if match["double"] is not None else "'"
+    return f'{match["name"]}{match["sep"]}{quote}{MARKER}{quote}'
+
+
+def _value_end(value: str, start: int, before: str) -> int | None:
+    """Where the bare credential value starting at `start` ends, if it has one."""
+    if before.endswith("://"):
+        stopped = _USERINFO_VALUE.match(value, start)
+    elif before[-1:] in ("?", "&", "#"):
+        stopped = _QUERY_VALUE.match(value, start)
+    else:
+        stopped = None
+    if stopped is not None:
+        return stopped.end()
+    bare = _BARE_VALUE.match(value, start)
+    return None if bare is None else bare.end()
+
+
+def _redact_hidden_assignments(value: str) -> str:
+    """Replace the value after every credential name, including names that
+    sit inside an innocent assignment's value.
+
+    Each name start is tried once: an innocent name resumes the scan after its
+    separator, and a credential resumes it after the value it replaced, so a
+    name inside that value goes with it. A name, a separator and a value are
+    each bounded and a value is read at most twice, so every position costs a
+    bounded number of steps and the scan stays linear.
+    """
+    parts: list[str] = []
+    position = search_from = 0
+    while (head := _ASSIGNMENT_HEAD.search(value, search_from)) is not None:
+        search_from = head.end()
+        if not is_credential_key(head["name"]):
+            continue
+        if (quoted := _QUOTED_VALUE.match(value, head.end())) is not None:
+            quote = '"' if quoted["double"] is not None else "'"
+            replacement, end = f"{quote}{MARKER}{quote}", quoted.end()
+        elif (bare_end := _value_end(value, head.end(),
+                                     value[max(0, head.start() - 3):head.start()])) is not None:
+            replacement, end = MARKER, bare_end
+        else:
+            continue
+        parts.append(value[position:head.end()])
+        parts.append(replacement)
+        position = search_from = end
+    if not parts:
+        return value
+    parts.append(value[position:])
+    return "".join(parts)
+
+
+def _redact_yaml_blocks(value: str) -> str:
+    """Replace the lines of a credential-named YAML block scalar.
+
+    The block is every following line that is blank or indented past the
+    column where the name starts, which for a list item is after the dash.
+    Trailing blank lines stay outside it. The 6-character floor counts the
+    value's characters: each line without its indentation, trailing spaces or
+    line break. Each scan resumes after the lines it walked, and an innocent
+    header walks none, so every line is read a bounded number of times.
+    """
+    parts: list[str] = []
+    position = search_from = 0
+    while (header := _YAML_BLOCK_HEADER.search(value, search_from)) is not None:
+        search_from = header.end()
+        if not header[0].endswith("\n") or not is_credential_key(header["name"]):
+            continue
+        cursor = end = header.end()
+        content_indent = None
+        characters = 0
+        while cursor < len(value):
+            newline = value.find("\n", cursor)
+            line_end = len(value) if newline == -1 else newline + 1
+            line = value[cursor:line_end].rstrip("\r\n")
+            body = line.lstrip(" \t")
+            if body:
+                lead = line[:len(line) - len(body)]
+                if len(lead) <= len(header["indent"]):
+                    break
+                if content_indent is None:
+                    content_indent = lead
+                characters += len(body.rstrip(" \t"))
+                end = line_end
+            cursor = line_end
+        search_from = max(search_from, end)
+        if content_indent is None or characters < 6:
+            continue
+        block = value[header.end():end]
+        ending = block[len(block.rstrip("\r\n")):]
+        parts.append(value[position:header.end()])
+        parts.append(f"{content_indent}{MARKER}{ending}")
+        position = end
+    if not parts:
+        return value
+    parts.append(value[position:])
+    return "".join(parts)
 
 # PEM private-key blocks are matched in two steps rather than with one
 # `BEGIN[\s\S]*?END` regex. That regex rescans to the end of the string for
@@ -133,9 +284,13 @@ def _redact_values(value: str) -> str:
     for pattern in CREDENTIAL_VALUES:
         value = pattern.sub(MARKER, value)
     value = _redact_private_keys(value)
+    value = _BASIC_AUTHORIZATION.sub(lambda match: f"{match['prefix']}{MARKER}", value)
+    value = _redact_yaml_blocks(value)
     value = _QUOTED_ASSIGNMENT.sub(_redact_named, value)
+    value = _QUOTED_VALUE_ASSIGNMENT.sub(_redact_quoted_value, value)
     value = _BARE_ASSIGNMENT.sub(_redact_named, value)
-    return _URL_PASSWORD.sub(lambda match: f"{match['prefix']}{MARKER}@", value)
+    value = _URL_PASSWORD.sub(lambda match: f"{match['prefix']}{MARKER}@", value)
+    return _redact_hidden_assignments(value)
 
 
 def _is_credential_header(value: dict) -> bool:

@@ -2,17 +2,11 @@
 
 Canonical bytes are the single normalization primitive shared by projection
 hashing, fixture matching and divergence detection. Every consumer must obtain
-identical bytes for logically identical values, so this module refuses any input
-whose canonical form would be ambiguous instead of silently coercing it.
-
-Rejected inputs raise :class:`CanonicalizationError`:
-
-* non-finite floats (``NaN``, ``Infinity``) have no JSON representation;
-* integers outside the IEEE-754 exact range, because JCS defines numbers as
-  doubles and a lossy round-trip would let two different values share bytes;
-* non-``str`` object keys, which would otherwise be coerced and could collide;
-* unpaired UTF-16 surrogates, which cannot be encoded as UTF-8;
-* cycles, which would otherwise recurse until the interpreter fails.
+identical bytes for logically identical values, so the form itself lives in one
+place, ``anvil_schema.canonical``, which capture adapters also use for MCP tool
+schema digests. This module re-exports it and adds hashing and normalization
+policies. Inputs with no unambiguous canonical form raise
+:class:`CanonicalizationError` (see ``anvil_schema.canonical``).
 
 The module performs no I/O and holds no resources, so there is nothing to clean
 up and no cancellation semantics; callers own any surrounding timeouts.
@@ -21,10 +15,15 @@ up and no cancellation semantics; callers own any surrounding timeouts.
 from __future__ import annotations
 
 import hashlib
-import re
 from dataclasses import dataclass
-from decimal import Decimal
 from typing import Any
+
+from anvil_schema.canonical import (
+    CanonicalizationError,
+    canonical_bytes,
+    canonicalize,
+    tool_schema_digest,
+)
 
 __all__ = [
     "CanonicalizationError",
@@ -33,164 +32,13 @@ __all__ = [
     "canonical_hash",
     "NormalizationEvidence",
     "NormalizationPolicy",
+    "tool_schema_digest",
 ]
-
-# Largest integer magnitude that survives a float round-trip exactly.
-MAX_EXACT_INTEGER = 2**53 - 1
-
-_ESCAPES = {
-    '"': '\\"',
-    "\\": "\\\\",
-    "\b": "\\b",
-    "\f": "\\f",
-    "\n": "\\n",
-    "\r": "\\r",
-    "\t": "\\t",
-}
-# Strings with no character that is escaped or rejected below are emitted as is.
-_VERBATIM = re.compile('[^\\x00-\\x1f"\\\\\ud800-\udfff]*')
-
 
 #: Why a recording that holds such a value cannot be hashed. Deliberately
 #: generic: the offending value is recorded data and is not repeated.
 NO_CANONICAL_FORM = ("recording holds a value with no canonical JSON form, such as an "
                      "integer outside \u00b1(2^53 - 1)")
-
-
-class CanonicalizationError(ValueError):
-    """Raised when a value has no unambiguous canonical representation."""
-
-
-def _format_number(value: int | float) -> str:
-    if isinstance(value, bool):  # bool is an int subclass; handled by caller.
-        raise CanonicalizationError("Booleans are not numbers")
-    if isinstance(value, int):
-        if abs(value) > MAX_EXACT_INTEGER:
-            raise CanonicalizationError(
-                f"Integer {value} exceeds the exact IEEE-754 range required by RFC 8785"
-            )
-        return str(value)
-    if value != value or value in (float("inf"), float("-inf")):
-        raise CanonicalizationError("Non-finite numbers have no JSON representation")
-    if value == 0:
-        return "0"  # Collapses -0.0, matching ECMAScript Number::toString.
-    sign = "-" if value < 0 else ""
-    return sign + _ecmascript_double(abs(value))
-
-
-def _ecmascript_double(value: float) -> str:
-    """Render a positive finite double exactly as ECMAScript ``Number::toString``."""
-    if value.is_integer() and abs(value) <= MAX_EXACT_INTEGER:
-        digits, exponent = str(int(value)), None
-        stripped = digits.rstrip("0") or "0"
-        k, n = len(stripped), len(digits)
-        digits = stripped
-    else:
-        parts = Decimal(repr(value)).as_tuple()
-        digits = "".join(str(digit) for digit in parts.digits)
-        trimmed = digits.rstrip("0") or "0"
-        n = int(parts.exponent) + len(digits)
-        digits, k = trimmed, len(trimmed)
-    exponent = n
-
-    if k <= exponent <= 21:
-        return digits + "0" * (exponent - k)
-    if 0 < exponent <= 21:
-        return digits[:exponent] + "." + digits[exponent:]
-    if -6 < exponent <= 0:
-        return "0." + "0" * (-exponent) + digits
-    mantissa = digits if k == 1 else digits[0] + "." + digits[1:]
-    power = exponent - 1
-    return f"{mantissa}e{'+' if power >= 0 else '-'}{abs(power)}"
-
-
-def _format_string(value: str) -> str:
-    if _VERBATIM.fullmatch(value):
-        return '"' + value + '"'
-    out = ['"']
-    for character in value:
-        escape = _ESCAPES.get(character)
-        if escape is not None:
-            out.append(escape)
-        elif character < "\u0020":
-            out.append(f"\\u{ord(character):04x}")
-        elif "\ud800" <= character <= "\udfff":
-            raise CanonicalizationError("Unpaired UTF-16 surrogate cannot be encoded")
-        else:
-            out.append(character)
-    out.append('"')
-    return "".join(out)
-
-
-def _sort_key(key: str) -> bytes:
-    # RFC 8785 orders members by UTF-16 code unit; big-endian UTF-16 bytes
-    # compare in exactly that order.
-    try:
-        return key.encode("utf-16-be")
-    except UnicodeEncodeError as error:
-        raise CanonicalizationError("Object key contains an unpaired surrogate") from error
-
-
-def _write(value: Any, out: list[str], seen: set[int]) -> None:
-    if value is None:
-        out.append("null")
-        return
-    if value is True:
-        out.append("true")
-        return
-    if value is False:
-        out.append("false")
-        return
-    if isinstance(value, str):
-        out.append(_format_string(value))
-        return
-    if isinstance(value, (int, float)):
-        out.append(_format_number(value))
-        return
-    if isinstance(value, (list, tuple)):
-        if id(value) in seen:
-            raise CanonicalizationError("Cycle detected while canonicalizing")
-        seen.add(id(value))
-        out.append("[")
-        for index, item in enumerate(value):
-            if index:
-                out.append(",")
-            _write(item, out, seen)
-        out.append("]")
-        seen.discard(id(value))
-        return
-    if isinstance(value, dict):
-        if id(value) in seen:
-            raise CanonicalizationError("Cycle detected while canonicalizing")
-        seen.add(id(value))
-        for key in value:
-            if not isinstance(key, str):
-                raise CanonicalizationError(
-                    f"Object keys must be strings, found {type(key).__name__}"
-                )
-        out.append("{")
-        for index, key in enumerate(sorted(value, key=_sort_key)):
-            if index:
-                out.append(",")
-            out.append(_format_string(key))
-            out.append(":")
-            _write(value[key], out, seen)
-        out.append("}")
-        seen.discard(id(value))
-        return
-    raise CanonicalizationError(f"Unsupported type {type(value).__name__}")
-
-
-def canonicalize(value: Any) -> str:
-    """Return the RFC 8785 canonical JSON text for ``value``."""
-    out: list[str] = []
-    _write(value, out, set())
-    return "".join(out)
-
-
-def canonical_bytes(value: Any) -> bytes:
-    """Return the UTF-8 encoded canonical JSON for ``value``."""
-    return canonicalize(value).encode("utf-8")
 
 
 def canonical_hash(value: Any) -> str:
