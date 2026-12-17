@@ -190,8 +190,8 @@ _SPACES = re.compile(r"\s+")
 #: the rest of a review line out of sight in an editor that does not wrap.
 OPAQUE_GAP = 64
 _GAP = re.compile(r"[ \t]+")
-#: Gaps narrower than this many columns are indentation or alignment, not a hiding place.
-_WIDE = 8
+#: Gaps narrower than this are the single spaces of ordinary text, not a hiding place.
+_WIDE = 2
 
 
 def _hidden(character: str) -> bool:

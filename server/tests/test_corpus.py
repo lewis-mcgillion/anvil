@@ -1120,3 +1120,13 @@ def test_a_double_star_glob_still_does_not_cross_a_newline():
 ])
 def test_text_pushed_off_screen_by_repeated_gaps_is_flagged_unreadable(line):
     assert corpus._opaque("ok\n" + line + "\nend")
+
+
+@pytest.mark.parametrize("gap", [2, 3, 7])
+def test_narrow_repeated_gaps_pushing_text_off_screen_are_flagged_unreadable(gap):
+    line = ("." + " " * gap) * (480 // (gap + 1)) + "SECRET"
+    assert corpus._opaque("ok\n" + line + "\nend")
+
+
+def test_ordinary_prose_with_single_spaces_is_not_flagged_unreadable():
+    assert not corpus._opaque("ok\n" + "word " * 90 + "\nend")

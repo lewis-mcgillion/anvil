@@ -485,8 +485,9 @@ The file has:
 - **Unreadable content**: every field (its value or any key on its path)
   holding any of:
   - a line over 500 characters;
-  - a line whose runs of spaces and tabs, each 8 or more screen columns wide
-    (a tab counted as 8), add up to 64 or more columns, which could push the
+  - a line whose runs of spaces and tabs, each 2 or more screen columns wide
+    (a tab counted as 8), add up to 64 or more columns. A single space between
+    words is ordinary text and never counts, which could push the
     rest of the line out of sight in an editor that does not wrap;
   - a run of 64 or more hexadecimal digits, upper or lower case. A recording's
     own digests are not flagged: a value of exactly 64 lower-case hex digits
