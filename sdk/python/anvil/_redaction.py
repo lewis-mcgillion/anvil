@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Mapping
 
 from ._types import EventType, JSON
@@ -142,19 +142,21 @@ class RedactionPolicy:
     allow: tuple[str, ...] = ()
     deny: tuple[str, ...] = ()
     patterns: tuple[str, ...] = ()
+    # The built-in and policy patterns, compiled once with the policy rather
+    # than on every capture call. Not part of the policy's value.
+    _compiled: tuple[re.Pattern[str], ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         for path in (*self.allow, *self.deny):
             if not isinstance(path, str) or not path.startswith("/") or re.search(r"~(?![01])", path):
                 raise ValueError("redaction paths must be non-root RFC 6901 pointers")
-        for pattern in self.patterns:
-            re.compile(pattern)
+        object.__setattr__(self, "_compiled", tuple(re.compile(p) for p in (*_PATTERNS, *self.patterns)))
 
     def apply(self, event_type: EventType, payload: Mapping[str, JSON]) -> dict[str, JSON]:
         if event_type not in _FIELDS:
             raise ValueError("unsupported event type")
         redactions: set[str] = set()
-        patterns = tuple(re.compile(p) for p in (*_PATTERNS, *self.patterns))
+        patterns = self._compiled
 
         def scrub(value: JSON, path: str, depth: int = 0) -> JSON:
             if depth > 64:
