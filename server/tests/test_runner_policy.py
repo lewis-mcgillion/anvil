@@ -28,6 +28,27 @@ def test_socket_directory_provisioning_fails_without_owner_privileges(tmp_path, 
     assert not directory.exists()
 
 
+def test_production_sandbox_identity_is_nobody(tmp_path, monkeypatch):
+    import anvil_server.runner_policy as runner_policy
+
+    assert (runner_policy.SANDBOX_UID, runner_policy.SANDBOX_GID) == (65534, 65534)
+    owners = []
+    monkeypatch.setattr("anvil_server.runner_policy.os.chown", lambda path, uid, gid: owners.append((uid, gid)))
+    try:
+        prepare_runner_socket_directory(tmp_path / "sandbox-uds")
+    except IsolationUnavailable:
+        pass  # the stubbed chown leaves the directory host-owned unless the host is nobody
+    assert owners == [(65534, 65534)]
+
+
+def test_runner_image_identity_check_uses_the_sandbox_identity(monkeypatch):
+    monkeypatch.setattr("anvil_server.runner_policy.SANDBOX_UID", 4242)
+    monkeypatch.setattr("anvil_server.runner_policy.SANDBOX_GID", 4243)
+    assert verify_runner_image_config({"config": {"Env": [], "User": "4242:4243"}})
+    with pytest.raises(IsolationUnavailable):
+        verify_runner_image_config({"config": {"Env": [], "User": "65534:65534"}})
+
+
 def test_socket_directory_provisioning_requires_new_path(tmp_path):
     with pytest.raises(IsolationUnavailable, match="new and absolute"):
         prepare_runner_socket_directory(tmp_path)
@@ -368,3 +389,340 @@ async def test_cleanup_waits_for_a_container_docker_is_already_removing(tmp_path
     else:
         with pytest.raises(IsolationUnavailable, match="cleanup failed"):
             await _reclaim_container(Exited(), container_id_file)
+
+
+# The tests below run the real ownership checks: they set the sandbox identity
+# to the identity the tests run as, so a socket directory and socket created
+# here are genuinely sandbox-owned without root.
+
+@pytest.fixture
+def sandbox_is_me(monkeypatch):
+    import os
+
+    monkeypatch.setattr("anvil_server.runner_policy.SANDBOX_UID", os.geteuid())
+    monkeypatch.setattr("anvil_server.runner_policy.SANDBOX_GID", os.getegid())
+    return os.geteuid(), os.getegid()
+
+
+@pytest.fixture
+def runner_paths(tmp_path, sandbox_is_me):
+    """A valid socket directory with a bound supervisor socket and a valid seccomp profile."""
+    import json
+    import tempfile
+    from pathlib import Path
+
+    # A Unix socket path is limited to 107 bytes, which tmp_path can exceed.
+    sockets = tempfile.TemporaryDirectory(prefix="anvil-policy-", dir="/tmp")
+    directory = Path(sockets.name) / "uds"
+    directory.mkdir(mode=0o700)
+    directory.chmod(0o700)
+    profile = tmp_path / "seccomp.json"
+    profile.write_text(json.dumps({"defaultAction": "SCMP_ACT_ERRNO", "syscalls": []}))
+    profile.chmod(0o600)
+    supervisor = socket.socket(socket.AF_UNIX)
+    supervisor.bind(str(directory / "supervisor.sock"))
+    (directory / "supervisor.sock").chmod(0o600)
+    try:
+        yield directory, profile
+    finally:
+        supervisor.close()
+        sockets.cleanup()
+
+
+def write_profile(profile, document):
+    import json
+
+    profile.write_text(json.dumps(document))
+
+
+def test_container_arguments_are_exactly_the_isolated_docker_invocation(runner_paths, sandbox_is_me):
+    directory, profile = runner_paths
+    uid, gid = sandbox_is_me
+    assert container_arguments(safe_launch(), directory, profile) == (
+        "docker", "run", "--rm", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL",
+        "--ipc=private", "--cgroupns=private",
+        "--env=PATH=/usr/bin:/bin",
+        "--security-opt=no-new-privileges", f"--security-opt=seccomp={profile}",
+        "--pids-limit=64", "--memory=512m", "--cpus=1", f"--user={uid}:{gid}",
+        "--ulimit=nofile=64:64", "--ulimit=core=0:0",
+        "--env=HOME=/tmp", "--tmpfs=/tmp:rw,noexec,nosuid,size=16m",
+        f"--mount=type=bind,src={directory},dst=/run/anvil,readonly",
+        safe_launch().image,
+    )
+
+
+def test_container_arguments_validate_the_launch_first(runner_paths):
+    directory, profile = runner_paths
+    with pytest.raises(IsolationUnavailable, match="immutable image digest"):
+        container_arguments(replace(safe_launch(), image="anvil/runner:latest"), directory, profile)
+
+
+@pytest.mark.parametrize("default_action", ["SCMP_ACT_ERRNO", "SCMP_ACT_KILL", "SCMP_ACT_KILL_PROCESS",
+                                            "SCMP_ACT_KILL_THREAD"])
+def test_seccomp_profile_accepts_every_deny_by_default_action(runner_paths, default_action):
+    directory, profile = runner_paths
+    write_profile(profile, {"defaultAction": default_action})
+    assert container_arguments(safe_launch(), directory, profile)[-1] == safe_launch().image
+
+
+@pytest.mark.parametrize("document", [["SCMP_ACT_ERRNO"], {}, {"defaultAction": "SCMP_ACT_LOG"},
+                                      {"defaultAction": "SCMP_ACT_TRAP"}])
+def test_seccomp_profile_without_a_deny_default_is_rejected(runner_paths, document):
+    directory, profile = runner_paths
+    write_profile(profile, document)
+    with pytest.raises(IsolationUnavailable, match="deny syscalls by default"):
+        container_arguments(safe_launch(), directory, profile)
+
+
+@pytest.mark.parametrize("action", ["SCMP_ACT_ALLOW", "SCMP_ACT_ERRNO", "SCMP_ACT_KILL",
+                                    "SCMP_ACT_KILL_PROCESS", "SCMP_ACT_KILL_THREAD", "SCMP_ACT_TRAP",
+                                    "SCMP_ACT_LOG", "SCMP_ACT_NOTIFY", "SCMP_ACT_TRACE"])
+def test_seccomp_profile_accepts_every_known_rule_action(runner_paths, action):
+    directory, profile = runner_paths
+    write_profile(profile, {"defaultAction": "SCMP_ACT_ERRNO",
+                            "syscalls": [{"names": ["read", "write"], "action": action}]})
+    assert container_arguments(safe_launch(), directory, profile)[-1] == safe_launch().image
+
+
+@pytest.mark.parametrize("name", ["mount", "umount2", "ptrace", "bpf", "setns", "unshare", "keyctl"])
+def test_seccomp_profile_may_deny_but_never_allow_privileged_syscalls(runner_paths, name):
+    directory, profile = runner_paths
+    write_profile(profile, {"defaultAction": "SCMP_ACT_ERRNO",
+                            "syscalls": [{"names": [name], "action": "SCMP_ACT_ERRNO"}]})
+    assert container_arguments(safe_launch(), directory, profile)[-1] == safe_launch().image
+    # Hidden behind an allowed benign syscall in the same rule, or in a later rule.
+    for rules in ([{"names": ["read", name], "action": "SCMP_ACT_ALLOW"}],
+                  [{"names": ["read"], "action": "SCMP_ACT_ALLOW"},
+                   {"names": [name], "action": "SCMP_ACT_ALLOW"}]):
+        write_profile(profile, {"defaultAction": "SCMP_ACT_ERRNO", "syscalls": rules})
+        with pytest.raises(IsolationUnavailable, match="forbidden privileged syscalls"):
+            container_arguments(safe_launch(), directory, profile)
+
+
+@pytest.mark.parametrize("syscalls", [{"names": ["read"]}, "read", [["read"]],
+                                      [{"names": ["read"], "action": "SCMP_ACT_ALLOW"}, None]])
+def test_seccomp_profile_rejects_malformed_rule_lists(runner_paths, syscalls):
+    directory, profile = runner_paths
+    write_profile(profile, {"defaultAction": "SCMP_ACT_ERRNO", "syscalls": syscalls})
+    with pytest.raises(IsolationUnavailable, match="forbidden privileged syscalls"):
+        container_arguments(safe_launch(), directory, profile)
+
+
+@pytest.mark.parametrize("content", ["{not json", b"\xff\xfe"])
+def test_seccomp_profile_must_be_readable_json(runner_paths, content):
+    directory, profile = runner_paths
+    if isinstance(content, bytes):
+        profile.write_bytes(content)
+    else:
+        profile.write_text(content)
+    with pytest.raises(IsolationUnavailable, match="unreadable or invalid"):
+        container_arguments(safe_launch(), directory, profile)
+
+
+def test_container_arguments_require_absolute_non_symlinked_paths(runner_paths, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    directory, profile = runner_paths
+    linked_directory = tmp_path / "linked-uds"
+    linked_directory.symlink_to(directory)
+    linked_profile = tmp_path / "linked-seccomp.json"
+    linked_profile.symlink_to(profile)
+    monkeypatch.chdir(tmp_path)
+    for socket_directory, seccomp_profile in ((linked_directory, profile), (directory, linked_profile),
+                                              (Path("linked-uds"), profile),
+                                              (directory, Path("seccomp.json"))):
+        with pytest.raises(IsolationUnavailable, match="absolute and non-symlinked"):
+            container_arguments(safe_launch(), socket_directory, seccomp_profile)
+
+
+def test_container_arguments_require_existing_directory_and_profile(runner_paths, tmp_path):
+    directory, profile = runner_paths
+    for socket_directory, seccomp_profile in ((tmp_path / "absent", profile), (profile, profile),
+                                              (directory, tmp_path / "absent.json"),
+                                              (directory, directory)):
+        with pytest.raises(IsolationUnavailable, match="must exist"):
+            container_arguments(safe_launch(), socket_directory, seccomp_profile)
+
+
+@pytest.mark.parametrize("target,mode", [("directory", 0o720), ("directory", 0o702),
+                                         ("profile", 0o620), ("profile", 0o602)])
+def test_container_arguments_reject_group_or_world_writable_paths(runner_paths, target, mode):
+    directory, profile = runner_paths
+    (directory if target == "directory" else profile).chmod(mode)
+    with pytest.raises(IsolationUnavailable, match="group/world writable"):
+        container_arguments(safe_launch(), directory, profile)
+
+
+def test_container_arguments_require_a_real_supervisor_socket(runner_paths, tmp_path):
+    directory, profile = runner_paths
+    socket_path = directory / "supervisor.sock"
+    socket_path.unlink()
+    for prepare in (lambda: None,
+                    lambda: socket_path.write_text("not a socket"),
+                    lambda: socket_path.symlink_to(profile)):
+        socket_path.unlink(missing_ok=True)
+        prepare()
+        with pytest.raises(IsolationUnavailable, match="supervisor socket is missing"):
+            container_arguments(safe_launch(), directory, profile)
+
+
+def test_container_arguments_require_sandbox_owned_directory_and_socket(runner_paths, monkeypatch):
+    import os
+
+    directory, profile = runner_paths
+    socket_path = directory / "supervisor.sock"
+    original_stat = type(directory).stat
+
+    def owned_by_other(*paths):
+        def stat(path, *args, **kwargs):
+            result = original_stat(path, *args, **kwargs)
+            if path in paths:
+                return SimpleNamespace(st_mode=result.st_mode, st_uid=os.geteuid() + 1)
+            return result
+        return stat
+
+    for paths in ((directory,), (socket_path,)):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(type(directory), "stat", owned_by_other(*paths))
+            with pytest.raises(IsolationUnavailable, match="owned by the sandbox identity"):
+                container_arguments(safe_launch(), directory, profile)
+
+
+def test_container_arguments_require_sandbox_access_to_the_socket(runner_paths):
+    directory, profile = runner_paths
+    socket_path = directory / "supervisor.sock"
+    original_stat = type(directory).stat
+
+    def unsearchable_directory(path, *args, **kwargs):
+        # A directory the sandbox cannot search: reported, not applied, so a
+        # non-root test run can still look inside it.
+        result = original_stat(path, *args, **kwargs)
+        if path == directory:
+            return SimpleNamespace(st_mode=result.st_mode & ~0o100, st_uid=result.st_uid)
+        return result
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(type(directory), "stat", unsearchable_directory)
+        with pytest.raises(IsolationUnavailable, match="accessible to the sandbox identity"):
+            container_arguments(safe_launch(), directory, profile)
+    socket_path.chmod(0o400)
+    with pytest.raises(IsolationUnavailable, match="accessible to the sandbox identity"):
+        container_arguments(safe_launch(), directory, profile)
+    socket_path.chmod(0o200)
+    assert container_arguments(safe_launch(), directory, profile)[-1] == safe_launch().image
+
+
+def test_socket_directory_is_created_private_and_sandbox_owned(tmp_path, sandbox_is_me):
+    import os
+
+    directory = tmp_path / "sandbox-uds"
+    old_umask = os.umask(0)
+    try:
+        prepare_runner_socket_directory(directory)
+    finally:
+        os.umask(old_umask)
+    status = directory.stat()
+    assert directory.is_dir()
+    assert (status.st_mode & 0o777, status.st_uid, status.st_gid) == (0o700, *sandbox_is_me)
+
+
+def test_socket_directory_is_chowned_to_the_sandbox_identity(tmp_path, monkeypatch):
+    owners = []
+    monkeypatch.setattr("anvil_server.runner_policy.SANDBOX_UID", 4242)
+    monkeypatch.setattr("anvil_server.runner_policy.SANDBOX_GID", 4243)
+    monkeypatch.setattr("anvil_server.runner_policy.os.chown",
+                        lambda path, uid, gid: owners.append((path, uid, gid)))
+    directory = tmp_path / "sandbox-uds"
+    with pytest.raises(IsolationUnavailable, match="ownership verification failed"):
+        prepare_runner_socket_directory(directory)
+    assert owners == [(directory, 4242, 4243)]
+
+
+@pytest.mark.parametrize("owner", ["uid", "gid"])
+def test_socket_directory_ownership_is_verified_for_user_and_group(tmp_path, monkeypatch, sandbox_is_me, owner):
+    uid, gid = sandbox_is_me
+    # chown reports success but the directory keeps the other identity.
+    monkeypatch.setattr("anvil_server.runner_policy.os.chown", lambda *args: None)
+    if owner == "uid":
+        monkeypatch.setattr("anvil_server.runner_policy.SANDBOX_UID", uid + 1)
+    else:
+        monkeypatch.setattr("anvil_server.runner_policy.SANDBOX_GID", gid + 1)
+    with pytest.raises(IsolationUnavailable, match="ownership verification failed"):
+        prepare_runner_socket_directory(tmp_path / "sandbox-uds")
+
+
+def test_socket_directory_path_must_be_absolute_new_and_not_a_link(tmp_path, monkeypatch, sandbox_is_me):
+    from pathlib import Path
+
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "absent")
+    monkeypatch.chdir(tmp_path)
+    for path in (Path("relative-uds"), link, tmp_path):
+        with pytest.raises(IsolationUnavailable, match="must be new and absolute"):
+            prepare_runner_socket_directory(path)
+    assert not (tmp_path / "relative-uds").exists()
+    assert not (tmp_path / "absent").exists()
+
+
+def test_socket_directory_parent_must_be_a_real_directory(tmp_path, sandbox_is_me):
+    real_parent = tmp_path / "parent"
+    real_parent.mkdir()
+    linked_parent = tmp_path / "linked-parent"
+    linked_parent.symlink_to(real_parent)
+    regular_file = tmp_path / "file"
+    regular_file.write_text("")
+    for path in (linked_parent / "uds", tmp_path / "absent" / "uds", regular_file / "uds"):
+        with pytest.raises(IsolationUnavailable, match="parent is invalid"):
+            prepare_runner_socket_directory(path)
+    assert list(real_parent.iterdir()) == []
+
+
+def test_socket_directory_left_behind_is_removed_when_chmod_fails(tmp_path, monkeypatch, sandbox_is_me):
+    from pathlib import Path
+
+    def denied(self, mode):
+        raise PermissionError("chmod denied")
+
+    monkeypatch.setattr(Path, "chmod", denied)
+    directory = tmp_path / "sandbox-uds"
+    with pytest.raises(IsolationUnavailable, match="Cannot provision sandbox-owned socket directory"):
+        prepare_runner_socket_directory(directory)
+    assert not directory.exists()
+
+
+@pytest.mark.parametrize("variable", ["PATH=/usr/bin", "HOME=/tmp", "LANG=C.UTF-8", "TZ=UTC",
+                                      "path=/usr/bin", "PATH=/a=/b", "TZ="])
+def test_runner_image_accepts_each_approved_variable(variable):
+    assert verify_runner_image_config({"config": {"Env": [variable], "User": "65534:65534"}}) is True
+
+
+def test_runner_image_without_environment_or_with_empty_declarations_is_accepted():
+    assert verify_runner_image_config({"config": {"User": "65534:65534"}}) is True
+    assert verify_runner_image_config({"config": {"Env": [], "Volumes": {}, "ExposedPorts": {},
+                                                  "User": "65534:65534"}}) is True
+    assert verify_runner_image_config({"config": {"Env": [], "Volumes": None, "ExposedPorts": None,
+                                                  "User": "65534:65534"}}) is True
+
+
+@pytest.mark.parametrize("config,reason", [
+    (None, "image config is invalid"),
+    ([{"config": {}}], "image config is invalid"),
+    ({}, "settings are missing"),
+    ({"config": None}, "settings are missing"),
+    ({"config": ["Env"]}, "settings are missing"),
+    ({"config": {"Env": "PATH=/usr/bin", "User": "65534:65534"}}, "unapproved variables"),
+    ({"config": {"Env": [["PATH=/usr/bin"]], "User": "65534:65534"}}, "unapproved variables"),
+    ({"config": {"Env": ["PATH"], "User": "65534:65534"}}, "unapproved variables"),
+    ({"config": {"Env": ["PATH=/usr/bin", "AWS_SECRET_ACCESS_KEY=x"], "User": "65534:65534"}},
+     "unapproved variables"),
+    ({"config": {"Env": ["PATHX=/usr/bin"], "User": "65534:65534"}}, "unapproved variables"),
+    ({"config": {"Env": ["XPATH=/usr/bin"], "User": "65534:65534"}}, "unapproved variables"),
+    ({"config": {"Env": [], "Volumes": {"/data": {}}, "User": "65534:65534"}}, "forbidden volumes or ports"),
+    ({"config": {"Env": [], "ExposedPorts": {"80/tcp": {}}, "User": "65534:65534"}},
+     "forbidden volumes or ports"),
+    ({"config": {"Env": []}}, "must declare the sandbox identity"),
+    ({"config": {"Env": [], "User": "65534:65535"}}, "must declare the sandbox identity"),
+])
+def test_runner_image_config_rejections_name_their_reason(config, reason):
+    with pytest.raises(IsolationUnavailable, match=reason):
+        verify_runner_image_config(config)

@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from .runner_pb2 import RunnerMessage, SupervisorMessage, RUN_OUTCOME_UNSPECIFIED
+from . import runner_policy
 from .runner_policy import IsolationUnavailable
 from .runner_policy import RunnerLaunch, supervise_container, verify_local_runner_image
 from .runner_fixtures import RecordedRunnerFixtures
@@ -15,7 +16,7 @@ MAX_WIRE_BYTES = 65_536
 
 
 def _sandbox_owned(path: Path) -> bool:
-    return path.stat().st_uid == 65534
+    return path.stat().st_uid == runner_policy.SANDBOX_UID
 
 
 async def read_runner_message(reader: asyncio.StreamReader) -> RunnerMessage:
@@ -160,10 +161,12 @@ async def run_isolated_recorded_session(
     session_result = asyncio.get_running_loop().create_future()
     accepted = False
     connection_tasks: set[asyncio.Task] = set()
+    writers: set[asyncio.StreamWriter] = set()
 
     async def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         nonlocal accepted
         connection_tasks.add(asyncio.current_task())
+        writers.add(writer)
         if accepted:
             writer.close()
             await writer.wait_closed()
@@ -187,7 +190,7 @@ async def run_isolated_recorded_session(
 
     server = await asyncio.start_unix_server(accept, path=str(socket_path))
     try:
-        os.chown(socket_path, 65534, 65534)
+        os.chown(socket_path, runner_policy.SANDBOX_UID, runner_policy.SANDBOX_GID)
         socket_path.chmod(0o600)
         if not _sandbox_owned(socket_path):
             raise IsolationUnavailable("Runner socket must belong to sandbox identity")
@@ -198,37 +201,64 @@ async def run_isolated_recorded_session(
         raise
     container_task = None
     try:
-        async with server:
-            container_task = asyncio.create_task(supervise_container(
-                launch, socket_directory, seccomp_profile, timeout_seconds=timeout_seconds,
-            ))
-            done, _ = await asyncio.wait({container_task, session_result},
-                                         return_when=asyncio.FIRST_COMPLETED,
-                                         timeout=timeout_seconds)
-            if not done:
-                raise IsolationUnavailable("Runner session timed out")
-            if container_task in done:
-                await container_task
-                if not session_result.done():
-                    raise IsolationUnavailable("Runner exited without supervisor completion")
-            outcome = await session_result
-            if outcome != 1:
-                raise IsolationUnavailable("Runner reported unsuccessful outcome")
+        container_task = asyncio.create_task(supervise_container(
+            launch, socket_directory, seccomp_profile, timeout_seconds=timeout_seconds,
+        ))
+        done, _ = await asyncio.wait({container_task, session_result},
+                                     return_when=asyncio.FIRST_COMPLETED,
+                                     timeout=timeout_seconds)
+        if not done:
+            raise IsolationUnavailable("Runner session timed out")
+        if container_task in done:
             await container_task
-            return outcome
+            if not session_result.done():
+                raise IsolationUnavailable("Runner exited without supervisor completion")
+        outcome = await session_result
+        if outcome != 1:
+            raise IsolationUnavailable("Runner reported unsuccessful outcome")
+        await container_task
+        return outcome
     finally:
-        if container_task is not None and not container_task.done():
-            container_task.cancel()
-            try:
-                await container_task
-            except asyncio.CancelledError:
-                pass
-        for task in connection_tasks:
-            task.cancel()
-        if connection_tasks:
-            await asyncio.gather(*connection_tasks, return_exceptions=True)
-        if not session_result.done():
-            session_result.cancel()
-        if session_result.done() and not session_result.cancelled():
-            session_result.exception() if session_result.exception() is not None else None
-        socket_path.unlink(missing_ok=True)
+        # Reclaim in this order: the runner first, then its connections, and
+        # only then wait for the server to close. Since Python 3.12 the
+        # server's wait_closed() waits for every open connection, and a runner
+        # that is still alive (cancelled mid-session, or timed out) holds its
+        # connection open, so waiting first would block until the wall-time
+        # budget kills the runner.
+        try:
+            await _reclaim_session(server, container_task, connection_tasks, writers, session_result)
+        finally:
+            socket_path.unlink(missing_ok=True)
+
+
+async def _reclaim_session(server: asyncio.AbstractServer, container_task: asyncio.Task | None,
+                           connection_tasks: set[asyncio.Task], writers: set[asyncio.StreamWriter],
+                           session_result: asyncio.Future) -> None:
+    server.close()
+    cleanup_error = None
+    if container_task is not None and not container_task.done():
+        # supervise_container kills the runner's whole process group, and
+        # removes its container, before this cancellation completes.
+        container_task.cancel()
+        try:
+            await container_task
+        except asyncio.CancelledError:
+            pass
+        except Exception as error:
+            # The runner could not be reclaimed (in time, or at all, such as
+            # an unreadable cidfile): report it, but still close the
+            # connections and the server below.
+            cleanup_error = error
+    for writer in writers:
+        writer.transport.abort()
+    for task in connection_tasks:
+        task.cancel()
+    if connection_tasks:
+        await asyncio.gather(*connection_tasks, return_exceptions=True)
+    if not session_result.done():
+        session_result.cancel()
+    elif not session_result.cancelled():
+        session_result.exception()
+    await server.wait_closed()
+    if cleanup_error is not None:
+        raise cleanup_error

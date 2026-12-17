@@ -43,3 +43,20 @@ def test_runner_limit_policy_accepts_exact_boundaries(limits, cpu_quota):
 def test_resource_limit_bypass_fails_closed(field, value):
     with pytest.raises(RunnerLimitDenied):
         replace(RunnerLimits(500, 128 * 1024 * 1024, 16, 60), **{field: value}).validate()
+
+
+def test_runner_flags_use_the_sandbox_identity(monkeypatch):
+    flags = RunnerLimits(500, 128 * 1024 * 1024, 16, 60).docker_flags()
+    assert flags[flags.index("--user") + 1] == "65534:65534"
+    monkeypatch.setattr("anvil_server.runner_policy.SANDBOX_UID", 4242)
+    monkeypatch.setattr("anvil_server.runner_policy.SANDBOX_GID", 4243)
+    flags = RunnerLimits(500, 128 * 1024 * 1024, 16, 60).docker_flags()
+    assert flags[flags.index("--user") + 1] == "4242:4243"
+
+
+def test_runner_flags_are_exactly_the_bounded_docker_options():
+    assert RunnerLimits(500, 128 * 1024 * 1024, 16, 60).docker_flags() == (
+        "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "--pids-limit", "16", "--memory", "134217728", "--memory-swap", "134217728",
+        "--cpu-period", "100000", "--cpu-quota", "50000", "--user", "65534:65534",
+    )
