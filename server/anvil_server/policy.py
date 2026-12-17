@@ -103,6 +103,25 @@ _QUOTED_VALUE_ASSIGNMENT = re.compile(
 _BARE_ASSIGNMENT = re.compile(
     rf"(?<![A-Za-z0-9_.-])(?P<name>{_NAME})(?P<sep>\s{{0,16}}[:=]\s{{0,16}})"
     r"(?P<value>[^\s,;\"']{6,4096})")
+# The two rules above skip over every value they match, credential or not, so
+# an innocent name hides what its value holds: `https:` swallows
+# `//h/p?access_token=...` and `env:` swallows `DB_PASSWORD=...`. A last scan
+# over their output finds those. It reads each name and its separator first,
+# and a value only after a credential name, so an innocent name consumes
+# nothing past its separator. It runs after the other rules and only ever
+# replaces more text, so it never keeps what they removed.
+_ASSIGNMENT_HEAD = re.compile(
+    rf"(?<![A-Za-z0-9_.-])(?P<name>{_NAME})(?P<sep>\s{{0,16}}[:=]\s{{0,16}})")
+_QUOTED_VALUE = re.compile(r"\"(?P<double>[^\"\n]{6,4096})\"|'(?P<single>[^'\n]{6,4096})'")
+_BARE_VALUE = re.compile(r"[^\s,;\"']{6,4096}")
+# A query parameter's value (its name follows `?`, `&` or `#`) ends at an `&`
+# that starts another parameter, so `?code=...&refresh_token=...&page=2`
+# keeps `page=2`. A value straight after `://` is URL userinfo and ends at
+# `@`, so the host is kept. When fewer than 6 characters come before the stop,
+# the whole bare value is replaced instead: the stop may be part of the
+# password.
+_QUERY_VALUE = re.compile(rf"(?:[^\s,;\"'&]|&(?!{_NAME}=)){{6,4096}}")
+_USERINFO_VALUE = re.compile(r"[^\s,;\"'@]{6,4096}")
 # The password in URL userinfo: `scheme://user:password@host`.
 _URL_PASSWORD = re.compile(
     r"(?<![A-Za-z0-9+.-])(?P<prefix>[A-Za-z][A-Za-z0-9+.-]{0,31}://[^/\s:@]{0,256}:)"
@@ -138,6 +157,53 @@ def _redact_quoted_value(match: re.Match[str]) -> str:
         return match[0]
     quote = '"' if match["double"] is not None else "'"
     return f'{match["name"]}{match["sep"]}{quote}{MARKER}{quote}'
+
+
+def _value_end(value: str, start: int, before: str) -> int | None:
+    """Where the bare credential value starting at `start` ends, if it has one."""
+    if before.endswith("://"):
+        stopped = _USERINFO_VALUE.match(value, start)
+    elif before[-1:] in ("?", "&", "#"):
+        stopped = _QUERY_VALUE.match(value, start)
+    else:
+        stopped = None
+    if stopped is not None:
+        return stopped.end()
+    bare = _BARE_VALUE.match(value, start)
+    return None if bare is None else bare.end()
+
+
+def _redact_hidden_assignments(value: str) -> str:
+    """Replace the value after every credential name, including names that
+    sit inside an innocent assignment's value.
+
+    Each name start is tried once: an innocent name resumes the scan after its
+    separator, and a credential resumes it after the value it replaced, so a
+    name inside that value goes with it. A name, a separator and a value are
+    each bounded and a value is read at most twice, so every position costs a
+    bounded number of steps and the scan stays linear.
+    """
+    parts: list[str] = []
+    position = search_from = 0
+    while (head := _ASSIGNMENT_HEAD.search(value, search_from)) is not None:
+        search_from = head.end()
+        if not is_credential_key(head["name"]):
+            continue
+        if (quoted := _QUOTED_VALUE.match(value, head.end())) is not None:
+            quote = '"' if quoted["double"] is not None else "'"
+            replacement, end = f"{quote}{MARKER}{quote}", quoted.end()
+        elif (bare_end := _value_end(value, head.end(),
+                                     value[max(0, head.start() - 3):head.start()])) is not None:
+            replacement, end = MARKER, bare_end
+        else:
+            continue
+        parts.append(value[position:head.end()])
+        parts.append(replacement)
+        position = search_from = end
+    if not parts:
+        return value
+    parts.append(value[position:])
+    return "".join(parts)
 
 
 def _redact_yaml_blocks(value: str) -> str:
@@ -223,7 +289,8 @@ def _redact_values(value: str) -> str:
     value = _QUOTED_ASSIGNMENT.sub(_redact_named, value)
     value = _QUOTED_VALUE_ASSIGNMENT.sub(_redact_quoted_value, value)
     value = _BARE_ASSIGNMENT.sub(_redact_named, value)
-    return _URL_PASSWORD.sub(lambda match: f"{match['prefix']}{MARKER}@", value)
+    value = _URL_PASSWORD.sub(lambda match: f"{match['prefix']}{MARKER}@", value)
+    return _redact_hidden_assignments(value)
 
 
 def _is_credential_header(value: dict) -> bool:
