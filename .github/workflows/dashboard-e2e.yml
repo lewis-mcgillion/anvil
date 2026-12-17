@@ -1,8 +1,10 @@
 name: Dashboard real-server E2E
 
+# Called by the `verify` job in ci.yml, so the required `verify` check fails
+# when this workflow fails. It has no push or pull_request trigger of its own.
 on:
-  push:
-  pull_request:
+  workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -32,10 +34,10 @@ jobs:
       ANVIL_DATABASE_URL: postgresql+asyncpg://anvil_runtime:anvil_runtime_test@localhost:5432/postgres
       ANVIL_CURSOR_SECRET: dashboard-e2e-cursor-secret
     steps:
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - run: python scripts/apply_migrations.py
       - run: deploy/compose/init-runtime-role.sh
-      - uses: actions/setup-python@v5.3.0
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
         with:
           python-version: '3.12'
       - run: python -m pip install -e './sdk/python' -e './server[test]'
@@ -52,7 +54,7 @@ jobs:
             nohup python -m anvil_server.worker > "$RUNNER_TEMP/worker.log" 2>&1 &
           echo "ANVIL_E2E_PYTHON_VERSION=$(python --version)" >> "$GITHUB_ENV"
           echo "ANVIL_E2E_POSTGRES_VERSION=$(psql -tAc 'SHOW server_version')" >> "$GITHUB_ENV"
-      - uses: actions/setup-node@v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22.x
           cache: npm
@@ -62,7 +64,7 @@ jobs:
       - run: npx playwright test -c playwright.e2e.config.ts
         working-directory: web
       - if: always()
-        uses: actions/upload-artifact@v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dashboard-measurement
           path: |
