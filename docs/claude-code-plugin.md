@@ -592,8 +592,7 @@ removed (so `A\u0336cme` and `Nestle` match `Acme` and `Nestlé`).
   cut out of them, and also with `\` read as `/` and with shell escapes
   removed (`Acme\ Corp`):
   - `**/` is any prefix, including none; any other `**` is any run of
-    characters, line breaks included, since every run of whitespace,
-    a line break among them, compares as one space;
+    characters but a line break;
   - `*` is any run of characters other than `/`, `\` and whitespace. If the
     glob itself holds a space, `*` also crosses spaces;
   - `?` is one such character;
