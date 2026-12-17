@@ -9,7 +9,7 @@ description = "Claude Code session recorder plugin for Anvil"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 # Hook-time code is standard library only. The uploader needs the Anvil
-# capture SDK; Claude Code itself is pinned in anvil_claude_code.SUPPORTED_CLAUDE_CODE.
+# capture SDK; verified Claude Code versions are listed in anvil_claude_code.VERIFIED_CLAUDE_CODE.
 dependencies = []
 
 [project.optional-dependencies]

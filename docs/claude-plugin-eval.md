@@ -242,8 +242,9 @@ These come from the case format of Claude Code 2.1.351:
   fail and the command exits 1. This fails closed. Claude Code's tool
   descriptions ask for absolute paths.
 - The final assistant text is not graded: wording is not tool behaviour.
-- The recorder plugin supports Claude Code 2.1.348; the case format was
-  verified on 2.1.351. `claude plugin eval` was not checked on 2.1.348.
+- The recorder plugin is verified on Claude Code 2.1.348 to 2.1.351 and
+  records a newer version sealed incomplete; the case format was verified on
+  2.1.351. `claude plugin eval` was not checked on 2.1.348.
 
 ## Tests
 
