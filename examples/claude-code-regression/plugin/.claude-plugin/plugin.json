@@ -1,0 +1,9 @@
+{
+  "name": "stock-notes",
+  "version": "0.1.0",
+  "description": "Example plugin for the Anvil regression tutorial: records stock checks in notes.txt and summary.txt",
+  "author": {
+    "name": "Anvil contributors"
+  },
+  "license": "Apache-2.0"
+}

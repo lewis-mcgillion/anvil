@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Run claude against the stand-in model that `python model.py start` serves,
+# with none of your own credentials or settings: a clean environment, a fresh
+# HOME and CLAUDE_CONFIG_DIR under .standin/, and a dummy key. Only PATH and
+# proxy settings are passed through; loopback never goes through a proxy.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+url="$(cat "$here/.standin/url")" || { echo "start the stand-in model first: python model.py start" >&2; exit 2; }
+exec env -i PATH="$PATH" LANG=C.UTF-8 \
+  HOME="$here/.standin/home" CLAUDE_CONFIG_DIR="$here/.standin/config" \
+  ANTHROPIC_BASE_URL="$url" ANTHROPIC_API_KEY=standin-dummy-key \
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 \
+  ${HTTPS_PROXY:+"HTTPS_PROXY=$HTTPS_PROXY"} ${HTTP_PROXY:+"HTTP_PROXY=$HTTP_PROXY"} \
+  NO_PROXY=127.0.0.1,localhost \
+  claude "$@"
