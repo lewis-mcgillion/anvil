@@ -28,7 +28,7 @@ for what changes when you do this with your own sessions.
 | `plugin/` | `stock-notes`, the plugin under test. Its one skill tells the agent how to handle a stock check |
 | `inventory-tools.json` | The saved `tools/list` response of the `inventory` MCP server the agent uses |
 | `model.py` | The scripted stand-in for the model, served on 127.0.0.1 |
-| `claude-standin` | Runs `claude` against the stand-in with a clean environment, a fresh `HOME` and `CLAUDE_CONFIG_DIR` and a dummy key, so none of your credentials or settings are used |
+| `claude-standin` | Runs `claude` against the stand-in with a clean environment, a fresh `HOME` and `CLAUDE_CONFIG_DIR`, a dummy key and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, so none of your credentials or settings are used. Your own proxy settings are not passed on either: the proxy is pinned to `http://127.0.0.1:9`, where nothing listens, so any request that is not for the stand-in fails instead of leaving through your proxy |
 | `session.py` | Records the session the stand-in makes with the plugin as it is |
 
 The stand-in is not a model. It plays one of two fixed scripts and picks one
@@ -233,9 +233,16 @@ order, in a temporary directory, with no inherited environment and a fresh
   and the exported case is compared with the golden export of the same session
   (`server/tests/claude_eval/golden`).
 - The `needs-claude` blocks run only where `claude` 2.1.351 is installed
-  (`claude` on `PATH`, or `ANVIL_CLAUDE_CLI`), and are skipped otherwise. They
-  must show the case failing and then passing. Proxy variables point at a
-  local proxy that refuses and records every request, and any attempt fails
-  the test. To also rule out direct connections, run it in a network
-  namespace with only loopback:
-  `unshare -n -r sh -c 'ip link set lo up; .venv/bin/python -m pytest tests/test_claude_code_tutorial.py'`.
+  (`claude` on `PATH`, or `ANVIL_CLAUDE_CLI`), and are skipped only when it is
+  not, or is another version. They must show the case failing and then passing.
+- Every run of `claude`, the version check included, goes through
+  `claude-standin` and is confined: the test runs it with `unshare -rn` in a
+  network namespace whose only interface is loopback (`ip link set lo up`).
+  There the stand-in's proxy is a local proxy that refuses and records every
+  request (`STANDIN_PROXY`, which replaces the pin and must itself be on
+  127.0.0.1), a resolver on loopback records every DNS lookup, and a
+  connection or datagram to any other address has no route and is counted
+  (`OutNoRoutes` in `/proc/net/snmp`). Any such attempt fails the test. The
+  confinement needs `unshare` (util-linux), `ip` (iproute2) and unprivileged
+  user namespaces. Where `claude` is installed but cannot be confined, the
+  test fails rather than run it unconfined.
