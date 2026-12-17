@@ -7,11 +7,12 @@ on:
 permissions:
   contents: read
 
-# A newer push to a pull request cancels that pull request's older run; other
-# events, pushes to main included, are never cancelled.
+# A newer push to a pull request, or to a branch other than main, cancels the
+# older run for the same pull request or branch; other events, pushes to main
+# included, are never cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref != 'refs/heads/main') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main') }}
 
 jobs:
   postgres-version:

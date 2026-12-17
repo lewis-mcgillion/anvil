@@ -66,7 +66,11 @@ def test_every_action_is_pinned_to_a_commit_with_its_tag_in_a_comment():
             assert PINNED.match(match.group(1)), f"{path.name}: {line.strip()}"
 
 
-def test_a_newer_pull_request_push_cancels_the_older_run_but_main_is_never_cancelled():
+BRANCH_PUSH = "(github.event_name == 'push' && github.ref != 'refs/heads/main') && github.ref"
+CANCEL = "${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main') }}"
+
+
+def test_a_newer_branch_or_pull_request_push_cancels_the_older_run_but_main_is_never_cancelled():
     for path in sorted(WORKFLOWS.glob("*.yml")):
         workflow = load(path)
         on = triggers(workflow)
@@ -82,4 +86,7 @@ def test_a_newer_pull_request_push_cancels_the_older_run_but_main_is_never_cance
         group = concurrency["group"]
         assert "github.event.pull_request.number" in group, path.name
         assert "github.run_id" in group, path.name
-        assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}", path.name
+        # A push to a branch other than main shares one group per branch, so a
+        # newer push cancels the older push run as well as the older PR run.
+        assert BRANCH_PUSH in group, path.name
+        assert concurrency["cancel-in-progress"] == CANCEL, path.name
