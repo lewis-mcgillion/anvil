@@ -10,7 +10,10 @@ buffer the hooks wrote, deletes it, and builds the run in two steps:
 2. ``upload`` sends the plan through the Anvil capture SDK, whose redaction
    policy, extended with the plugin's credential patterns and named-credential
    rule (``redact``), scrubs every payload before it is buffered or sent, then
-   asks the server to seal the run.
+   asks the server to seal the run. In local mode (``ANVIL_RECORDER_DIR``)
+   the SDK's transport is ``local.LocalStore`` instead, which seals the run
+   with the server's own code and writes it to that folder; with both
+   configured the session goes to each.
 
 A run holds only what happened after its own ``SessionStart``. A resumed
 session keeps its session ID and appends to the same transcript, so the
@@ -46,8 +49,9 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 from urllib.parse import urlencode, urlsplit
 
-from . import ADAPTER, PLUGIN_VERSION, files, redact, version_support
-from .hooks import ABANDONED, FILE_TOOLS, FLAG, append, data_dir, private_dir
+from . import ADAPTER, PLUGIN_VERSION, files, local, redact, version_support
+from .hooks import (ABANDONED, FILE_TOOLS, FLAG, append, data_dir, local_configured, private_dir,
+                    server_configured)
 
 #: Payload fields opted into capture. The SDK scrubs credentials in all of them.
 ALLOW = ("/input", "/content", "/arguments", "/result", "/state", "/label", "/detail")
@@ -386,7 +390,7 @@ def _manifest_entry(snapshot: Mapping[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _policy(api_key: str):
+def _policy(api_key: str | None):
     """The SDK policy plus the plugin's patterns, the capture key and named credentials."""
     from anvil import RedactionPolicy
 
@@ -417,7 +421,7 @@ def _policy(api_key: str):
             return result
 
     # The capture key is in Claude Code's environment, so a tool can print it.
-    key = (re.escape(api_key),) if KEY_REDACTION else ()
+    key = (re.escape(api_key),) if KEY_REDACTION and api_key else ()
     return Policy(allow=ALLOW, patterns=(*PATTERNS, *key))
 
 
@@ -461,10 +465,8 @@ def _seal(base_url: str, api_key: str, project_id: str, run_id: str, incomplete:
         connection.close()
 
 
-def upload(records: list[dict[str, Any]], env: Mapping[str, str]) -> dict[str, Any]:
-    """Record one session as an Anvil run and request its seal."""
-    from anvil import AnvilClient, CaptureError
-
+def prepare(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """The session's planned events and run input, once for every destination."""
     payloads = [item["payload"] for item in records]
     transcript = next((p["transcript_path"] for p in payloads
                        if isinstance(p.get("transcript_path"), str)), None)
@@ -515,20 +517,30 @@ def upload(records: list[dict[str, Any]], env: Mapping[str, str]) -> dict[str, A
     model = next((p["model"] for p in payloads if isinstance(p.get("model"), str)), None) or next(
         (e["message"]["model"] for e in _conversation(entries)
          if e["type"] == "assistant" and isinstance(e["message"].get("model"), str)), None)
+    return {"steps": steps, "gaps": gaps, "session": session, "input": {
+        "session_id": session, "claude_code_version": version, "model": model,
+        "source": start["payload"].get("source") if start else None,
+        "end_reason": end.get("reason")}}
 
-    url, key, project = env["ANVIL_URL"], env["ANVIL_API_KEY"], env["ANVIL_PROJECT_ID"]
+
+def capture(client, prepared: Mapping[str, Any], refused: str) -> tuple[str | None, int, int]:
+    """Emit the planned events through ``client``: the run ID, events emitted and gaps.
+
+    ``refused`` is the capture gap's detail when the destination does not
+    accept the run at all.
+    """
+    from anvil import CaptureError
+
     run_id = None
-    client = AnvilClient(url, key, project_id=project, redaction=_policy(key))
+    gaps = prepared["gaps"]
     try:
-        run = client.run("claude-code", adapter=ADAPTER, adapter_version=PLUGIN_VERSION, input={
-            "session_id": session, "claude_code_version": version, "model": model,
-            "source": start["payload"].get("source") if start else None,
-            "end_reason": end.get("reason")})
+        run = client.run("claude-code", adapter=ADAPTER, adapter_version=PLUGIN_VERSION,
+                         input=prepared["input"])
         with run:
             run_id = run.run_id
             emitted = 1  # run.started
             invocations: dict[str, Any] = {}
-            for step in steps:
+            for step in prepared["steps"]:
                 payload = dict(step["payload"])
                 if step["type"] == "capture.gap":
                     payload["after_sequence"] = emitted - 1
@@ -550,18 +562,88 @@ def upload(records: list[dict[str, Any]], env: Mapping[str, str]) -> dict[str, A
                     gaps += 1
                 emitted += 1
     except CaptureError:
-        raise Unrecordable("exporter_failure", "Anvil did not accept the session", run_id) from None
+        raise Unrecordable("exporter_failure", refused, run_id) from None
     finally:
         try:
             client.close(FLUSH_TIMEOUT)
         except CaptureError:
-            pass  # Loss is read from the status below.
+            pass  # Loss is read from the client's status.
+    return run_id, emitted, gaps
+
+
+def send(prepared: Mapping[str, Any], env: Mapping[str, str], policy) -> dict[str, Any]:
+    """Record the session as a run on the Anvil server and request its seal."""
+    from anvil import AnvilClient
+
+    url, key, project = env["ANVIL_URL"], env["ANVIL_API_KEY"], env["ANVIL_PROJECT_ID"]
+    client = AnvilClient(url, key, project_id=project, redaction=policy)
+    run_id, emitted, gaps = capture(client, prepared, "Anvil did not accept the session")
     lost = client.status.incomplete
     incomplete = bool(gaps) or lost
     if not _seal(url, key, project, run_id, incomplete):
         raise Unrecordable("exporter_failure", "Anvil did not accept the seal request", run_id)
     return {"run_id": run_id, "state": "seal_requested", "events": emitted + 1,
             "acknowledged_incomplete": incomplete, "gaps": gaps, "lost_events": lost}
+
+
+def seal_locally(prepared: Mapping[str, Any], env: Mapping[str, str], policy) -> dict[str, Any]:
+    """Seal the session as a run in ``ANVIL_RECORDER_DIR``, as the server would seal it.
+
+    Nothing is sent anywhere: the SDK's transport is ``local.LocalStore``.
+    """
+    from anvil import AnvilClient
+
+    try:
+        directory = local.recorder_dir(env)
+        project = local.project_id(env)
+    except ValueError:
+        raise Unrecordable("unknown", "the local recorder is misconfigured") from None
+    try:
+        private_dir(directory)  # Refuse a folder others can read before capturing anything.
+    except OSError:
+        raise Unrecordable("unknown", "the local recorder folder is not private") from None
+    store = local.LocalStore(project)
+    client = AnvilClient(project_id=project, transport=store, redaction=policy)
+    run_id, emitted, gaps = capture(client, prepared, "the session could not be sealed locally")
+    lost = client.status.incomplete
+    incomplete = bool(gaps) or lost
+    try:
+        manifest, archive = store.seal(run_id, incomplete)
+        path = local.write_run(directory, run_id, archive)
+    except (local.SealRefused, OSError, ValueError):
+        raise Unrecordable("exporter_failure", "the session could not be sealed locally", run_id) from None
+    return {"run_id": run_id, "state": "sealed", "path": str(path),
+            "capture_completeness": manifest["capture_completeness"], "events": emitted + 1,
+            "acknowledged_incomplete": incomplete, "gaps": gaps, "lost_events": lost}
+
+
+def upload(records: list[dict[str, Any]], env: Mapping[str, str]) -> dict[str, Any]:
+    """Record one session: sealed locally, uploaded to Anvil, or both.
+
+    With only ``ANVIL_RECORDER_DIR`` the result is the local run's. With only
+    the server variables it is the server run's. With both, the session is
+    recorded to each, with the same plan and redaction policy, and the result
+    is the server run's with the local run's under ``local``; one failing
+    does not stop the other.
+    """
+    prepared = prepare(records)
+    # The capture key is in Claude Code's environment, so a tool can print it:
+    # redact it in every destination, so both record the same payloads.
+    policy = _policy(env.get("ANVIL_API_KEY") or None)
+    targets = [(name, record) for name, record, on in (
+        ("local", seal_locally, local_configured(env)), ("server", send, server_configured(env))) if on]
+    if not targets:
+        raise Unrecordable("unknown", "no recorder destination is configured")
+    if len(targets) == 1:
+        return targets[0][1](prepared, env, policy)
+    results: dict[str, dict[str, Any]] = {}
+    for name, record in targets:
+        try:
+            results[name] = record(prepared, env, policy)
+        except Unrecordable as failure:
+            results[name] = {"run_id": failure.run_id, "state": "capture_gap", "capture_gap": local_gap(
+                data_dir(env), prepared["session"], failure.reason, failure.detail, failure.run_id)}
+    return {**results["server"], "local": results["local"]}
 
 
 def local_gap(data: Path, session: str | None, reason: str, detail: str,
@@ -591,9 +673,12 @@ def upload_buffer(buffer: Path, env: Mapping[str, str]) -> dict[str, Any]:
         if not records:
             raise Unrecordable("unknown", "session buffer is empty")
         result = upload(records, env)
-        if result["lost_events"]:
-            result["capture_gap"] = local_gap(data, session, "exporter_failure",
-                                              "some events did not reach Anvil", result["run_id"])
+        for part in (result, result.get("local")):
+            if part is not None and part.get("lost_events"):
+                part["capture_gap"] = local_gap(
+                    data, session, "exporter_failure",
+                    "some events were not sealed locally" if part["state"] == "sealed"
+                    else "some events did not reach Anvil", part["run_id"])
     except Unrecordable as failure:
         result = {"run_id": failure.run_id, "state": "capture_gap", "capture_gap": local_gap(
             data, session, failure.reason, failure.detail, failure.run_id)}

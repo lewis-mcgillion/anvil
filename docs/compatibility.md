@@ -79,6 +79,15 @@ A key bound to another project, and a project that does not exist, both
 return `401 unauthenticated`. This documents existing behavior; see
 [api-contract.md](api-contract.md#project-scoped-access).
 
+The `anvil-schema` package gains `anvil_schema.capture_policy`,
+`anvil_schema.sealing` and `anvil_schema.recording`: the server's mandatory
+capture policy, seal, content hash, per-event summary and archive writer,
+moved so that a recorder without a server (the Claude Code plugin's local
+mode) seals runs with the same code. `anvil_server.policy`,
+`anvil_server.sealing` and `anvil_server.bundles` re-export the same names.
+This is additive: no REST, event schema, manifest or archive format changed,
+and every hash is computed as before.
+
 Anvil's public contracts are:
 
 - the REST API (`api/openapi.yaml`, base path `/v1`),
