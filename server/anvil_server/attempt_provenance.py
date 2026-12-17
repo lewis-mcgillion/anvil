@@ -199,6 +199,12 @@ async def execute_attempt(
     return evidence
 
 
+# How often a running attempt checks whether its job was cancelled. The lease
+# heartbeat (every 10 seconds) alone would use the whole 10-second runner
+# cancellation target in docs/architecture.md before the runner is signalled.
+CANCEL_POLL_SECONDS = 1.0
+
+
 async def run_leased_attempt(
     queue: JobQueue, project_id: UUID, job_id: UUID, lease_token: UUID,
     details: Mapping[str, object], execute: Callable[[], Awaitable[object]],
@@ -216,14 +222,32 @@ async def run_leased_attempt(
             await asyncio.sleep(heartbeat_interval)
             await queue.heartbeat(project_id, job_id, lease_token)
 
+    async def watch_cancel() -> None:
+        while not await queue.cancel_requested(project_id, job_id, lease_token):
+            await asyncio.sleep(CANCEL_POLL_SECONDS)
+
     heartbeat_task = asyncio.create_task(renew_lease()) if callable(getattr(queue, "heartbeat", None)) else None
+    cancel_task = (asyncio.create_task(watch_cancel())
+                   if callable(getattr(queue, "cancel_requested", None)) else None)
     attempt_task = None
     completion_task = None
     try:
         attempt_task = asyncio.create_task(execute_attempt(details, execute, seal))
-        if heartbeat_task is not None:
-            done, _ = await asyncio.wait({attempt_task, heartbeat_task}, return_when=asyncio.FIRST_COMPLETED)
-            if heartbeat_task in done:
+        watchers = {task for task in (heartbeat_task, cancel_task) if task is not None}
+        if watchers:
+            done, _ = await asyncio.wait({attempt_task, *watchers}, return_when=asyncio.FIRST_COMPLETED)
+            if cancel_task in done and attempt_task not in done:
+                attempt_task.cancel()
+                await asyncio.gather(attempt_task, return_exceptions=True)
+                await cancel_task
+                # A cancelling job's lease can no longer be renewed; the lease
+                # outlasts the runner's bounded cleanup, so completion needs
+                # no further heartbeat.
+                if heartbeat_task is not None:
+                    heartbeat_task.cancel()
+                    await asyncio.gather(heartbeat_task, return_exceptions=True)
+                    heartbeat_task = None
+            elif heartbeat_task in done:
                 attempt_task.cancel()
                 await asyncio.gather(attempt_task, return_exceptions=True)
                 await heartbeat_task
@@ -246,9 +270,10 @@ async def run_leased_attempt(
             if task is not None and not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-        if heartbeat_task is not None:
-            heartbeat_task.cancel()
-            await asyncio.gather(heartbeat_task, return_exceptions=True)
+        for task in (heartbeat_task, cancel_task):
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
     return evidence
 
 

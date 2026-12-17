@@ -187,6 +187,15 @@ class JobQueue:
             lease_expires_at = clock_timestamp() + (:seconds * interval '1 second')
         """, {"seconds": self.lease_duration.total_seconds()})
 
+    async def cancel_requested(self, project_id: UUID, job_id: UUID, lease_token: UUID) -> bool:
+        """Whether the job this lease holds was asked to cancel; a read, not a lease renewal."""
+        async with project_connection(self.engine, project_id) as connection:
+            return bool((await connection.execute(text("""
+                SELECT EXISTS (SELECT 1 FROM jobs
+                  WHERE project_id = :project AND id = :id AND lease_token = :token
+                    AND status = 'cancelling')
+            """), {"project": project_id, "id": job_id, "token": lease_token})).scalar_one())
+
     async def complete(self, project_id: UUID, job_id: UUID, lease_token: UUID, status: str) -> None:
         if status not in {"succeeded", "failed", "cancelled"}:
             raise ValueError("Invalid terminal status")

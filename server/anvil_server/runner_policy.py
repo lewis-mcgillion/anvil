@@ -17,6 +17,15 @@ class IsolationUnavailable(RuntimeError):
     pass
 
 
+# The sandbox identity: the user the runner container runs as and the owner of
+# its supervisor socket and socket directory. Production uses 65534:65534
+# (nobody), which needs root to chown to. Tests that run a synthetic runner as
+# an unprivileged user set these to their own identity so the real ownership
+# path still runs; nothing reads them from the environment or configuration.
+SANDBOX_UID = 65534
+SANDBOX_GID = 65534
+
+
 def prepare_runner_socket_directory(path: Path) -> None:
     if not path.is_absolute() or path.is_symlink() or path.exists():
         raise IsolationUnavailable("Runner socket directory path must be new and absolute")
@@ -24,7 +33,7 @@ def prepare_runner_socket_directory(path: Path) -> None:
         raise IsolationUnavailable("Runner socket directory parent is invalid")
     try:
         path.mkdir(mode=0o700)
-        os.chown(path, 65534, 65534)
+        os.chown(path, SANDBOX_UID, SANDBOX_GID)
         path.chmod(0o700)
     except OSError as error:
         try:
@@ -32,7 +41,7 @@ def prepare_runner_socket_directory(path: Path) -> None:
         except OSError:
             pass
         raise IsolationUnavailable("Cannot provision sandbox-owned socket directory") from error
-    if path.stat().st_uid != 65534 or path.stat().st_gid != 65534:
+    if path.stat().st_uid != SANDBOX_UID or path.stat().st_gid != SANDBOX_GID:
         raise IsolationUnavailable("Sandbox socket ownership verification failed")
 
 
@@ -142,7 +151,7 @@ def container_arguments(launch: RunnerLaunch, socket_directory: Path, seccomp_pr
     socket_path = socket_directory / "supervisor.sock"
     if socket_path.is_symlink() or not socket_path.exists() or not stat.S_ISSOCK(socket_path.stat().st_mode):
         raise IsolationUnavailable("Runner supervisor socket is missing")
-    if socket_directory.stat().st_uid != 65534 or socket_path.stat().st_uid != 65534:
+    if socket_directory.stat().st_uid != SANDBOX_UID or socket_path.stat().st_uid != SANDBOX_UID:
         raise IsolationUnavailable("Runner socket must be owned by the sandbox identity")
     if not socket_directory.stat().st_mode & stat.S_IXUSR or not socket_path.stat().st_mode & stat.S_IWUSR:
         raise IsolationUnavailable("Runner socket must be accessible to the sandbox identity")
@@ -153,7 +162,7 @@ def container_arguments(launch: RunnerLaunch, socket_directory: Path, seccomp_pr
         "--ipc=private", "--cgroupns=private",
         "--env=PATH=/usr/bin:/bin",
         "--security-opt=no-new-privileges", f"--security-opt=seccomp={seccomp_profile}",
-        "--pids-limit=64", "--memory=512m", "--cpus=1", "--user=65534:65534",
+        "--pids-limit=64", "--memory=512m", "--cpus=1", f"--user={SANDBOX_UID}:{SANDBOX_GID}",
         "--ulimit=nofile=64:64", "--ulimit=core=0:0",
         "--env=HOME=/tmp", "--tmpfs=/tmp:rw,noexec,nosuid,size=16m",
         f"--mount=type=bind,src={socket_directory},dst=/run/anvil,readonly",

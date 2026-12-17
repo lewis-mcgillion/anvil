@@ -350,3 +350,67 @@ async def test_job_that_raises_a_database_error_fails_and_the_worker_keeps_servi
     assert await scalar(engine, project_id, "SELECT capture_status FROM runs WHERE id = :run",
                         run=healthy_run) == "sealed_complete"
     assert await worker.work_once(engine, project_id) is False
+
+
+@pytest.mark.asyncio
+async def test_cancel_request_is_visible_only_to_the_lease_holder(engine):
+    project_id = await fresh_project(engine)
+    queue = JobQueue(engine, timedelta(seconds=30))
+    job_id, token = new_uuid7(), new_uuid7()
+    await queue.create(project_id, job_id, "reexecution")
+    await queue.acquire_job(project_id, job_id, token)
+    assert await queue.cancel_requested(project_id, job_id, token) is False
+    before = (await queue.get(project_id, job_id))["lease_expires_at"]
+
+    assert (await queue.cancel(project_id, job_id))["status"] == "cancelling"
+    assert await queue.cancel_requested(project_id, job_id, token) is True
+    assert await queue.cancel_requested(project_id, job_id, new_uuid7()) is False
+    assert await queue.cancel_requested(await fresh_project(engine), job_id, token) is False
+    # Polling is a read: it never renews the lease.
+    assert (await queue.get(project_id, job_id))["lease_expires_at"] == before
+
+
+@pytest.mark.asyncio
+async def test_cancelled_running_attempt_ends_cancelled_before_its_heartbeat(engine):
+    project_id = await fresh_project(engine)
+    agent_id, job_id, token = new_uuid7(), new_uuid7(), new_uuid7()
+    image = "anvil/runner@sha256:" + "a" * 64
+    async with project_connection(engine, project_id) as connection:
+        await connection.execute(text("""
+            INSERT INTO agent_versions (id, project_id, image, entrypoint, adapter, adapter_version)
+            VALUES (:id, :project, :image, '/app/agent', 'google-adk', '0.1.0')
+        """), {"id": agent_id, "project": project_id, "image": image})
+    queue = JobQueue(engine, timedelta(seconds=30))
+    await queue.create(project_id, job_id, "reexecution")
+    details = {"reexecution_id": "attempt", "recording_id": "recording",
+               "agent_version_id": str(agent_id), "image_digest": image,
+               "adapter": "google-adk", "adapter_version": "0.1.0",
+               "model_mode": "recorded", "fixture_policy": "strict", "seed": 0,
+               "budgets": {"wall_seconds": 120}}
+    running = asyncio.Event()
+
+    async def stalled_runner():
+        running.set()
+        await asyncio.Event().wait()
+
+    attempt = asyncio.create_task(run_persisted_attempt(
+        engine, queue, project_id, job_id, token, details, stalled_runner))
+    try:
+        await asyncio.wait_for(running.wait(), 10)
+        cancelled = asyncio.get_running_loop().time()
+        assert (await queue.cancel(project_id, job_id))["status"] == "cancelling"
+        # The heartbeat runs every 10 seconds; the cancel must not wait for it.
+        evidence = await asyncio.wait_for(attempt, 5)
+        assert asyncio.get_running_loop().time() - cancelled < 5
+    finally:
+        if not attempt.done():
+            attempt.cancel()
+            await asyncio.gather(attempt, return_exceptions=True)
+    assert evidence["outcome"] == "cancelled"
+    job = await queue.get(project_id, job_id)
+    assert (job["status"], job["outcome"], job["lease_token"], job["error"]) == (
+        "cancelled", "cancelled", None, None)
+    assert await scalar(engine, project_id, """
+        SELECT array_agg(evidence->>'outcome') FROM attempt_evidence
+        WHERE project_id = :project AND job_id = :job
+    """, job=job_id) == ["cancelled"]

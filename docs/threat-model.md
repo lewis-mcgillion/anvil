@@ -316,6 +316,20 @@ ADR-0006):
   `anvil jobs cancel`); cancellation propagates to runners and broker
   reservations, targets termination within 10 seconds, and reports
   `infrastructure: cancelled` with evidence sealed up to that point.
+  A running attempt polls for a cancel request every second rather than
+  waiting for its 10-second lease heartbeat. On cancel the supervisor kills
+  the runner's whole process group (and removes its container) before it
+  closes the runner's connection and the socket server, then removes the
+  socket and its directory: since Python 3.12 closing a server waits for its
+  open connections, which a live runner would hold until its wall-time
+  budget. `server/tests/test_runner_cancellation.py` covers this without
+  Docker or PostgreSQL.
+- **Sandbox identity.** The runner container runs as `65534:65534`, which
+  also owns its socket directory and socket (`SANDBOX_UID`/`SANDBOX_GID` in
+  `runner_policy.py`). Only root can chown to it, so tests that run a
+  synthetic runner unprivileged set those two values to their own identity
+  and still take the real ownership checks; nothing reads them from the
+  environment.
 - **Cleanup.** Every acquired resource — containers, leases, sockets,
   reservations, cursors — is released on success, error and cancellation;
   cleanup failures are reported, not swallowed. Crashed workers re-drive

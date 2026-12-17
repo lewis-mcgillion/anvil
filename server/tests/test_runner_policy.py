@@ -28,6 +28,19 @@ def test_socket_directory_provisioning_fails_without_owner_privileges(tmp_path, 
     assert not directory.exists()
 
 
+def test_production_sandbox_identity_is_nobody(tmp_path, monkeypatch):
+    import anvil_server.runner_policy as runner_policy
+
+    assert (runner_policy.SANDBOX_UID, runner_policy.SANDBOX_GID) == (65534, 65534)
+    owners = []
+    monkeypatch.setattr("anvil_server.runner_policy.os.chown", lambda path, uid, gid: owners.append((uid, gid)))
+    try:
+        prepare_runner_socket_directory(tmp_path / "sandbox-uds")
+    except IsolationUnavailable:
+        pass  # the stubbed chown leaves the directory host-owned unless the host is nobody
+    assert owners == [(65534, 65534)]
+
+
 def test_socket_directory_provisioning_requires_new_path(tmp_path):
     with pytest.raises(IsolationUnavailable, match="new and absolute"):
         prepare_runner_socket_directory(tmp_path)
