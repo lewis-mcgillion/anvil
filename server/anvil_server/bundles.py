@@ -10,63 +10,19 @@ from uuid import UUID
 
 from pydantic import ValidationError
 
-from .events import Event, event_hash
+from anvil_schema.recording import (MAX_ARTIFACT, MAX_BUNDLE, MAX_FILES, REPRODUCIBLE_ZIP_TIME,
+                                    export_bundle, validate_artifact_name)
+from anvil_schema.recording import sealed_summary as _sealed_summary
+
+from .events import Event
 from .policy import enforce
 from .sealing import seal
 
-MAX_ARTIFACT = 8 * 1024 * 1024
-MAX_BUNDLE = 64 * 1024 * 1024
-MAX_FILES = 1024
-REPRODUCIBLE_ZIP_TIME = (1980, 1, 1, 0, 0, 0)
-
-
-def validate_artifact_name(name: str):
-    """Refuse a name that cannot be a bundle member; uploads apply it too."""
-    if not name or name in {".", ".."} or "/" in name or "\\" in name or "\x00" in name:
-        raise ValueError("Unsafe artifact name")
-
-
-def _write_reproducible(archive: zipfile.ZipFile, name: str, contents: bytes):
-    member = zipfile.ZipInfo(name, date_time=REPRODUCIBLE_ZIP_TIME)
-    member.compress_type = zipfile.ZIP_DEFLATED
-    member.external_attr = 0o600 << 16
-    archive.writestr(member, contents)
-
-
-def export_bundle(recording_id: str, artifacts: dict[str, bytes],
-                  recording: dict | None = None) -> bytes:
-    if not recording_id or len(artifacts) + (2 if recording is not None else 1) > MAX_FILES:
-        raise ValueError("Invalid bundle metadata")
-    entries = []
-    hashes = set()
-    for name, contents in artifacts.items():
-        validate_artifact_name(name)
-        if len(contents) > MAX_ARTIFACT:
-            raise ValueError("Artifact too large")
-        digest = hashlib.sha256(contents).hexdigest()
-        if digest in hashes:
-            raise ValueError("Duplicate artifact content")
-        hashes.add(digest)
-        entries.append({"name": name, "sha256": digest, "size": len(contents), "media_type": "application/octet-stream"})
-    manifest = {"schema_version": "1", "recording_id": recording_id, "artifacts": entries}
-    recording_bytes = None
-    if recording is not None:
-        recording_bytes = json.dumps(recording, sort_keys=True, separators=(",", ":"),
-                                     ensure_ascii=False).encode()
-        if len(recording_bytes) > MAX_BUNDLE - MAX_ARTIFACT:
-            raise ValueError("Recording too large")
-        manifest["recording_sha256"] = hashlib.sha256(recording_bytes).hexdigest()
-        manifest["recording_size"] = len(recording_bytes)
-    output = io.BytesIO()
-    with zipfile.ZipFile(output, "w") as archive:
-        _write_reproducible(archive, "manifest.json", json.dumps(manifest, sort_keys=True).encode())
-        if recording_bytes is not None:
-            _write_reproducible(archive, "recording.json", recording_bytes)
-        for entry in entries:
-            _write_reproducible(archive, "artifacts/" + entry["sha256"], artifacts[entry["name"]])
-    if output.tell() > MAX_BUNDLE:
-        raise ValueError("Bundle too large")
-    return output.getvalue()
+# The archive writer is shared with recorders that seal without a server
+# (anvil_schema.recording); these names are the server's.
+__all__ = ["MAX_ARTIFACT", "MAX_BUNDLE", "MAX_FILES", "REPRODUCIBLE_ZIP_TIME", "RecordingPolicyError",
+           "export_bundle", "import_bundle", "sealed_summary", "validate_artifact_name",
+           "validate_recording_archive", "verify_importable_recording"]
 
 
 def import_bundle(data: bytes) -> tuple[dict, dict[str, bytes]]:
@@ -181,13 +137,8 @@ def sealed_summary(events: list[Event], schema_version: str | None) -> list[dict
     Schema version 1 attests event metadata only. Version 2 also attests each
     event's canonical content hash, so payload edits change the digest.
     """
-    return [{"event_id": str(event.event_id), "stream_id": str(event.stream_id),
-             "sequence": event.sequence, "type": event.type,
-             "parent_event_ids": [str(parent) for parent in event.parent_event_ids],
-             "invocation_id": str(event.invocation_id) if event.invocation_id else None,
-             "replay_safe": event.replay_safe,
-             **({"content_hash": event_hash(event).hex()} if schema_version == "2" else {})}
-            for event in events]
+    return _sealed_summary([event.model_dump(mode="json", exclude_none=True) for event in events],
+                           schema_version)
 
 
 def validate_recording_archive(data: bytes) -> tuple[dict, list[Event], dict[str, bytes]]:

@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from anvil_schema.recording import manifest_sha256, seal_recording
+
 from .database import project_connection
 from .bundles import sealed_summary
 from .events import Event, RunNotFound, accept_batch, stored_event
 from .identifiers import new_uuid7
 from .quota import CaptureLimits
-from .sealing import IncompleteCapture, seal
+from .sealing import IncompleteCapture
 
 
 class CaptureConflict(ValueError):
@@ -110,19 +111,16 @@ async def seal_run(engine: AsyncEngine, project_id: UUID, run_id: UUID,
             ORDER BY stream_id, sequence
         """), {"run": run_id, "project": project_id})).mappings().all()
         events = sealed_summary([Event.model_validate(stored_event(item)) for item in rows], "2")
-        terminal_types = {"run.completed", "run.failed"}
-        stream_details = [{"stream_id": str(item["id"]),
-                           "terminal": any(event["stream_id"] == str(item["id"]) and
-                                           event["type"] in terminal_types for event in events)} for item in streams]
         artifacts = (await connection.execute(text("""
             SELECT id, name, media_type, sha256_hash, size_bytes FROM artifacts
             WHERE project_id = :project AND run_id = :run ORDER BY id
         """), {"project": project_id, "run": run_id})).mappings().all()
-        manifest = seal(str(run_id), str(project_id), events, stream_details, [],
-                        acknowledge_incomplete, schema_version="2")
-        manifest["artifacts"] = [{"id": str(item["id"]), "name": item["name"],
-                                  "content_type": item["media_type"], "sha256": item["sha256_hash"],
-                                  "size_bytes": item["size_bytes"]} for item in artifacts]
+        # Shared with recorders that seal without a server (anvil_schema.recording).
+        manifest = seal_recording(
+            str(run_id), str(project_id), events, [str(item["id"]) for item in streams],
+            acknowledge_incomplete,
+            [{"id": str(item["id"]), "name": item["name"], "content_type": item["media_type"],
+              "sha256": item["sha256_hash"], "size_bytes": item["size_bytes"]} for item in artifacts])
         manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
         recording_id = new_uuid7()
         await connection.execute(text("""
@@ -130,7 +128,7 @@ async def seal_run(engine: AsyncEngine, project_id: UUID, run_id: UUID,
             VALUES (:id, :project, :run, :schema, CAST(:manifest AS jsonb), :hash)
         """), {"id": recording_id, "project": project_id, "run": run_id,
                "schema": manifest["schema_version"], "manifest": manifest_bytes.decode(),
-               "hash": hashlib.sha256(manifest_bytes).hexdigest()})
+               "hash": manifest_sha256(manifest)})
         # A client clock that runs ahead can record started_at in the future;
         # the run still ends no earlier than it started (runs_check).
         await connection.execute(text("""
