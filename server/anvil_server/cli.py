@@ -27,6 +27,10 @@ archive: 1 is a usage error (including an option the export refuses, such as a
 reserved case name or ``--tools`` declarations that do not fit the recording),
 2 a recording the case format cannot express.
 
+``anvil corpus review``, ``add`` and ``verify`` add 4: a refusal (an
+unapproved run, a run changed since review, a secret-scan or deny-list match,
+an invalid recording, or a corpus that does not verify). Nothing executes.
+
 ``anvil test run`` is the exception: it schedules a suite run on the server
 and exits with the suite's gate. 0 every case passed, 1 a case failed, 2 the
 suite or command line is invalid, 3 infrastructure or API error, 4
@@ -850,6 +854,265 @@ def claude_eval_command(
     _emit({"out": str(out), "files": sorted(files), "run_id": provenance["run_id"],
            "export_version": provenance["export_version"], "claude_code": provenance["claude_code"],
            "command": command})
+
+
+corpus_app = typer.Typer(
+    help="Review recorded runs and add approved ones to a corpus. Nothing executes.",
+    no_args_is_help=True,
+)
+app.add_typer(corpus_app, name="corpus")
+
+_RECORDER_DIR = typer.Option(None, "--recorder-dir",
+                             help="Local recorder storage. Defaults to ANVIL_RECORDER_DIR.")
+_CORPUS_API = typer.Option(None, "--api", help="Base URL of the Anvil API, to fetch the run by ID.")
+_CORPUS_PROJECT = typer.Option(None, "--project", help="Project id, required with --api.")
+_REPO = typer.Option(None, "--repo", help="Repository whose scripts/verify.sh secret scan applies.")
+_CORPUS_REPO = typer.Option(None, "--repo", help="Required. The repository the corpus goes into: its "
+                                                 "scripts/verify.sh, .anvil-corpus-deny and fixtures/corpus/v1 "
+                                                 "are used.")
+_DENY = typer.Option(None, "--deny", help="Deny list. Defaults to .anvil-corpus-deny at the repository root.")
+#: The corpus folder ``anvil corpus add`` writes to, under ``--repo``, unless ``--corpus`` names another.
+DEFAULT_CORPUS = pathlib.Path("fixtures") / "corpus" / "v1"
+_REPO_HELP = "pass --repo with the Anvil checkout whose scripts/verify.sh secret scan applies"
+
+
+def _corpus_archive(run: str, recorder_dir: pathlib.Path | None, api: str | None,
+                    project: str | None, token: str | None, timeout: float) -> bytes:
+    """A run's recording archive: from a server, an archive file, or local recorder storage."""
+    from .bundles import MAX_BUNDLE
+
+    if api is not None:
+        if not project:
+            raise CliError("--api requires --project", EXIT_USAGE)
+        if not _http_url(api):
+            raise CliError("--api must be an http or https URL", EXIT_USAGE)
+        try:
+            run_id, project_id = str(uuid.UUID(run)), str(uuid.UUID(project))
+        except ValueError:
+            raise CliError("With --api, RUN and --project must be ids", EXIT_USAGE)
+        base = f"{api.rstrip('/')}/v1"
+        described = _object(_send("GET", f"{base}/runs/{run_id}?project_id={project_id}", token, timeout)[1])
+        recording_id = described.get("recording_id")
+        try:
+            recording_id = str(uuid.UUID(recording_id))
+        except (TypeError, ValueError, AttributeError):
+            raise CliError(f"Run {run_id} has no sealed recording", EXIT_API)
+        url = f"{base}/projects/{project_id}/recordings/{recording_id}/archive"
+        request = urllib.request.Request(url, method="GET")
+        request.add_header("Accept", "application/vnd.anvil.archive+zip")
+        if token:
+            request.add_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                data = response.read(MAX_BUNDLE + 1)
+        except urllib.error.HTTPError as error:
+            raise CliError(f"API returned {error.code} for GET {urllib.parse.urlparse(url).path}", EXIT_API)
+        except urllib.error.URLError as error:
+            raise CliError(f"Cannot reach {url}: {error.reason}", EXIT_API)
+        except TimeoutError:
+            raise CliError(f"Timed out after {timeout}s contacting {url}", EXIT_API)
+        return data
+    path = pathlib.Path(run)
+    if not path.is_file():
+        directory = recorder_dir or os.environ.get("ANVIL_RECORDER_DIR")
+        try:
+            name = str(uuid.UUID(run))
+        except ValueError:
+            name = None
+        if directory and name == run:
+            path = pathlib.Path(directory) / f"{run}.anvil"
+        if not path.is_file():
+            raise CliError(f"{run} is not an archive file or a run in ANVIL_RECORDER_DIR; "
+                           "fetch a server's run with --api and --project", EXIT_USAGE)
+    try:
+        return path.read_bytes()
+    except OSError as error:
+        raise CliError(f"Cannot read {path}: {error.strerror or error}", EXIT_USAGE)
+
+
+def _corpus_content(run: str, archive: bytes):
+    from .corpus import load_content
+
+    content = load_content(archive)
+    try:
+        named = str(uuid.UUID(run)) == run
+    except ValueError:
+        named = False
+    if named and content["recording"]["run_id"] != run:
+        raise CliError(f"The archive found for {run} holds another run", EXIT_USAGE)
+    return content
+
+
+def _repository(repo: pathlib.Path | None, start: pathlib.Path) -> pathlib.Path:
+    """``--repo``, else the checkout this package runs from; never the nearest ``verify.sh``.
+
+    ``start`` is ignored: a ``scripts/verify.sh`` above the current folder may
+    belong to another project.
+    """
+    from .corpus import SECRET_SCAN, package_repository
+
+    found = repo if repo is not None else package_repository()
+    if found is None or not (found / SECRET_SCAN).is_file():
+        raise CliError(f"Cannot find the repository secret scan ({SECRET_SCAN}); {_REPO_HELP}",
+                       EXIT_USAGE)
+    return found
+
+
+def _corpus_repository(repo: pathlib.Path | None) -> pathlib.Path:
+    """``--repo``, required: the repository the corpus goes into.
+
+    Its ``.anvil-corpus-deny``, ``scripts/verify.sh`` and corpus folder are
+    used. There is no fallback to the current folder or to the checkout this
+    package runs from: either may be another clone, whose deny list would be
+    silently not the user's.
+    """
+    from .corpus import SECRET_SCAN
+
+    if repo is None:
+        raise CliError("--repo is required: the repository the corpus goes into, whose "
+                       f".anvil-corpus-deny, {SECRET_SCAN} and {DEFAULT_CORPUS} are used", EXIT_USAGE)
+    if not (repo / SECRET_SCAN).is_file():
+        raise CliError(f"--repo {repo} has no {SECRET_SCAN}: name the repository the corpus goes into",
+                       EXIT_USAGE)
+    return repo
+
+
+def _refusals(function):
+    """Report a corpus refusal as ``error: <code>: <reason>`` with exit 4."""
+    import functools
+
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        from .corpus import EXIT_REFUSED, CorpusRefused
+
+        try:
+            return function(*args, **kwargs)
+        except CorpusRefused as error:
+            raise CliError(f"{error.code}: {error}", EXIT_REFUSED)
+    return wrapper
+
+
+@corpus_app.command("review")
+@_refusals
+def corpus_review_command(
+    run: str = typer.Argument(..., help="A .anvil archive, or a run id in local storage or (with --api) on a server."),
+    out: pathlib.Path = typer.Option(..., "--out", help="Folder for the review file. Keep it out of the repository."),
+    recorder_dir: pathlib.Path = _RECORDER_DIR,
+    api: str = _CORPUS_API,
+    project: str = _CORPUS_PROJECT,
+    token: str = _TOKEN,
+    timeout: float = _TIMEOUT,
+    repo: pathlib.Path = _CORPUS_REPO,
+    deny: pathlib.Path = _DENY,
+) -> None:
+    """Write a review of everything `anvil corpus add` would commit for a sealed run."""
+    import stat
+
+    from .corpus import REVIEW_SUFFIX, content_hash, inspect, load_deny, render_review, secret_pattern
+
+    root = _corpus_repository(repo)
+    secrets, deny_list = secret_pattern(root), load_deny(deny, root)
+    content = _corpus_content(run, _corpus_archive(run, recorder_dir, api, project,
+                                                   _token_or_env(token), timeout))
+    text = render_review(content, secrets=secrets, deny=deny_list)
+    findings = inspect(content, secrets=secrets, deny=deny_list)
+    run_id, digest = content["recording"]["run_id"], content_hash(content)
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / f"{run_id}{REVIEW_SUFFIX}"
+    # Never through a symlink, never into anything but a regular file, and
+    # private even when an earlier review left the file with other permissions.
+    try:
+        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as error:
+        raise CliError(f"Cannot write {target}: {error.strerror or error}", EXIT_USAGE)
+    with os.fdopen(descriptor, "wb") as handle:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise CliError(f"Cannot write {target}: not a regular file", EXIT_USAGE)
+        os.fchmod(descriptor, 0o600)
+        os.ftruncate(descriptor, 0)
+        handle.write(text.encode())
+    opaque = (f" --allow-opaque {run_id}" if findings.opaque else "")
+    _emit({"review": str(target), "run_id": run_id, "content_sha256": digest,
+           "secret_scan_matches": len(findings.secrets), "deny_list_matches": len(findings.deny),
+           "redactions": len(findings.redacted), "unreadable": len(findings.opaque),
+           "approve": f"anvil corpus add {run} --review {out} --repo {root} "
+                      f"--approve {run_id}:{digest}{opaque}"})
+
+
+@corpus_app.command("add")
+@_refusals
+def corpus_add_command(
+    run: str = typer.Argument(..., help="The run, given as it was to `anvil corpus review`."),
+    review: pathlib.Path = typer.Option(..., "--review", help="The folder `anvil corpus review` wrote to."),
+    corpus_dir: pathlib.Path = typer.Option(None, "--corpus", help="Corpus folder inside --repo. "
+                                                                    "Defaults to fixtures/corpus/v1 there."),
+    approve: str = typer.Option(None, "--approve", help="RUN_ID:CONTENT_SHA256, from the review file."),
+    approver: str = typer.Option(None, "--approver", help="Who approves, committed publicly with the entry. "
+                                                          "Defaults to the git author."),
+    allow_opaque: str = typer.Option(None, "--allow-opaque", metavar="RUN_ID",
+                                     help="Export a run whose review flags unreadable content, after "
+                                          "reviewing it by hand. Must name the run."),
+    recorder_dir: pathlib.Path = _RECORDER_DIR,
+    api: str = _CORPUS_API,
+    project: str = _CORPUS_PROJECT,
+    token: str = _TOKEN,
+    timeout: float = _TIMEOUT,
+    repo: pathlib.Path = _CORPUS_REPO,
+    deny: pathlib.Path = _DENY,
+) -> None:
+    """Export an approved, reviewed run to the corpus. Exports nothing without --approve."""
+    from .corpus import REVIEW_SUFFIX, build_entry, git_author, load_deny, secret_pattern, write_entry
+
+    root = _corpus_repository(repo)
+    if corpus_dir is None:
+        corpus_dir = root / DEFAULT_CORPUS
+    elif not corpus_dir.resolve().is_relative_to(root.resolve()):
+        raise CliError("--corpus must be inside --repo: the deny list and secret scan are that "
+                       "repository's", EXIT_USAGE)
+    secrets, deny_list = secret_pattern(root), load_deny(deny, root)
+    if approver is not None and (not approver.strip() or not approver.isprintable()):
+        raise CliError("--approver must be one line of printable text", EXIT_USAGE)
+    archive = _corpus_archive(run, recorder_dir, api, project, _token_or_env(token), timeout)
+    run_id = _corpus_content(run, archive)["recording"]["run_id"]
+    review_file = review / f"{run_id}{REVIEW_SUFFIX}"
+    try:
+        review_bytes = review_file.read_bytes() if review_file.is_file() else None
+    except OSError as error:
+        raise CliError(f"Cannot read {review_file}: {error.strerror or error}", EXIT_USAGE)
+    existing = corpus_dir
+    while not existing.exists() and existing != existing.parent:
+        existing = existing.parent
+    who = approver if approver is not None else git_author(existing)
+    run_id, files = build_entry(archive, approval=approve, review=review_bytes,
+                                secrets=secrets, deny=deny_list, approver=who, allow_opaque=allow_opaque)
+    target = write_entry(corpus_dir, run_id, files)
+    _emit({"entry": str(target), "run_id": run_id, "files": sorted(files)})
+
+
+@corpus_app.command("verify")
+@_refusals
+def corpus_verify_command(
+    corpus_dir: pathlib.Path = typer.Argument(..., help="Corpus folder."),
+    repo: pathlib.Path = _REPO,
+) -> None:
+    """Check every entry's canonical hashes and approval, and the secret scan, over a corpus folder."""
+    from .corpus import EXIT_REFUSED, secret_pattern, verify_corpus
+
+    secrets = secret_pattern(_repository(repo, corpus_dir))
+    try:
+        verified = verify_corpus(corpus_dir)
+    except ValueError as error:
+        raise CliError(f"corpus does not verify: {error}", EXIT_REFUSED)
+    for path in sorted(corpus_dir.rglob("*")):
+        if path.is_file():
+            try:
+                text = path.read_text()
+            except (OSError, UnicodeDecodeError):
+                continue
+            if secrets.search(text):
+                raise CliError(f"secret_scan_match: {path} matches the repository secret scan",
+                               EXIT_REFUSED)
+    _emit({"corpus": str(corpus_dir), "verified": verified})
 
 
 def _click_modules() -> tuple[Any, ...]:

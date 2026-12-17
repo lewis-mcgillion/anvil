@@ -441,3 +441,14 @@ def test_flagged_local_runs_are_listed_with_their_reasons(tmp_path, no_network):
                           env={"PATH": "/usr/bin:/bin", "PYTHONPATH": os.pathsep.join(sys.path)})
     assert done.returncode == 0, done.stderr
     assert [json.loads(line) for line in done.stdout.splitlines()] == listed
+
+
+def test_a_local_run_passes_the_corpus_archive_check(tmp_path, no_network):
+    from anvil_server.corpus import load_content
+
+    env = local_config(tmp_path)
+    result = upload_buffer(record_session(tmp_path, env), env)
+    [path] = runs(env)
+    content = load_content(path.read_bytes())
+    assert content["recording"]["run_id"] == result["run_id"]
+    assert SECRET not in json.dumps(content)
