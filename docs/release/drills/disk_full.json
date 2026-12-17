@@ -1,0 +1,126 @@
+{
+  "drill": "disk_full",
+  "duration_seconds": 4.487,
+  "environment": {
+    "command": "/home/user/anvil/.venv/bin/python -m pytest -q -p no:cacheprovider server/tests/test_postgres_failure_drills.py::test_disk_full_fails_explicitly_without_a_corrupt_manifest_and_recovers",
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+    "cpu_count": 4,
+    "kernel": "6.18.44-fc-v2771",
+    "memory": "16473152 kB",
+    "os": "Ubuntu 24.04.5 LTS",
+    "python": "3.13.18",
+    "recorded_at": "2026-12-17T11:30:59+00:00",
+    "settings": {
+      "ANVIL_DRILL_ADMIN_DATABASE_URL": "postgresql+asyncpg://postgres:***@localhost:5433/postgres",
+      "ANVIL_DRILL_CAPPED_DIRECTORY": "/var/tmp/drilltmpfs5433/space",
+      "ANVIL_TEST_DATABASE_URL": "postgresql+asyncpg://anvil_runtime:***@localhost:5433/postgres",
+      "PYTHONPATH": "server:sdk/python"
+    },
+    "user": "uid=0"
+  },
+  "evidence_path": "docs/release/drills/disk_full.json",
+  "observations": {
+    "after_free": {
+      "completed_status": 200,
+      "manifest": {
+        "event_count": 111,
+        "recordings": 1,
+        "sha256_matches": true
+      },
+      "seal": {
+        "job": {
+          "attempts": 1,
+          "error": null,
+          "outcome": "succeeded",
+          "status": "succeeded"
+        },
+        "job_id": "01a283c5-0ce0-7de8-a64f-312158b82b64",
+        "request": {
+          "status": 202
+        }
+      },
+      "stored": {
+        "capture_status": "sealed_complete",
+        "events": 111,
+        "recordings": 1
+      }
+    },
+    "during_full_disk": {
+      "ingest": {
+        "code": "internal",
+        "status": 500
+      },
+      "queued_seal": {
+        "after_free": {
+          "job": {
+            "attempts": 1,
+            "error": null,
+            "outcome": "succeeded",
+            "status": "succeeded"
+          },
+          "job_id": "01a283c5-0cfa-7998-ac8e-33f81a7cd25d",
+          "request": {
+            "status": 202
+          }
+        },
+        "job": {
+          "attempts": 1,
+          "error": "unexpected OperationalError",
+          "outcome": "failed",
+          "status": "failed"
+        },
+        "job_id": "01a283c4-fd3f-7937-ad16-927bba516eae",
+        "manifest": {
+          "event_count": 101,
+          "recordings": 1,
+          "sha256_matches": true
+        },
+        "stored": {
+          "capture_status": "open",
+          "events": 101,
+          "recordings": 0
+        }
+      },
+      "ready": {
+        "code": null,
+        "status": 200
+      },
+      "server_log_names_disk_full": true,
+      "stored": {
+        "capture_status": "open",
+        "events": 10,
+        "recordings": 0
+      }
+    },
+    "fill": {
+      "error": "could not extend file \"pg_tblspc/17026/PG_16_202307071/5/17188\"",
+      "filler_bytes": 132759552,
+      "sqlstate": "53100",
+      "tablespace_directory": "/var/tmp/drilltmpfs5433/space",
+      "volume": {
+        "filesystem": "tmpfs",
+        "mount_point": "/var/tmp/drilltmpfs5433",
+        "size_bytes": 134217728
+      }
+    },
+    "freed_to_accepted_seconds": 0.061,
+    "postgres": "16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)",
+    "process_rss_bytes": {
+      "before": 116867072,
+      "while_full": 120049664
+    },
+    "retry": {
+      "body": {
+        "accepted": 100,
+        "duplicates": 0
+      },
+      "status": 200
+    }
+  },
+  "orphan_runners": 0,
+  "passed": true,
+  "peak_memory_bytes": 121720832,
+  "platform": "Linux-6.18.44-fc-v2771-x86_64-with-glibc2.39; Intel(R) Xeon(R) Processor @ 2.30GHz; 4 CPUs",
+  "revision": "5be8094d81c3116cd003e688c9742b88db80a09d",
+  "test": "server/tests/test_postgres_failure_drills.py::test_disk_full_fails_explicitly_without_a_corrupt_manifest_and_recovers"
+}
