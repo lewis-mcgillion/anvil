@@ -6,6 +6,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -20,6 +21,7 @@ from anvil_server.database import project_connection
 from anvil_server.events import Event
 from anvil_server.identifiers import new_uuid7
 from anvil_server.jobs import JobQueue, LeaseLost
+from failure_drills import drill, kill_worker, postgres_version
 from test_postgres_integration import engine  # noqa: F401
 
 ORGANIZATION = UUID("0199b167-0000-7000-8000-000000000001")
@@ -155,46 +157,51 @@ async def test_exhausted_seal_lease_reopens_run(engine):
 
 
 @pytest.mark.asyncio
-async def test_killed_seal_worker_restart_seals_once(engine):
-    project_id = await fresh_project(engine)
-    run_id = await sealable_run(engine, project_id)
-    job_id = await queue_seal(engine, project_id, run_id)
-    queue = JobQueue(engine, timedelta(seconds=30))
+async def test_killed_seal_worker_restart_seals_once(engine, request):
+    with drill("worker_crash", request.node) as evidence:
+        project_id = await fresh_project(engine)
+        run_id = await sealable_run(engine, project_id)
+        job_id = await queue_seal(engine, project_id, run_id)
+        queue = JobQueue(engine, timedelta(seconds=30))
 
-    async with project_connection(engine, project_id) as holder:
-        await holder.execute(text("SELECT id FROM runs WHERE id = :run FOR UPDATE"), {"run": run_id})
-        async with seal_worker(project_id) as worker:
-            claimed = await wait_for(lambda: _running(queue, project_id, job_id))
-            await wait_for(lambda: _blocked_on_run_lock(engine, project_id))
-            worker.send_signal(signal.SIGKILL)
-            worker.wait(timeout=10)
-        assert worker.returncode == -signal.SIGKILL
-    stale = claimed["lease_token"]
-    assert claimed["attempts"] == 1
+        async with project_connection(engine, project_id) as holder:
+            await holder.execute(text("SELECT id FROM runs WHERE id = :run FOR UPDATE"), {"run": run_id})
+            async with seal_worker(project_id) as worker:
+                claimed = await wait_for(lambda: _running(queue, project_id, job_id))
+                await wait_for(lambda: _blocked_on_run_lock(engine, project_id))
+                assert kill_worker(worker) == -signal.SIGKILL
+        stale = claimed["lease_token"]
+        assert claimed["attempts"] == 1
 
-    await expire_lease(engine, project_id, job_id)
-    assert await queue.recover_expired(project_id) == 1
-    interrupted = await queue.get(project_id, job_id)
-    assert (interrupted["status"], interrupted["outcome"], interrupted["attempts"]) == (
-        "queued", "interrupted", 1)
-    assert await scalar(engine, project_id, """
-        SELECT count(*) FROM recordings WHERE project_id = :project AND run_id = :run
-    """, run=run_id) == 0
+        await expire_lease(engine, project_id, job_id)
+        assert await queue.recover_expired(project_id) == 1
+        interrupted = await queue.get(project_id, job_id)
+        assert (interrupted["status"], interrupted["outcome"], interrupted["attempts"]) == (
+            "queued", "interrupted", 1)
+        assert await scalar(engine, project_id, """
+            SELECT count(*) FROM recordings WHERE project_id = :project AND run_id = :run
+        """, run=run_id) == 0
 
-    async with seal_worker(project_id):
-        await wait_for(lambda: _status(queue, project_id, job_id, "succeeded"))
-    finished = await queue.get(project_id, job_id)
-    assert (finished["outcome"], finished["attempts"]) == ("succeeded", 2)
-    with pytest.raises(LeaseLost):
-        await queue.complete(project_id, job_id, stale, "succeeded")
-    recording_id = await scalar(engine, project_id, """
-        SELECT id FROM recordings WHERE project_id = :project AND run_id = :run
-    """, run=run_id)
-    assert finished["result_url"] == f"/v1/projects/{project_id}/recordings/{recording_id}"
-    assert await scalar(engine, project_id,
-                        "SELECT capture_status FROM runs WHERE id = :run", run=run_id) == "sealed_complete"
-    assert await scalar(engine, project_id,
-                        "SELECT count(*) FROM jobs WHERE project_id = :project") == 1
+        restarted = time.monotonic()
+        async with seal_worker(project_id):
+            await wait_for(lambda: _status(queue, project_id, job_id, "succeeded"))
+        evidence["restart_to_sealed_seconds"] = round(time.monotonic() - restarted, 3)
+        # The lease is backdated, so the 30-second lease wait is not in the time.
+        evidence["lease_expiry_backdated"] = True
+        finished = await queue.get(project_id, job_id)
+        assert (finished["outcome"], finished["attempts"]) == ("succeeded", 2)
+        with pytest.raises(LeaseLost):
+            await queue.complete(project_id, job_id, stale, "succeeded")
+        recording_id = await scalar(engine, project_id, """
+            SELECT id FROM recordings WHERE project_id = :project AND run_id = :run
+        """, run=run_id)
+        assert finished["result_url"] == f"/v1/projects/{project_id}/recordings/{recording_id}"
+        assert await scalar(engine, project_id,
+                            "SELECT capture_status FROM runs WHERE id = :run", run=run_id) == "sealed_complete"
+        assert await scalar(engine, project_id,
+                            "SELECT count(*) FROM jobs WHERE project_id = :project") == 1
+        evidence.update(job_attempts=finished["attempts"], recordings=1,
+                        stale_lease_completion="rejected", postgres=await postgres_version(engine))
 
 
 async def _running(queue, project_id, job_id):
