@@ -7,12 +7,19 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request, or to a branch other than main, cancels the
+# older run for the same pull request or branch; other events, pushes to main
+# included, are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref != 'refs/heads/main') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main') }}
+
 jobs:
   licensing:
     name: Licensing and governance
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Verify required policy files
         shell: bash
         run: |

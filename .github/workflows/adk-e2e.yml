@@ -1,8 +1,10 @@
 name: ADK end-to-end capture
 
+# Called by the `verify` job in ci.yml, so the required `verify` check fails
+# when this workflow fails. It has no push or pull_request trigger of its own.
 on:
-  push:
-  pull_request:
+  workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -33,11 +35,11 @@ jobs:
       POSTGRES_DB: postgres
       ANVIL_POSTGRES_RUNTIME_PASSWORD: anvil_runtime_test
     steps:
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - run: python scripts/apply_migrations.py
       - run: deploy/compose/init-runtime-role.sh
       - run: psql -v ON_ERROR_STOP=1 -f tests/tenant-isolation.sql
-      - uses: actions/setup-python@v5.3.0
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
         with:
           python-version: '3.12'
       # The adapter lock pins cryptography and jsonschema versions that conflict
