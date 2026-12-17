@@ -14,7 +14,7 @@ dependencies = []
 
 [project.optional-dependencies]
 sdk = ["anvil-schema==1.0.0"]
-test = ["pytest==8.3.5"]
+test = ["pytest==9.0.3"]
 
 [tool.setuptools.packages.find]
 where = ["plugin/src"]

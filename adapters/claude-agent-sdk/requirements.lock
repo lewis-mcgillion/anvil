@@ -59,9 +59,11 @@ pydantic==2.14.4
     #   mcp-types
 pydantic-core==2.50.5
     # via pydantic
+pygments==2.21.0
+    # via pytest
 pyjwt==2.15.1
     # via mcp
-pytest==8.3.5
+pytest==9.0.3
     # via anvil-claude-agent-sdk (adapters/claude-agent-sdk/pyproject.toml)
 python-multipart==0.0.34
     # via mcp
