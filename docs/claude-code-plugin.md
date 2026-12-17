@@ -93,11 +93,14 @@ nothing and sends nothing.
 
 ## How a session is recorded
 
-The plugin registers command hooks for `SessionStart`, `PreToolUse`,
-`PostToolUse`, `PostToolUseFailure` and `SessionEnd`. Each hook appends its
-payload to a per-session buffer and returns. It prints nothing, returns no
-decision, and exits 0 whatever happens, so it cannot change what Claude Code
-does. `SessionStart` adds a manifest of the working tree (paths, sizes and
+The plugin registers command hooks for `SessionStart`, `UserPromptSubmit`,
+`PreToolUse`, `PostToolUse`, `PostToolUseFailure` and `SessionEnd`. Each hook
+appends its payload to a per-session buffer and returns. It prints nothing,
+returns no decision, and exits 0 whatever happens, so it cannot change what
+Claude Code does. The one exception is an `/anvil-flag` prompt (see
+[below](#flag-a-session-as-failed)): `UserPromptSubmit` blocks only that
+prompt. It records nothing for any other prompt, which the transcript already
+holds. `SessionStart` adds a manifest of the working tree (paths, sizes and
 SHA-256 digests, not contents; `.git` skipped; at most 5,000 files, 256 MiB and
 2 seconds) and the session transcript's current size. `PreToolUse` and `PostToolUse` for `Write`, `Edit`, `MultiEdit` and
 `NotebookEdit` add a snapshot of the edited file.
@@ -129,6 +132,7 @@ detached uploader, so Claude Code neither waits for Anvil nor runs into its
 | `tool.completed` | `PostToolUse` | Adds `result` (`tool_response`) and `duration_ms`. For edit tools, `originalFile` (the whole file, unbounded) is dropped; the `before` snapshot holds it, bounded |
 | `tool.failed` | `PostToolUseFailure`, or an `is_error` transcript result | The SDK replaces the error with a fixed marker |
 | `state.checkpoint` `claude_code.file_change` | edit hooks | `tool_use_id`, `path`, `before` and `after` snapshots, `complete` |
+| `state.checkpoint` `claude_code.flag` | `/anvil-flag` | `reason`, `flagged_at`, `last_message_id`, `last_tool_use_id`, see below |
 | `state.checkpoint` `claude_code.working_tree.end` | uploader | The end manifest and `unattributed_changes` |
 | `capture.gap` | uploader | Evidence the hooks did not record, or an unverified Claude Code version, see below |
 | `run.completed` | SDK | `outcome: succeeded` once the session ended |
@@ -180,6 +184,65 @@ prove a built-in tool had no other effect, and no hook can substitute a
 built-in tool during replay. Only the SDK's own `run.started` and
 `run.completed` carry its default. The sealed manifest is therefore always
 `replay_eligibility: ineligible`.
+
+### Flag a session as failed
+
+Type `/anvil-flag <reason>` (or `/anvil-recorder:anvil-flag <reason>`) in a
+recorded session when the agent got something wrong:
+
+```text
+/anvil-flag "broke the migration"
+```
+
+The command is a skill with `disable-model-invocation: true`, so it shows in
+the `/` menu and the model cannot run it. The plugin's `UserPromptSubmit` hook
+sees the prompt before the model does, appends the flag to the session buffer
+and blocks the prompt, so nothing is sent to the model and nothing is added to
+the conversation. Claude Code shows the block reason as the confirmation:
+`UserPromptSubmit operation blocked by hook: Anvil flag recorded: broke the
+migration` (in `-p` mode it is the turn's `result`). Claude Code 2.1.348 offers
+no way for a plugin command to run without a model turn other than this hook;
+the transcript keeps a `system` entry with the blocked prompt, which the
+uploader does not upload.
+
+The flag keeps the reason (one pair of surrounding quotes dropped, at most
+4,000 characters, with `reason_truncated: true` when cut), the time and the
+transcript's size at that moment. The uploader places each flag after every
+transcript entry written before it, so it follows the last reply or tool call
+the user saw, and emits it as a `state.checkpoint` labelled `claude_code.flag`
+with no invocation:
+
+```json
+{"label": "claude_code.flag", "state": {"reason": "broke the migration",
+ "flagged_at": "2026-12-17T14:15:52.229Z", "last_message_id": "msg_...",
+ "last_tool_use_id": "toolu_..."}}
+```
+
+`last_message_id` and `last_tool_use_id` are the last assistant message and
+tool call before the flag, `null` when there was none. Several flags are all
+kept, in the order they were given. The reason is a payload string like any
+other and is redacted the same way: `leaked DB_PASSWORD=...` is uploaded as
+`leaked DB_PASSWORD=[REDACTED]`.
+
+When the recorder is not configured (any of the three Anvil variables or
+`CLAUDE_PLUGIN_DATA` missing) the command still never reaches the model; the
+reply is `Anvil recorder is not configured, so nothing was recorded.`, and
+Claude Code carries on. A flag with no reason, or one the hook cannot write,
+says nothing was recorded the same way. If the hook cannot run at all (its
+Python interpreter is missing), the skill's own text reaches the model, which
+is told to answer only that nothing was recorded.
+
+Flagged runs are listed by the server's run list:
+
+```sh
+curl -H "Authorization: Bearer $ANVIL_READ_KEY" \
+  "$ANVIL_URL/runs?project_id=$ANVIL_PROJECT_ID&checkpoint_label=claude_code.flag"
+```
+
+`checkpoint_label` returns the runs with at least one checkpoint carrying that
+label, and only those (see [api-contract.md](api-contract.md#pagination-and-event-notifications)).
+Local recorder storage (`ANVIL_RECORDER_DIR`) does not exist yet; listing
+flagged sessions stored locally is left for when it does.
 
 ### Restore data
 
@@ -333,7 +396,7 @@ or is open to group or others. Files are `0o600`.
 
 | Path | Holds |
 |---|---|
-| `sessions/<session>.jsonl` | Raw hook payloads and snapshots while the session runs. The same data Claude Code keeps in its transcript, plus edited files' text |
+| `sessions/<session>.jsonl` | Raw hook payloads, snapshots and `/anvil-flag` reasons while the session runs. The same data Claude Code keeps in its transcript, plus edited files' text |
 | `uploading/<session>.<ns>.jsonl` | A buffer handed to the uploader, deleted once read |
 | `results/<session>.<ns>.json` | Run ID, outcome and gap count, no content |
 | `capture-gaps.jsonl` | Local capture gaps, no content |
@@ -365,7 +428,10 @@ turn and shows the matching credential then reaches the request bodies. Other
 tests cover a fork's copied history, a dead session closed by its resume
 (and its end tree, taken when the resume started), compaction (copied history
 is cut at the first `SessionStart`, not a compaction's), redacted paths and
-content, and a transcript shorter than its offset.
+content, and a transcript shorter than its offset. Flag tests cover the
+command's parsing, the hook's block reply when configured, unconfigured or
+unable to write, each flag's place in the planned events (at the start, after
+a tool call, several at the end, in a resumed session) and a redacted reason.
 
 Unit tests in `tests/test_recorder.py` cover `version_support` for every
 verified version, newer unverified versions, older versions and malformed
@@ -404,6 +470,14 @@ in a network namespace with only loopback, for example
   `exporter_failure` gap is recorded with no session content.
 - A disabled plugin records nothing, sends nothing to a reachable Anvil, and
   leaves Claude Code's behavior equal to a run without it.
+- One session (prompts sent one at a time as stream-json) runs the scripted
+  steps, then `/anvil-flag "broke the migration"` and a flag whose reason
+  holds a credential, then another prompt. Both flags are confirmed without a
+  model request, no model request mentions them, and the `sealed_complete` run
+  holds them in order between the first prompt's last reply and the next
+  prompt, the second with its credential redacted.
+- `/anvil-flag` with the recorder unconfigured replies that nothing was
+  recorded, exits 0, and makes no model request.
 
 `scripts/verify.sh` does not collect `adapters/`.
 

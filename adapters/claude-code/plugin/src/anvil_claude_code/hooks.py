@@ -6,6 +6,12 @@ swallows every error, so Claude Code's behavior never depends on it. At
 ``SessionEnd`` the buffer is handed to a detached uploader, so Claude Code
 does not wait for Anvil either.
 
+The one exception is ``/anvil-flag <reason>``. Its ``UserPromptSubmit`` hook
+appends the flag to the buffer and blocks that prompt, so it never reaches
+the model; the block reason tells the user whether the flag was recorded.
+Every other prompt passes through untouched and is not recorded here (the
+transcript holds it).
+
 The buffer holds the raw hook payloads (the same data Claude Code writes to
 its own transcript) in a ``0o700`` directory under ``CLAUDE_PLUGIN_DATA``, as ``0o600`` files, and is
 deleted once the uploader has read it. Redaction happens in the uploader,
@@ -33,6 +39,13 @@ RECORDED = frozenset({"SessionStart", "PreToolUse", "PostToolUse", "PostToolUseF
                       "SessionEnd"})
 #: The record a new ``SessionStart`` appends to the buffer of a session that died.
 ABANDONED = "SessionAbandoned"
+#: The record ``/anvil-flag`` appends to the buffer.
+FLAG = "AnvilFlag"
+#: ``/anvil-flag`` and its plugin-namespaced form, then the reason.
+_FLAG_COMMAND = re.compile(r"/(?:anvil-recorder:)?anvil-flag(?:\s+(.*))?", re.DOTALL)
+#: Characters of a flag reason kept; a longer reason is cut and marked.
+MAX_FLAG_REASON = 4000
+FLAG_USAGE = "Usage: /anvil-flag <reason>; nothing was recorded."
 CONFIG = ("ANVIL_URL", "ANVIL_API_KEY", "ANVIL_PROJECT_ID")
 MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
 _SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -134,6 +147,55 @@ def record(payload: Mapping[str, Any], env: Mapping[str, str], entry: str) -> No
         handoff(buffer, env, entry)
 
 
+def flag_reason(prompt: Any) -> str | None:
+    """The reason of an ``/anvil-flag`` prompt, or None for any other prompt.
+
+    One pair of matching quotes around the whole reason is dropped, so
+    ``/anvil-flag "broke the migration"`` records ``broke the migration``.
+    """
+    if not isinstance(prompt, str):
+        return None
+    match = _FLAG_COMMAND.fullmatch(prompt.strip())
+    if match is None:
+        return None
+    reason = (match.group(1) or "").strip()
+    if len(reason) >= 2 and reason[0] == reason[-1] and reason[0] in "\"'":
+        reason = reason[1:-1].strip()
+    return reason
+
+
+def prompt_submit(payload: Mapping[str, Any], env: Mapping[str, str]) -> dict[str, str] | None:
+    """Record an ``/anvil-flag`` prompt and block it; let every other prompt through.
+
+    The flag keeps its reason, the time and the transcript's size at that
+    moment, which the uploader turns into its place in the conversation. The
+    prompt is always blocked, recorded or not, so it never reaches the model.
+    """
+    reason = flag_reason(payload.get("prompt"))
+    if reason is None:
+        return None
+    if not reason:
+        return {"decision": "block", "reason": FLAG_USAGE}
+    session = payload.get("session_id")
+    if not configured(env):
+        return {"decision": "block", "reason": "Anvil recorder is not configured, so nothing was recorded."}
+    try:
+        if not isinstance(session, str) or not _SESSION_ID.fullmatch(session):
+            raise ValueError("no session to flag")
+        flag: dict[str, Any] = {"reason": reason[:MAX_FLAG_REASON]}
+        if len(reason) > MAX_FLAG_REASON:
+            flag["reason_truncated"] = True
+        sessions = private_dir(data_dir(env) / "sessions")
+        append(sessions / f"{session}.jsonl", {
+            "hook": FLAG, "recorded_at": time.time(), "flag": flag,
+            "transcript_offset": _transcript_size(payload.get("transcript_path")),
+            "payload": {"hook_event_name": FLAG, "session_id": session,
+                        "transcript_path": payload.get("transcript_path")}})
+    except Exception:
+        return {"decision": "block", "reason": "Anvil could not record this flag, so nothing was recorded."}
+    return {"decision": "block", "reason": "Anvil flag recorded: " + flag["reason"]}
+
+
 def abandon(buffer: Path, start: Mapping[str, Any], env: Mapping[str, str], entry: str) -> None:
     """Hand off the buffer of a session that died before ``SessionEnd``.
 
@@ -178,7 +240,11 @@ def main(argv: list[str]) -> int:
         if len(raw) > MAX_PAYLOAD_BYTES:
             return 0
         payload = json.loads(raw)
-        if isinstance(payload, dict):
+        if isinstance(payload, dict) and payload.get("hook_event_name") == "UserPromptSubmit":
+            reply = prompt_submit(payload, os.environ)
+            if reply is not None:
+                sys.stdout.write(json.dumps(reply))
+        elif isinstance(payload, dict):
             record(payload, os.environ, argv[0])
     except BaseException:  # Recording must never change what Claude Code does.
         pass

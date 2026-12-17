@@ -149,6 +149,67 @@ async def test_run_filters_and_cursor_bound_to_its_filters(engine):
         assert empty.json()["code"] == "invalid_request"
 
 
+def _checkpoint(run_id, stream_id, sequence, label):
+    return Event(schema_version="1", event_id=new_uuid7(), run_id=run_id, stream_id=stream_id,
+                 sequence=sequence, type="state.checkpoint", occurred_at=datetime.now(timezone.utc),
+                 payload={"label": label, "state": {"reason": "broke the migration"},
+                          "redactions": [], "replay_safe": False})
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_label_filter_lists_runs_with_that_checkpoint_and_only_those(engine):
+    flagged = []
+    for flags in (1, 2):
+        run_id, stream_id = await create_run(engine, PROJECT)
+        await ingest(engine, PROJECT, run_id, stream_id,
+                     _events(run_id, stream_id, 0, 1)
+                     + [_checkpoint(run_id, stream_id, 1 + n, "claude_code.flag") for n in range(flags)])
+        flagged.append(str(run_id))
+    other_label, other_stream = await create_run(engine, PROJECT)
+    await ingest(engine, PROJECT, other_label, other_stream,
+                 [_checkpoint(other_label, other_stream, 0, "claude_code.working_tree.start")])
+    # The label must be the checkpoint's own label, not a string elsewhere in a payload.
+    elsewhere, elsewhere_stream = await create_run(engine, PROJECT)
+    await ingest(engine, PROJECT, elsewhere, elsewhere_stream, [Event(
+        schema_version="1", event_id=new_uuid7(), run_id=elsewhere, stream_id=elsewhere_stream, sequence=0,
+        type="message.created", occurred_at=datetime.now(timezone.utc),
+        payload={"label": "claude_code.flag", "role": "user", "content": "claude_code.flag"})])
+    plain, _ = await create_run(engine, PROJECT)
+    app.state.engine = engine
+    headers = {"Authorization": f"Bearer {await _key(engine, ['runs:read'])}"}
+    flag = {"checkpoint_label": "claude_code.flag"}
+    async with _client() as client:
+        for url, scope in ((f"/v1/projects/{PROJECT}/runs", {}), ("/v1/runs", {"project_id": str(PROJECT)})):
+            listed = await client.get(url, params={**scope, **flag, "limit": 500}, headers=headers)
+            assert listed.status_code == 200, listed.text
+            ids = [item["id"] for item in listed.json()["items"]]
+            # Every run listed has the label, so the ones made here are exactly the flagged two.
+            assert set(flagged) <= set(ids)
+            assert not {str(other_label), str(elsewhere), str(plain)} & set(ids)
+            assert len(ids) == len(set(ids))
+            everything = await client.get(url, params={**scope, "limit": 500}, headers=headers)
+            assert {str(other_label), str(elsewhere), str(plain), *flagged} <= {
+                item["id"] for item in everything.json()["items"]}
+        # Pages under the filter stay filtered, and a cursor is bound to the label.
+        url = f"/v1/projects/{PROJECT}/runs"
+        first = await client.get(url, params={**flag, "limit": 1}, headers=headers)
+        assert first.status_code == 200 and first.json()["items"][0]["id"] in flagged
+        cursor = first.json()["next_cursor"]
+        assert cursor
+        second = await client.get(url, params={**flag, "limit": 1, "cursor": cursor}, headers=headers)
+        assert second.status_code == 200, second.text
+        assert second.json()["items"][0]["id"] in flagged
+        assert second.json()["items"][0]["id"] != first.json()["items"][0]["id"]
+        unfiltered = await client.get(url, params={"limit": 1, "cursor": cursor}, headers=headers)
+        assert unfiltered.status_code == 400
+        assert unfiltered.json()["code"] == "invalid_request"
+        # A NUL byte passes a length check but Postgres rejects it in text, which was a 500.
+        for bad in ("", "x" * 257, "claude_code\x00flag"):
+            refused = await client.get(url, params={"checkpoint_label": bad}, headers=headers)
+            assert refused.status_code == 400
+            assert refused.json()["code"] == "invalid_request"
+
+
 class _SSEConnection:
     """Drives the ASGI app directly so frames can be read before the response ends."""
 

@@ -230,6 +230,17 @@ paths:
           in: query
           schema:
             $ref: '#/components/schemas/CaptureState'
+        - name: checkpoint_label
+          in: query
+          description: |
+            Only runs with at least one `state.checkpoint` event whose payload
+            `label` equals this value, for example `claude_code.flag` for
+            Claude Code sessions flagged with `/anvil-flag`. A cursor is bound
+            to the label it was issued under.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 256
         - $ref: '#/components/parameters/Cursor'
         - $ref: '#/components/parameters/PageLimit'
       responses:

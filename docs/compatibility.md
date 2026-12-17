@@ -68,6 +68,13 @@ the runtime already required. `ingestEventBatch`, `uploadArtifact` and
 `sealRun` mark `Idempotency-Key` as optional and not read, because those
 operations deduplicate by event identity, content hash or run state.
 
+`GET /runs` adds an optional `checkpoint_label` query parameter: only runs
+with at least one `state.checkpoint` event whose payload `label` equals it are
+listed. This is additive. Without it the list is unchanged, and cursors issued
+without it stay valid; a cursor issued under a label is bound to that label.
+No event schema changed: the Claude Code recorder's `/anvil-flag` reuses
+`state.checkpoint` with the label `claude_code.flag`.
+
 A key bound to another project, and a project that does not exist, both
 return `401 unauthenticated`. This documents existing behavior; see
 [api-contract.md](api-contract.md#project-scoped-access).
