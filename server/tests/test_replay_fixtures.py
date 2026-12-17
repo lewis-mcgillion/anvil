@@ -346,15 +346,63 @@ def test_no_provider_tool_files_network_or_subprocess_capability(monkeypatch):
         assert session.finish()["provider_calls"] == 0
 
 
+REPLAY_ALLOWED_IMPORTS = {"__future__", "hashlib", "json", "re", "dataclasses", "threading"}
+# mutmut 3 prepends exactly these imports to every file it mutates (trampoline_imports in
+# mutmut/mutation/trampoline_templates.py). They are admitted only during a mutmut run,
+# which mutmut marks by setting MUTANT_UNDER_TEST for the stats, clean and mutant runs.
+MUTMUT_TRAMPOLINE_IMPORTS = {
+    frozenset({("wrap_in_trampoline", "_mutmut_mutated"), ("MutantDict", None)}),
+    frozenset({("get_class_attribute", "_mutmut_get_class_attribute")}),
+}
+
+
+def replay_disallowed_imports(source, *, under_mutmut):
+    """The absolute imports in `source` outside REPLAY_ALLOWED_IMPORTS."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            found += [alias.name for alias in node.names if alias.name not in REPLAY_ALLOWED_IMPORTS]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module not in REPLAY_ALLOWED_IMPORTS:
+            names = frozenset((alias.name, alias.asname) for alias in node.names)
+            if not (under_mutmut and node.module == "mutmut.mutation.trampoline"
+                    and names in MUTMUT_TRAMPOLINE_IMPORTS):
+                found.append(node.module)
+    return found
+
+
 def test_replay_package_imports_no_runner_or_provider():
-    allowed = {"__future__", "hashlib", "json", "re", "dataclasses", "threading"}
     root = Path(__file__).resolve().parents[1] / "anvil_server/replay"
-    for source in root.glob("*.py"):
-        for node in ast.walk(ast.parse(source.read_text())):
-            if isinstance(node, ast.Import):
-                assert all(alias.name in allowed for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.level == 0:
-                assert node.module in allowed
+    under_mutmut = "MUTANT_UNDER_TEST" in os.environ
+    sources = sorted(root.glob("*.py"))
+    assert sources
+    for source in sources:
+        assert replay_disallowed_imports(source.read_text(), under_mutmut=under_mutmut) == [], source
+
+
+MUTMUT_IMPORTS = (
+    "from mutmut.mutation.trampoline import wrap_in_trampoline as _mutmut_mutated, MutantDict\n"
+    "from mutmut.mutation.trampoline import get_class_attribute as _mutmut_get_class_attribute\n"
+)
+
+
+def test_replay_import_check_admits_only_mutmut_instrumentation_under_mutmut():
+    clean = "from __future__ import annotations\nimport json\n"
+    assert replay_disallowed_imports(clean, under_mutmut=False) == []
+    assert replay_disallowed_imports(MUTMUT_IMPORTS + clean, under_mutmut=True) == []
+    # Outside a mutmut run the instrumentation import is as disallowed as any other.
+    assert replay_disallowed_imports(MUTMUT_IMPORTS, under_mutmut=False) == [
+        "mutmut.mutation.trampoline", "mutmut.mutation.trampoline"]
+    # Under mutmut, real disallowed imports are still caught.
+    for source, name in [
+        ("import subprocess\n", "subprocess"),
+        ("import json, socket\n", "socket"),
+        ("from anvil_server.runner import run\n", "anvil_server.runner"),
+        ("from mutmut.mutation.trampoline import record_trampoline_hit\n", "mutmut.mutation.trampoline"),
+        ("from mutmut.mutation.trampoline import MutantDict as Popen\n", "mutmut.mutation.trampoline"),
+        ("from mutmut.mutation import trampoline\n", "mutmut.mutation"),
+        ("import mutmut.mutation.trampoline\n", "mutmut.mutation.trampoline"),
+    ]:
+        assert replay_disallowed_imports(MUTMUT_IMPORTS + source, under_mutmut=True) == [name]
 
 
 def test_manifest_pins_response_and_branch():
