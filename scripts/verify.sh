@@ -10,7 +10,8 @@ if [ ! -x .venv/bin/python ]; then
   "$PY" -m venv .venv
   .venv/bin/python -m pip install -q -e './sdk/python[test]' -e './server[test]'
 fi
-if [ ! -d web/node_modules ]; then
+# Reinstall when the lockfile changed since the last install, so new dev tools arrive.
+if [ ! -d web/node_modules ] || [ web/package-lock.json -nt web/node_modules/.package-lock.json ]; then
   echo "== setup: web"
   npm ci --prefix web --no-audit --no-fund --silent
 fi
@@ -19,9 +20,11 @@ echo "== typecheck"
 npm --prefix web run --silent build
 
 echo "== lint"
+npm --prefix web run --silent lint
 .venv/bin/python -m compileall -q server/anvil_server sdk/python/anvil sdk/python/anvil_schema
 
 echo "== test"
+npm --prefix web run --silent test:unit
 PYTHONPATH=sdk/python .venv/bin/python -m pytest -q -p no:cacheprovider sdk/python/tests tests server/tests
 
 echo "== secrets"
