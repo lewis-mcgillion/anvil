@@ -195,10 +195,19 @@ payload (`anvil_claude_code.redact`), before and after the SDK's patterns:
   and `sort_key` do not.
 - In `name=value` and `name: value`, with the name bare or quoted, the value
   is replaced and the name kept.
-- Only a credential name's value is taken. After any other name the scan goes
+- Three passes look for values in the same text: quoted assignments, unquoted
+  assignments, and a scan for a credential inside another value. Every value
+  any pass finds is replaced, so a later pass only adds to what an earlier one
+  found.
+- The scan takes only a credential name's value. After any other name it goes
   on right after its `=` or `:`, so a credential inside that value is still
   found: `https://h/me?access_token=...`, `redirect_uri=https://app/cb?client_secret=...`,
   `#id_token=...`, `postgres://u@h/db?PGPASSWORD=...` and `env:DB_PASSWORD=...`.
+- A credential nested under another, on the same line or indented on the next,
+  is found too: `credentials: DB_PASSWORD="..."`, `Authorization: token="..."`,
+  `token=abc&password="..."`, and YAML such as `auth:` followed by an indented
+  `password: "..."` or `password: hunter2hunter`. The inner name can be replaced
+  as the outer name's value (`credentials: [REDACTED]"[REDACTED]"`).
 - A quoted value (`KEY="..."`, `KEY='...'`, `"name": "..."`) is replaced
   whole, spaces included, and keeps its quotes.
 - An unquoted value runs to the next space, comma, semicolon or quote, and is

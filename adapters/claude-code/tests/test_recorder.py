@@ -301,6 +301,34 @@ def test_a_credential_inside_another_assignments_value_is_redacted(text, expecte
     assert redact.redact_named(text) == expected
 
 
+@pytest.mark.parametrize("text, expected", [
+    # A credential name's bare value can end at the next assignment's name
+    # and separator. The assignment after it is still found, quoted or bare,
+    # on the same line or nested under it on the next.
+    ('credentials: DB_PASSWORD="correct horse battery"', 'credentials: [REDACTED]"[REDACTED]"'),
+    ('Authorization: token="ab cd ef"', 'Authorization: [REDACTED]"[REDACTED]"'),
+    ('token=abc&password="x y z"', 'token=[REDACTED]"[REDACTED]"'),
+    ('auth:\n  password: "c h b"\n', 'auth:\n  [REDACTED] "[REDACTED]"\n'),
+    ("auth:\n  password: hunter2hunter\n", "auth:\n  [REDACTED] [REDACTED]\n"),
+    ("credentials:\n  'password': 'c h b'\n", "credentials:\n  '[REDACTED]': '[REDACTED]'\n"),
+    # The bare-assignment pass, reading past the name that is not one, finds what the scan does not.
+    ("env:\n  DB_PASSWORD: ://h/:Authorization:Basic dXNlcjpwYXNz",
+     "env:\n  DB_PASSWORD: [REDACTED] [REDACTED]"),
+    # A credential name with a short value does not end the scan.
+    ("token: true\nhttps://h/?access_token=abcdefgh", "token: true\nhttps://h/?access_token=[REDACTED]"),
+])
+def test_a_credential_after_a_credential_names_value_is_redacted(text, expected):
+    assert redact.redact_named(text) == expected
+
+
+def test_the_embedded_credential_scan_resumes_after_the_value_it_redacted():
+    # The scan alone, without the passes before it: a credential inside a
+    # redacted quoted value is not redacted a second time.
+    text = 'password="a token=xyzabc b" token=abcdefgh'
+    assert redact._redact_assignments(text) == 'password="[REDACTED]" token=[REDACTED]'
+    assert redact.redact_named(text) == 'password="[REDACTED]" token=[REDACTED]'
+
+
 def embedded_canaries() -> dict[str, str]:
     """Credentials inside the value of a name that is not one: a URL, a prefix."""
     return {
@@ -310,6 +338,11 @@ def embedded_canaries() -> dict[str, str]:
         "fragment_id_token": "idToken" + "Canary4444",
         "prefixed_db_password": "dbPass" + "Canary5555",
         "query_pgpassword": "pgPass" + "Canary6666",
+        "quoted_after_bare_value": "horse" + "Canary7777",
+        "quoted_after_scheme_name": "tok" + "Canary8888",
+        "quoted_after_query_value": "query" + "Canary9999",
+        "nested_yaml_quoted": "yamlQuoted" + "Canary1212",
+        "nested_yaml_bare": "yamlBare" + "Canary3434",
     }
 
 
@@ -320,6 +353,11 @@ EMBEDDED_SHAPES = {
     "fragment_id_token": "Location: https://app/cb#id_token={}&state=s",
     "prefixed_db_password": "env:DB_PASSWORD={}",
     "query_pgpassword": "DSN postgres://u@h/db?PGPASSWORD={}",
+    "quoted_after_bare_value": 'credentials: DB_PASSWORD="{} 1111 battery"',
+    "quoted_after_scheme_name": 'Authorization: token="{} 2222 x"',
+    "quoted_after_query_value": 'token=abc&password="x {} z"',
+    "nested_yaml_quoted": 'auth:\n  password: "{} q"',
+    "nested_yaml_bare": "auth:\n  password: {}",
 }
 
 
@@ -349,8 +387,11 @@ def test_a_credential_embedded_in_a_url_or_after_a_prefix_never_reaches_the_requ
     "x=https://h/?" + "a=b&" * 250_000,
     'k="' + "\\\"" * 300_000,
     "password: |\n" * 80_000,
+    "auth: password: token: " * 45_000,
+    "credentials:\n  'password': " * 40_000,
 ], ids=["unclosed", "unclosed_named", "long_unclosed_named", "colons", "equals", "long_names",
-        "spaced_schemes", "query_run", "escaped_quotes", "block_headers"])
+        "spaced_schemes", "query_run", "escaped_quotes", "block_headers", "nested_names",
+        "nested_quoted_names"])
 def test_the_named_rule_stays_linear_on_adversarial_input(text):
     """About a megabyte of the worst shapes for the rule, scrubbed well within a second or two."""
     started = time.perf_counter()
@@ -476,6 +517,18 @@ def test_the_plugin_lists_what_only_its_own_rule_redacted():
     assert out["replay_safe"] is False
 
 
+def test_a_checkpoint_redacted_only_by_a_pattern_does_not_claim_complete():
+    """Content only the SDK's or the plugin's patterns redact still no longer restores the file."""
+    snapshot = {"path": "a.txt", "exists": True, "kind": "file", "size": 1, "sha256": "0" * 64}
+    out = upload._policy(KEY).apply("state.checkpoint", {
+        "label": "claude_code.file_change", "replay_safe": True,
+        "state": {"path": "a.txt", "before": snapshot | {"content": "x"},
+                  "after": snapshot | {"content": SECRET + "\n"}, "complete": True}})
+    assert SECRET not in json.dumps(out)
+    assert out["redactions"] == ["/state/after/content"]
+    assert out["state"]["complete"] is False
+
+
 def test_an_end_checkpoint_whose_paths_were_redacted_does_not_claim_complete(tmp_path):
     with LocalAnvil(KEY) as anvil:
         env = config(tmp_path, anvil.url)
@@ -526,6 +579,7 @@ def test_a_file_change_checkpoint_is_complete_only_when_its_snapshots_restore_th
     text = {"path": "a.txt", "exists": True, "kind": "file", "size": 2, "sha256": "0" * 64, "content": "x\n"}
     large = {"path": "a.txt", "exists": True, "kind": "file", "size": 2, "sha256": "0" * 64, "omitted": "size"}
     link = {"path": "a.txt", "exists": True, "kind": "symlink", "target": "b"}
+    other = {"path": "a.txt", "exists": True, "kind": "other"}
 
     def complete(before, after):
         records = [{"hook": "PreToolUse", "file": before, "payload": {"tool_use_id": "t"}},
@@ -535,6 +589,8 @@ def test_a_file_change_checkpoint_is_complete_only_when_its_snapshots_restore_th
         return step["payload"]["state"]["complete"]
     assert complete(missing, text) and complete(text, link)
     assert not complete(large, text) and not complete(text, large)
+    # Neither a file nor a link: a FIFO, a socket or a device has nothing to restore from.
+    assert not complete(other, text) and not complete(text, other)
 
 
 def entry_at(kind: str, content, stamp: str, message_id: str = "msg_f", session: str = SESSION) -> dict:
