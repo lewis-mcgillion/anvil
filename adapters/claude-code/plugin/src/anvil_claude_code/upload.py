@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 from urllib.parse import urlencode, urlsplit
 
-from . import ADAPTER, PLUGIN_VERSION, SUPPORTED_CLAUDE_CODE, files, redact
+from . import ADAPTER, PLUGIN_VERSION, files, redact, version_support
 from .hooks import ABANDONED, FILE_TOOLS, append, data_dir, private_dir
 
 #: Payload fields opted into capture. The SDK scrubs credentials in all of them.
@@ -433,7 +433,8 @@ def upload(records: list[dict[str, Any]], env: Mapping[str, str]) -> dict[str, A
     if not entries:
         raise Unrecordable("unknown", "session transcript is unavailable")
     version = next((e["version"] for e in entries if isinstance(e.get("version"), str)), None)
-    if version != SUPPORTED_CLAUDE_CODE:
+    support = version_support(version)
+    if support == "unsupported":
         raise Unrecordable("unknown", "unsupported Claude Code version")
     cwd = start["payload"].get("cwd") if start else None
     if abandoned is not None:
@@ -441,6 +442,11 @@ def upload(records: list[dict[str, Any]], env: Mapping[str, str]) -> dict[str, A
     else:
         end_tree = files.manifest(cwd) if isinstance(cwd, str) else None
     steps = plan(records, entries, end_tree)
+    if support == "unverified":
+        # Recorded as a verified version would be, but nobody checked that its
+        # hooks and transcript still mean what the plan assumes: say so first.
+        steps.insert(0, _gap(f"Claude Code {version} is not a verified version: its hook and "
+                             "transcript formats are unverified"))
     gaps = sum(step["type"] == "capture.gap" for step in steps)
     session = payloads[0].get("session_id")
     end = next((p for p in reversed(payloads) if p.get("hook_event_name") == "SessionEnd"), {})

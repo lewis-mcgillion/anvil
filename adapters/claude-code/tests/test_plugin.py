@@ -1,4 +1,4 @@
-"""Black-box tests of the recorder plugin inside the real, pinned ``claude`` CLI.
+"""Black-box tests of the recorder plugin inside each verified ``claude`` CLI.
 
 Each test installs the plugin from a local marketplace copied into a fresh
 ``CLAUDE_CONFIG_DIR``, then runs a scripted session: the model endpoint is a
@@ -9,7 +9,11 @@ and Bash tools in turn, and Anvil is a local capture endpoint on 127.0.0.1
 Isolation: no inherited environment, a fresh HOME and CLAUDE_CONFIG_DIR, a
 dummy model key, ``CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`` and an HTTP(S)
 proxy that records and refuses every request. Any recorded attempt to reach a
-non-local host fails the test. Tests skip only when the pinned CLI is absent.
+non-local host fails the test. Every test runs once per version in
+``VERIFIED_CLAUDE_CODE``, against an installed binary of that version found in
+``ANVIL_CLAUDE_CLIS`` (paths separated by ``os.pathsep``), ``ANVIL_CLAUDE_CLI``
+(one path) or as ``claude`` on ``PATH``. A version runs only when installed, and
+skips otherwise.
 """
 
 from __future__ import annotations
@@ -26,7 +30,7 @@ from pathlib import Path
 
 import pytest
 
-from anvil_claude_code import SUPPORTED_CLAUDE_CODE
+from anvil_claude_code import VERIFIED_CLAUDE_CODE
 from local_anvil import PROJECT, LocalAnvil
 from scripted_model import FINAL_TEXT, RefusingProxy, ScriptedModel
 
@@ -206,20 +210,44 @@ class Sandbox:
         assert not hosts, f"isolation failure: claude tried to reach non-local hosts {hosts}"
 
 
-@pytest.fixture(scope="module")
-def claude_cli(tmp_path_factory) -> str:
-    binary = os.environ.get("ANVIL_CLAUDE_CLI") or shutil.which("claude")
-    if not binary:
-        pytest.skip("claude CLI not found (set ANVIL_CLAUDE_CLI or put claude on PATH)")
-    home = tmp_path_factory.mktemp("version-home")
-    out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=60,
-                         env={"PATH": "/usr/bin:/bin", "HOME": str(home), "CLAUDE_CONFIG_DIR": str(home)},
-                         stdin=subprocess.DEVNULL).stdout
+def _version(binary: str, home: Path) -> str | None:
+    try:
+        out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=60,
+                             env={"PATH": "/usr/bin:/bin", "HOME": str(home), "CLAUDE_CONFIG_DIR": str(home)},
+                             stdin=subprocess.DEVNULL).stdout
+    except OSError:
+        return None
     match = re.match(r"(\d+\.\d+\.\d+)", out.strip())
-    installed = match.group(1) if match else out.strip()
-    if installed != SUPPORTED_CLAUDE_CODE:
-        pytest.skip(f"unsupported Claude Code version {installed}; plugin verified {SUPPORTED_CLAUDE_CODE}")
-    return binary
+    return match.group(1) if match else None
+
+
+@pytest.fixture(scope="session")
+def installed_clis(tmp_path_factory) -> dict[str, str]:
+    """Installed ``claude`` binaries by version, from ``ANVIL_CLAUDE_CLIS``, ``ANVIL_CLAUDE_CLI``, then PATH."""
+    candidates = [path for path in os.environ.get("ANVIL_CLAUDE_CLIS", "").split(os.pathsep) if path]
+    if os.environ.get("ANVIL_CLAUDE_CLI"):
+        candidates.append(os.environ["ANVIL_CLAUDE_CLI"])
+    if shutil.which("claude"):
+        candidates.append(shutil.which("claude"))
+    found: dict[str, str] = {}
+    for binary in candidates:
+        version = _version(binary, tmp_path_factory.mktemp("version-home"))
+        if version is not None:
+            found.setdefault(version, binary)
+    return found
+
+
+@pytest.fixture(scope="module", params=VERIFIED_CLAUDE_CODE)
+def claude_version(request, installed_clis) -> str:
+    if request.param not in installed_clis:
+        pytest.skip(f"Claude Code {request.param} is not installed (installed: "
+                    f"{sorted(installed_clis) or 'none'}); set ANVIL_CLAUDE_CLIS or put claude on PATH")
+    return request.param
+
+
+@pytest.fixture(scope="module")
+def claude_cli(claude_version, installed_clis) -> str:
+    return installed_clis[claude_version]
 
 
 def baseline(binary: str, root: Path, key: str) -> dict:
@@ -240,7 +268,8 @@ def checkpoint(events: list[dict], label: str) -> list[dict]:
     return [p["state"] for p in payloads(events, "state.checkpoint") if p.get("label") == label]
 
 
-def test_recording_a_scripted_session_produces_a_sealed_run_with_restore_data(claude_cli, tmp_path):
+def test_recording_a_scripted_session_produces_a_sealed_run_with_restore_data(claude_cli, claude_version,
+                                                                             tmp_path):
     key = "anvil-test-capture-key-" + "0346"
     with LocalAnvil(key) as anvil:
         with Sandbox(tmp_path, claude_cli, anvil.url, key) as box:
@@ -270,7 +299,7 @@ def test_recording_a_scripted_session_produces_a_sealed_run_with_restore_data(cl
     assert kinds[0] == "run.started" and kinds[-1] == "run.completed"
     started = stored[0]["payload"]
     assert started["adapter"] == "claude-code"
-    assert started["input"]["claude_code_version"] == SUPPORTED_CLAUDE_CODE
+    assert started["input"]["claude_code_version"] == claude_version
     assert started["input"]["session_id"] == events[-1]["session_id"]
     assert "capture.gap" not in kinds
     [prompt] = [p for p in payloads(stored, "message.created") if p["role"] == "user"]

@@ -13,13 +13,55 @@ no hook sees a model request.
 | Component | Version |
 |---|---|
 | Plugin `anvil-recorder` (`anvil-claude-code`) | `0.1.0`, Apache-2.0 |
-| Claude Code CLI | `2.1.348` only (`anvil_claude_code.SUPPORTED_CLAUDE_CODE`) |
+| Claude Code CLI | Verified: `2.1.348`, `2.1.349`, `2.1.350`, `2.1.351` (`anvil_claude_code.VERIFIED_CLAUDE_CODE`). Newer versions are recorded with a gap, older ones are not uploaded |
 | Anvil capture SDK (`anvil-schema`) | `1.0.0`, needed by the uploader |
 | Python for the hooks | 3.10 or newer, Linux or macOS (the buffer lock uses `fcntl`) |
 
-A session from any other Claude Code version is not uploaded. Hook payloads
-and transcripts are not a versioned contract, so the uploader records a local
-capture gap that says so instead of guessing.
+## Claude Code versions
+
+Hook payloads and transcripts are not a versioned contract, so the recorder
+keeps a list of the versions it was checked against,
+`anvil_claude_code.VERIFIED_CLAUDE_CODE`, oldest first. The uploader takes
+the version from the session transcript (the first entry with a `version`) and
+treats the session by `anvil_claude_code.version_support`:
+
+| Version | Outcome |
+|---|---|
+| On the verified list | Recorded and uploaded as described below |
+| A plain `major.minor.patch` newer than `2.1.348` (`MINIMUM_CLAUDE_CODE`) but not on the list, including one between two verified versions | Recorded and uploaded the same way, with one more `capture.gap` (the unverified-version gap, below). The run is sealed incomplete |
+| Older than `2.1.348` | Not uploaded. A local capture gap says `unsupported Claude Code version` |
+| Missing, or not a plain `major.minor.patch` of ASCII digits without leading zeros (`v2.1.351`, `2.1.351-beta.1`, `2.1`) | Not uploaded, with the same local gap |
+
+The unverified-version gap is the run's first event after `run.started`:
+
+```json
+{"reason": "unknown", "after_sequence": 0, "replay_safe": false,
+ "detail": "Claude Code 2.1.352 is not a verified version: its hook and transcript formats are unverified"}
+```
+
+Nothing else about the run changes, and `run.started` still names the version
+in `input.claude_code_version`. The plan assumes hook payloads and transcript
+entries shaped as the verified versions write them. For an unverified version
+nobody checked that, so its events may be missing or wrong in ways the
+uploader cannot detect; the gap says so, and the run cannot be sealed
+complete. A session is never dropped because its version is new. The local gap for an old or malformed version
+holds no part of the version string.
+
+### Adding a version
+
+1. Install the version somewhere other than your own Claude Code, for example
+   `npm i --prefix /tmp/cc-2.1.352 @anthropic-ai/claude-code@2.1.352`.
+2. Add it to the end of `VERIFIED_CLAUDE_CODE` in
+   `adapters/claude-code/plugin/src/anvil_claude_code/__init__.py`.
+3. Run the end-to-end tests against it, with the isolation below, for example
+   `ANVIL_CLAUDE_CLIS=/tmp/cc-2.1.352/node_modules/.bin/claude python -m pytest adapters/claude-code/tests/test_plugin.py`,
+   inside a loopback-only network namespace. Every test for the version must
+   pass, not skip.
+4. Update the version table above and the recorded verification below.
+
+If any test fails, leave the version off the list: its sessions are still
+recorded, with the unverified-version gap, until the recorder handles the
+change and the version passes.
 
 ## Install from the local marketplace
 
@@ -66,7 +108,9 @@ detached uploader, so Claude Code neither waits for Anvil nor runs into its
 
 1. reads and deletes the buffer, and reads the session transcript from the
    offset `SessionStart` recorded (see resumed sessions below);
-2. refuses an unsupported Claude Code version;
+2. refuses a Claude Code version older than the minimum, or malformed, and
+   adds the unverified-version gap for a newer unverified one (see Claude Code
+   versions above);
 3. plans the events in transcript order (below);
 4. creates a run (`adapter` `claude-code`) and emits the events through
    `AnvilClient`, whose redaction policy scrubs each payload before it is
@@ -86,7 +130,7 @@ detached uploader, so Claude Code neither waits for Anvil nor runs into its
 | `tool.failed` | `PostToolUseFailure`, or an `is_error` transcript result | The SDK replaces the error with a fixed marker |
 | `state.checkpoint` `claude_code.file_change` | edit hooks | `tool_use_id`, `path`, `before` and `after` snapshots, `complete` |
 | `state.checkpoint` `claude_code.working_tree.end` | uploader | The end manifest and `unattributed_changes` |
-| `capture.gap` | uploader | Evidence the hooks did not record, see below |
+| `capture.gap` | uploader | Evidence the hooks did not record, or an unverified Claude Code version, see below |
 | `run.completed` | SDK | `outcome: succeeded` once the session ended |
 
 A tool call's request, outcome and file change share one invocation, so
@@ -243,7 +287,9 @@ digest instead of being scrubbed as a key.
 ## Capture gaps and an unreachable Anvil
 
 The plugin never invents evidence. Inside a run, the uploader emits
-`capture.gap` (`reason: unknown`) when a transcript tool call has no hook
+`capture.gap` (`reason: unknown`) when the Claude Code version is newer than
+the minimum but not verified (first in the run, see Claude Code versions
+above), when a transcript tool call has no hook
 record (this includes a call Claude Code refuses in input validation, before
 `PreToolUse` runs, such as a blocked `sleep 60` or a `Write` or `Edit` of a
 file not read since compaction: its `is_error` result is in the transcript,
@@ -273,7 +319,7 @@ This is the plugin's own record, not a v1 capture gap
 into, and `run_id` is `null` when no run was created. `reason` and
 `detected_by` take the capture-gap schema's values.
 
-The same file records an unsupported version or a missing transcript
+The same file records a version older than the minimum or malformed, or a missing transcript
 (`unknown`), a seal Anvil did not accept (with the `run_id`), events the SDK
 could not deliver, and an uploader crash (`sdk_crash`). Details are fixed
 strings, never payload content or exception text. Gaps are not uploaded later.
@@ -321,9 +367,19 @@ tests cover a fork's copied history, a dead session closed by its resume
 is cut at the first `SessionStart`, not a compaction's), redacted paths and
 content, and a transcript shorter than its offset.
 
-`tests/test_plugin.py` drives the real `claude` 2.1.348 binary (`claude` on
-`PATH` or `ANVIL_CLAUDE_CLI`), and skips only when it is missing or another
-version. Each test validates the marketplace, adds it from inside a fresh
+Unit tests in `tests/test_recorder.py` cover `version_support` for every
+verified version, newer unverified versions, older versions and malformed
+strings (prefixes, suffixes, leading zeros, non-ASCII digits, non-strings), and
+upload a session with each: a verified version is sealed complete with no gap,
+a newer unverified one is sealed incomplete with the version gap first, and an
+older or malformed one sends nothing and leaves a local gap.
+
+`tests/test_plugin.py` drives real `claude` binaries. Every test runs once for
+each version in `VERIFIED_CLAUDE_CODE`, against an installed binary of that
+version found in `ANVIL_CLAUDE_CLIS` (paths separated by `:`), in
+`ANVIL_CLAUDE_CLI` (one path, as the other CLI tests take it) or as `claude`
+on `PATH`. A version that is not installed skips; a
+network attempt fails the test. Each test validates the marketplace, adds it from inside a fresh
 `CLAUDE_CONFIG_DIR` and installs the plugin. The scripted model on 127.0.0.1
 calls `Write` (a file holding named credentials), `Edit` and `Bash` (which prints planted credentials, writes
 a file and appends to the edited one). Isolation is the spike's: no inherited environment, a fresh `HOME`,
@@ -350,6 +406,12 @@ in a network namespace with only loopback, for example
   leaves Claude Code's behavior equal to a run without it.
 
 `scripts/verify.sh` does not collect `adapters/`.
+
+Recorded verification: all five end-to-end tests passed for each of `2.1.348`,
+`2.1.349`, `2.1.350` and `2.1.351` (the newest published version on
+2026-12-17), each installed into a throwaway npm prefix, run under
+`unshare -n -r` with only loopback up, a fresh `HOME` and
+`CLAUDE_CONFIG_DIR`, a dummy model key and the scripted local model.
 
 ## Not covered
 
