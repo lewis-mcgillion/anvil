@@ -30,8 +30,18 @@ fi
 # 1. Stop the API this script started last, and wait until it has exited.
 if [ -f "$ANVIL_BENCH_API_PIDFILE" ]; then
     pid=$(cat "$ANVIL_BENCH_API_PIDFILE")
-    if kill "$pid" 2>/dev/null; then
-        while kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
+    # Only stop the process if it is still the API this script started: a stale
+    # pid file can name a pid the system has since given to something else.
+    if tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q "uvicorn anvil_server.app:app" \
+        && kill "$pid" 2>/dev/null; then
+        for _ in $(seq 600); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.05
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            echo "restart_local.sh: API pid $pid did not exit within 30 s" >&2
+            exit 1
+        fi
     fi
     rm -f "$ANVIL_BENCH_API_PIDFILE"
 fi

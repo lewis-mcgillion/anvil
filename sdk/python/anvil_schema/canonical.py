@@ -127,10 +127,13 @@ def _sort_key(key: str) -> bytes:
 #: Member order of each object shape seen, as ``(key, '"key":')`` pairs. A
 #: projection holds thousands of objects with the same members, and sorting and
 #: escaping their keys again for each one was most of the cost of hashing it
-#: (#477). Bounded, so arbitrary recorded keys cannot grow it without limit.
+#: (#477). Bounded in entries and in key length, so recorded keys cannot pin
+#: memory: a shape with long keys is sorted each time instead of cached, and a
+#: full cache is emptied so a long-running process keeps caching new shapes.
 _MEMBER_ORDERS: dict[tuple[str, ...], tuple[tuple[str, str], ...]] = {}
 _MAX_MEMBER_ORDERS = 4096
 _MAX_CACHED_MEMBERS = 64
+_MAX_CACHED_KEY_CHARS = 1024
 
 
 def _members(value: dict) -> tuple[tuple[str, str], ...]:
@@ -144,7 +147,9 @@ def _members(value: dict) -> tuple[tuple[str, str], ...]:
     order = _MEMBER_ORDERS.get(keys)
     if order is None:
         order = tuple((key, _format_string(key) + ":") for key in sorted(keys, key=_sort_key))
-        if len(keys) <= _MAX_CACHED_MEMBERS and len(_MEMBER_ORDERS) < _MAX_MEMBER_ORDERS:
+        if len(keys) <= _MAX_CACHED_MEMBERS and sum(map(len, keys)) <= _MAX_CACHED_KEY_CHARS:
+            if len(_MEMBER_ORDERS) >= _MAX_MEMBER_ORDERS:
+                _MEMBER_ORDERS.clear()
             _MEMBER_ORDERS[keys] = order
     return order
 

@@ -616,3 +616,23 @@ class TestSingleStreamOrder:
                 return type(error), str(error)
 
         assert outcome(order_events) == outcome(playback._causal_order)
+
+    def test_a_non_integer_sequence_fails_as_the_causal_sort_fails(self):
+        """A JSON recording can hold 1e999; the fast path must not raise a different error (#478 review)."""
+        from anvil_server import playback
+
+        def outcome(order, events):
+            try:
+                return [item["event_id"] for item in order(events)]
+            except Exception as error:  # noqa: BLE001 - the error type is what is compared
+                return type(error), str(error)
+
+        for flaw in ("duplicate_id", "missing_id"):
+            events = self.recording(3, random.Random(478))
+            events[-1]["sequence"] = float("inf")
+            if flaw == "duplicate_id":
+                events[1]["event_id"] = events[0]["event_id"]
+            else:
+                del events[1]["event_id"]
+            assert outcome(order_events, [dict(e) for e in events]) == \
+                outcome(playback._causal_order, [dict(e) for e in events])

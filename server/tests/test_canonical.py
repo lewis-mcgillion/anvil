@@ -241,6 +241,29 @@ def test_member_order_is_worked_out_once_per_object_shape(monkeypatch):
     assert len(calls) <= 4
 
 
+def test_long_keys_are_not_kept_in_the_member_order_cache(monkeypatch):
+    """Recorded payload keys reach the cache; long ones must not pin memory per process (#478 review)."""
+    import anvil_schema.canonical as shared
+
+    monkeypatch.setattr(shared, "_MEMBER_ORDERS", {}, raising=False)
+    canonicalize({"k" * 100_000: 1})
+    canonicalize({("k%d" % index) * 200: index for index in range(10)})
+    assert shared._MEMBER_ORDERS == {}
+    canonicalize({"short": 1})
+    assert list(shared._MEMBER_ORDERS) == [("short",)]
+
+
+def test_a_full_member_order_cache_keeps_caching_new_shapes(monkeypatch):
+    """A long-running API process keeps its speed-up after its first few thousand shapes."""
+    import anvil_schema.canonical as shared
+
+    monkeypatch.setattr(shared, "_MEMBER_ORDERS", {}, raising=False)
+    for index in range(shared._MAX_MEMBER_ORDERS + 10):
+        canonicalize({f"key{index}": index})
+    assert len(shared._MEMBER_ORDERS) <= shared._MAX_MEMBER_ORDERS
+    assert (f"key{shared._MAX_MEMBER_ORDERS + 9}",) in shared._MEMBER_ORDERS
+
+
 def test_a_known_object_shape_still_rejects_what_it_rejected(monkeypatch):
     import anvil_schema.canonical as shared
 

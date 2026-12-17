@@ -128,7 +128,7 @@ def _sequence_order(events: list[Mapping[str, Any]]) -> list[Mapping[str, Any]] 
             if event_id in seen:
                 return None
             seen.add(event_id)
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, OverflowError, TypeError, ValueError):
         return None  # malformed: the causal sort raises what it always raised
     return ordered
 
