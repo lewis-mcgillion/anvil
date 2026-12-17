@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
@@ -955,15 +956,39 @@ def test_a_spaced_glob_lets_star_cross_spaces():
 
 def test_deny_glob_search_is_linear_and_small(tracemalloc_guard):
     deny = corpus.DenyList.parse("**/clients/*.md\na*b\n*.internal\n**/Acme Corp/*\nx/**/y?z\n[ab]c*d\n")
-    rng = random.Random(1)
-    heavy = " ".join("/" + "/".join(rng.choice("abcdefgh") * rng.randrange(1, 6) for _ in range(400))
-                     for _ in range(700))
-    assert len(heavy) > 1_000_000
-    for value in (heavy, "a" * 1_000_000, "a/" * 500_000, "x/" * 300_000 + "y", "[a" * 400_000):
-        elapsed, peak = tracemalloc_guard(lambda: deny.glob_hits(value))
-        assert elapsed < 20, (value[:20], elapsed)
-        assert peak < 64 * 2**20, (value[:20], peak)
-    assert deny.glob_hits(heavy + " /srv/clients/plan.md") == ["**/clients/*.md"]
+
+    def heavy(segments: int) -> str:
+        rng = random.Random(1)
+        return " ".join("/" + "/".join(rng.choice("abcdefgh") * rng.randrange(1, 6) for _ in range(400))
+                        for _ in range(segments))
+
+    small, large = 100, 200
+    assert len(heavy(large)) > 300_000
+    shapes = {
+        "heavy": heavy,
+        "a": lambda n: "a" * (n * 2_500),
+        "a/": lambda n: "a/" * (n * 1_250),
+        "x/..y": lambda n: "x/" * (n * 750) + "y",
+        "[a": lambda n: "[a" * (n * 1_000),
+    }
+    for name, make in shapes.items():
+        # Time at N and 2N: twice the input takes about twice as long when the
+        # search is linear and about four times as long when it is quadratic.
+        # Best of five runs at each size, so a busy machine cannot fake a ratio.
+        times = {}
+        for size in (small, large):
+            value = make(size)
+            runs = []
+            for _ in range(5):
+                started = time.perf_counter()
+                deny.glob_hits(value)
+                runs.append(time.perf_counter() - started)
+            times[size] = min(runs)
+        assert times[large] < 3.0 * times[small] + 1.0, (name, times)
+        value = make(small)
+        _, peak = tracemalloc_guard(lambda: deny.glob_hits(value))
+        assert peak < 32 * 2**20, (name, peak)
+    assert deny.glob_hits(heavy(large) + " /srv/clients/plan.md") == ["**/clients/*.md"]
 
 
 @pytest.fixture
