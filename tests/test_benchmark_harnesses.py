@@ -180,7 +180,7 @@ class SeekHarnessTests(unittest.TestCase):
         self.assertEqual(result["event_count"], 50)
         self.assertEqual(result["seek_ms"]["count"], 30)
         self.assertEqual(len(result["positions"]), 30)
-        self.assertEqual(result["first_seek_ms"], result["seek_ms"]["samples"][0])
+        self.assertNotIn("first_seek_ms", result)
 
     def test_a_seek_that_lands_elsewhere_fails_the_benchmark(self):
         from benchmarks.seek import measure
@@ -194,6 +194,90 @@ class SeekHarnessTests(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             asyncio.run(scenario())
+
+
+def projection_api(cursors_by_run, requests):
+    """A playback API over several recordings; cursor ``i`` of a run lands on ``i + 2``."""
+
+    def api(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        run_id = request.url.path.split("/")[4]
+        cursors = cursors_by_run[run_id]
+        position = cursors.index(request.url.params["cursor"]) + 2
+        return httpx.Response(200, json={"position": position, "event_count": len(cursors) + 2,
+                                         "projection_hash": "sha256:x", "projection": {}})
+
+    return api
+
+
+class ColdSeekTests(unittest.TestCase):
+    def test_each_cold_seek_follows_a_restart_and_reads_a_recording_not_seen_before(self):
+        from benchmarks.seek import measure_cold
+
+        recordings = [(f"run-{number}", [f"r{number}-e{index}" for index in range(1, 40)])
+                      for number in range(25)]
+        requests, events = [], []
+
+        async def restart():
+            events.append(("restart", len(requests)))
+
+        async def scenario():
+            transport = httpx.MockTransport(projection_api(dict(recordings), requests))
+            async with httpx.AsyncClient(transport=transport, base_url="http://api") as client:
+                return await measure_cold(client, "project", recordings, restart, seed=3)
+
+        result = asyncio.run(scenario())
+        # One restart before every seek, and one seek per recording, each to a new run.
+        self.assertEqual(events, [("restart", number) for number in range(25)])
+        self.assertEqual([request.url.path.split("/")[4] for request in requests],
+                         [run_id for run_id, _ in recordings])
+        self.assertEqual(result["run_ids"], [run_id for run_id, _ in recordings])
+        self.assertEqual(result["seek_ms"]["count"], 25)
+        self.assertEqual(len(result["positions"]), 25)
+
+    def test_a_recording_used_twice_is_not_a_cold_seek(self):
+        from benchmarks.seek import measure_cold
+
+        recordings = [("run-a", ["a1", "a2"]), ("run-a", ["a1", "a2"])]
+
+        async def restart():
+            pass
+
+        async def scenario():
+            transport = httpx.MockTransport(projection_api(dict(recordings), []))
+            async with httpx.AsyncClient(transport=transport, base_url="http://api") as client:
+                return await measure_cold(client, "project", recordings, restart, seed=3)
+
+        with self.assertRaises(ValueError):
+            asyncio.run(scenario())
+
+
+def seek_result(milliseconds, count):
+    return {"event_count": 10_000, "positions": [2] * count,
+            "seek_ms": summary([float(milliseconds)] * count)}
+
+
+class SeekReportTests(unittest.TestCase):
+    def test_a_report_with_only_warm_seeks_is_refused(self):
+        from benchmarks.seek import report
+
+        for cold in (None, {"seek_ms": {"count": 0}}, seek_result(300, 19)):
+            with self.subTest(cold=None if cold is None else cold["seek_ms"]["count"]):
+                with self.assertRaises(ValueError):
+                    report(warm=seek_result(100, 200), cold=cold)
+
+    def test_the_target_is_judged_on_the_cold_p95_and_both_are_reported(self):
+        from benchmarks.seek import MIN_COLD_SEEKS, report
+
+        slow_cold = report(warm=seek_result(100, 200), cold=seek_result(300, MIN_COLD_SEEKS))
+        self.assertFalse(slow_cold["target_met"])
+        self.assertEqual(slow_cold["target"]["judged_on"], "cold")
+        self.assertEqual(slow_cold["warm"]["seek_ms"]["p95"], 100.0)
+        self.assertEqual(slow_cold["cold"]["seek_ms"]["p95"], 300.0)
+        self.assertNotIn("seek_ms", slow_cold)
+        fast_cold = report(warm=seek_result(100, 200), cold=seek_result(200, MIN_COLD_SEEKS))
+        self.assertTrue(fast_cold["target_met"])
+        self.assertGreaterEqual(MIN_COLD_SEEKS, 20)
 
 
 class ComparisonHarnessTests(unittest.TestCase):
