@@ -5,6 +5,8 @@ These arguments alone do not establish seccomp, filesystem or UDS isolation.
 
 from dataclasses import dataclass
 
+from . import runner_policy
+
 
 class RunnerLimitDenied(ValueError):
     pass
@@ -24,7 +26,7 @@ class RunnerLimits:
                 "--security-opt=no-new-privileges", "--pids-limit", str(self.process_count),
                 "--memory", str(self.memory_bytes), "--memory-swap", str(self.memory_bytes),
                 "--cpu-period", "100000", "--cpu-quota", str(cpu_quota),
-                "--user", "65534:65534")
+                "--user", f"{runner_policy.SANDBOX_UID}:{runner_policy.SANDBOX_GID}")
 
     def validate(self) -> None:
         bounds = ((self.cpu_millis, 100, 4000),

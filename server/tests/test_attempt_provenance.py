@@ -753,3 +753,364 @@ async def test_a_changed_agent_is_recorded_as_a_fixture_mismatch():
 
     evidence = await execute_attempt(sample(), changed, seal)
     assert (evidence["outcome"], evidence["failure_code"]) == ("failed", "fixture_mismatch")
+
+
+async def _run_with_poll(monkeypatch, poll):
+    import asyncio
+    from uuid import UUID
+
+    polls = []
+    sealed = []
+    completed = []
+    enough_polls = asyncio.Event()
+
+    class Queue:
+        async def acquire_job(self, *args):
+            return {"id": args[1]}
+
+        async def cancel_requested(self, *args):
+            polls.append(args)
+            if len(polls) >= 4:
+                enough_polls.set()
+            return poll(len(polls))
+
+        async def complete(self, *args):
+            completed.append(args[-1])
+
+    async def run():
+        # The attempt keeps running across several polls, errors included.
+        await enough_polls.wait()
+
+    async def seal(evidence):
+        sealed.append(evidence["outcome"])
+
+    original_sleep = asyncio.sleep
+
+    async def immediate_sleep(seconds):
+        await original_sleep(0)
+
+    monkeypatch.setattr("anvil_server.attempt_provenance.asyncio.sleep", immediate_sleep)
+    identifier = UUID("0199b167-0000-7000-8000-000000000011")
+    result = await asyncio.wait_for(run_leased_attempt(
+        Queue(), identifier, identifier, identifier, sample(), run, seal,
+    ), 5)
+    return result, sealed, completed
+
+
+@pytest.mark.asyncio
+async def test_cancel_poll_error_once_does_not_cancel_healthy_attempt(monkeypatch):
+    def poll(count):
+        if count == 2:
+            raise ConnectionResetError("connection reset")
+        return False
+
+    result, sealed, completed = await _run_with_poll(monkeypatch, poll)
+    assert result["outcome"] == "succeeded"
+    assert sealed == ["succeeded"]
+    assert completed == ["succeeded"]
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancel_poll_errors_do_not_cancel_healthy_attempt(monkeypatch):
+    def poll(count):
+        raise ConnectionResetError("connection reset")
+
+    result, sealed, completed = await _run_with_poll(monkeypatch, poll)
+    assert result["outcome"] == "succeeded"
+    assert sealed == ["succeeded"]
+    assert completed == ["succeeded"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_is_still_seen_after_a_poll_error(monkeypatch):
+    import asyncio
+    from uuid import UUID
+
+    polls = []
+    sealed = []
+    completed = []
+
+    class Queue:
+        async def acquire_job(self, *args):
+            return {"id": args[1]}
+
+        async def cancel_requested(self, *args):
+            polls.append(args)
+            if len(polls) == 1:
+                raise ConnectionResetError("connection reset")
+            return len(polls) >= 3
+
+        async def complete(self, *args):
+            completed.append(args[-1])
+
+    async def run():
+        await asyncio.Future()
+
+    async def seal(evidence):
+        sealed.append(evidence["outcome"])
+
+    original_sleep = asyncio.sleep
+
+    async def immediate_sleep(seconds):
+        await original_sleep(0)
+
+    monkeypatch.setattr("anvil_server.attempt_provenance.asyncio.sleep", immediate_sleep)
+    identifier = UUID("0199b167-0000-7000-8000-000000000011")
+    result = await asyncio.wait_for(run_leased_attempt(
+        Queue(), identifier, identifier, identifier, sample(), run, seal,
+    ), 5)
+    assert result["outcome"] == "cancelled"
+    assert sealed == ["cancelled"]
+    assert completed == ["cancelled"]
+
+
+PROJECT_ID = __import__("uuid").UUID("0199b167-0000-7000-8000-0000000000a1")
+JOB_ID = __import__("uuid").UUID("0199b167-0000-7000-8000-0000000000b2")
+LEASE_TOKEN = __import__("uuid").UUID("0199b167-0000-7000-8000-0000000000c3")
+LEASE = (PROJECT_ID, JOB_ID, LEASE_TOKEN)
+
+
+def _immediate_sleeps(monkeypatch):
+    """Record each sleep the attempt asks for and yield instead of waiting."""
+    import asyncio
+
+    sleeps = []
+    original_sleep = asyncio.sleep
+
+    async def immediate_sleep(seconds):
+        sleeps.append(seconds)
+        await original_sleep(0)
+
+    monkeypatch.setattr("anvil_server.attempt_provenance.asyncio.sleep", immediate_sleep)
+    return sleeps
+
+
+@pytest.mark.asyncio
+async def test_leased_attempt_addresses_every_queue_call_to_its_own_lease(monkeypatch):
+    import asyncio
+    from datetime import timedelta
+
+    calls = []
+    renewed, polled = asyncio.Event(), asyncio.Event()
+
+    class Queue:
+        lease_duration = timedelta(seconds=60)
+
+        async def acquire_job(self, *args):
+            calls.append(("acquire", args))
+            return {"id": args[1]}
+
+        async def heartbeat(self, *args):
+            calls.append(("heartbeat", args))
+            renewed.set()
+
+        async def cancel_requested(self, *args):
+            calls.append(("cancel_requested", args))
+            polled.set()
+            return False
+
+        async def complete(self, *args):
+            calls.append(("complete", args))
+
+    async def run():
+        await renewed.wait()
+        await polled.wait()
+
+    async def seal(evidence):
+        pass
+
+    sleeps = _immediate_sleeps(monkeypatch)
+    result = await asyncio.wait_for(run_leased_attempt(Queue(), *LEASE, sample(), run, seal), 5)
+    assert result["outcome"] == "succeeded"
+    assert {name for name, _ in calls} == {"acquire", "heartbeat", "cancel_requested", "complete"}
+    for name, args in calls:
+        assert args == (LEASE + ("succeeded",) if name == "complete" else LEASE), name
+    # A long lease renews every 10 seconds; the cancel poll runs every second.
+    assert set(sleeps) == {10.0, 1.0}
+
+
+@pytest.mark.asyncio
+async def test_leased_attempt_without_a_lease_duration_renews_every_ten_seconds(monkeypatch):
+    import asyncio
+
+    renewed = asyncio.Event()
+
+    class Queue:
+        async def acquire_job(self, *args):
+            return {"id": args[1]}
+
+        async def heartbeat(self, *args):
+            renewed.set()
+
+        async def complete(self, *args):
+            pass
+
+    async def run():
+        await renewed.wait()
+
+    async def seal(evidence):
+        pass
+
+    sleeps = _immediate_sleeps(monkeypatch)
+    await asyncio.wait_for(run_leased_attempt(Queue(), *LEASE, sample(), run, seal), 5)
+    assert set(sleeps) == {10.0}
+
+
+@pytest.mark.asyncio
+async def test_leased_attempt_wall_time_budget_must_be_a_positive_integer():
+    acquired = []
+
+    class Queue:
+        async def acquire_job(self, *args):
+            acquired.append(args)
+            return None
+
+    async def forbidden(*args):
+        raise AssertionError("an attempt without a lease must not run")
+
+    for budgets in ({"wall_seconds": 0}, {"wall_seconds": True}, {"wall_seconds": 1.5}):
+        details = sample()
+        details["budgets"] = budgets
+        with pytest.raises(InvalidAttempt, match="positive wall time"):
+            await run_leased_attempt(Queue(), *LEASE, details, forbidden, forbidden)
+    details = sample()
+    details["budgets"] = {"model_calls": 2}
+    with pytest.raises(InvalidAttempt, match="^Candidate wall-time budget must be positive$"):
+        await run_leased_attempt(Queue(), *LEASE, details, forbidden, forbidden)
+    assert acquired == []
+    # One second is the smallest wall-time budget a leased attempt runs with.
+    details = sample()
+    details["budgets"] = {"wall_seconds": 1}
+    assert await run_leased_attempt(Queue(), *LEASE, details, forbidden, forbidden) is None
+    assert acquired == [LEASE]
+
+
+@pytest.mark.asyncio
+async def test_leased_attempt_completes_a_failed_attempt_as_failed():
+    completed, sealed = [], []
+
+    class Queue:
+        async def acquire_job(self, *args):
+            return {"id": args[1]}
+
+        async def complete(self, *args):
+            completed.append(args[-1])
+
+    async def broken():
+        raise RuntimeError("runner crashed")
+
+    async def seal(evidence):
+        sealed.append(evidence["outcome"])
+
+    result = await run_leased_attempt(Queue(), *LEASE, sample(), broken, seal)
+    assert (result["outcome"], result["failure_code"]) == ("failed", "runner_error")
+    assert sealed == ["failed"]
+    assert completed == ["failed"]
+
+
+@pytest.mark.asyncio
+async def test_failed_cancel_poll_is_logged_with_its_job_and_error(monkeypatch, caplog):
+    import logging
+
+    def poll(count):
+        if count == 1:
+            raise ConnectionResetError("connection reset")
+        return False
+
+    with caplog.at_level(logging.WARNING, logger="anvil_server.attempt_provenance"):
+        result, _, _ = await _run_with_poll(monkeypatch, poll)
+    assert result["outcome"] == "succeeded"
+    identifier = "0199b167-0000-7000-8000-000000000011"
+    assert [record.getMessage() for record in caplog.records
+            if record.name == "anvil_server.attempt_provenance"] == [
+        f"Cancel poll failed for job {identifier}: ConnectionResetError"]
+
+
+@pytest.mark.asyncio
+async def test_caller_cancellation_during_execution_seals_and_stops_every_task(monkeypatch):
+    import asyncio
+    from datetime import timedelta
+
+    running = asyncio.Event()
+    renewing = asyncio.Event()
+    stopped = []
+    sealed, completed = [], []
+
+    class Queue:
+        lease_duration = timedelta(seconds=60)
+
+        async def acquire_job(self, *args):
+            return {"id": args[1]}
+
+        async def heartbeat(self, *args):
+            renewing.set()
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.append("heartbeat")
+
+        async def complete(self, *args):
+            completed.append(args[-1])
+
+    async def run():
+        running.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.append("execute")
+
+    async def seal(evidence):
+        await asyncio.sleep(0)
+        sealed.append(evidence["outcome"])
+
+    _immediate_sleeps(monkeypatch)
+    task = asyncio.create_task(run_leased_attempt(Queue(), *LEASE, sample(), run, seal))
+    await running.wait()
+    await renewing.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
+    # By the time the caller sees the cancellation the candidate was stopped and its
+    # evidence sealed, and the lease heartbeat no longer runs; the job is not completed.
+    assert sorted(stopped) == ["execute", "heartbeat"]
+    assert sealed == ["cancelled"]
+    assert completed == []
+
+
+@pytest.mark.asyncio
+async def test_cancel_request_stops_the_heartbeat_before_completing(monkeypatch):
+    import asyncio
+    from datetime import timedelta
+
+    renewing = asyncio.Event()
+    events = []
+
+    class Queue:
+        lease_duration = timedelta(seconds=60)
+
+        async def acquire_job(self, *args):
+            return {"id": args[1]}
+
+        async def heartbeat(self, *args):
+            renewing.set()
+            try:
+                await asyncio.Future()
+            finally:
+                events.append("heartbeat stopped")
+
+        async def cancel_requested(self, *args):
+            return renewing.is_set()
+
+        async def complete(self, *args):
+            events.append(("complete", args[-1]))
+
+    async def run():
+        await asyncio.Future()
+
+    async def seal(evidence):
+        events.append(("seal", evidence["outcome"]))
+
+    _immediate_sleeps(monkeypatch)
+    result = await asyncio.wait_for(run_leased_attempt(Queue(), *LEASE, sample(), run, seal), 5)
+    assert result["outcome"] == "cancelled"
+    assert events == [("seal", "cancelled"), "heartbeat stopped", ("complete", "cancelled")]
