@@ -57,12 +57,138 @@ server's ingest path.
 | ANVIL-040 (#48) | Exact complete model-request matching, captured completions/errors/streams, zero provider capability; agent code re-executed in the isolated runner with every call served from fixtures (#188) | Streamed responses and recorded errors through the runner; a real ADK agent in the runner |
 | ANVIL-037 (#45) | Supervisor with no network, read-only root, dropped capabilities, seccomp and a narrow UDS; real-container DNS, HTTP, metadata, host-file and privilege probes in CI | Image layer verification |
 | ANVIL-041 (#49) | Non-recorded modes rejected by the offline session and the API | Opt-in broker, allowlists, secret isolation, live token/cost budgets, Retry-After |
+| ANVIL-087 (#345) | MCP fixture server generated from a sealed, payload-attested, eligible recording; strict matching through the shared session; explicit mismatch kinds; network canary and pinned-SDK end-to-end test | Claude Agent SDK captures that seal eligible; recorded tool errors; per-subagent branches |
 | ANVIL-042 (#50) | Durable attempts under job leases, supervisor-counted resources and fixture evidence in `attempt_evidence` | Candidate trace sealing |
 
 The `Runner isolation` workflow runs the policy, supervisor and container
 probe tests, the end-to-end re-execution test and the latency benchmark on a
 GitHub-hosted runner with Docker. The public OpenAPI, event JSON schemas and
 runner protobuf are unchanged.
+
+## MCP fixture server
+
+`anvil_server.mcp_fixtures` generates an MCP server from a recording, so a
+re-executed agent whose MCP configuration is replaced under the same server
+name gets the recorded tool results and never reaches the original server
+(see "Substitution boundaries" in [claude-agent-sdk.md](claude-agent-sdk.md)).
+
+```python
+from anvil_server.mcp_fixtures import (generate_mcp_fixture_server, replay_cli_arguments,
+                                       replay_sdk_options)
+
+generated = generate_mcp_fixture_server(
+    archive,                      # bytes of a recording export (.anvil)
+    server_name="inventory",
+    tools=[{"name": "lookup", "description": "...", "inputSchema": {...}}],
+    directory=attempt_dir,
+)
+# SDK:
+options = ClaudeAgentOptions(**replay_sdk_options(agent_mcp_servers, [generated]), model=..., tools=[])
+# CLI:
+command = ["claude", "-p", prompt, *replay_cli_arguments(agent_mcp_servers, [generated])]
+# Then read generated.evidence_path.
+```
+
+Running through `replay_sdk_options` or `replay_cli_arguments`, unchanged, is
+the required way to run a replay. Substitution covers only the servers it is
+given. Claude Code also loads MCP servers from user scope, a project
+`.mcp.json`, settings files and plugins, under any name, and contacts them at
+session start. The helpers return the substituted servers together with
+`setting_sources=[]` and `strict_mcp_config=True` (CLI: `--setting-sources=`
+and `--strict-mcp-config`), which exclude all of those. Do not set
+`mcp_servers`, `setting_sources`, `strict_mcp_config`, `skills` or `plugins`
+(CLI: `--mcp-config`, `--setting-sources`, `--plugin-dir`) anywhere else.
+
+Generation is server-side. It verifies the archive with the function
+`POST /imports:verified` uses, `bundles.verify_importable_recording`:
+manifest and event integrity, resealed evidence, and the second-pass policy
+check, which refuses an archive holding any value the server's redaction
+policy would change (`RECORDING_POLICY_REFUSED`), because ingest would have
+redacted it and sealed the recording ineligible. It then accepts only a manifest of schema version 2, which attests each
+event's payload, with `capture_completeness: sealed_complete` and
+`replay_eligibility: eligible`. It pairs the server's recorded calls with the
+same `recorded_fixtures` re-execution uses, so every call must be replay-safe,
+unredacted, carry `arguments_schema_digest` and end in `tool.completed`. A
+server's calls are those named `mcp__<server>__<tool>` (Claude Code's naming;
+`tool_prefix` overrides it). Other tools' calls belong to other servers. The
+`tools` are the agent version's MCP tool declarations: a recording holds only
+each call's schema digest, and the production server is never asked for its
+list. A recorded tool without a declaration fails generation. Refusals raise
+`McpFixtureError` with `RECORDING_INVALID`, `RECORDING_POLICY_REFUSED`, `RECORDING_NOT_ATTESTED`,
+`RECORDING_NOT_REPLAYABLE`, `TOOL_UNDECLARED`, `INVALID_TOOLS` or
+`INVALID_SERVER_NAME`.
+
+The generator writes `<server>.mcp-fixtures.json` (mode 0600, created
+exclusively) and returns a stdio configuration that runs this interpreter in
+isolated mode (`-I`) and loads `anvil_server` from its own directory by
+explicit path, leaving `sys.path` as `-I` sets it, so nothing installed beside
+the package (a stdlib-named backport in site-packages, say) shadows the
+standard library. It runs `anvil_server.mcp_fixture_server`, pinned to the plan's fixture manifest
+SHA-256. A plan changed on disk does not start (`MANIFEST_MISMATCH`).
+`substitute_mcp_servers` returns the configuration for every configured
+server without reading the production entries, and refuses a configured
+server that has no fixture server (`SERVER_NOT_SUBSTITUTED`), so nothing in
+that mapping falls back to production; the replay helpers above build on it. Serving needs only the standard library: the handler
+(`anvil_server.replay.mcp`) opens no socket and starts no process.
+
+Matching is the strict fixture session below, unchanged. Every call to one
+server shares the logical invocation path `("mcp", <server>)`, ordinals
+follow recorded request order, and the request is the canonical tool name,
+schema digest (SHA-256 of the RFC 8785 `inputSchema` the server declares) and
+arguments. Claude Code passes no caller path over MCP, only
+`_meta["claudecode/toolUseId"]`, which becomes the request identity, so calls
+from subagents share the branch and parallel calls must arrive in recorded
+order. The server only chooses which recorded ordinal a call claims (the first
+identical unconsumed one, else the last identical consumed one, else the next);
+the session decides whether it is served. The first refusal aborts the session.
+The agent gets a JSON-RPC error `-32000` with
+`data.anvil_replay_mismatch = {kind, code, tool, position}` and no recorded
+payload:
+
+| Kind | When | Code |
+|---|---|---|
+| `unmatched` | A tool the recording does not hold next, an undeclared tool, a call after the last recorded one | `FIXTURE_MISMATCH`, `TOOL_UNDECLARED`, `FIXTURE_MISSING` |
+| `reordered` | A later recorded call made early | `FIXTURE_REORDERED` |
+| `repeated` | A served call made again, or a reused tool use identity | `FIXTURE_CONSUMED`, `REQUEST_REPEATED` |
+| `changed_arguments` | The expected tool with other canonical arguments | `FIXTURE_MISMATCH` |
+| `schema_changed` | The expected tool under another declared schema | `FIXTURE_MISMATCH` |
+| `session_aborted` | Any call after a refusal | `SESSION_ABORTED` |
+| `unconsumed` | Recorded calls never made, at close | `FIXTURES_UNCONSUMED` |
+
+A recorded `CallToolResult` is served unchanged, a recorded list of content
+blocks becomes its `content`, and any other value is one text block (a string
+as recorded, anything else as RFC 8785 JSON). The server writes
+`<server>.mcp-evidence.json` after every call and when stdin closes or it gets
+SIGTERM: `status` (`running`, `finished`, `mismatch`, `unconsumed`), served and
+recorded counts, the mismatches, the fixture manifest hash and, when finished,
+the session evidence. Only `finished` means the agent made exactly the recorded
+calls; the attempt owner must fail on anything else, because Claude Code hands
+the error to the model and the run itself can still end `success`.
+
+Limits: recorded tool failures and errors are not served (generation fails).
+Calls must arrive in recorded order across the whole server. Claude Agent SDK
+captures set `replay_safe: false` on every payload and record no
+`arguments_schema_digest`, so they do not seal as eligible and cannot feed
+this generator yet. `tests/test_mcp_fixture_replay.py` runs the pinned SDK
+with `replay_sdk_options`, and its bundled CLI with `replay_cli_arguments`, against a recording sealed by `sealing.seal` and
+exported with `export_bundle`. It shows the agent receiving the recorded
+result, an explicit `changed_arguments` mismatch, and network canaries:
+MCP-over-HTTP endpoints on 127.0.0.1 that fail the test if any connection
+reaches them. They are configured as the agent's own `inventory` server and,
+in user scope and in a project `.mcp.json`, under the same name, under a name
+of each scope's own and under a name differing only in case. Control runs
+reach the agent's canary without substitution, and the other-name and
+case-different canaries when `setting_sources` and `strict_mcp_config` are
+left unset. Either option alone also excluded them in a manual run; the
+helpers set both, and a unit test pins that.
+
+These tests skip when `ANVIL_CLAUDE_AGENT_SDK_PYTHON` is unset, and when the
+driver exits 77 in that Python: `claude-agent-sdk` is missing or not 0.2.197,
+or its wheel has no bundled CLI for the platform or bundles one other than
+2.1.350. No CI job sets the variable, so in CI they always skip, and a
+substitution regression there is caught only by the unit tests in
+`server/tests/test_mcp_fixtures.py`. Run them by hand with the adapter's lock
+installed, isolated (fresh `HOME` and `CLAUDE_CONFIG_DIR`, no network).
 
 ## Strict fixture interface
 
