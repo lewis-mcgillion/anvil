@@ -4,7 +4,7 @@ A corpus in this repository must hold no employer data and no real secrets, so
 a sealed run reaches it in two steps:
 
 ``anvil corpus review`` renders the run as a plain-text review file: every
-field the export would hold, one line (or one fenced block) per JSON leaf, with
+field the export would hold, one line (or one gutter-prefixed block) per JSON leaf, with
 redactions, secret-scan matches, deny-list matches and unreadable content
 marked, and a summary of files touched, hosts, paths and email addresses
 mentioned.
@@ -28,7 +28,6 @@ outside the corpus and review folders.
 from __future__ import annotations
 
 import errno
-import fnmatch
 import functools
 import hashlib
 import html
@@ -83,19 +82,37 @@ _HIDDEN = frozenset({"Cc", "Cf", "Cn", "Co", "Cs", "Zl", "Zp"})
 #: Braille pattern. Non-ASCII spaces (``Zs``) are escaped as well.
 _INVISIBLE = frozenset([0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, *range(0x180B, 0x1810), 0x2800, 0x3164,
                         0xFFA0, *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0)])
-#: A value line longer than this, or a base64-like run at least this long,
-#: is content a reviewer cannot practically read.
+#: A value line longer than this is content a reviewer cannot practically read.
 OPAQUE_LINE = 500
+#: A base64-like run at least this long, mixing upper case, lower case and digits.
 _BLOB = re.compile(r"[A-Za-z0-9+/_-]{100,}")
+#: A run of at least 64 hexadecimal digits, either case.
+_HEX_RUN = re.compile(r"[0-9A-Fa-f]{64,}")
+#: Wrapped base64: pieces of at least 40 base64 characters, separated by
+#: whitespace (newlines and indentation) or escaped ``\n``, totalling 100.
+_WRAP_SPLIT = re.compile(r"(?:\s|\\[nrt])+")
+_WRAP_PIECE = re.compile(r"[A-Za-z0-9+/_=-]{40,}")
+_WRAP_MIN_PIECE, _WRAP_MIN_TOTAL = 40, 100
+#: Three dot-separated base64url segments, as a JWT is written.
+_JWT = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)(?![A-Za-z0-9_.-])")
+_JWT_MIN_SEGMENT = 20
+#: A recording's own digests: a field named ``sha256`` or ``*_sha256`` holding
+#: exactly 64 lower-case hex digits is not flagged as opaque.
+_DIGEST = re.compile(r"[0-9a-f]{64}")
 _JSON_ESCAPE = re.compile(r'\\(u[0-9a-fA-F]{4}|["\\/bfnrt])')
 _ESCAPED = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
-_TOKEN_SPLIT = re.compile(r"[\s\"'`]+")
-_PART_SPLIT = re.compile(r"[=,;|&()<>\[\]{}@:]+")
 _GLOB_CHARS = frozenset("*?[")
-#: Path candidates longer than this are not matched whole (their tokens are).
-_MAX_PIECE = 4096
+_SHELL_ESCAPE = re.compile(r"\\(.)")
+#: Strings this short are cached when decoded; longer ones are decoded each time.
+_CACHE_LIMIT = 4096
 #: POSIX bracket expressions, which grep -E reads and Python's re does not.
 _POSIX_BRACKET = re.compile(r"\[([:.=])[^\]]*\1\]")
+#: Multi-line values are shown one line a row behind this gutter, so no
+#: recorded line can look like a heading, a fence or the end of the file.
+GUTTER = "  | "
+#: A run of more than ``_BLANK_RUN`` empty lines is shown as one marker row.
+_BLANK_RUN = 3
+_BLANK_MARK = re.compile(r"  ~ \[([1-9][0-9]*) blank lines\]")
 
 
 class CorpusRefused(Exception):
@@ -180,6 +197,18 @@ def _fold(text: str) -> str:
     return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", text).casefold())
 
 
+def _mark(character: str) -> bool:
+    """A combining mark that draws over the letter before it (``Mn`` or ``Me``)."""
+    return unicodedata.category(character) in ("Mn", "Me")
+
+
+def _without_marks(text: str) -> str:
+    """``text`` decomposed (NFD) with every combining mark removed."""
+    if text.isascii():
+        return text
+    return "".join(character for character in unicodedata.normalize("NFD", text) if not _mark(character))
+
+
 def _json_unescape(text: str) -> str:
     def one(match: re.Match[str]) -> str:
         escape = match.group(1)
@@ -190,19 +219,20 @@ def _json_unescape(text: str) -> str:
 
 
 def _cached(function):
-    """Cache ``function`` for strings short enough to be keys and paths, not for large values."""
+    """Cache ``function`` for short strings (keys, paths, words), not for large values."""
     cached = functools.lru_cache(maxsize=4096)(function)
 
     @functools.wraps(function)
     def wrapper(text: str):
-        return cached(text) if len(text) <= _MAX_PIECE else function(text)
+        return cached(text) if len(text) <= _CACHE_LIMIT else function(text)
     return wrapper
 
 
 @_cached
 def _forms(text: str) -> tuple[str, ...]:
     """``text`` as scanned: also JSON-unescaped, percent-decoded and HTML-unescaped
-    (up to three levels deep), each also without invisible characters, all folded."""
+    (up to three levels deep), each also without invisible characters and without
+    combining marks, all folded."""
     seen = {text}
     frontier = [text]
     for _ in range(3):
@@ -216,44 +246,162 @@ def _forms(text: str) -> tuple[str, ...]:
         frontier = decoded
     folded = set()
     for form in seen:
-        folded.add(_fold(form))
-        stripped = "".join(character for character in form if not _hidden(character))
-        folded.add(_fold(stripped))
+        visible = "".join(character for character in form if not _hidden(character))
+        for variant in (form, visible, _without_marks(visible)):
+            folded.add(_fold(variant))
     return tuple(sorted(folded))
 
 
-@_cached
-def _path_candidates(text: str) -> frozenset[str]:
-    """Every path-like value ``text`` holds, folded: the whole text and each of
-    its lines (so a file field with spaces is one path), each token (split on
-    whitespace and quotes, then on shell and option separators), every path
-    suffix of each, ``\\`` read as ``/``, and the host and host-and-path of
-    each URL. Pieces longer than ``_MAX_PIECE`` are skipped; their tokens are not.
+class _Glob:
+    """One deny-list path entry, searched for anywhere in a string.
+
+    A glob is compiled to a sequence of fixed-length chunks (literal
+    characters, ``?`` and character classes, each one character) joined by
+    stars. A backtracking regular expression with a star in it takes time
+    quadratic in the string's length when searched unanchored (for example
+    ``a[^/]*b`` against a megabyte of ``a``), so the stars are not left to the
+    regex engine: each chunk is found with a regex holding no quantifier, and
+    the chunks are chained left to right in one pass per chunk. The search
+    takes time linear in the string's length and constant memory.
     """
-    candidates: set[str] = set()
-    for form in _forms(text):
-        pieces = {form.strip(), *(line.strip() for line in form.splitlines())}
-        for token in _TOKEN_SPLIT.split(form):
-            pieces.add(token)
-            pieces.update(_PART_SPLIT.split(token))
-        for match in _URL_HOST.finditer(form):
-            host = match.group(1)
-            pieces.add(host)
-            rest = _TOKEN_SPLIT.split(form[match.end():], maxsplit=1)[0]
-            pieces.add(host + re.sub(r"^:[0-9]*", "", rest).split("?")[0].split("#")[0])
-        for piece in pieces:
-            if not piece or len(piece) > _MAX_PIECE:
+
+    def __init__(self, entry: str) -> None:
+        self.entry = entry
+        pattern = _fold(entry).replace("\\", "/")
+        self.literal: re.Pattern[str] | None = None
+        self.chunks: list[tuple[re.Pattern[str], int, re.Pattern[str] | None]] = []
+        if not _GLOB_CHARS & set(pattern):
+            # A path: a literal substring starting at a path-segment boundary.
+            # A trailing / also matches the end of a segment, as in /srv/acme-corp.
+            boundary = r"(?<![\w.~-])" if re.match(r"[\w.~-]", pattern) else ""
+            if pattern.endswith("/") and pattern.strip("/"):
+                ending = r"(?:/|(?![\w.~-]))"
+                pattern = pattern.rstrip("/")
+            else:
+                ending = ""
+            self.literal = re.compile(boundary + re.escape(pattern) + ending)
+            return
+        spaced = " " in pattern
+        # What a star or ``?`` may not cross: / and \ and whitespace (spaces
+        # excepted when the glob itself holds one). ``**`` crosses all but a newline.
+        segment = re.compile(r"[/\\]|[^\S ]" if spaced else r"[/\\\s]")
+        anything = re.compile(r"[\n\r]")
+        one = r"(?:[^/\\\s]| )" if spaced else r"[^/\\\s]"
+        tokens: list[Any] = []  # an atom's regex text, or a star's separator pattern
+        index = 0
+        while index < len(pattern):
+            character = pattern[index]
+            if character == "*":
+                end = index
+                while end < len(pattern) and pattern[end] == "*":
+                    end += 1
+                star = segment
+                if end - index > 1:
+                    star = anything
+                    if end < len(pattern) and pattern[end] == "/":
+                        end += 1  # **/ is any prefix, including none
+                if tokens and isinstance(tokens[-1], re.Pattern):
+                    if star is anything:
+                        tokens[-1] = anything
+                else:
+                    tokens.append(star)
+                index = end
                 continue
-            for variant in {piece, piece.replace("\\", "/"), piece.strip(".,:;!?()<>[]{}")}:
-                if not variant:
-                    continue
-                candidates.add(variant)
-                for index, character in enumerate(variant):
-                    if character == "/":
-                        candidates.add(variant[index:])
-                        if variant[index + 1:]:
-                            candidates.add(variant[index + 1:])
-    return frozenset(candidates)
+            if character == "?":
+                tokens.append(one)
+                index += 1
+                continue
+            if character == "[":
+                atom, index = self._bracket(pattern, index)
+                tokens.append(atom)
+                continue
+            tokens.append(re.escape(character))
+            index += 1
+        # Unanchored: a star at either end matches the empty string.
+        while tokens and isinstance(tokens[0], re.Pattern):
+            tokens.pop(0)
+        while tokens and isinstance(tokens[-1], re.Pattern):
+            tokens.pop()
+        atoms: list[str] = []
+        separator: re.Pattern[str] | None = None
+        for token in [*tokens, None] if tokens else []:
+            if isinstance(token, str):
+                atoms.append(token)
+                continue
+            self.chunks.append((re.compile("(?=" + "".join(atoms) + ")"), len(atoms), separator))
+            atoms, separator = [], token
+
+    @staticmethod
+    def _bracket(pattern: str, index: int) -> tuple[str, int]:
+        """A character class as :mod:`fnmatch` reads one; an unclosed ``[`` is literal."""
+        end = index + 1
+        if end < len(pattern) and pattern[end] == "!":
+            end += 1
+        if end < len(pattern) and pattern[end] == "]":
+            end += 1
+        while end < len(pattern) and pattern[end] != "]":
+            end += 1
+        if end >= len(pattern):
+            return re.escape("["), index + 1
+        body = pattern[index + 1:end]
+        negate = body.startswith("!")
+        if negate:
+            body = body[1:]
+        body = "".join("\\" + character if character in "\\[]^&~|" else character for character in body)
+        atom = "[" + ("^" if negate else "") + body + "]"
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                re.compile(atom)
+        except (re.error, Warning):
+            return re.escape("["), index + 1
+        return atom, end + 1
+
+    def search(self, text: str) -> bool:
+        if self.literal is not None:
+            return self.literal.search(text) is not None
+        if not self.chunks:
+            return True  # only stars: matches anything
+        first, first_length, _ = self.chunks[0]
+        ends: Iterator[int] = (match.start() + first_length for match in first.finditer(text))
+        for chunk, length, separator in self.chunks[1:]:
+            ends = self._after(text, ends, chunk, length, separator)
+        return next(ends, None) is not None
+
+    @staticmethod
+    def _after(text: str, ends: Iterator[int], chunk: re.Pattern[str], length: int,
+               separator: re.Pattern[str]) -> Iterator[int]:
+        """The end of every occurrence of ``chunk`` a star reaches from one of ``ends``.
+
+        ``ends`` is increasing. A star from ``e`` reaches ``q`` if no separator
+        lies in ``text[e:q]``; checking the latest ``e`` at or before ``q``
+        suffices. ``bound`` is the first separator at or after that ``e``.
+        """
+        pending = next(ends, None)
+        if pending is None:
+            return
+        latest, bound = -1, -1
+        for match in chunk.finditer(text, pending):
+            start = match.start()
+            while pending is not None and pending <= start:
+                latest = pending
+                if latest > bound:
+                    found = separator.search(text, latest)
+                    bound = found.start() if found else len(text)
+                pending = next(ends, None)
+            if start <= bound:
+                yield start + length
+            elif pending is None:
+                return
+
+
+def _glob_forms(text: str) -> Iterator[str]:
+    """Each scanned form, also with ``\\`` read as ``/`` and with shell escapes (``Acme\\ Corp``) removed."""
+    for form in _forms(text):
+        yield form
+        if "\\" in form:
+            yield form.replace("\\", "/")
+            yield _SHELL_ESCAPE.sub(r"\1", form)
 
 
 @dataclass(frozen=True)
@@ -262,15 +410,16 @@ class DenyList:
 
     Entries and every scanned string are compared after NFKC normalisation and
     case folding, and strings are also scanned JSON-unescaped, percent-decoded,
-    HTML-unescaped and without invisible characters.
+    HTML-unescaped, without invisible characters and without combining marks.
 
-    An entry holding ``*``, ``?`` or ``[`` is a path glob, matched with
-    :func:`fnmatch.fnmatchcase` (``*`` crosses ``/``) against every path-like
-    value in every string and key: the whole string, each token, every path
-    suffix of each token, and the host of each URL. A leading ``**/`` also
-    matches no folder at all. An entry holding ``/`` but no wildcard is a path,
-    matching any path that has it as a prefix or as consecutive segments. Any
-    other entry is a word, matched anywhere in any string or key.
+    An entry holding ``*``, ``?`` or ``[`` is a path glob, searched for
+    anywhere in every string and key, also with ``\\`` read as ``/``: ``**/``
+    is any prefix, including none; ``*`` is any run of characters but ``/``,
+    ``\\`` and whitespace (it crosses spaces if the glob holds a space); ``?``
+    is one such character; ``[...]`` is a character class. An entry holding
+    ``/`` but no wildcard is a path, a substring starting at a path-segment
+    boundary. Any other entry is a word, matched anywhere in any string or key.
+    The deny list is an aid, not the control: see the review header.
     """
 
     words: tuple[str, ...] = ()
@@ -294,25 +443,8 @@ class DenyList:
         return tuple((word, frozenset(_forms(word))) for word in self.words)
 
     @functools.cached_property
-    def _matchers(self) -> tuple[tuple[str, Any], ...]:
-        matchers = []
-        for entry in self.globs:
-            pattern = _fold(entry).replace("\\", "/")
-            if not _GLOB_CHARS & set(pattern):
-                segment = pattern.strip("/")
-                matchers.append((entry, lambda candidate, segment=segment: (
-                    candidate.lstrip("/") == segment or candidate.lstrip("/").startswith(segment + "/"))))
-                continue
-            variants = {pattern, pattern.lstrip("/")}
-            for variant in list(variants):
-                while variant.startswith("**/"):
-                    variant = variant[3:]
-                    variants.add(variant)
-            variants |= {variant.replace("/**/", "/") for variant in variants}
-            compiled = [re.compile(fnmatch.translate(variant)) for variant in variants if variant]
-            matchers.append((entry, lambda candidate, compiled=compiled: any(
-                regex.match(candidate) for regex in compiled)))
-        return tuple(matchers)
+    def _compiled(self) -> tuple[_Glob, ...]:
+        return tuple(_Glob(entry) for entry in self.globs)
 
     def word_hits(self, text: str) -> list[str]:
         forms = _forms(text)
@@ -322,8 +454,8 @@ class DenyList:
     def glob_hits(self, text: str) -> list[str]:
         if not self.globs:
             return []
-        candidates = _path_candidates(text)
-        return [entry for entry, matches in self._matchers if any(matches(candidate) for candidate in candidates)]
+        forms = list(_glob_forms(text))
+        return [glob.entry for glob in self._compiled if any(glob.search(form) for form in forms)]
 
 
 def load_deny(path: Path | None, repository: Path) -> DenyList:
@@ -381,33 +513,38 @@ def _leaves(value: Any, path: tuple = ()) -> Iterator[tuple[tuple, Any]]:
         yield path, value
 
 
-def _visible(text: str) -> str:
+def _visible(text: str, marks: bool = False) -> str:
     """Escape every character that could hide or reorder what a reader sees.
 
+    With ``marks``, also escape every combining mark that follows a letter
+    (or another such mark), as in a deny-list match spelled ``A\u0336cme``.
     Only ever applied to JSON text, where such characters can occur only
     inside strings, so the escape keeps the JSON equal.
     """
     out = []
+    after_letter = False
     for character in text:
-        if _hidden(character):
+        if _hidden(character) or (marks and after_letter and _mark(character)):
             code = ord(character)
             if code > 0xFFFF:
                 code -= 0x10000
                 out.append(f"\\u{0xD800 + (code >> 10):04x}\\u{0xDC00 + (code & 0x3FF):04x}")
             else:
                 out.append(f"\\u{code:04x}")
+            after_letter = after_letter and _mark(character)
         else:
             out.append(character)
+            after_letter = character.isalpha()
     return "".join(out)
 
 
-def _json(value: Any) -> str:
-    return _visible(json.dumps(value, ensure_ascii=False))
+def _json(value: Any, marks: bool = False) -> str:
+    return _visible(json.dumps(value, ensure_ascii=False), marks)
 
 
-def render_path(path: tuple) -> str:
+def render_path(path: tuple, marks: bool = False) -> str:
     """A leaf's location as the review shows it: a JSON array of keys and indexes."""
-    return _json(list(path))
+    return _json(list(path), marks)
 
 
 def _code(text: str) -> str:
@@ -418,22 +555,65 @@ def _code(text: str) -> str:
     return f"{fence}{pad}{text}{pad}{fence}"
 
 
-def _as_text_block(value: Any) -> bool:
+def _as_text_block(value: Any, marks: bool = False) -> bool:
     return (isinstance(value, str) and "\n" in value
-            and all(character in "\n\t" or not _hidden(character) for character in value))
+            and all(character in "\n\t" or not _hidden(character) for character in value)
+            and (not marks or _visible(value, marks=True) == value))
+
+
+def _gutter(text_lines: list[str]) -> list[str]:
+    """A multi-line value's rows: each line behind the gutter, long blank runs as one marker."""
+    rows: list[str] = []
+    blank = 0
+    for line in [*text_lines, None]:
+        if line == "":
+            blank += 1
+            continue
+        if blank > _BLANK_RUN:
+            rows.append(f"  ~ [{blank} blank lines]")
+        else:
+            rows += [GUTTER] * blank
+        blank = 0
+        if line is not None:
+            rows.append(GUTTER + line)
+    return rows
 
 
 def _opaque(text: str) -> bool:
-    """Content a reviewer cannot practically read: a very long line, or a base64-like blob."""
+    """Content a reviewer cannot practically read; see the Unreadable content section."""
     if any(len(line) > OPAQUE_LINE for line in text.split("\n")):
         return True
+    if _HEX_RUN.search(text):
+        return True
+
+    def mixed(run: str) -> bool:
+        return (any(c.isupper() for c in run) and any(c.islower() for c in run)
+                and any(c.isdigit() for c in run))
+
     for candidate in (text, re.sub(r"\r?\n", "", text)):
         for match in _BLOB.finditer(candidate):
-            run = match.group(0)
-            if (any(c.isupper() for c in run) and any(c.islower() for c in run)
-                    and any(c.isdigit() for c in run)):
+            if mixed(match.group(0)):
                 return True
-    return False
+    run: list[str] = []
+    total = 0
+    for piece in _WRAP_SPLIT.split(text):
+        piece = piece.strip("\"'`()[]{}<>,;:")
+        if len(piece) >= _WRAP_MIN_PIECE and _WRAP_PIECE.fullmatch(piece):
+            run.append(piece)
+            total += len(piece)
+            if total >= _WRAP_MIN_TOTAL and mixed("".join(run)):
+                return True
+        else:
+            run, total = [], 0
+    return any(max(len(segment) for segment in match.groups()) >= _JWT_MIN_SEGMENT
+               for match in _JWT.finditer(text))
+
+
+def _digest_field(path: tuple, value: Any) -> bool:
+    """A recording's own digest: 64 lower-case hex digits under a ``sha256`` or ``*_sha256`` key."""
+    key = path[-1] if path else None
+    return (isinstance(key, str) and (key == "sha256" or key.endswith("_sha256"))
+            and isinstance(value, str) and _DIGEST.fullmatch(value) is not None)
 
 
 # Findings
@@ -489,7 +669,7 @@ def inspect(content: dict, *, secrets: re.Pattern[str], deny: DenyList) -> Findi
         if matches:
             flags.append("secret-scan")
             findings.secrets.append((path, matches[0][:6] + "..."))
-        if any(_opaque(text) for text in strings):
+        if any(_opaque(text) for text in (strings[:-1] if _digest_field(path, value) else strings)):
             flags.append("opaque")
             findings.opaque.append(path)
         if isinstance(value, str):
@@ -536,6 +716,11 @@ def render_review(content: dict, *, secrets: re.Pattern[str], deny: DenyList) ->
         "out of the repository. It is plain text, not Markdown: read it in a text editor",
         "or pager, never a Markdown preview.",
         "",
+        "The deny list and the unreadable-content flags below are aids: your review is the",
+        "control. They do not catch everything. Known gaps: look-alike letters from other",
+        "scripts (a Cyrillic `\u0430` for a Latin `a`), words encoded in base64 or in more",
+        "than three levels of URL encoding, and words split across fields. Read every field.",
+        "",
         f"- Run: {_code(run_id)}",
         f"- Recording: {_code(str(content.get('recording_id')))}",
         f"- Capture: {_code(str(manifest.get('capture_completeness')))}, {len(events)} events",
@@ -555,7 +740,9 @@ def render_review(content: dict, *, secrets: re.Pattern[str], deny: DenyList) ->
         "",
         f"## Unreadable content ({len(findings.opaque)})",
         "",
-        f"Fields with a line over {OPAQUE_LINE} characters or a base64-like blob: review by hand.",
+        f"Fields with a line over {OPAQUE_LINE} characters, 64 or more hex digits in a row,",
+        "a base64-like run (on one line or wrapped over lines), or a JWT-shaped value:",
+        "neither you nor the secret scan can read them as they are: review by hand, decoded.",
         "`add` refuses the run unless `--allow-opaque RUN_ID` names it.",
         "",
         *([f"- {render_path(path)}" for path in findings.opaque] or ["- none"]),
@@ -587,10 +774,12 @@ def render_review(content: dict, *, secrets: re.Pattern[str], deny: DenyList) ->
         CONTENT_HEADING,
         "",
         "> One entry per field: its location as a JSON array of keys and indexes, its",
-        "> marks, then its JSON value, or its text in a fenced block. Characters that",
-        "> could hide text (every control, format, private-use, unassigned and",
-        "> line or paragraph separator character, non-ASCII spaces, variation",
-        "> selectors and blank fillers) are shown as `\\u` escapes.",
+        "> marks, then its JSON value, or for multi-line text each line behind",
+        f"> `{GUTTER}`, with a run of more than {_BLANK_RUN} empty lines shown as",
+        "> `  ~ [N blank lines]`. Characters that could hide text (every control,",
+        "> format, private-use, unassigned and line or paragraph separator character,",
+        "> non-ASCII spaces, variation selectors and blank fillers) are shown as `\\u`",
+        "> escapes, as are combining marks after a letter in a deny-list match.",
     ]
     group: Any = _UNSET
     for path, value in _leaves(content):
@@ -604,15 +793,16 @@ def render_review(content: dict, *, secrets: re.Pattern[str], deny: DenyList) ->
                            f" (sequence {_json(event.get('sequence'))})")
             lines += ["", heading, ""]
             group = current
-        marks = "".join(f" [{flag}]" for flag in findings.flags.get(path, []))
-        if _as_text_block(value):
-            ticks = max((len(run) for run in re.findall(r"`+", value)), default=0)
-            fence = "`" * max(3, ticks + 1)
+        flags = findings.flags.get(path, [])
+        marks = "".join(f" [{flag}]" for flag in flags)
+        escape = "deny-list" in flags
+        location = render_path(path, escape)
+        if _as_text_block(value, escape):
             text_lines = value.split("\n")
-            lines.append(f"- {render_path(path)}{marks} = text ({len(text_lines)} lines):")
-            lines += [fence, *text_lines, fence]
+            lines.append(f"- {location}{marks} = text ({len(text_lines)} lines):")
+            lines += _gutter(text_lines)
         else:
-            lines.append(f"- {render_path(path)}{marks} = {_json(value)}")
+            lines.append(f"- {location}{marks} = {_json(value, escape)}")
     lines += [
         "",
         APPROVAL_HEADING,
@@ -621,7 +811,7 @@ def render_review(content: dict, *, secrets: re.Pattern[str], deny: DenyList) ->
         "may be committed, run:",
         "",
         "```sh",
-        f"anvil corpus add <run> --review <review folder> --corpus <corpus folder> "
+        f"anvil corpus add <run> --review <review folder> --repo <repository> "
         f"--approve {run_id}:{digest}",
         "```",
         "",
@@ -727,13 +917,20 @@ def parse_review(text: str) -> tuple[Any, str]:
         header = _TEXT_HEADER.fullmatch(rest)
         if header:
             count = int(header.group(1))
-            if index + count + 1 >= len(lines):
-                raise bad()
-            fence = lines[index]
-            if not re.fullmatch(r"`{3,}", fence) or lines[index + count + 1] != fence:
-                raise bad()
-            value = "\n".join(lines[index + 1:index + 1 + count])
-            index += count + 2
+            text_lines: list[str] = []
+            while len(text_lines) < count:
+                if index >= len(lines):
+                    raise bad()
+                row = lines[index]
+                index += 1
+                if row.startswith(GUTTER):
+                    text_lines.append(row[len(GUTTER):])
+                    continue
+                blank = _BLANK_MARK.fullmatch(row)
+                if blank is None or not _BLANK_RUN < int(blank.group(1)) <= count - len(text_lines):
+                    raise bad()
+                text_lines += [""] * int(blank.group(1))
+            value = "\n".join(text_lines)
         else:
             try:
                 value, used = decoder.raw_decode(rest)

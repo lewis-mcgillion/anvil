@@ -867,7 +867,12 @@ _RECORDER_DIR = typer.Option(None, "--recorder-dir",
 _CORPUS_API = typer.Option(None, "--api", help="Base URL of the Anvil API, to fetch the run by ID.")
 _CORPUS_PROJECT = typer.Option(None, "--project", help="Project id, required with --api.")
 _REPO = typer.Option(None, "--repo", help="Repository whose scripts/verify.sh secret scan applies.")
+_CORPUS_REPO = typer.Option(None, "--repo", help="Required. The repository the corpus goes into: its "
+                                                 "scripts/verify.sh, .anvil-corpus-deny and fixtures/corpus/v1 "
+                                                 "are used.")
 _DENY = typer.Option(None, "--deny", help="Deny list. Defaults to .anvil-corpus-deny at the repository root.")
+#: The corpus folder ``anvil corpus add`` writes to, under ``--repo``, unless ``--corpus`` names another.
+DEFAULT_CORPUS = pathlib.Path("fixtures") / "corpus" / "v1"
 _REPO_HELP = "pass --repo with the Anvil checkout whose scripts/verify.sh secret scan applies"
 
 
@@ -953,6 +958,25 @@ def _repository(repo: pathlib.Path | None, start: pathlib.Path) -> pathlib.Path:
     return found
 
 
+def _corpus_repository(repo: pathlib.Path | None) -> pathlib.Path:
+    """``--repo``, required: the repository the corpus goes into.
+
+    Its ``.anvil-corpus-deny``, ``scripts/verify.sh`` and corpus folder are
+    used. There is no fallback to the current folder or to the checkout this
+    package runs from: either may be another clone, whose deny list would be
+    silently not the user's.
+    """
+    from .corpus import SECRET_SCAN
+
+    if repo is None:
+        raise CliError("--repo is required: the repository the corpus goes into, whose "
+                       f".anvil-corpus-deny, {SECRET_SCAN} and {DEFAULT_CORPUS} are used", EXIT_USAGE)
+    if not (repo / SECRET_SCAN).is_file():
+        raise CliError(f"--repo {repo} has no {SECRET_SCAN}: name the repository the corpus goes into",
+                       EXIT_USAGE)
+    return repo
+
+
 def _refusals(function):
     """Report a corpus refusal as ``error: <code>: <reason>`` with exit 4."""
     import functools
@@ -978,7 +1002,7 @@ def corpus_review_command(
     project: str = _CORPUS_PROJECT,
     token: str = _TOKEN,
     timeout: float = _TIMEOUT,
-    repo: pathlib.Path = _REPO,
+    repo: pathlib.Path = _CORPUS_REPO,
     deny: pathlib.Path = _DENY,
 ) -> None:
     """Write a review of everything `anvil corpus add` would commit for a sealed run."""
@@ -986,7 +1010,7 @@ def corpus_review_command(
 
     from .corpus import REVIEW_SUFFIX, content_hash, inspect, load_deny, render_review, secret_pattern
 
-    root = _repository(repo, pathlib.Path.cwd())
+    root = _corpus_repository(repo)
     secrets, deny_list = secret_pattern(root), load_deny(deny, root)
     content = _corpus_content(run, _corpus_archive(run, recorder_dir, api, project,
                                                    _token_or_env(token), timeout))
@@ -1011,7 +1035,7 @@ def corpus_review_command(
     _emit({"review": str(target), "run_id": run_id, "content_sha256": digest,
            "secret_scan_matches": len(findings.secrets), "deny_list_matches": len(findings.deny),
            "redactions": len(findings.redacted), "unreadable": len(findings.opaque),
-           "approve": f"anvil corpus add {run} --review {out} --corpus <corpus folder> "
+           "approve": f"anvil corpus add {run} --review {out} --repo {root} "
                       f"--approve {run_id}:{digest}{opaque}"})
 
 
@@ -1020,7 +1044,8 @@ def corpus_review_command(
 def corpus_add_command(
     run: str = typer.Argument(..., help="The run, given as it was to `anvil corpus review`."),
     review: pathlib.Path = typer.Option(..., "--review", help="The folder `anvil corpus review` wrote to."),
-    corpus_dir: pathlib.Path = typer.Option(..., "--corpus", help="Corpus folder, for example fixtures/corpus/v1."),
+    corpus_dir: pathlib.Path = typer.Option(None, "--corpus", help="Corpus folder inside --repo. "
+                                                                    "Defaults to fixtures/corpus/v1 there."),
     approve: str = typer.Option(None, "--approve", help="RUN_ID:CONTENT_SHA256, from the review file."),
     approver: str = typer.Option(None, "--approver", help="Who approves, committed publicly with the entry. "
                                                           "Defaults to the git author."),
@@ -1032,13 +1057,18 @@ def corpus_add_command(
     project: str = _CORPUS_PROJECT,
     token: str = _TOKEN,
     timeout: float = _TIMEOUT,
-    repo: pathlib.Path = _REPO,
+    repo: pathlib.Path = _CORPUS_REPO,
     deny: pathlib.Path = _DENY,
 ) -> None:
     """Export an approved, reviewed run to the corpus. Exports nothing without --approve."""
     from .corpus import REVIEW_SUFFIX, build_entry, git_author, load_deny, secret_pattern, write_entry
 
-    root = _repository(repo, corpus_dir)
+    root = _corpus_repository(repo)
+    if corpus_dir is None:
+        corpus_dir = root / DEFAULT_CORPUS
+    elif not corpus_dir.resolve().is_relative_to(root.resolve()):
+        raise CliError("--corpus must be inside --repo: the deny list and secret scan are that "
+                       "repository's", EXIT_USAGE)
     secrets, deny_list = secret_pattern(root), load_deny(deny, root)
     if approver is not None and (not approver.strip() or not approver.isprintable()):
         raise CliError("--approver must be one line of printable text", EXIT_USAGE)

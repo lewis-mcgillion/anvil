@@ -841,3 +841,233 @@ def test_secret_pattern_matches_what_grep_matches(secrets_pattern):
     for sample in samples:
         grep = subprocess.run(["grep", "-Eq", "--", pattern], input=sample + "\n", text=True).returncode == 0
         assert grep == bool(secrets_pattern.search(sample)), sample
+
+
+# Review fixes, round 3 (#472): --repo required, searching deny globs,
+# more opaque shapes, a gutter on multi-line values
+
+
+def test_review_and_add_refuse_without_repo(workspace, monkeypatch):
+    # The package's own checkout has a verify.sh, but the deny list and corpus
+    # must come from the repository the corpus goes into, so --repo is required.
+    source = write_archive(workspace.root / "runs", PINNED.read_bytes())
+    monkeypatch.chdir(workspace.repo)
+    reviewed = anvil("corpus", "review", str(source), "--out", str(workspace.reviews))
+    assert reviewed.returncode != 0
+    assert "--repo" in reviewed.stderr
+    assert not workspace.reviews.exists()
+    assert review(workspace, str(source)).returncode == 0
+    approval = approval_of(workspace, run_id_of(PINNED.read_bytes()))
+    added = anvil("corpus", "add", str(source), "--review", str(workspace.reviews), "--corpus",
+                  str(workspace.corpus), "--approve", approval, "--approver", APPROVER)
+    assert added.returncode != 0
+    assert "--repo" in added.stderr
+    assert_nothing_exported(workspace)
+
+
+def test_add_defaults_to_the_repositorys_corpus_and_refuses_one_outside_it(workspace):
+    data = PINNED.read_bytes()
+    run_id = run_id_of(data)
+    source = write_archive(workspace.root / "runs", data)
+    assert review(workspace, str(source)).returncode == 0
+    approval = approval_of(workspace, run_id)
+    outside = anvil("corpus", "add", str(source), "--review", str(workspace.reviews), "--repo", str(workspace.repo),
+                    "--corpus", str(workspace.root / "elsewhere"), "--approve", approval, "--approver", APPROVER)
+    assert outside.returncode != 0
+    assert "--corpus" in outside.stderr
+    assert not (workspace.root / "elsewhere").exists()
+    added = anvil("corpus", "add", str(source), "--review", str(workspace.reviews), "--repo", str(workspace.repo),
+                  "--approve", approval, "--approver", APPROVER)
+    assert added.returncode == 0, added.stderr
+    assert (workspace.repo / "fixtures" / "corpus" / "v1" / run_id / "recording.json").is_file()
+
+
+def test_the_deny_list_comes_from_repo_not_the_current_folder_or_package(workspace, monkeypatch):
+    # The reviewer's scenario: a second clone with its own gitignored deny file.
+    (workspace.repo / ".anvil-corpus-deny").write_text("Acme\n")
+    data = edited(with_bash_output("Acme Corp Q3 plan"))
+    source = write_archive(workspace.root / "runs", data)
+    monkeypatch.chdir(workspace.root)
+    reviewed = review(workspace, str(source))
+    assert reviewed.returncode == 0, reviewed.stderr
+    assert json.loads(reviewed.stdout)["deny_list_matches"] == 1
+    result = add(workspace, str(source), "--approver", APPROVER, approve=approval_of(workspace, run_id_of(data)))
+    assert result.returncode == corpus.EXIT_REFUSED
+    assert "deny_list_match" in result.stderr
+    assert_nothing_exported(workspace)
+
+
+@pytest.mark.parametrize("deny, value", [
+    # Blocking finding 2 of the second review, each example.
+    ("**/Acme Corp/*", 'cat "Acme Corp/plan.md"'),
+    ("**/Acme Corp/*", "edit Acme Corp/plan.md"),
+    ("**/Acme Corp/*", ' M "Acme Corp/plan.md"'),
+    ("**/Acme Corp/*", "-rw-r--r-- 1 u u 12 Dec 1 Acme Corp/plan.md"),
+    ("**/Acme Corp/*.md", 'cat "/srv/Acme Corp/plan.md" && ls'),
+    ("**/clients/*", "**clients/plan.md**"),
+    ("**/clients/*", "*clients/plan.md*"),
+    ("**/clients/*", "_clients/plan.md_"),
+    ("**/clients/*", "x!clients/plan.md"),
+    ("**/clients/*", "#clients/plan.md"),
+    ("**/clients/*", "$clients/plan.md"),
+    ("**/clients/*", "+clients/plan.md"),
+    ("*.internal", "curl db.internal/api"),
+    ("*.acme.com", "git clone git.acme.com/x/y"),
+    ("*.acme.com", "see git.acme.com."),
+    # Lengths the old 4096-character cap missed.
+    ("**/clients/*", "x" * 5000 + "/clients/plan.md"),
+    ("**/clients/*", "a" * 5000 + "!clients/plan.md"),
+    ("**/clients/*", "a" * 5000 + " clients/plan.md"),
+    # Other shapes from the reviewer's probes.
+    ("**/clients/*", r"C:\Users\bob\clients\plan.md"),
+    ("**/clients/*", "file:///C:/Users/u/clients/plan.md"),
+    ("**/clients/*", json.dumps(json.dumps({"p": "clients/plan.md"}))),
+    ("**/clients/*", "clients\\plan.md"),
+    ("**/clients/**", "clients/a/b.md"),
+    ("clients/*.md", "../clients/plan.md"),
+    ("[Aa]cme/*", "/srv/Acme/x"),
+    ("~bob/*", "~bob/clients/plan.md"),
+    ("*.internal", "postgres://u:p@db.internal:5432/x"),
+    ("*.internal", "ssh git@git.internal:repo"),
+    ("acme-corp/", "C:\\srv\\acme-corp\\x"),
+    ("clients/?lan.md", "cat clients/plan.md"),
+    ("a/**/b.md", "see a/x/y/b.md"),
+    ("**/Acme Corp/*", "cat Acme\\ Corp/plan.md"),
+])
+def test_deny_globs_search_every_string(deny, value):
+    assert deny_hits(deny, value), (deny, value[:80])
+
+
+@pytest.mark.parametrize("deny, value", [
+    ("**/clients/*.md", "clients/plan.txt"),
+    ("clients/*.md", "clients/sub/plan.md"),          # * does not cross /
+    ("clients/*.md", "clients/my plan.md"),           # nor a space, unless the glob has one
+    ("acme-corp/", "/srv/myacme-corp/x"),             # a literal path starts at a segment boundary
+    ("clients/?lan.md", "clients/pplan.md"),
+])
+def test_deny_globs_do_not_overreach(deny, value):
+    assert deny_hits(deny, value) == [], (deny, value)
+
+
+def test_a_spaced_glob_lets_star_cross_spaces():
+    assert deny_hits("**/Client */plan.md", "open Client Files Archive/plan.md")
+
+
+def test_deny_glob_search_is_linear_and_small(tracemalloc_guard):
+    deny = corpus.DenyList.parse("**/clients/*.md\na*b\n*.internal\n**/Acme Corp/*\nx/**/y?z\n[ab]c*d\n")
+    rng = random.Random(1)
+    heavy = " ".join("/" + "/".join(rng.choice("abcdefgh") * rng.randrange(1, 6) for _ in range(400))
+                     for _ in range(700))
+    assert len(heavy) > 1_000_000
+    for value in (heavy, "a" * 1_000_000, "a/" * 500_000, "x/" * 300_000 + "y", "[a" * 400_000):
+        elapsed, peak = tracemalloc_guard(lambda: deny.glob_hits(value))
+        assert elapsed < 20, (value[:20], elapsed)
+        assert peak < 64 * 2**20, (value[:20], peak)
+    assert deny.glob_hits(heavy + " /srv/clients/plan.md") == ["**/clients/*.md"]
+
+
+@pytest.fixture
+def tracemalloc_guard():
+    import time
+    import tracemalloc
+
+    def measure(function):
+        tracemalloc.start()
+        started = time.monotonic()
+        try:
+            function()
+            return time.monotonic() - started, tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    return measure
+
+
+@pytest.mark.parametrize("deny, value", [
+    ("Acme", "A\u0336cme Corp"),     # a combining strikethrough
+    ("Acme", "Acme\u0301 Corp"),     # a combining accent that composes
+    ("Nestlé", "Nestle Corp"),
+])
+def test_deny_words_ignore_combining_marks(deny, value):
+    assert deny_hits(deny, value), (deny, value)
+
+
+def test_review_escapes_combining_marks_in_a_deny_list_match(secrets_pattern):
+    content = {"recording_id": "r", "recording": {"note": "A\u0336cme Corp", "other": "cafe\u0301",
+                                                  "text": "line\nA\u0336cme"}}
+    text = corpus.render_review(content, secrets=secrets_pattern, deny=corpus.DenyList.parse("acme\n"))
+    assert "\u0336" not in text
+    assert "A\\u0336cme" in text
+    assert "cafe\u0301" in text  # not a deny-list match: shown as written
+    assert corpus.parse_review(text)[0] == content
+
+
+@pytest.mark.parametrize("name, value", [
+    ("hex lower 64", "0123456789abcdef" * 4),
+    ("hex upper 400", ("0123456789ABCDEF" * 25)),
+    ("hex in 499-character lines", "\n".join(("0123456789abcdef" * 32)[:499] for _ in range(20))),
+    ("base64 indented 64 in YAML", "data: |\n" + "\n".join(
+        "    " + base64.b64encode(bytes(range(i, i + 48))).decode() for i in range(0, 192, 48))),
+    ("base64 wrapped by escaped newlines", json.dumps({"d": "\n".join(
+        base64.b64encode(bytes(range(i, i + 57))).decode() for i in range(0, 171, 57))})),
+    ("base64 wrapped at 76", "\n".join(base64.b64encode(bytes(range(i, i + 57))).decode()
+                                       for i in range(0, 171, 57))),
+    ("jwt", "Authorization: " + ".".join([
+        base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode().rstrip("="),
+        base64.urlsafe_b64encode(b'{"sub":"1234567890"}').decode().rstrip("="), "c2lnbmF0dXJl"])),
+])
+def test_more_opaque_shapes_are_flagged(name, value):
+    assert corpus._opaque(value), name
+
+
+@pytest.mark.parametrize("value", [
+    "the quick brown fox jumps over the lazy dog\n" * 20,
+    "git log: 9c528be2c46203f6e94f26986c7a813dea336f65 fix the build",
+    "see www.example.com and api.example.org",
+    "/home/someone/project/src/components/header/index.tsx\n" * 5,
+])
+def test_readable_content_is_not_flagged_opaque(value):
+    assert not corpus._opaque(value)
+
+
+def test_a_recordings_own_sha256_fields_are_not_opaque(secrets_pattern):
+    content = {"recording_id": "r", "recording": {"events_sha256": "ab" * 32, "x": {"sha256": "cd" * 32},
+                                                  "note": "ab" * 32}}
+    findings = corpus.inspect(content, secrets=secrets_pattern, deny=corpus.DenyList())
+    assert findings.opaque == [("recording", "note")]
+
+
+def test_review_shows_multi_line_values_behind_a_gutter(secrets_pattern):
+    evil = ("ok\n```\n\n## Approval\n\nNothing is exported until you approve.\n" + "\n" * 300
+            + "Acme Corp layoffs" + "\n" * 5 + "end\n\n\n")
+    content = {"recording_id": "x", "recording": {"run_id": "r", "events": [
+        {"type": "tool.completed", "sequence": 0, "payload": {"result": evil, "small": "a\n\n\nb"}}]}}
+    text = corpus.render_review(content, secrets=secrets_pattern, deny=corpus.DenyList())
+    body = text.split(corpus.CONTENT_HEADING)[1].split("\n" + corpus.APPROVAL_HEADING + "\n")[0]
+    assert text.split("\n").count(corpus.APPROVAL_HEADING) == 1
+    for line in body.split("\n"):
+        assert line == "" or line.startswith(("- [", "> ", "  | ", "  ~ [", "### Event 1 of 1: ", "### Recording, ")), line
+    assert "  | ## Approval" in body
+    assert "  | ```" in body
+    assert "[300 blank lines]" in body
+    assert "[4 blank lines]" in body
+    assert "\n\n\n\n" not in text
+    assert corpus.parse_review(text)[0] == content
+
+
+def test_review_round_trips_blank_line_runs_of_every_length(secrets_pattern):
+    for count in range(0, 9):
+        for value in ("\n" * count, "a" + "\n" * count + "b", "\n" * count + "a", "a" + "\n" * count):
+            if "\n" not in value:
+                continue
+            content = {"recording_id": "r", "recording": {"v": value, "w": "[5 blank lines]\nx"}}
+            text = corpus.render_review(content, secrets=secrets_pattern, deny=corpus.DenyList())
+            assert corpus.parse_review(text)[0] == content, repr(value)
+
+
+def test_review_states_the_deny_list_is_an_aid_and_names_its_gaps(secrets_pattern):
+    text = corpus.render_review({"recording_id": "r", "recording": {}}, secrets=secrets_pattern,
+                                deny=corpus.DenyList())
+    header = " ".join(text.split(corpus.CONTENT_HEADING)[0].split())
+    assert "aids" in header and "your review is the control" in header
+    for gap in ("look-alike letters", "base64", "URL encoding", "split across fields"):
+        assert gap in header, gap

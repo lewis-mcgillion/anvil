@@ -416,11 +416,30 @@ Nothing is exported until the second step, and only with an approval naming
 the run and its content hash.
 
 ```sh
-anvil corpus review <run> --out ~/anvil-reviews
+anvil corpus review <run> --out ~/anvil-reviews --repo ~/src/anvil
 # read ~/anvil-reviews/<run_id>.review.txt in a text editor or pager
-anvil corpus add <run> --review ~/anvil-reviews --corpus fixtures/corpus/v1 \
+anvil corpus add <run> --review ~/anvil-reviews --repo ~/src/anvil \
   --approve <run_id>:<content_sha256>
 ```
+
+Both commands require `--repo`, the repository the corpus goes into, and
+refuse without it. Its `scripts/verify.sh` (the secret scan),
+`.anvil-corpus-deny` (the deny list) and `fixtures/corpus/v1` (the corpus
+folder `add` writes to, unless `--corpus` names another folder inside the same
+repository) are used. Nothing falls back to the current folder or to the
+checkout the CLI was installed from: either may be another clone or worktree,
+whose deny list is not yours, and a deny list read from the wrong place would
+be silently empty.
+
+The deny list and the unreadable-content flags are aids. **Your review is the
+control**: read every field. Neither check catches, among other things:
+
+- look-alike letters from other scripts, such as a Cyrillic `а` (U+0430) for a
+  Latin `a` (NFKC normalisation does not map one to the other);
+- words encoded in base64 (`QWNtZQ==`) or in more than three levels of URL
+  encoding (`%25252541cme`), or written in hex;
+- words split across fields, such as `Ac` in one tool argument and `me` in the
+  next.
 
 `<run>` is any of:
 
@@ -457,19 +476,36 @@ The file has:
 - **Secret-scan matches**: every field that matches the repository secret scan,
   the `pattern` that `scripts/verify.sh` greps every tracked file for. The CLI
   reads that pattern from `scripts/verify.sh` itself, so the two cannot drift
-  apart. The script is the one in the Anvil checkout the CLI runs from, or the
-  one under `--repo`; never the nearest `verify.sh` above the current folder,
-  which may be another project's. An installed CLI with no checkout needs
-  `--repo`. A pattern Python's `re` would read differently from `grep -E` (a
+  apart. The script is the one under `--repo`; never the nearest `verify.sh`
+  above the current folder, which may be another project's. A pattern Python's `re` would read differently from `grep -E` (a
   POSIX bracket expression such as `[[:alnum:]]`, or one `re` warns about) is
   refused (`secret_scan_unavailable`) rather than silently scanned for
   something else;
 - **Deny-list matches**, see below;
-- **Unreadable content**: every field with a line over 500 characters, or a
-  base64-like run of 100 or more letters, digits, `+`, `/`, `-` or `_` mixing
-  upper case, lower case and digits (newlines ignored). Neither you nor the
-  secret scan can practically read such content: review it by hand. `add`
-  refuses the run unless `--allow-opaque <run_id>` names it;
+- **Unreadable content**: every field (its value or any key on its path)
+  holding any of:
+  - a line over 500 characters;
+  - a run of 64 or more hexadecimal digits, upper or lower case. A recording's
+    own digests are not flagged: a value of exactly 64 lower-case hex digits
+    under a key named `sha256` or ending in `_sha256`;
+  - a run of 100 or more base64 characters (letters, digits, `+`, `/`, `-`,
+    `_`) mixing upper case, lower case and digits, on one line or with the
+    line breaks (`\n`, `\r\n`) removed;
+  - wrapped base64: consecutive pieces of 40 or more base64 characters
+    (letters, digits, `+`, `/`, `-`, `_`, `=`), separated by whitespace
+    (newlines, indentation, spaces) or by escaped `\n`, `\r` or `\t` inside a
+    JSON string, totalling 100 or more characters and mixing upper case,
+    lower case and digits. Quotes, brackets, commas, colons and semicolons
+    around a piece are ignored, so `"MIIB...` in JSON or `    MIIB...` in YAML
+    counts;
+  - a JWT-shaped value: three base64url segments (letters, digits, `-`, `_`)
+    joined by dots, not part of a longer dotted name, at least one of them 20
+    or more characters long. This also flags some long dotted file names,
+    such as `a_long_component_name.test.ts`.
+
+  Neither you nor the secret scan can read such content as it is: decode it
+  and review it by hand. `add` refuses the run unless `--allow-opaque <run_id>`
+  names it;
 - **Redactions**: every field holding `[REDACTED]`, or under a pointer its
   event's payload lists in `redactions`;
 - a summary of the files touched (the paths tool calls and file-change
@@ -478,15 +514,22 @@ The file has:
 - **Everything that would be committed**: one entry for every JSON leaf of the
   entry's content, grouped by event, each with its location as a JSON array of
   keys and indexes, its marks (`[redacted]`, `[secret-scan]`, `[deny-list]`,
-  `[opaque]`) and its JSON value, or for multi-line text the text itself in a
-  fenced block. Characters that could hide or reorder text are shown as `\u`
-  escapes and never in a fenced block: every character in Unicode categories
+  `[opaque]`) and its JSON value, or for multi-line text each line behind a
+  fixed gutter, `  | `, so no recorded line can pass for a heading, a fence or
+  the end of the file. A run of more than 3 empty lines is shown as one row,
+  `  ~ [N blank lines]`; the gutter differs, so a recorded line reading
+  `[5 blank lines]` cannot be mistaken for one, and parsing the review gives
+  back the exact text. Characters that could hide or reorder text are shown as
+  `\u` escapes, and a value holding one is shown as JSON, never behind the
+  gutter: every character in Unicode categories
   Cc, Cf, Co, Cn, Cs, Zl and Zp (controls, bidirectional overrides, zero-width
   and other format characters, private-use and unassigned code points, line
   and paragraph separators), every space but U+0020, the variation selectors
   (U+FE00 to U+FE0F, U+E0100 to U+E01EF), the Hangul fillers (U+115F, U+1160,
   U+3164, U+FFA0), U+034F, U+17B4, U+17B5, U+180B to U+180F and the blank
-  Braille pattern U+2800;
+  Braille pattern U+2800. In a field with a deny-list match, every combining
+  mark (Unicode categories Mn and Me) right after a letter is escaped too, so
+  `A\u0336cme` shows as written rather than as a struck-through `Acme`;
 - the `anvil corpus add` command with the `--approve RUN_ID:CONTENT_SHA256` to
   give.
 
@@ -525,7 +568,7 @@ approval mentions a denied word.
 
 ### The deny list
 
-`.anvil-corpus-deny` at the repository root (or `--deny <file>`) lists one
+`.anvil-corpus-deny` at the root of `--repo` (or `--deny <file>`) lists one
 entry a line; blank lines and lines starting with `#` are skipped. A default
 deny file that exists but cannot be read, a dangling symlink included, is
 refused (`deny_list_unavailable`), never treated as empty.
@@ -534,24 +577,42 @@ Entries and every string scanned are compared after NFKC normalisation and case
 folding, so `Nestlé` matches its decomposed (NFD, as macOS paths record it)
 spelling and `acme` matches fullwidth `Ａｃｍｅ`. Each string is also scanned
 with JSON escapes decoded (`Nestl\u00e9` inside a tool result that is itself
-JSON), percent-decoded, HTML-unescaped, and with invisible characters removed.
+JSON), percent-decoded, HTML-unescaped (up to three levels of these
+together), with invisible characters removed, and with combining marks
+removed (so `A\u0336cme` and `Nestle` match `Acme` and `Nestlé`).
 
-- An entry holding `*`, `?` or `[` is a path glob (`fnmatch`, where `*` also
-  matches `/`), matched against every path-like value in every string and key:
-  the whole string (so a file field with spaces matches), each token split on
-  whitespace, quotes and shell or option separators (`cat "clients/plan.md"`,
-  `--file=clients/plan.md`), every path suffix of each token, `\` read as `/`,
-  and the host of each URL. A leading `**/` also matches no folder, so
-  `**/clients/*` matches the relative `clients/plan.md` a working-tree
-  checkpoint lists, and `*.internal` matches `https://db.internal/api`.
-- An entry holding `/` but no wildcard is a path: it matches any path with it
-  as a prefix or as whole consecutive segments. `acme-corp/` matches
-  `/srv/acme-corp/x` but not `/srv/acme-corporate/x`.
+- An entry holding `*`, `?` or `[` is a path glob. It is searched for
+  anywhere in every string and key, unanchored, not matched against tokens
+  cut out of them, and also with `\` read as `/` and with shell escapes
+  removed (`Acme\ Corp`):
+  - `**/` is any prefix, including none; any other `**` is any run of
+    characters but a line break;
+  - `*` is any run of characters other than `/`, `\` and whitespace. If the
+    glob itself holds a space, `*` also crosses spaces;
+  - `?` is one such character;
+  - `[...]` is a character class, as `fnmatch` reads one (`[!...]` negates).
+
+  So `**/clients/*` matches `clients/plan.md` in a checkpoint,
+  `cat "clients/plan.md"`, `**clients/plan.md**` in Markdown and
+  `C:\Users\me\clients\plan.md`; `**/Acme Corp/*` matches
+  `ls -l` output ending `Acme Corp/plan.md`; `*.internal` matches
+  `curl db.internal/api` and `https://db.internal:5432`. A match anywhere
+  counts, so `**/clients/*` also matches `myclients/x`: a false match is a
+  refusal you can resolve by editing the deny list. The search takes time
+  linear in the string's length and does not grow memory with it (one pass
+  for each fixed-length piece between stars, no backtracking), so a
+  multi-megabyte tool result is scanned whole: there is no length cap.
+- An entry holding `/` but no wildcard is a path: a substring that must start
+  at a path-segment boundary (the start of the string, or after a character
+  that is not a letter, digit, `_`, `.`, `~` or `-`). A trailing `/` also
+  matches the end of a segment. `acme-corp/` matches `/srv/acme-corp/x` and
+  `/srv/acme-corp` but not `/srv/acme-corporate/x` or `/srv/myacme-corp/x`.
 - Any other entry is a word, matched anywhere in any string or key: an
   employer or client name.
 
 Review marks and lists every match, and add refuses the run. Matching errs
-towards refusing. The file names what must not be published, so `.gitignore`
+towards refusing, but it is an aid, not the control: see the known gaps at the
+top of this section. The file names what must not be published, so `.gitignore`
 keeps it out of the repository.
 
 ### Corpus entries
@@ -570,11 +631,15 @@ an archive that verifies, and the secret scan over every file.
 `server/tests/test_corpus.py` verifies `fixtures/corpus/v1` in
 `scripts/verify.sh`, whose secret scan also covers it.
 
-The tests cover each refusal, the deny list (words, globs against relative,
-quoted, spaced and URL paths, normalised and escaped spellings, a word added
-after review, a word in the approver), the review being plain text that shows
-`<!-- -->` and `<details>` content, escaping every invisible character and
-flagging unreadable content, marking redactions, a concurrent add,
+The tests cover each refusal, `review` and `add` refusing without `--repo`
+and reading the deny list from it, the deny list (words, globs searched in
+relative, quoted, spaced, glued, Windows, scheme-less host and over-4096-character
+strings, normalised, escaped and combining-mark spellings, a word added after
+review, a word in the approver, linear time and small memory on 1 MB values),
+the review being plain text that shows `<!-- -->` and `<details>` content,
+escaping every invisible character, showing multi-line values behind the
+gutter with long blank runs collapsed, flagging each unreadable shape,
+marking redactions, a concurrent add,
 the review file's permissions, and the review and export equivalence: for 400 seeded
 random documents and the pinned recorded session, parsing the review gives back
 exactly the content, and every exported leaf is a line of the review. The
