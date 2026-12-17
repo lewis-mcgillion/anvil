@@ -1,0 +1,105 @@
+{
+  "baseline_recording_id": "01a28596-ab89-7391-bcc1-4f5efaf3723b",
+  "baseline_run_id": "01a28596-94d2-764f-91c9-30d2d7d7a06d",
+  "benchmark": "comparison",
+  "candidate_run_id": "01a28596-9ee3-78bd-900f-a571108291ec",
+  "comparisons": [
+    {
+      "alignment_confidence": "exact",
+      "comparison_id": "01a28596-ad83-72df-bb51-5f33f681da3f",
+      "deterministic": "fail",
+      "divergences": 100
+    },
+    {
+      "alignment_confidence": "exact",
+      "comparison_id": "01a28596-afdd-709d-89f8-c3a6829f5518",
+      "deterministic": "fail",
+      "divergences": 100
+    },
+    {
+      "alignment_confidence": "exact",
+      "comparison_id": "01a28596-b204-74e2-bc15-0b47de655c30",
+      "deterministic": "fail",
+      "divergences": 100
+    },
+    {
+      "alignment_confidence": "exact",
+      "comparison_id": "01a28596-b424-72f0-8eb0-2efc91f2fb1b",
+      "deterministic": "fail",
+      "divergences": 100
+    },
+    {
+      "alignment_confidence": "exact",
+      "comparison_id": "01a28596-b66e-7a1e-8e65-de6ddc2e28b1",
+      "deterministic": "fail",
+      "divergences": 100
+    },
+    {
+      "alignment_confidence": "exact",
+      "comparison_id": "01a28596-b885-7c17-a413-58a94592cdef",
+      "deterministic": "fail",
+      "divergences": 100
+    },
+    {
+      "alignment_confidence": "exact",
+      "comparison_id": "01a28596-baba-7eda-986e-5321f6a94d7b",
+      "deterministic": "fail",
+      "divergences": 100
+    },
+    {
+      "alignment_confidence": "exact",
+      "comparison_id": "01a28596-bcdd-70df-ae7c-107a32a3ef24",
+      "deterministic": "fail",
+      "divergences": 100
+    },
+    {
+      "alignment_confidence": "exact",
+      "comparison_id": "01a28596-bf08-7d04-8c0c-52eb4658dbe3",
+      "deterministic": "fail",
+      "divergences": 100
+    },
+    {
+      "alignment_confidence": "exact",
+      "comparison_id": "01a28596-c119-76f6-82fa-c94d20352339",
+      "deterministic": "fail",
+      "divergences": 100
+    }
+  ],
+  "environment": "claude-code-cloud-container (4 vCPU Intel Xeon @ 2.30GHz, 16 GiB, Ubuntu 24.04, Python 3.13.18, local PostgreSQL 16.15 with default settings, API as one uvicorn worker on the same host)",
+  "events_per_run": 10000,
+  "host": {
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+    "cpu_count": 4,
+    "measured_at": "2026-12-17T19:59:39+00:00",
+    "memory": "16473152 kB",
+    "python": "3.13.18",
+    "revision": "4c1be35b3a791dbfb17359e002645a71004f669c",
+    "uname": "Linux vm 6.18.44-fc-v2771 #1 SMP PREEMPT_DYNAMIC @0 x86_64 x86_64"
+  },
+  "repeats": 10,
+  "target": {
+    "events_per_run": 10000,
+    "seconds": 5.0
+  },
+  "target_met": true,
+  "unit": "s",
+  "wall_seconds": {
+    "count": 10,
+    "max": 0.5926,
+    "p50": 0.545,
+    "p95": 0.5865,
+    "p99": 0.5913,
+    "samples": [
+      0.5926,
+      0.5441,
+      0.5383,
+      0.5791,
+      0.5289,
+      0.5582,
+      0.5411,
+      0.546,
+      0.5225,
+      0.577
+    ]
+  }
+}
