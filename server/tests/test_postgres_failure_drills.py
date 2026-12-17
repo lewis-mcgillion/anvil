@@ -1,12 +1,14 @@
 """Database-outage, disk-full, high-load and cancellation drills against a real API and PostgreSQL.
 
 The outage drill stops and restarts PostgreSQL itself, so it runs only when
-ANVIL_DRILL_DATABASE_STOP and ANVIL_DRILL_DATABASE_START name the commands that
-do so. The disk-full drill moves every table onto a capped volume and fills
+both ANVIL_DRILL_DATABASE_STOP and ANVIL_DRILL_DATABASE_START name the commands
+that do so. The disk-full drill moves every table onto a capped volume and fills
 it, so it runs only when ANVIL_DRILL_ADMIN_DATABASE_URL names a superuser
 connection and ANVIL_DRILL_CAPPED_DIRECTORY an empty directory on a small
 filesystem the database server can write. Neither runs alongside other tests
-that share the database.
+that share the database. The high-load and cancellation drills need only
+ANVIL_TEST_DATABASE_URL and run as any user, so CI's non-root PostgreSQL job
+runs them.
 """
 
 import asyncio
@@ -34,7 +36,8 @@ from anvil_server.identifiers import new_uuid7
 from anvil_server.jobs import JobQueue
 from anvil_server.worker import work_once
 from benchmarks.ingest import PROSE
-from failure_drills import (cancel_runner, drill, drive_capture_load, fill_disk, free_disk,
+from failure_drills import (cancel_runner, database_commands, drill, drive_capture_load, fill_disk,
+                            free_disk,
                             postgres_version, process_alive, restore_disk, start_database,
                             stop_database)
 from test_postgres_capture import CURSOR_SECRET, LiveServer, _project, _project_headers
@@ -83,8 +86,8 @@ async def _outcome(request):
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(not os.environ.get("ANVIL_DRILL_DATABASE_STOP"),
-                    reason="set ANVIL_DRILL_DATABASE_STOP and ANVIL_DRILL_DATABASE_START")
+@pytest.mark.skipif(database_commands() is None,
+                    reason="set both ANVIL_DRILL_DATABASE_STOP and ANVIL_DRILL_DATABASE_START")
 async def test_database_outage_fails_explicitly_and_recovers(engine, live_api, request):
     project, headers = await _project(engine)
     with drill("database_outage", request.node) as evidence, LiveServer(app) as endpoint:
@@ -266,44 +269,51 @@ async def test_disk_full_fails_explicitly_without_a_corrupt_manifest_and_recover
                 await restore_disk(admin)
             evidence["postgres"] = await postgres_version(engine)
 
-    # Storage error: the batch is refused with an explicit problem, nothing of
-    # it is stored, and the server's log names the full disk.
-    assert during["ingest"]["status"] >= 500 and during["ingest"]["code"], during
-    assert during["server_log_names_disk_full"], logged[-2000:]
-    assert during["stored"] == {"events": 10, "capture_status": "open", "recordings": 0}, during
-    # No missing failed state and no corrupt manifest: the seal a worker runs
-    # on the full disk either completes with a manifest that verifies or
-    # fails, leaving the run open with no recording; once space is freed the
-    # run is sealed exactly once.
-    job = queued_seal["job"]
-    assert job["status"] in {"succeeded", "failed"}, queued_seal
-    if job["status"] == "failed":
-        assert queued_seal["stored"] == {"events": 101, "capture_status": "open", "recordings": 0}, queued_seal
-        assert queued_seal["after_free"]["job"]["status"] == "succeeded", queued_seal
-    assert len(queued_recording) == 1
-    queued_manifest = queued_recording[0]["manifest"]
-    assert queued_manifest["event_count"] == 101
-    assert hashlib.sha256(json.dumps(queued_manifest, sort_keys=True, separators=(",", ":")).encode()
-                          ).hexdigest() == queued_recording[0]["sha256_hash"]
-    # Bounded memory: a ceiling, not a proof over hours.
-    assert full_rss - before < 64 * 1024 * 1024, evidence["process_rss_bytes"]
-    # Recovery: the refused batch is stored once and the run seals with a manifest that verifies.
-    assert retried.json() == {"accepted": 100, "duplicates": 0}
-    assert evidence["after_free"]["seal"]["job"]["status"] == "succeeded", evidence["after_free"]
-    assert stored_after == (111, "sealed_complete", 1)
-    manifest = recording[0]["manifest"]
-    rehashed = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    evidence["after_free"]["manifest"] = {"event_count": manifest["event_count"],
-                                          "sha256_matches": rehashed == recording[0]["sha256_hash"]}
-    assert (manifest["event_count"], rehashed) == (111, recording[0]["sha256_hash"])
+        # The manifest checks are recorded before they are asserted, so the
+        # record holds their result whether they pass or not.
+        evidence["after_free"]["manifest"] = _manifest_check(recording)
+        during["queued_seal"]["manifest"] = _manifest_check(queued_recording)
 
+        # Storage error: the batch is refused with an explicit problem, nothing of
+        # it is stored, and the server's log names the full disk.
+        assert during["ingest"]["status"] >= 500 and during["ingest"]["code"], during
+        assert during["server_log_names_disk_full"], logged[-2000:]
+        assert during["stored"] == {"events": 10, "capture_status": "open", "recordings": 0}, during
+        # No missing failed state and no corrupt manifest: the seal a worker runs
+        # on the full disk either completes with a manifest that verifies or
+        # fails, leaving the run open with no recording; once space is freed the
+        # run is sealed exactly once.
+        job = queued_seal["job"]
+        assert job["status"] in {"succeeded", "failed"}, queued_seal
+        if job["status"] == "failed":
+            assert queued_seal["stored"] == {"events": 101, "capture_status": "open", "recordings": 0}, queued_seal
+            assert queued_seal["after_free"]["job"]["status"] == "succeeded", queued_seal
+        assert queued_seal["manifest"] == {"recordings": 1, "event_count": 101, "sha256_matches": True}, queued_seal
+        # Bounded memory: a ceiling, not a proof over hours.
+        assert full_rss - before < 64 * 1024 * 1024, evidence["process_rss_bytes"]
+        # Recovery: the refused batch is stored once and the run seals with a manifest that verifies.
+        assert retried.json() == {"accepted": 100, "duplicates": 0}
+        assert evidence["after_free"]["seal"]["job"]["status"] == "succeeded", evidence["after_free"]
+        assert stored_after == (111, "sealed_complete", 1)
+        assert evidence["after_free"]["manifest"] == {"recordings": 1, "event_count": 111,
+                                                      "sha256_matches": True}, evidence["after_free"]
+
+
+def _manifest_check(recordings):
+    """How many recordings a run has and whether the first one's manifest hashes to its stored SHA-256."""
+    if not recordings:
+        return {"recordings": 0}
+    manifest = recordings[0]["manifest"]
+    rehashed = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return {"recordings": len(recordings), "event_count": manifest["event_count"],
+            "sha256_matches": rehashed == recordings[0]["sha256_hash"]}
 
 SYNTHETIC_RUNNER = Path(__file__).resolve().parent / "synthetic_runner.py"
 RUNNER_IMAGE = "registry.example/runner@sha256:" + "d" * 64
 CANCELLATION_TARGET_SECONDS = 10  # docs/architecture.md: runner cancellation within 10 seconds
-# The worker notices a cancel at its next lease heartbeat, every 10 seconds, so
-# 30 seconds after the cancel is well past the target. The wall-time budget is
-# longer still, so its timeout cannot be what stops the runner.
+# The attempt polls for a cancel every second (#462); 30 seconds after the
+# cancel is well past the target. The wall-time budget is longer still, so its
+# timeout cannot be what stops the runner.
 OBSERVE_SECONDS = 30
 WALL_TIME_SECONDS = 120
 
@@ -339,6 +349,11 @@ async def test_cancelled_reexecution_stops_its_runner_and_reclaims_the_socket(
     profile.chmod(0o644)
     live_api.setenv("ANVIL_RUNNER_SECCOMP_PROFILE", str(profile))
     live_api.setenv("ANVIL_RUNNER_SOCKET_ROOT", str(sockets))
+    # Production pins the sandbox identity to 65534:65534, which only root can
+    # chown the socket to. The drill uses the identity it runs as, so it takes
+    # the same supervisor, chown and cancel path as a non-root CI job.
+    live_api.setattr(runner_policy, "SANDBOX_UID", os.geteuid())
+    live_api.setattr(runner_policy, "SANDBOX_GID", os.getegid())
     # No container runtime: every isolation check on the launch, the socket and
     # the seccomp profile still runs, then the synthetic runner starts where
     # `docker run` would, in its own process group.
@@ -349,7 +364,7 @@ async def test_cancelled_reexecution_stops_its_runner_and_reclaims_the_socket(
         return (sys.executable, str(SYNTHETIC_RUNNER), str(socket_directory), str(ready))
 
     async def no_image_store(launch):
-        pass
+        launch.validate()
 
     live_api.setattr(runner_policy, "container_arguments", synthetic)
     live_api.setattr(runner_supervisor, "verify_local_runner_image", no_image_store)
@@ -411,6 +426,7 @@ async def test_cancelled_reexecution_stops_its_runner_and_reclaims_the_socket(
                 "runner_errors": [error.strip().splitlines()[-1] for error in errors],
                 "wall_time_budget_seconds": WALL_TIME_SECONDS,
                 "container_runtime": "none: synthetic runner process in place of docker run",
+                "sandbox_identity": f"{runner_policy.SANDBOX_UID}:{runner_policy.SANDBOX_GID}",
                 "postgres": await postgres_version(engine)})
 
             assert evidence["cancel_response"]["body"]["status"] == "cancelling", evidence["cancel_response"]

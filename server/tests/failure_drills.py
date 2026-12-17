@@ -14,6 +14,7 @@ import json
 import os
 import platform
 import resource
+import shlex
 import signal
 import subprocess
 import sys
@@ -24,6 +25,7 @@ from pathlib import Path
 
 import asyncpg
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY))
@@ -36,13 +38,24 @@ def kill_worker(process: subprocess.Popen) -> int:
     return process.wait(timeout=10)
 
 
+def database_commands() -> tuple[str, str] | None:
+    """The operator's (stop, start) commands for PostgreSQL, or None unless both are set.
+
+    The outage drill runs only with both: a stop command without a start
+    command would stop the database and leave it down.
+    """
+    stop = os.environ.get("ANVIL_DRILL_DATABASE_STOP")
+    start = os.environ.get("ANVIL_DRILL_DATABASE_START")
+    return (stop, start) if stop and start else None
+
+
 def stop_database() -> None:
     """database_outage: stop PostgreSQL with the operator-supplied command."""
-    subprocess.run(os.environ["ANVIL_DRILL_DATABASE_STOP"], shell=True, check=True)
+    subprocess.run(database_commands()[0], shell=True, check=True)
 
 
 def start_database() -> None:
-    subprocess.run(os.environ["ANVIL_DRILL_DATABASE_START"], shell=True, check=True)
+    subprocess.run(database_commands()[1], shell=True, check=True)
 
 
 async def drive_capture_load(client, project_id: str, rate: int, seconds: int, lanes: int) -> dict:
@@ -93,11 +106,22 @@ async def fill_disk(admin_url: str, directory: str) -> dict:
                 error, rows = full, rows // 10
         if error is None:
             raise RuntimeError("the capped volume never filled")
-        return {"tablespace_directory": directory, "sqlstate": error.sqlstate,
+        return {"tablespace_directory": directory, "volume": capped_volume(directory),
+                "sqlstate": error.sqlstate,
                 "error": str(error).split(":")[0],
                 "filler_bytes": await connection.fetchval(f"SELECT pg_total_relation_size('{FILLER}')")}
     finally:
         await connection.close()
+
+
+def capped_volume(directory: str) -> dict:
+    """The filesystem holding `directory`: its mount point, type and size, read from the host."""
+    path = Path(directory).resolve()
+    mounts = [line.split()[1:3] for line in Path("/proc/mounts").read_text().splitlines()]
+    mount, kind = max(((point, kind) for point, kind in mounts
+                       if path == Path(point) or Path(point) in path.parents), key=lambda found: len(found[0]))
+    stats = os.statvfs(path)
+    return {"mount_point": mount, "filesystem": kind, "size_bytes": stats.f_blocks * stats.f_frsize}
 
 
 async def free_disk(admin_url: str) -> None:
@@ -207,14 +231,40 @@ def _first(path: str, prefix: str, separator: str = ":") -> str | None:
                  if line.startswith(prefix)), None)
 
 
+# The settings a drill reads from the environment, recorded with each drill.
+SETTINGS = ("PYTHONPATH", "ANVIL_TEST_DATABASE_URL",
+            "ANVIL_DRILL_DATABASE_STOP", "ANVIL_DRILL_DATABASE_START",
+            "ANVIL_DRILL_ADMIN_DATABASE_URL", "ANVIL_DRILL_CAPPED_DIRECTORY")
+
+
+def _command() -> str:
+    """The command line of the pytest process running the drill, from its own arguments."""
+    arguments = list(sys.argv)
+    if arguments and Path(arguments[0]).name == "__main__.py" and Path(arguments[0]).parent.name == "pytest":
+        arguments[:1] = [sys.executable, "-m", "pytest"]
+    return shlex.join(arguments)
+
+
+def _settings() -> dict:
+    settings = {}
+    for name in SETTINGS:
+        value = os.environ.get(name)
+        if value is None:
+            continue
+        if "://" in value:
+            value = make_url(value).render_as_string(hide_password=True)
+        settings[name] = value
+    return settings
+
+
 def environment() -> dict:
-    """The host a drill ran on, read from the host itself."""
+    """The host a drill ran on and the command and settings it ran with, read from the run itself."""
     return {"cpu": _first("/proc/cpuinfo", "model name") or platform.processor(),
             "cpu_count": os.cpu_count(), "memory": _first("/proc/meminfo", "MemTotal"),
             "kernel": platform.release(), "os": _first("/etc/os-release", "PRETTY_NAME=", "="),
             "python": sys.version.split()[0],
             "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "command": os.environ.get("ANVIL_DRILL_COMMAND") or " ".join(sys.argv)}
+            "user": f"uid={os.geteuid()}", "command": _command(), "settings": _settings()}
 
 
 @contextmanager
