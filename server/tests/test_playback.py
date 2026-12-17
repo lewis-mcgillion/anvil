@@ -540,3 +540,79 @@ class TestProjectionVersion2:
                                          "target_invocation_id": "i"}]
         assert projection["messages"] == [{"event_id": "e3", "role": "user", "content": "c",
                                            "invocation_id": None}]
+
+
+class TestSingleStreamOrder:
+    """One stream orders its events by sequence alone, so no causal sort is needed (#477)."""
+
+    @staticmethod
+    def recording(length: int, rng: random.Random) -> list[dict]:
+        events = [event("e0", 0, "run.started")]
+        for sequence in range(1, length):
+            parents = tuple(rng.sample([item["event_id"] for item in events],
+                                       k=min(len(events), rng.randrange(3))))
+            events.append(event(f"e{sequence}", sequence, "message.created", parents=parents))
+        return events
+
+    def test_a_single_stream_recording_is_ordered_without_the_causal_sort(self, monkeypatch):
+        import heapq
+        import types
+
+        from anvil_server import playback
+
+        calls = []
+
+        def counted(name):
+            def call(*args):
+                calls.append(name)
+                return getattr(heapq, name)(*args)
+            return call
+
+        monkeypatch.setattr(playback, "heapq", types.SimpleNamespace(
+            heapify=counted("heapify"), heappush=counted("heappush"), heappop=counted("heappop")))
+        events = self.recording(500, random.Random(477))
+        shuffled = list(events)
+        random.Random(1).shuffle(shuffled)
+        assert [item["event_id"] for item in order_events(shuffled)] == [
+            item["event_id"] for item in events]
+        assert calls == []
+
+    @pytest.mark.parametrize("seed", range(40))
+    def test_single_stream_order_and_errors_match_the_causal_sort(self, seed):
+        from anvil_server import playback
+
+        rng = random.Random(seed)
+        events = self.recording(rng.randrange(1, 30), rng)
+        flaw = rng.choice(["none", "none", "gap", "duplicate_sequence", "duplicate_id",
+                           "missing_parent", "self_parent", "later_parent", "second_stream",
+                           "start_at_five"])
+        target = rng.randrange(len(events))
+        if flaw == "gap":
+            for item in events[target:]:
+                item["sequence"] += 1
+            events[0]["sequence"] = 0
+        elif flaw == "duplicate_sequence" and len(events) > 1:
+            events[target]["sequence"] = events[target - 1]["sequence"]
+        elif flaw == "duplicate_id" and len(events) > 1:
+            events[target]["event_id"] = events[target - 1]["event_id"]
+        elif flaw == "missing_parent":
+            events[target]["parent_event_ids"].append("ghost")
+        elif flaw == "self_parent":
+            events[target]["parent_event_ids"].append(events[target]["event_id"])
+        elif flaw == "later_parent" and target + 1 < len(events):
+            events[target]["parent_event_ids"].append(events[-1]["event_id"])
+        elif flaw == "second_stream":
+            events[target]["stream_id"] = STREAM_B
+            events[target]["sequence"] = 0
+        elif flaw == "start_at_five":
+            for item in events:
+                item["sequence"] += 5
+        rng.shuffle(events)
+
+        def outcome(order):
+            try:
+                return [item["event_id"] for item in order(list(events))]
+            except PlaybackError as error:
+                return type(error), str(error)
+
+        assert outcome(order_events) == outcome(playback._causal_order)
