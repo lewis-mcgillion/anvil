@@ -1,7 +1,8 @@
 {
-  "description": "Anvil session recorder. Every hook only records: it prints nothing and always exits 0.",
+  "description": "Anvil session recorder. Every hook only records and always exits 0. It prints nothing, except that UserPromptSubmit records /anvil-flag and blocks that prompt.",
   "hooks": {
     "SessionStart": [{"hooks": [{"type": "command", "timeout": 10, "command": "\"${ANVIL_RECORDER_PYTHON:-python3}\" \"${CLAUDE_PLUGIN_ROOT}/hooks/anvil_hook.py\""}]}],
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 10, "command": "\"${ANVIL_RECORDER_PYTHON:-python3}\" \"${CLAUDE_PLUGIN_ROOT}/hooks/anvil_hook.py\""}]}],
     "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "timeout": 10, "command": "\"${ANVIL_RECORDER_PYTHON:-python3}\" \"${CLAUDE_PLUGIN_ROOT}/hooks/anvil_hook.py\""}]}],
     "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "timeout": 10, "command": "\"${ANVIL_RECORDER_PYTHON:-python3}\" \"${CLAUDE_PLUGIN_ROOT}/hooks/anvil_hook.py\""}]}],
     "PostToolUseFailure": [{"matcher": "*", "hooks": [{"type": "command", "timeout": 10, "command": "\"${ANVIL_RECORDER_PYTHON:-python3}\" \"${CLAUDE_PLUGIN_ROOT}/hooks/anvil_hook.py\""}]}],

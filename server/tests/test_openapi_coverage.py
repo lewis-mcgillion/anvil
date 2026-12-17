@@ -228,3 +228,14 @@ async def test_a_request_built_from_the_contract_is_not_rejected_as_invalid(engi
             statuses[operation_id] = response.status_code
     assert {name: status for name, status in statuses.items() if status == 400} == {}
     assert (statuses["listRuns"], statuses["metrics"]) == (200, 200), statuses
+
+
+def test_run_lists_take_the_published_checkpoint_label_filter():
+    published = contract()["paths"]["/runs"]["get"]["parameters"]
+    [label] = [p for p in published if p.get("name") == "checkpoint_label"]
+    assert label["in"] == "query" and not label.get("required", False)
+    assert label["schema"] == {"type": "string", "minLength": 1, "maxLength": 256}
+    runtime = app.openapi()["paths"]
+    for path in ("/v1/runs", "/v1/projects/{project_id}/runs"):
+        names = {p["name"] for p in runtime[path]["get"]["parameters"]}
+        assert "checkpoint_label" in names, path

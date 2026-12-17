@@ -65,11 +65,11 @@ async def list_projects(request: Request, project_id: UUID | None = None,
 @router.get("/runs")
 async def list_runs(request: Request, project_id: UUID | None = None, limit: int = 100,
                     cursor: str | None = None, execution_state: str | None = None,
-                    capture_state: str | None = None):
+                    capture_state: str | None = None, checkpoint_label: str | None = None):
     if project_id is None:
         return failure(request, 400, "invalid_request")
     return await list_project_runs(request, project_id, limit, cursor,
-                                   execution_state, capture_state)
+                                   execution_state, capture_state, checkpoint_label)
 
 
 @router.get("/metrics")
@@ -220,20 +220,24 @@ async def register_agent_version(request: Request, project_id: UUID, payload: Ag
 @router.get("/projects/{project_id}/runs")
 async def list_project_runs(request: Request, project_id: UUID, limit: int = 100,
                             cursor: str | None = None, execution_state: str | None = None,
-                            capture_state: str | None = None):
+                            capture_state: str | None = None, checkpoint_label: str | None = None):
     engine, error = await scoped(request, project_id, "runs:read")
     if error is not None:
         return error
     if limit < 1 or limit > 500 or (execution_state is not None and execution_state not in {
         "running", "succeeded", "failed", "cancelled", "unknown"}) or (
             capture_state is not None and capture_state not in {
-                "open", "sealing", "sealed_complete", "sealed_incomplete"}):
+                "open", "sealing", "sealed_complete", "sealed_incomplete"}) or (
+            checkpoint_label is not None and not 1 <= len(checkpoint_label) <= 256):
         return failure(request, 400, "invalid_request")
     secret = getattr(request.app.state, "cursor_secret", None)
     if not secret:
         return failure(request, 503, "not_ready")
     codec = CursorCodec(secret)
     filters = {"execution_state": execution_state or "", "capture_state": capture_state or ""}
+    if checkpoint_label is not None:
+        # Only when given, so cursors issued before this filter existed stay valid.
+        filters["checkpoint_label"] = checkpoint_label
     try:
         if cursor == "":
             return failure(request, 400, "invalid_request")
@@ -250,9 +254,15 @@ async def list_project_runs(request: Request, project_id: UUID, limit: int = 100
             FROM runs WHERE runs.project_id = :project AND (CAST(:after AS uuid) IS NULL OR runs.id < CAST(:after AS uuid))
               AND (CAST(:execution AS text) IS NULL OR execution_outcome = :execution)
               AND (CAST(:capture AS text) IS NULL OR capture_status = :capture)
+              AND (CAST(:label AS text) IS NULL OR EXISTS (
+                SELECT 1 FROM events
+                WHERE events.project_id = runs.project_id AND events.run_id = runs.id
+                  AND events.event_type = 'state.checkpoint'
+                  AND events.payload @> jsonb_build_object('label', CAST(:label AS text))))
             ORDER BY runs.id DESC LIMIT :limit
         """), {"project": project_id, "after": str(after) if after else None,
-               "execution": execution_state, "capture": capture_state, "limit": limit + 1})).mappings().all()
+               "execution": execution_state, "capture": capture_state, "label": checkpoint_label,
+               "limit": limit + 1})).mappings().all()
     items = [{"id": str(row["id"]), "project_id": str(row["project_id"]),
               "capture_state": row["capture_status"], "execution_state": row["execution_outcome"],
               "agent_name": row["agent_name"], "adapter": row["adapter"],

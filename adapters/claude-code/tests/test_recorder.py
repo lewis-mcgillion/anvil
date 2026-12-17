@@ -896,3 +896,217 @@ def test_hook_entry_point_prints_nothing_and_exits_zero(tmp_path, stdin):
 def test_main_swallows_errors(monkeypatch):
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"{")))
     assert hooks.main(["anvil_hook.py"]) == 0
+
+
+# /anvil-flag: a UserPromptSubmit hook records the flag and blocks the prompt.
+
+
+def prompt(work: Path, transcript: Path, text: str) -> dict:
+    return hook("UserPromptSubmit", work, transcript, prompt=text, prompt_id="p-1",
+                permission_mode="default")
+
+
+@pytest.mark.parametrize("text, reason", [
+    ('/anvil-flag "broke the migration"', "broke the migration"),
+    ("/anvil-flag broke the migration", "broke the migration"),
+    ("  /anvil-flag   'single quoted'  ", "single quoted"),
+    ("/anvil-recorder:anvil-flag namespaced", "namespaced"),
+    ("/anvil-flag line one\nline two", "line one\nline two"),
+    ('/anvil-flag "unbalanced', '"unbalanced'),
+    ("/anvil-flag", ""),
+    ('/anvil-flag ""', ""),
+])
+def test_flag_command_reason(text, reason):
+    assert hooks.flag_reason(text) == reason
+
+
+@pytest.mark.parametrize("text", ["go", "/anvil-flagger x", "please /anvil-flag x", "/other:anvil-flag x",
+                                  "/anvil-recorder:anvil-flags x", "", None, 3])
+def test_other_prompts_are_not_flags(text):
+    assert hooks.flag_reason(text) is None
+
+
+def test_other_prompts_pass_through_and_record_nothing(tmp_path):
+    env = config(tmp_path, closed_url())
+    assert hooks.prompt_submit(prompt(tmp_path, tmp_path / "t.jsonl", "go"), env) is None
+    assert list((tmp_path / "plugin-data").iterdir()) == []
+
+
+def test_a_flag_is_recorded_with_its_reason_time_and_transcript_position(tmp_path):
+    env = config(tmp_path, closed_url())
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text('{"type": "user"}\n')
+    before = time.time()
+    reply = hooks.prompt_submit(prompt(tmp_path, transcript, '/anvil-flag "broke the migration"'), env)
+    # The prompt is blocked: it never reaches the model, and the user sees why.
+    assert reply == {"decision": "block", "reason": "Anvil flag recorded: broke the migration"}
+    [line] = (hooks.data_dir(env) / "sessions" / f"{SESSION}.jsonl").read_text().splitlines()
+    item = json.loads(line)
+    assert item["hook"] == hooks.FLAG and item["flag"] == {"reason": "broke the migration"}
+    assert item["transcript_offset"] == transcript.stat().st_size
+    assert before <= item["recorded_at"] <= time.time()
+    assert item["payload"] == {"hook_event_name": hooks.FLAG, "session_id": SESSION,
+                               "transcript_path": str(transcript)}
+
+
+def test_a_long_flag_reason_is_cut_and_says_so(tmp_path):
+    env = config(tmp_path, closed_url())
+    hooks.prompt_submit(prompt(tmp_path, tmp_path / "t.jsonl", "/anvil-flag " + "x" * 10000), env)
+    item = json.loads((hooks.data_dir(env) / "sessions" / f"{SESSION}.jsonl").read_text())
+    assert item["flag"] == {"reason": "x" * hooks.MAX_FLAG_REASON, "reason_truncated": True}
+
+
+def test_a_flag_without_a_reason_records_nothing_and_says_how_to_flag(tmp_path):
+    env = config(tmp_path, closed_url())
+    reply = hooks.prompt_submit(prompt(tmp_path, tmp_path / "t.jsonl", "/anvil-flag"), env)
+    assert reply["decision"] == "block" and "nothing was recorded" in reply["reason"]
+    assert "/anvil-flag <reason>" in reply["reason"]
+    assert list((tmp_path / "plugin-data").iterdir()) == []
+
+
+@pytest.mark.parametrize("missing", ["ANVIL_URL", "ANVIL_API_KEY", "ANVIL_PROJECT_ID", "CLAUDE_PLUGIN_DATA"])
+def test_flagging_without_a_configured_recorder_says_nothing_was_recorded(tmp_path, missing):
+    env = config(tmp_path, closed_url())
+    del env[missing]
+    reply = hooks.prompt_submit(prompt(tmp_path, tmp_path / "t.jsonl", "/anvil-flag broke"), env)
+    assert reply == {"decision": "block",
+                     "reason": "Anvil recorder is not configured, so nothing was recorded."}
+    assert list((tmp_path / "plugin-data").iterdir()) == []
+
+
+def test_a_flag_that_cannot_be_written_says_nothing_was_recorded(tmp_path):
+    env = config(tmp_path, closed_url())
+    # A recorder directory that is not a directory is refused, as every hook refuses it.
+    (tmp_path / "plugin-data" / "recorder").write_text("")
+    reply = hooks.prompt_submit(prompt(tmp_path, tmp_path / "t.jsonl", "/anvil-flag broke"), env)
+    failed = {"decision": "block", "reason": "Anvil could not record this flag, so nothing was recorded."}
+    assert reply == failed
+    (tmp_path / "plugin-data" / "recorder").unlink()
+    escape = dict(prompt(tmp_path, tmp_path / "t.jsonl", "/anvil-flag broke"), session_id="../escape")
+    assert hooks.prompt_submit(escape, env) == failed
+    assert list((tmp_path / "plugin-data").iterdir()) == []
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_hook_entry_point_blocks_a_flag_prompt_and_exits_zero(tmp_path, configured):
+    env = {"PATH": "/usr/bin:/bin", **config(tmp_path, closed_url())}
+    if not configured:
+        del env["ANVIL_URL"]
+    stdin = json.dumps(prompt(tmp_path, tmp_path / "t.jsonl", "/anvil-flag broke it")).encode()
+    done = subprocess.run([sys.executable, str(HOOK)], input=stdin, capture_output=True, env=env,
+                          timeout=30)
+    assert (done.returncode, done.stderr) == (0, b"")
+    reply = json.loads(done.stdout)
+    assert reply["decision"] == "block"
+    assert ("flag recorded" in reply["reason"]) is configured
+
+
+def test_hook_entry_point_prints_nothing_for_an_ordinary_prompt(tmp_path):
+    env = {"PATH": "/usr/bin:/bin", **config(tmp_path, closed_url())}
+    stdin = json.dumps(prompt(tmp_path, tmp_path / "t.jsonl", "go")).encode()
+    done = subprocess.run([sys.executable, str(HOOK)], input=stdin, capture_output=True, env=env,
+                          timeout=30)
+    assert (done.returncode, done.stdout, done.stderr) == (0, b"", b"")
+    assert list((tmp_path / "plugin-data").iterdir()) == []
+
+
+def flag_record(reason: str, position: int, at: float = 1_700_000_000.0) -> dict:
+    return {"hook": hooks.FLAG, "recorded_at": at, "flag": {"reason": reason}, "position": position,
+            "payload": {"hook_event_name": hooks.FLAG, "session_id": SESSION}}
+
+
+def test_plan_places_each_flag_after_the_transcript_entries_written_before_it(tmp_path):
+    entries = transcript_entries(tmp_path)
+    start = {"hook": "SessionStart", "recorded_at": 1.0, "tree": {"files": [], "complete": True},
+             "payload": {"hook_event_name": "SessionStart", "cwd": str(tmp_path)}}
+    absent = {"path": "a.txt", "exists": False}
+    records = [start, *[{"hook": kind, "file": absent,
+                         "payload": {"tool_use_id": call, "tool_name": name, "tool_input": {}}}
+                        for call, name in (("toolu_1", "Write"), ("toolu_2", "Bash"))
+                        for kind in ("PreToolUse", "PostToolUse")],
+               # After the Write call and its result, then twice after the last reply.
+               flag_record("after write", 5), flag_record("first", len(entries), 1_700_000_001.5),
+               flag_record("second", len(entries)), flag_record("at start", 0)]
+    steps = plan(records, entries)
+    summary = [(s["type"], s["payload"].get("label") or s["payload"].get("tool_name")
+                or s["payload"].get("role")) for s in steps]
+    assert summary == [
+        ("state.checkpoint", "claude_code.working_tree.start"),
+        ("state.checkpoint", "claude_code.flag"),
+        ("message.created", "user"),
+        ("tool.requested", "Write"), ("tool.completed", "Write"),
+        ("state.checkpoint", "claude_code.file_change"),
+        ("state.checkpoint", "claude_code.flag"),
+        ("tool.requested", "Bash"), ("tool.completed", "Bash"),
+        ("message.created", "assistant"),
+        ("state.checkpoint", "claude_code.flag"), ("state.checkpoint", "claude_code.flag")]
+    flags = [s for s in steps if s["payload"].get("label") == "claude_code.flag"]
+    assert [f["payload"]["state"]["reason"] for f in flags] == ["at start", "after write", "first", "second"]
+    assert all("call" not in f for f in flags)
+    assert flags[0]["payload"]["state"] == {
+        "reason": "at start", "flagged_at": "2023-11-14T22:13:20.000Z",
+        "last_message_id": None, "last_tool_use_id": None}
+    assert flags[1]["payload"]["state"]["last_message_id"] == "msg_1"
+    assert flags[1]["payload"]["state"]["last_tool_use_id"] == "toolu_1"
+    assert flags[2]["payload"]["state"] == {
+        "reason": "first", "flagged_at": "2023-11-14T22:13:21.500Z",
+        "last_message_id": "msg_3", "last_tool_use_id": "toolu_2"}
+
+
+def test_flags_are_uploaded_in_transcript_order_with_their_reasons_redacted(tmp_path):
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        buffer = record_session(tmp_path, env, claim=False)
+        work, transcript = tmp_path / "work", tmp_path / "transcript.jsonl"
+        # Flag after the first reply, by cutting the transcript back to it, then
+        # twice at the end: the second reason names a credential.
+        full = transcript.read_text()
+        lines = full.splitlines(keepends=True)
+        transcript.write_text("".join(lines[:5]))
+        hooks.prompt_submit(prompt(work, transcript, '/anvil-flag "wrote the wrong file"'), env)
+        transcript.write_text(full)
+        hooks.prompt_submit(prompt(work, transcript, "/anvil-flag broke the migration"), env)
+        hooks.prompt_submit(prompt(work, transcript, f"/anvil-flag leaked DB_PASSWORD={SECRET}"), env)
+        claimed = hooks.private_dir(hooks.data_dir(env) / "uploading") / f"{SESSION}.1.jsonl"
+        os.rename(buffer, claimed)
+        result = upload_buffer(claimed, env)
+    [run_id] = anvil.runs
+    assert result["state"] == "seal_requested" and not result["acknowledged_incomplete"]
+    assert anvil.runs[run_id]["status"] == "sealed_complete"
+    stored = anvil.events(run_id)
+    kinds = [e["payload"].get("label") or e["type"] for e in stored]
+    assert kinds == [
+        "run.started", "claude_code.working_tree.start", "message.created", "tool.requested",
+        "tool.completed", "claude_code.file_change", "claude_code.flag", "tool.requested",
+        "tool.completed", "message.created", "claude_code.flag", "claude_code.flag",
+        "claude_code.working_tree.end", "run.completed"]
+    flags = [e["payload"] for e in stored if e["payload"].get("label") == "claude_code.flag"]
+    assert [f["state"]["reason"] for f in flags] == [
+        "wrote the wrong file", "broke the migration", "leaked DB_PASSWORD=[REDACTED]"]
+    assert [(f["state"]["last_message_id"], f["state"]["last_tool_use_id"]) for f in flags] == [
+        ("msg_1", "toolu_1"), ("msg_3", "toolu_2"), ("msg_3", "toolu_2")]
+    assert flags[2]["redactions"] == ["/state/reason"]
+    assert all(f["replay_safe"] is False and "invocation_id" not in f for f in flags)
+    assert SECRET.encode() not in b"".join(anvil.bodies)
+
+
+def test_a_flag_in_a_resumed_session_is_placed_within_that_sessions_transcript(tmp_path):
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        upload_buffer(record_session(tmp_path, env), env)
+        work, transcript = tmp_path / "work", tmp_path / "transcript.jsonl"
+        hooks.record(hook("SessionStart", work, transcript, source="resume"), env, str(HOOK))
+        hooks.prompt_submit(prompt(work, transcript, "/anvil-flag before anything"), env)
+        with open(transcript, "a") as handle:
+            for kind, content in (("user", "again"), ("assistant", [{"type": "text", "text": "done"}])):
+                handle.write(json.dumps({"type": kind, "version": SUPPORTED_CLAUDE_CODE, "sessionId": SESSION,
+                                         "message": {"id": "msg_9", "model": "m", "role": kind,
+                                                     "content": content}}) + "\n")
+        hooks.prompt_submit(prompt(work, transcript, "/anvil-flag after again"), env)
+        claimed = hooks.data_dir(env) / "uploading" / f"{SESSION}.2.jsonl"
+        os.rename(hooks.data_dir(env) / "sessions" / f"{SESSION}.jsonl", claimed)
+        upload_buffer(claimed, env)
+    stored = anvil.events(list(anvil.runs)[1])
+    assert [e["payload"].get("label") or e["type"] for e in stored] == [
+        "run.started", "claude_code.working_tree.start", "claude_code.flag", "message.created",
+        "message.created", "claude_code.flag", "claude_code.working_tree.end", "run.completed"]

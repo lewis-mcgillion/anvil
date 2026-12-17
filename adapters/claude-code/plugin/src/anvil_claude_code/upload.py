@@ -21,6 +21,11 @@ original timestamps; ``own_entries`` drops that copy. A session that died
 before ``SessionEnd`` is closed by the next ``SessionStart`` with its ID
 (``hooks.abandon``), and read only up to where that one starts.
 
+An ``/anvil-flag`` record holds the transcript's size when the user flagged
+the session. ``upload`` turns that into the number of this run's transcript
+entries written before it, and ``plan`` emits the flag as a
+``claude_code.flag`` checkpoint right after those entries' events.
+
 When Anvil cannot be reached, or the session cannot be recorded faithfully,
 a capture gap is appended to ``capture-gaps.jsonl`` in the plugin data
 directory, and ``results/`` says what happened to the session. Neither file
@@ -42,7 +47,7 @@ from typing import Any, Iterable, Mapping
 from urllib.parse import urlencode, urlsplit
 
 from . import ADAPTER, PLUGIN_VERSION, SUPPORTED_CLAUDE_CODE, files, redact
-from .hooks import ABANDONED, FILE_TOOLS, append, data_dir, private_dir
+from .hooks import ABANDONED, FILE_TOOLS, FLAG, append, data_dir, private_dir
 
 #: Payload fields opted into capture. The SDK scrubs credentials in all of them.
 ALLOW = ("/input", "/content", "/arguments", "/result", "/state", "/label", "/detail")
@@ -81,12 +86,15 @@ class Unrecordable(Exception):
         self.run_id = run_id
 
 
-def read_jsonl(path: Path, offset: int = 0, end: int | None = None) -> list[dict[str, Any]]:
+def read_jsonl(path: Path, offset: int = 0, end: int | None = None,
+               ends: list[int] | None = None) -> list[dict[str, Any]]:
     """JSON objects, one per line, from byte ``offset`` on, and before byte ``end``.
 
     An offset or end past the end of the file means it was replaced or
     truncated since they were taken, so it is read as unavailable. A line
-    that runs past ``end`` was not complete there, and is left out.
+    that runs past ``end`` was not complete there, and is left out. Given
+    ``ends``, the byte offset where each returned object's line ends is
+    appended to it.
     """
     entries = []
     with open(path, "rb") as handle:
@@ -105,6 +113,8 @@ def read_jsonl(path: Path, offset: int = 0, end: int | None = None) -> list[dict
                 continue
             if isinstance(item, dict):
                 entries.append(item)
+                if ends is not None:
+                    ends.append(position)
     return entries
 
 
@@ -199,13 +209,45 @@ def _tool_steps(call: str, name: str, arguments: Any, hooks: Mapping[str, dict],
     return steps
 
 
+def _is_conversation(entry: Mapping[str, Any]) -> bool:
+    return (entry.get("type") in ("user", "assistant") and not entry.get("isSidechain")
+            and not entry.get("isMeta") and isinstance(entry.get("message"), dict))
+
+
 def _conversation(entries: Iterable[dict[str, Any]]) -> Iterable[dict[str, Any]]:
     """Main-thread user and assistant transcript entries, in order."""
-    for entry in entries:
-        message = entry.get("message")
-        if (entry.get("type") in ("user", "assistant") and not entry.get("isSidechain")
-                and not entry.get("isMeta") and isinstance(message, dict)):
-            yield entry
+    return (entry for entry in entries if _is_conversation(entry))
+
+
+def _flag_step(item: Mapping[str, Any], message_id: Any, tool_use_id: Any) -> dict[str, Any]:
+    """A ``/anvil-flag`` record as a checkpoint: the reason, when, and what it follows."""
+    state = dict(item.get("flag") or {})
+    stamp = item.get("recorded_at")
+    state["flagged_at"] = (datetime.fromtimestamp(stamp, timezone.utc).isoformat(timespec="milliseconds")
+                           .replace("+00:00", "Z")
+                           if type(stamp) in (int, float) and math.isfinite(stamp) else None)
+    state["last_message_id"] = message_id
+    state["last_tool_use_id"] = tool_use_id
+    return {"type": "state.checkpoint", "payload": {"label": "claude_code.flag", "state": state}}
+
+
+def place_flags(records: list[dict[str, Any]], entries: list[dict[str, Any]],
+                ends: Mapping[int, int]) -> list[dict[str, Any]]:
+    """Give each flag record the number of ``entries`` written before it.
+
+    ``ends`` maps each entry (by ``id``) to the byte offset where its line
+    ends; a flag follows every entry that ends at or before the transcript
+    size it recorded. A flag without a usable size goes after them all.
+    """
+    placed = []
+    for item in records:
+        if item["hook"] == FLAG:
+            offset = item.get("transcript_offset")
+            position = (sum(1 for entry in entries if ends.get(id(entry), 0) <= offset)
+                        if type(offset) is int else len(entries))
+            item = {**item, "position": position}
+        placed.append(item)
+    return placed
 
 
 def plan(records: list[dict[str, Any]], entries: list[dict[str, Any]],
@@ -240,7 +282,20 @@ def plan(records: list[dict[str, Any]], entries: list[dict[str, Any]],
     else:
         steps.append(_gap("session start was not recorded"))
     seen: set[str] = set()
-    for entry in _conversation(entries):
+    # Flags in the order they were recorded, each emitted after the entries before it.
+    flags = [item for item in records if item["hook"] == FLAG]
+    last_message = last_call = None
+
+    def flags_before(index: int) -> list[dict[str, Any]]:
+        ready = [item for item in flags if item.get("position", len(entries)) <= index]
+        for item in ready:
+            flags.remove(item)
+        return [_flag_step(item, last_message, last_call) for item in ready]
+
+    for index, entry in enumerate(entries):
+        steps += flags_before(index)
+        if not _is_conversation(entry):
+            continue
         message = entry["message"]
         content = message.get("content")
         if entry["type"] == "user":
@@ -255,12 +310,15 @@ def plan(records: list[dict[str, Any]], entries: list[dict[str, Any]],
             if isinstance(block, dict) and block.get("type") == "tool_use":
                 call = block.get("id")
                 seen.add(call)
+                last_message, last_call = message.get("id"), call
                 steps += _tool_steps(call, block.get("name") or "unknown", block.get("input"),
                                      calls.get(call, {}), results.get(call))
             elif isinstance(block, dict):
+                last_message = message.get("id")
                 steps.append({"type": "message.created", "payload": {"role": "assistant", "content": {
                     "message_id": message.get("id"), "model": message.get("model"),
                     "content": [block]}}})
+    steps += flags_before(len(entries))
     for call in order:
         if call not in seen:
             hooks = calls[call]
@@ -424,12 +482,15 @@ def upload(records: list[dict[str, Any]], env: Mapping[str, str]) -> dict[str, A
     stop = abandoned.get("transcript_end") if abandoned else None
     if not (type(stop) is int and stop >= 0 and abandoned["payload"].get("transcript_path") == transcript):
         stop = None
+    ends: list[int] = []
     try:
         entries = read_jsonl(Path(transcript), offset if type(offset) is int and offset > 0 else 0,
-                             stop) if transcript else []
+                             stop, ends) if transcript else []
     except OSError:
         entries = []
+    line_ends = {id(entry): end for entry, end in zip(entries, ends)}
     entries = own_entries(records, entries)
+    records = place_flags(records, entries, line_ends)
     if not entries:
         raise Unrecordable("unknown", "session transcript is unavailable")
     version = next((e["version"] for e in entries if isinstance(e.get("version"), str)), None)
