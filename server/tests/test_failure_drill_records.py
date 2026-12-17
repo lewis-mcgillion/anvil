@@ -72,6 +72,34 @@ def test_record_holds_drill_settings_without_passwords(tmp_path, monkeypatch):
     assert "hunter2" not in record
 
 
+@pytest.mark.parametrize("name,value,secret", [
+    ("ANVIL_TEST_DATABASE_URL", "postgresql+asyncpg://u@h/db?password=s3cretQ", "s3cretQ"),
+    ("ANVIL_TEST_DATABASE_URL", "postgresql+asyncpg://u@h/db?sslmode=disable&password=s3cretQ&x=1", "s3cretQ"),
+    ("ANVIL_DRILL_DATABASE_STOP", "PGPASSWORD=s3cretP pg_ctl -D /data stop", "s3cretP"),
+    ("ANVIL_DRILL_DATABASE_STOP", "env PGPASSWORD='s3 cretP' psql -c 'select 1'", "cretP"),
+    ("ANVIL_DRILL_ADMIN_DATABASE_URL", "host=localhost port=5433 user=postgres password=s3cretD dbname=postgres", "s3cretD"),
+    ("ANVIL_DRILL_DATABASE_START", "curl http://admin:s3cretC@localhost:9/start", "s3cretC"),
+    ("ANVIL_DRILL_DATABASE_START", "psql postgresql://postgres:s3cretS@localhost/postgres -c 'select 1'", "s3cretS"),
+])
+def test_record_masks_every_password_form(tmp_path, monkeypatch, name, value, secret):
+    monkeypatch.setenv("ANVIL_DRILL_EVIDENCE_DIR", str(tmp_path))
+    monkeypatch.setenv(name, value)
+    with drill("database_outage", Node()):
+        pass
+    record = recorded(tmp_path, "database_outage")
+    assert secret not in json.dumps(record)
+    assert "***" in record["environment"]["settings"][name]
+
+
+def test_settings_that_are_not_urls_never_break_the_record(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANVIL_DRILL_EVIDENCE_DIR", str(tmp_path))
+    monkeypatch.setenv("ANVIL_DRILL_DATABASE_STOP", "sh -c 'echo :// && pg_ctl stop'")
+    with pytest.raises(AssertionError, match="real outcome"):
+        with drill("database_outage", Node()):
+            raise AssertionError("real outcome")
+    assert recorded(tmp_path, "database_outage")["passed"] is False
+
+
 @pytest.mark.parametrize("stop,start", [("stop", None), (None, "start"), (None, None), ("stop", "")])
 def test_outage_drill_needs_both_stop_and_start_commands(monkeypatch, stop, start):
     for name, value in (("ANVIL_DRILL_DATABASE_STOP", stop), ("ANVIL_DRILL_DATABASE_START", start)):

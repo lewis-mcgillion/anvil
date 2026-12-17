@@ -13,6 +13,7 @@ import asyncio
 import json
 import os
 import platform
+import re
 import resource
 import shlex
 import signal
@@ -25,7 +26,6 @@ from pathlib import Path
 
 import asyncpg
 from sqlalchemy import text
-from sqlalchemy.engine import make_url
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY))
@@ -245,16 +245,24 @@ def _command() -> str:
     return shlex.join(arguments)
 
 
+# A password in URL user info (scheme://user:secret@host), and any
+# password, secret or token given as name=value: a libpq DSN keyword, a URL
+# query parameter or an environment assignment such as PGPASSWORD=... .
+_URL_PASSWORD = re.compile(r"(://[^\s:/@]*:)[^\s@]*@")
+_KEYWORD_PASSWORD = re.compile(
+    r"(?i)((?:^|[\s?&;'\"])[a-z_]*(?:password|passwd|pwd|secret|token)=)"
+    r"('[^']*'|\"[^\"]*\"|[^\s&;'\"]*)")
+
+
+def _redact(value: str) -> str:
+    """Mask every password form a drill setting can carry; never raise."""
+    value = _URL_PASSWORD.sub(r"\1***@", value)
+    return _KEYWORD_PASSWORD.sub(r"\1***", value)
+
+
 def _settings() -> dict:
-    settings = {}
-    for name in SETTINGS:
-        value = os.environ.get(name)
-        if value is None:
-            continue
-        if "://" in value:
-            value = make_url(value).render_as_string(hide_password=True)
-        settings[name] = value
-    return settings
+    return {name: _redact(value) for name in SETTINGS
+            if (value := os.environ.get(name)) is not None}
 
 
 def environment() -> dict:

@@ -49,7 +49,9 @@ as root, against a freshly initialised PostgreSQL that no other job used:
 Each record holds, under `environment`, the host it ran on, the user ID, the
 command line of the pytest process that produced it (`command`, read from
 that process's own arguments) and the drill settings it read from the
-environment (`settings`), with database passwords replaced by `***`. So the
+environment (`settings`), with every password replaced by `***`: URL user
+info, `password=` in a URL query or libpq DSN, and assignments such as
+`PGPASSWORD=` (any name ending in password, passwd, pwd, secret or token). So the
 outage record holds the `pg_ctl` stop and start commands, and the disk-full
 record's `fill.volume` holds the capped volume's filesystem and size. Peak
 memory is the high-water mark of the pytest process that ran the drill
