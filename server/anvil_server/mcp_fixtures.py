@@ -24,6 +24,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+import anvil_schema.canonical
 import anvil_server
 
 from .bundles import RecordingPolicyError, verify_importable_recording
@@ -38,10 +39,15 @@ _TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 # left as ``-I`` sets it, so nothing beside the package in its root (a
 # site-packages directory holding stdlib-named backports, say) can shadow the
 # standard library, and no other installed ``anvil_server`` is picked up.
-_BOOT = ("import sys,importlib.util as u;p=sys.argv[1]+'/anvil_server';"
+# ``anvil_schema`` (the shared canonical form and MCP schema digest) is bound
+# to the directory the generator used, as a bare package whose ``__init__``
+# is never run: serving needs only its standard-library ``canonical`` module,
+# not the package's ``jsonschema`` validators.
+_BOOT = ("import sys,types,importlib.util as u;q=types.ModuleType('anvil_schema');q.__path__=[sys.argv[2]];"
+         "sys.modules['anvil_schema']=q;p=sys.argv[1]+'/anvil_server';"
          "s=u.spec_from_file_location('anvil_server',p+'/__init__.py',submodule_search_locations=[p]);"
          "m=u.module_from_spec(s);sys.modules['anvil_server']=m;s.loader.exec_module(m);"
-         "from anvil_server.mcp_fixture_server import main;raise SystemExit(main(sys.argv[2:]))")
+         "from anvil_server.mcp_fixture_server import main;raise SystemExit(main(sys.argv[3:]))")
 
 
 class McpFixtureError(ValueError):
@@ -155,11 +161,11 @@ def generate_mcp_fixture_server(archive: bytes, *, server_name: str, tools: list
     """Write the plan into ``directory`` and return a stdio MCP configuration that serves it.
 
     The configuration runs ``python`` (this interpreter by default) in
-    isolated mode with only this package on its path, pinned to the plan's
-    fixture manifest hash. The server writes evidence (what it served and
-    refused, never payloads) next to the plan. The plan file is created
-    exclusively with mode 0600; generating the same server twice into one
-    directory fails.
+    isolated mode with only this package and ``anvil_schema.canonical`` on its
+    path, pinned to the plan's fixture manifest hash. The server writes
+    evidence (what it served and refused, never payloads) next to the plan.
+    The plan file is created exclusively with mode 0600; generating the same
+    server twice into one directory fails.
     """
     plan = build_plan(archive, server_name=server_name, tools=tools, tool_prefix=tool_prefix)
     directory = Path(directory).resolve()
@@ -169,8 +175,9 @@ def generate_mcp_fixture_server(archive: bytes, *, server_name: str, tools: list
     with os.fdopen(descriptor, "wb") as handle:
         handle.write(canonical_bytes(plan))
     root = str(Path(anvil_server.__file__).resolve().parent.parent)
+    shared = str(Path(anvil_schema.canonical.__file__).resolve().parent)
     config = {"type": "stdio", "command": python or sys.executable,
-              "args": ["-I", "-c", _BOOT, root, str(plan_path),
+              "args": ["-I", "-c", _BOOT, root, shared, str(plan_path),
                        "--manifest-sha256", plan["fixtures_manifest_sha256"],
                        "--evidence", str(evidence_path)]}
     return GeneratedMcpServer(server_name, plan_path, evidence_path,

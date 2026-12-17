@@ -16,10 +16,9 @@ naming the mismatch kind, and nothing recorded is served again.
 
 from __future__ import annotations
 
-import hashlib
 import json
 
-from ..canonical import canonical_bytes
+from ..canonical import canonical_bytes, tool_schema_digest
 from .fixtures import Fixture, FixtureSession, ReplayError, _request
 
 PLAN_VERSION = "1"
@@ -40,9 +39,12 @@ def branch(server_name: str) -> tuple[str, ...]:
     return ("mcp", server_name)
 
 
-def schema_digest(input_schema: object) -> str:
-    """SHA-256 of the RFC 8785 form of an MCP tool's ``inputSchema``."""
-    return "sha256:" + hashlib.sha256(canonical_bytes(input_schema)).hexdigest()
+def schema_digest(input_schema: dict) -> str:
+    """The fixture request's ``schema_digest``: ``sha256:`` and the shared MCP
+    tool schema digest (``anvil_schema.canonical.tool_schema_digest``, which
+    ``anvil_server.canonical`` re-exports), the value a capture records as
+    ``arguments_schema_digest``."""
+    return "sha256:" + tool_schema_digest(input_schema)
 
 
 def served_result(result: object) -> dict:

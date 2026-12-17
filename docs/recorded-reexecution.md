@@ -57,7 +57,7 @@ server's ingest path.
 | ANVIL-040 (#48) | Exact complete model-request matching, captured completions/errors/streams, zero provider capability; agent code re-executed in the isolated runner with every call served from fixtures (#188) | Streamed responses and recorded errors through the runner; a real ADK agent in the runner |
 | ANVIL-037 (#45) | Supervisor with no network, read-only root, dropped capabilities, seccomp and a narrow UDS; real-container DNS, HTTP, metadata, host-file and privilege probes in CI | Image layer verification |
 | ANVIL-041 (#49) | Non-recorded modes rejected by the offline session and the API | Opt-in broker, allowlists, secret isolation, live token/cost budgets, Retry-After |
-| ANVIL-087 (#345) | MCP fixture server generated from a sealed, payload-attested, eligible recording; strict matching through the shared session; explicit mismatch kinds; network canary and pinned-SDK end-to-end test | Claude Agent SDK captures that seal eligible; recorded tool errors; per-subagent branches |
+| ANVIL-087 (#345) | MCP fixture server generated from a sealed, payload-attested, eligible recording; strict matching through the shared session; explicit mismatch kinds; network canary and pinned-SDK end-to-end test | Recorded tool errors; per-subagent branches (Claude Agent SDK captures that seal eligible: #451) |
 | ANVIL-042 (#50) | Durable attempts under job leases, supervisor-counted resources and fixture evidence in `attempt_evidence` | Candidate trace sealing |
 
 The `Runner isolation` workflow runs the policy, supervisor and container
@@ -123,7 +123,10 @@ exclusively) and returns a stdio configuration that runs this interpreter in
 isolated mode (`-I`) and loads `anvil_server` from its own directory by
 explicit path, leaving `sys.path` as `-I` sets it, so nothing installed beside
 the package (a stdlib-named backport in site-packages, say) shadows the
-standard library. It runs `anvil_server.mcp_fixture_server`, pinned to the plan's fixture manifest
+standard library. `anvil_schema`, which holds the shared canonical form and
+schema digest, is bound to the directory the generator imported it from, as a
+bare package: only its standard-library `canonical` module is loaded, never
+its `__init__` or the `jsonschema` validators. It runs `anvil_server.mcp_fixture_server`, pinned to the plan's fixture manifest
 SHA-256. A plan changed on disk does not start (`MANIFEST_MISMATCH`).
 `substitute_mcp_servers` returns the configuration for every configured
 server without reading the production entries, and refuses a configured
@@ -134,7 +137,9 @@ that mapping falls back to production; the replay helpers above build on it. Ser
 Matching is the strict fixture session below, unchanged. Every call to one
 server shares the logical invocation path `("mcp", <server>)`, ordinals
 follow recorded request order, and the request is the canonical tool name,
-schema digest (SHA-256 of the RFC 8785 `inputSchema` the server declares) and
+schema digest (SHA-256 of the RFC 8785 `inputSchema` the server declares,
+`anvil_schema.canonical.tool_schema_digest`, the same function capture
+adapters record `arguments_schema_digest` with) and
 arguments. Claude Code passes no caller path over MCP, only
 `_meta["claudecode/toolUseId"]`, which becomes the request identity, so calls
 from subagents share the branch and parallel calls must arrive in recorded
@@ -166,10 +171,12 @@ calls; the attempt owner must fail on anything else, because Claude Code hands
 the error to the model and the run itself can still end `success`.
 
 Limits: recorded tool failures and errors are not served (generation fails).
-Calls must arrive in recorded order across the whole server. Claude Agent SDK
-captures set `replay_safe: false` on every payload and record no
-`arguments_schema_digest`, so they do not seal as eligible and cannot feed
-this generator yet. `tests/test_mcp_fixture_replay.py` runs the pinned SDK
+Calls must arrive in recorded order across the whole server. A Claude Agent
+SDK adapter capture seals eligible only for an MCP-only run with every
+built-in tool disabled (see "Replay eligibility" in
+[claude-agent-sdk.md](claude-agent-sdk.md#replay-eligibility));
+`tests/test_claude_capture_replay.py` captures one, seals, exports and replays
+it through this generator. `tests/test_mcp_fixture_replay.py` runs the pinned SDK
 with `replay_sdk_options`, and its bundled CLI with `replay_cli_arguments`, against a recording sealed by `sealing.seal` and
 exported with `export_bundle`. It shows the agent receiving the recorded
 result, an explicit `changed_arguments` mismatch, and network canaries:
