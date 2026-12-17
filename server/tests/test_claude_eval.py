@@ -455,6 +455,26 @@ def test_refuses_arguments_a_case_cannot_check_exactly():
     refused(edited(bom), "MCP_RESULT_UNSUPPORTED")
 
 
+@pytest.mark.parametrize("text", [
+    "b={{ input.sku }}", "{{input.missing}}", "x {{\ninput.q.r\t}} y", "{{{input.sku}}}",
+    "{{ file:notes.txt }}", "{{file:{input.sku}}}", "{{ x }}", "{{", "a{{b"])
+def test_refuses_mock_bodies_claude_code_would_template(text):
+    # Claude Code fills {{ input.<path> }} from the call's input and {{ file:<name> }}
+    # from a fixture, with no escape, so the agent would not be served the recorded text.
+    def templated(events):
+        for event in of_type(events, "tool.completed", LOOKUP_TOOL):
+            event["payload"]["result"] = [{"type": "text", "text": text}]
+    refused(edited(templated), "MCP_RESULT_UNSUPPORTED")
+
+
+def test_mock_bodies_with_braces_the_cli_serves_as_is_are_exported():
+    def braces(events):
+        for event in of_type(events, "tool.completed", LOOKUP_TOOL):
+            event["payload"]["result"] = [{"type": "text", "text": "{input.sku} } {} ${x} $1 }}"}]
+    files = export_claude_eval(edited(braces))
+    assert files["mocks/inventory/lookup.md"].endswith(b"{input.sku} } {} ${x} $1 }}\n")
+
+
 def test_built_in_calls_are_checked_exactly_in_the_working_directory():
     files = export_claude_eval(PINNED.read_bytes())
     calls = recorded_calls()

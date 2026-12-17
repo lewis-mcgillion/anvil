@@ -261,6 +261,11 @@ def _mock_body(result: object) -> str:
     # (by Python's or JavaScript's rules) cannot be served as recorded.
     if not text or text != text.strip() or text[0] in _JS_TRIMMED or text[-1] in _JS_TRIMMED or "\r" in text:
         _refuse("MCP_RESULT_UNSUPPORTED", "A recorded MCP result cannot be served byte for byte")
+    # The CLI fills ``{{ input.<path> }}`` in a mock body from the call's input and
+    # ``{{ file:<name> }}`` from a fixture, with no escape. Any ``{{`` is refused,
+    # so no form the CLI templates now or later can alter the recorded text.
+    if "{{" in text:
+        _refuse("MCP_RESULT_UNSUPPORTED", "A recorded MCP result holds {{, which Claude Code would template")
     return text
 
 

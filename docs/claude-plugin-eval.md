@@ -184,7 +184,7 @@ exported with a weaker check:
 | `RESTORE_UNSAFE_PATH` | A file path outside the working directory or with characters the scaffold does not write |
 | `AMBIGUOUS_PATHS` | One recorded file path ends with another (`notes.txt` and `sub/notes.txt`): `call-<n>` graders match a path by its end, so they could not tell the calls apart |
 | `MCP_CALLS_DIVERGE` | One MCP tool called with different arguments or results: a fixed mock has one answer |
-| `MCP_RESULT_UNSUPPORTED` | A result that is not exactly one non-error text block, or text with surrounding whitespace (as Python or JavaScript trims, so including a byte order mark) or `\r` (Claude Code trims a mock's body) |
+| `MCP_RESULT_UNSUPPORTED` | A result that is not exactly one non-error text block; text with surrounding whitespace (as Python or JavaScript trims, so including a byte order mark) or `\r` (Claude Code trims a mock's body); or text holding `{{` (Claude Code templates a mock's body, see Limits) |
 
 These refuse the operator's options, not the recording, and exit 1:
 
@@ -219,6 +219,28 @@ These come from the case format of Claude Code 2.1.351:
   restored start and the exact calls in exact order (see above). Files no
   edit tool touched (for example `README.md` in the test recording) were
   never recorded, so the scaffold does not create them.
+- Claude Code templates a fixed mock's body and has no escape for it. It
+  replaces `{{ input.<path> }}` (letters, digits, `_`, `.` and `-` after
+  `input.`, with any JavaScript whitespace or none inside the braces) with the
+  call's input at that dotted path: a string as it is, an object or array as
+  JSON, and a missing path as empty text. It reads `{{ file:<name> }}` as a
+  fixture to include, and fails the call when there is none. A backslash does
+  not escape either form, and more braces around one are kept around the
+  substitution (`{{{input.sku}}}` becomes `{A}`). Other text in double braces,
+  single braces, `$` patterns and `$ARGUMENTS` are served as they are, and
+  argument values and the prompt are not templated. As a recorded result
+  holding such text would be served altered, any result holding `{{` is
+  refused with `MCP_RESULT_UNSUPPORTED`, which also covers a form a later
+  version might add.
+- Claude Code passes hooks a built-in tool's `file_path` made absolute (a
+  model's `notes.txt` or `./notes.txt` reaches `PreToolUse` as
+  `<cwd>/notes.txt`), while the trace graders read keeps the path the model
+  sent. The recorder stores the hook's input, so a recording does not hold
+  whether the model sent a relative path. The case expects the absolute path
+  in the case's working directory: when the model sends a relative path, even
+  the one it sent in the recorded session, `call-<n>` and `recorded-calls`
+  fail and the command exits 1. This fails closed. Claude Code's tool
+  descriptions ask for absolute paths.
 - The final assistant text is not graded: wording is not tool behaviour.
 - The recorder plugin supports Claude Code 2.1.348; the case format was
   verified on 2.1.351. `claude plugin eval` was not checked on 2.1.348.
@@ -254,6 +276,10 @@ holds strings YAML 1.1 and 1.2 read differently (`1e3`, `0o17`, `1234e56`,
 U+2028, U+2029, U+0085, a byte order mark, a `---` line), keys `expect:`
 cannot address, a nested `null`, an array and a float, and returns a body with
 a `---` line: it passes as recorded, with the recorded body served, and fails
-when the nested value, float, `null` or array length changes.
+when the nested value, float, `null` or array length changes. A mock body
+holding `{{ input.<path> }}` forms is served templated from the call's input,
+so a recording whose result holds them is refused with `MCP_RESULT_UNSUPPORTED`,
+while a body with single braces, `}}`, `$` patterns and `$ARGUMENTS` is
+exported and served byte for byte.
 It skips when `claude` is missing or not 2.1.351. `scripts/verify.sh`
 does not collect `adapters/`.

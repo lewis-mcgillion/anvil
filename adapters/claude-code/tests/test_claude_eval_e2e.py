@@ -29,7 +29,7 @@ from pathlib import Path
 
 import pytest
 
-from anvil_server.claude_eval import SUPPORTED_CLAUDE_CODE, export_claude_eval, write_export
+from anvil_server.claude_eval import SUPPORTED_CLAUDE_CODE, ClaudeEvalError, export_claude_eval, write_export
 from claude_eval_session import record, steps
 from scripted_model import RefusingProxy, ScriptedModel
 
@@ -233,3 +233,47 @@ def test_values_yaml_readers_disagree_on_replay_exactly(claude_cli, exported_awk
         assert done.returncode == 1, name
         assert not run.get("aborted"), name
         assert {"call-1-mcp__inventory__lookup", "recorded-calls"} <= failed(run), name
+
+
+#: A recorded result Claude Code would not serve as recorded: it fills
+#: ``{{ input.<path> }}`` from the call's input (a missing path becomes empty),
+#: with or without inner whitespace and inside more braces, and has no escape.
+TEMPLATED = "b={{ input.sku }}|d={{input.missing}}|f={{input.q.r}}|i={{{input.sku}}}|e=\\{{ input.sku }}"
+TEMPLATED_ARGUMENTS = {"sku": "A", "q": {"r": "R"}}
+#: Braces Claude Code serves as they are.
+BRACES = "s={input.sku}|w={ input.sku }|v=${input.sku}|y=}}{|$1 $& $ARGUMENTS"
+
+
+def served_lookup(model: WorkspaceModel) -> list:
+    return [block["content"] for request in model.tool_requests() for message in request["messages"]
+            if isinstance(message.get("content"), list) for block in message["content"]
+            if block.get("type") == "tool_result" and block["tool_use_id"] == "toolu_scripted_1"]
+
+
+def test_results_claude_code_would_template_are_refused(claude_cli, exported, tmp_path):
+    # The CLI templates a fixed mock's body: written by hand into the exported
+    # case, the recorded text is not what the agent is served.
+    target, grants = exported
+    edited = tmp_path / "templated"
+    shutil.copytree(target, edited)
+    mock = edited / "evals" / "mocks" / "inventory" / "lookup.md"
+    front, _, _ = mock.read_text().rpartition("---\n")
+    mock.write_text(front.replace("sku: 'A'", "sku: 'A'\n  q:\n    r: 'R'") + "---\n" + TEMPLATED + "\n")
+    _, _, model = run_eval(claude_cli, edited, grants, recorded_steps(TEMPLATED_ARGUMENTS), tmp_path / "run")
+    assert served_lookup(model)
+    assert all(content == [{"type": "text", "text": "b=A|d=|f=R|i={A}|e=\\A"}] for content in served_lookup(model))
+
+    # So the export refuses such a recording rather than serve it altered.
+    with pytest.raises(ClaudeEvalError) as refusal:
+        export_claude_eval(record(tmp_path / "recording", TEMPLATED_ARGUMENTS,
+                                  [{"type": "text", "text": TEMPLATED}]))
+    assert refusal.value.code == "MCP_RESULT_UNSUPPORTED"
+
+    # Braces the CLI does not template are exported and served byte for byte.
+    files = export_claude_eval(record(tmp_path / "braces-recording", None, [{"type": "text", "text": BRACES}]))
+    braces = tmp_path / "braces"
+    write_export(files, braces / "evals")
+    done, result, model = run_eval(claude_cli, braces, grants, recorded_steps(), tmp_path / "braces-run")
+    assert done.returncode == 0, json.dumps(only_run(result))[:3000] + done.stderr[-2000:]
+    assert served_lookup(model) and all(content == [{"type": "text", "text": BRACES}]
+                                        for content in served_lookup(model))
