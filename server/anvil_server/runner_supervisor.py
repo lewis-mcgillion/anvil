@@ -244,9 +244,10 @@ async def _reclaim_session(server: asyncio.AbstractServer, container_task: async
             await container_task
         except asyncio.CancelledError:
             pass
-        except IsolationUnavailable as error:
-            # The runner could not be reclaimed in time: report it, but still
-            # close the connections and the server below.
+        except Exception as error:
+            # The runner could not be reclaimed (in time, or at all, such as
+            # an unreadable cidfile): report it, but still close the
+            # connections and the server below.
             cleanup_error = error
     for writer in writers:
         writer.transport.abort()

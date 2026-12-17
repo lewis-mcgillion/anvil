@@ -60,7 +60,7 @@ def verify_runner_image_config(config: dict) -> bool:
         raise IsolationUnavailable("Runner image environment contains unapproved variables")
     if settings.get("Volumes") or settings.get("ExposedPorts"):
         raise IsolationUnavailable("Runner image declares forbidden volumes or ports")
-    if settings.get("User") != "65534:65534":
+    if settings.get("User") != f"{SANDBOX_UID}:{SANDBOX_GID}":
         raise IsolationUnavailable("Runner image must declare the sandbox identity")
     return True
 

@@ -317,7 +317,9 @@ ADR-0006):
   reservations, targets termination within 10 seconds, and reports
   `infrastructure: cancelled` with evidence sealed up to that point.
   A running attempt polls for a cancel request every second rather than
-  waiting for its 10-second lease heartbeat. On cancel the supervisor kills
+  waiting for its 10-second lease heartbeat. Only a poll that reports a
+  cancel stops the attempt: a poll that fails (a database error) is logged
+  and retried, and the heartbeat still guards the lease. On cancel the supervisor kills
   the runner's whole process group (and removes its container) before it
   closes the runner's connection and the socket server, then removes the
   socket and its directory: since Python 3.12 closing a server waits for its

@@ -486,3 +486,51 @@ async def test_isolated_runner_acknowledges_events_only_after_persistence(tmp_pa
         fixtures=RecordedRunnerFixtures(FixtureSession([])), persist_events=persist,
         timeout_seconds=2,
     ) == 1
+
+
+@pytest.mark.asyncio
+async def test_reclaim_closes_connections_before_reraising_unexpected_container_error():
+    from anvil_server.runner_supervisor import _reclaim_session
+
+    events = []
+
+    class Server:
+        def close(self):
+            events.append("close")
+
+        async def wait_closed(self):
+            events.append("wait_closed")
+
+    class Transport:
+        def abort(self):
+            events.append("abort")
+
+    class Writer:
+        transport = Transport()
+
+    started = asyncio.Event()
+
+    async def container():
+        try:
+            started.set()
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            raise OSError("cidfile unreadable")
+
+    async def connection():
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            events.append("connection cancelled")
+            raise
+
+    container_task = asyncio.create_task(container())
+    connection_task = asyncio.create_task(connection())
+    await started.wait()
+    await asyncio.sleep(0)
+    session_result = asyncio.get_running_loop().create_future()
+    with pytest.raises(OSError, match="cidfile unreadable"):
+        await _reclaim_session(Server(), container_task, {connection_task}, {Writer()}, session_result)
+    assert connection_task.cancelled()
+    assert session_result.cancelled()
+    assert events == ["close", "abort", "connection cancelled", "wait_closed"]

@@ -6,6 +6,7 @@ import re
 import asyncio
 import hashlib
 import json
+import logging
 import time
 from collections.abc import Mapping
 from collections.abc import Awaitable, Callable
@@ -17,6 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from .database import project_connection
 from .jobs import JobQueue
 from .identifiers import new_uuid7
+
+logger = logging.getLogger(__name__)
 
 
 class InvalidAttempt(ValueError):
@@ -223,7 +226,15 @@ async def run_leased_attempt(
             await queue.heartbeat(project_id, job_id, lease_token)
 
     async def watch_cancel() -> None:
-        while not await queue.cancel_requested(project_id, job_id, lease_token):
+        # Returns only once the poll reports a cancel. A failed poll is not a
+        # cancel: the heartbeat guards the lease, so a transient database
+        # error here is logged and the next poll tries again.
+        while True:
+            try:
+                if await queue.cancel_requested(project_id, job_id, lease_token) is True:
+                    return
+            except Exception as error:
+                logger.warning("Cancel poll failed for job %s: %s", job_id, type(error).__name__)
             await asyncio.sleep(CANCEL_POLL_SECONDS)
 
     heartbeat_task = asyncio.create_task(renew_lease()) if callable(getattr(queue, "heartbeat", None)) else None

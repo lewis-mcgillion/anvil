@@ -753,3 +753,112 @@ async def test_a_changed_agent_is_recorded_as_a_fixture_mismatch():
 
     evidence = await execute_attempt(sample(), changed, seal)
     assert (evidence["outcome"], evidence["failure_code"]) == ("failed", "fixture_mismatch")
+
+
+async def _run_with_poll(monkeypatch, poll):
+    import asyncio
+    from uuid import UUID
+
+    polls = []
+    sealed = []
+    completed = []
+    enough_polls = asyncio.Event()
+
+    class Queue:
+        async def acquire_job(self, *args):
+            return {"id": args[1]}
+
+        async def cancel_requested(self, *args):
+            polls.append(args)
+            if len(polls) >= 4:
+                enough_polls.set()
+            return poll(len(polls))
+
+        async def complete(self, *args):
+            completed.append(args[-1])
+
+    async def run():
+        # The attempt keeps running across several polls, errors included.
+        await enough_polls.wait()
+
+    async def seal(evidence):
+        sealed.append(evidence["outcome"])
+
+    original_sleep = asyncio.sleep
+
+    async def immediate_sleep(seconds):
+        await original_sleep(0)
+
+    monkeypatch.setattr("anvil_server.attempt_provenance.asyncio.sleep", immediate_sleep)
+    identifier = UUID("0199b167-0000-7000-8000-000000000011")
+    result = await asyncio.wait_for(run_leased_attempt(
+        Queue(), identifier, identifier, identifier, sample(), run, seal,
+    ), 5)
+    return result, sealed, completed
+
+
+@pytest.mark.asyncio
+async def test_cancel_poll_error_once_does_not_cancel_healthy_attempt(monkeypatch):
+    def poll(count):
+        if count == 2:
+            raise ConnectionResetError("connection reset")
+        return False
+
+    result, sealed, completed = await _run_with_poll(monkeypatch, poll)
+    assert result["outcome"] == "succeeded"
+    assert sealed == ["succeeded"]
+    assert completed == ["succeeded"]
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancel_poll_errors_do_not_cancel_healthy_attempt(monkeypatch):
+    def poll(count):
+        raise ConnectionResetError("connection reset")
+
+    result, sealed, completed = await _run_with_poll(monkeypatch, poll)
+    assert result["outcome"] == "succeeded"
+    assert sealed == ["succeeded"]
+    assert completed == ["succeeded"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_is_still_seen_after_a_poll_error(monkeypatch):
+    import asyncio
+    from uuid import UUID
+
+    polls = []
+    sealed = []
+    completed = []
+
+    class Queue:
+        async def acquire_job(self, *args):
+            return {"id": args[1]}
+
+        async def cancel_requested(self, *args):
+            polls.append(args)
+            if len(polls) == 1:
+                raise ConnectionResetError("connection reset")
+            return len(polls) >= 3
+
+        async def complete(self, *args):
+            completed.append(args[-1])
+
+    async def run():
+        await asyncio.Future()
+
+    async def seal(evidence):
+        sealed.append(evidence["outcome"])
+
+    original_sleep = asyncio.sleep
+
+    async def immediate_sleep(seconds):
+        await original_sleep(0)
+
+    monkeypatch.setattr("anvil_server.attempt_provenance.asyncio.sleep", immediate_sleep)
+    identifier = UUID("0199b167-0000-7000-8000-000000000011")
+    result = await asyncio.wait_for(run_leased_attempt(
+        Queue(), identifier, identifier, identifier, sample(), run, seal,
+    ), 5)
+    assert result["outcome"] == "cancelled"
+    assert sealed == ["cancelled"]
+    assert completed == ["cancelled"]
