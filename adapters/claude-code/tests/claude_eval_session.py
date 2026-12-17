@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
@@ -69,10 +70,14 @@ def _apply(name: str, arguments: dict, result: list[dict]) -> object:
     return result
 
 
-def record(root: Path, lookup: dict | None = None, result: list[dict] | None = None) -> bytes:
+def record(root: Path, lookup: dict | None = None, result: list[dict] | None = None,
+           plan: Callable[[Path], list[tuple[str, dict]]] | None = None) -> bytes:
     """Record the session under ``root`` and return its sealed recording archive.
 
     ``lookup`` and ``result`` replace the MCP call's recorded arguments and result.
+    ``plan`` maps the working directory to the tool calls to make instead of
+    :func:`steps` (the example in ``examples/claude-code-regression`` records a
+    session that skips the MCP call this way).
     """
     work, data = root / "work", root / "plugin-data"
     work.mkdir(parents=True)
@@ -80,7 +85,7 @@ def record(root: Path, lookup: dict | None = None, result: list[dict] | None = N
     (work / "notes.txt").write_text(START_NOTES)
     (work / "README.md").write_text("scratch project\n")
     transcript = root / "transcript.jsonl"
-    calls = steps(work, lookup)
+    calls = steps(work, lookup) if plan is None else plan(work)
     entries = [{"type": "user", "version": SUPPORTED_CLAUDE_CODE, "sessionId": SESSION,
                 "message": {"role": "user", "content": PROMPT}}]
     for index, (name, arguments) in enumerate(calls, start=1):

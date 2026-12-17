@@ -22,6 +22,10 @@
   claude-eval`: a recorded session as a `claude plugin eval` case with fixed MCP
   mocks and a file restore scaffold, the command to run it in CI, exit codes,
   and what the case format cannot express.
+- [Tutorial: from a failed Claude Code session to a regression case](tutorials/claude-code-regression.md)
+  — record the corrected session, export it as a `claude plugin eval` case,
+  commit it, and watch it fail on the broken plugin and pass on the fix, with a
+  scripted stand-in model and no provider key.
 - [Threat model](threat-model.md) — assets, adversaries, trust boundaries,
   threat scenarios (untrusted code, malicious recordings, secret leakage,
   tenant isolation) and operational rules for errors, cancellation and

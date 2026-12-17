@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Run claude against the stand-in model that `python model.py start` serves,
+# with none of your own credentials or settings: a clean environment, a fresh
+# HOME and CLAUDE_CONFIG_DIR under .standin/, and a dummy key. Only PATH is
+# passed through. Your own proxy settings are not: the proxy is pinned to
+# 127.0.0.1:9, where nothing listens, so a request for anything but the
+# stand-in (which is on loopback and never proxied) fails instead of leaving
+# through your proxy. STANDIN_PROXY replaces the pin with another loopback
+# proxy; the tutorial's test uses it to record such requests.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+proxy="${STANDIN_PROXY:-http://127.0.0.1:9}"
+[[ "$proxy" =~ ^http://127\.0\.0\.1:[0-9]+$ ]] || { echo "STANDIN_PROXY must be http://127.0.0.1:<port>" >&2; exit 2; }
+url="$(cat "$here/.standin/url")" || { echo "start the stand-in model first: python model.py start" >&2; exit 2; }
+exec env -i PATH="$PATH" LANG=C.UTF-8 \
+  HOME="$here/.standin/home" CLAUDE_CONFIG_DIR="$here/.standin/config" \
+  ANTHROPIC_BASE_URL="$url" ANTHROPIC_API_KEY=standin-dummy-key \
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 \
+  HTTPS_PROXY="$proxy" HTTP_PROXY="$proxy" https_proxy="$proxy" http_proxy="$proxy" \
+  NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
+  claude "$@"
