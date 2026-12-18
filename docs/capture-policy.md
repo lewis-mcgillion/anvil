@@ -120,32 +120,62 @@ name stays readable:
 
 **curl's user flag.** In a curl command, the password in `-u user:password`
 is replaced and the user kept: `curl -u admin:… https://x` becomes
-`curl -u admin:[REDACTED] https://x`. `-uuser:password`, `--user user:password`
-and `--user=user:password` are covered, and so is an argument in single or
-double quotes, whose password may hold spaces. `-u` means something else to
-other programs (`docker run -u 1000:1000`), so the flag only counts between
-the word `curl` and the end of its command: the next line break, `;`, `|` or
-`&&`. A line break after a backslash continues the command. An argument
-without a `:` (`curl -u admin`) names no password and is kept.
+`curl -u admin:[REDACTED] https://x`. `-uuser:password`, `--user user:password`,
+`--user=user:password` and combined short flags ending in `u` (`-su`, `-sSu`,
+`-sSuadmin:…`) are covered. Only curl's flags that take no argument may come
+before the `u`, so in `-ou` the `u` is `-o`'s file name and is not a user
+flag. An argument without a `:` (`curl -u admin`), or with nothing after it,
+names no password and is kept.
+
+The command is read as shell words, one character at a time:
+
+- Single quotes, double quotes and backslash escapes are honoured. The
+  argument may be quoted (`-u 'admin:s3cr3t pass'`), partly quoted
+  (`-u admin:'s3cr3t pass'`) or escaped (`-u admin:p\;ss`), and the user
+  and password split at the first `:` of its text, quoted or not. Quotes
+  around the password are kept, so the word stays balanced:
+  `-u "admin:p@ss;w0rd!"` becomes `-u "admin:[REDACTED]"`.
+- `-u` means something else to other programs (`docker run -u 1000:1000`),
+  so the flag only counts between the word `curl` and the end of its command.
+  The command ends at an unquoted, unescaped line break, `;`, `|`, `&` (single
+  or doubled, but not the `&` of a redirection such as `2>&1`), backtick or
+  `)`. In prose it also ends at a sentence end, a `.` followed by spaces and a
+  letter, and at the words `and`, `then`, `or` and `but`. So
+  ``Run `curl https://x` then `docker run -u 1000:1000 img` `` and
+  `I ran curl and then ps -u root:wheel` are kept, while a `;` inside a
+  quoted header (`-H 'Content-Type: application/json; charset=utf-8'`) does
+  not end the command.
+- A backslash before a line break continues the command, including between
+  the flag and its argument (`-u \` then `admin:…` on the next line). A line
+  break inside quotes does not end the command, so a multi-line `-d '{…}'`
+  body does not hide a later `-u`.
+- An unclosed quote runs to the end of the string, so a `-u` after it is read
+  as part of the quoted text and kept.
 
 **Credential-named header pairs.** In an object with `name` and `value` keys,
 as HTTP headers are often recorded, a credential-named `name` (`Authorization`,
 `X-Api-Key`, `Cookie`) has its `value` replaced. `Content-Type` and other
 innocent headers are kept.
 
-**Values shorter than 6 characters are kept**, in every named form above
-(`password: x`, `TOKEN="abc"`, a YAML block of `short`, `{'password': 'xxx'}`). Short values after a
-credential-looking name are far more often flags, placeholders and enum values
-(`auth: none`, `token: true`) than secrets, and removing them would destroy
-evidence for little protection. The floor is deliberate. For a YAML block it
-counts the value's characters only: each line's text without its indentation,
-trailing spaces or line break, so `password: |` over the lines `ab` and `cd`
-is 4 characters and is kept. `Basic` credentials after `Authorization` are the
-exception: any value of 4 or more base64 characters on the same line is
-removed, because the context leaves no innocent reading. Only spaces and tabs
-may follow `Basic`, so a bare `Authorization: Basic` at the end of a line
-leaves the next line alone. A curl `-u` password is removed at any length,
-as a URL userinfo password is.
+**Values shorter than 6 characters are kept** in the name-and-value forms
+that come from shell exports, configs, YAML and Python reprs (`password: x`,
+`TOKEN="abc"`, a YAML block of `short`, `{'password': 'xxx'}`). Short values
+after a credential-looking name are far more often flags, placeholders and
+enum values (`auth: none`, `token: true`) than secrets, and removing them
+would destroy evidence for little protection. The floor is deliberate. For a
+YAML block it counts the value's characters only: each line's text without its
+indentation, trailing spaces or line break, so `password: |` over the lines
+`ab` and `cd` is 4 characters and is kept.
+
+Some forms have no floor, because the context leaves no innocent reading:
+
+- A JSON-encoded pair (`"password": "x"`) and an escaped JSON pair
+  (`\"password\": \"x\"`) have any non-empty value removed.
+- A URL userinfo password and a curl `-u` password are removed at any length.
+- `Basic` credentials after `Authorization`: any value of 4 or more base64
+  characters on the same line is removed. Only spaces and tabs may follow
+  `Basic`, so a bare `Authorization: Basic` at the end of a line leaves the
+  next line alone.
 
 **Size and layout limits let some values through.** Each pattern is bounded,
 and a value beyond a bound is not fully removed:
@@ -159,6 +189,15 @@ and a value beyond a bound is not fully removed:
 - A YAML block header indented more than 64 columns (before any list dash), or
   with a quoted name such as `"db_password": |`, is not recognised, and its
   block is kept.
+- An escaped JSON value ends at its first `\"`, so a password holding an
+  escaped quote (`\"password\": \"hunter2\\\"secret\"`) keeps the part
+  after it. JSON escaped twice (`\\\"password\\\": …`) is not recognised.
+- For curl, `--proxy-user`/`-U` is not covered, nor Windows `^` line
+  continuation, an upper-case `CURL`, or a command recorded as an argument
+  list (`["curl", "-u", "admin:…"]`), where each word is a separate string.
+  A curl command inside a JSON-encoded string reads `\"` as an escaped
+  quote, so a quoted password holding a space (`-u \"admin:s3cr3t pass\"`)
+  keeps the part after the space.
 
 Every pattern is bounded, so scanning stays linear in the length of the string
 however it is crafted. YAML blocks are walked line by line rather than with a
@@ -167,9 +206,11 @@ regex, and each scan resumes after the lines it walked. The tests in
 such as long runs of `a="`, unterminated quotes, repeated block headers,
 deep indentation, long query strings, many `a=b&` pairs and nested `x=y=z`
 chains, and 1 MB runs of repeated `curl -u`, `'password': '`,
-`\"password\": \"` and `headers["Authorization"] = "Basic `. The curl rule
-reads each command once: it looks for the next `curl` only after the end of
-the previous command. The last scan for names inside innocent values
+`\"password\": \"` and `headers["Authorization"] = "Basic `, unclosed quotes
+after `curl`, and `curl` words with no command end. The curl rule reads each
+command once, in one pass of a quote-tracking state machine rather than a
+regex, and looks for the next `curl` only after the end of the previous
+command. The last scan for names inside innocent values
 reads each name once: an innocent one resumes the scan after its `=` or `:`, and a value is read only
 after a credential name.
 

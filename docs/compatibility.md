@@ -431,8 +431,10 @@ reprs (`{'password': '…'}`), JSON escaped inside a string
 subscript (`headers["Authorization"] = "Basic …"`). It now replaces each
 secret with `[REDACTED]` and keeps the text around it, including the curl
 user and the `Basic` scheme. The scan only adds redactions: nothing the
-policy removed before is kept now. `-u` outside a curl command
-(`docker run -u 1000:1000`), `curl -u user` without a password, dict-repr
+policy removed before is kept now. The curl command is read as shell words,
+so quotes and escapes decide where it ends. `-u` outside a curl command
+(`docker run -u 1000:1000`, or a `-u` after curl's command ends at a `;`,
+`|`, `&`, backtick, `)` or sentence end), `curl -u user` without a password, dict-repr
 values under 6 characters, `PWD=` and `headers["Accept"] = "…"` are kept.
 This changes default redaction behavior, which this policy lists as
 breaking, and is made deliberately because a stored credential is a defect,

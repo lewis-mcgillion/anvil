@@ -871,3 +871,74 @@ class TestCommandAndReprCredentials:
         started = time.perf_counter()
         enforce("tool.requested", {"text": value})
         assert time.perf_counter() - started < 2.0
+
+
+class TestCurlCommandScope:
+    """#483 review: curl's command is read as shell words, so quoting decides
+    where it ends, and it ends where a shell or a sentence would end it."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("curl -H 'Content-Type: application/json; charset=utf-8' -u admin:s3cr3tpass https://x",
+         f"curl -H 'Content-Type: application/json; charset=utf-8' -u admin:{MARKER} https://x"),
+        ('curl -H "Accept: text/html; q=0.9" -u admin:s3cr3tpass https://x',
+         f'curl -H "Accept: text/html; q=0.9" -u admin:{MARKER} https://x'),
+        ('curl -u "admin:p@ss;w0rd!" https://x', f'curl -u "admin:{MARKER}" https://x'),
+        ("curl -u 'admin:p|ss&w0rd' https://x", f"curl -u 'admin:{MARKER}' https://x"),
+        ("curl -u admin:p\\;ss https://x", f"curl -u admin:{MARKER} https://x"),
+        ("curl -d 'a | b && c' -u admin:s3cr3tpass https://x",
+         f"curl -d 'a | b && c' -u admin:{MARKER} https://x"),
+        ("curl -d '{\n  \"a\": 1\n}' -u admin:s3cr3tpass https://x",
+         f"curl -d '{{\n  \"a\": 1\n}}' -u admin:{MARKER} https://x"),
+        ("curl -u admin:'s3cr3t pass' https://x", f"curl -u admin:'{MARKER}' https://x"),
+        ('curl -u admin:"s3cr3t pass" https://x', f'curl -u admin:"{MARKER}" https://x'),
+        ("curl -u ad'min:s3cr3t pa'ss https://x", f"curl -u ad'min:{MARKER}' https://x"),
+        ("curl --user='admin:s3cr3t pass' https://x", f"curl --user='admin:{MARKER}' https://x"),
+        ("curl -su admin:s3cr3tpass https://x", f"curl -su admin:{MARKER} https://x"),
+        ("curl -sSu admin:s3cr3tpass https://x", f"curl -sSu admin:{MARKER} https://x"),
+        ("curl -sSuadmin:s3cr3tpass https://x", f"curl -sSuadmin:{MARKER} https://x"),
+        ("curl -u \\\n admin:s3cr3tpass https://x", f"curl -u \\\n admin:{MARKER} https://x"),
+        ("curl --user \\\n admin:s3cr3tpass https://x",
+         f"curl --user \\\n admin:{MARKER} https://x"),
+        ("curl -s x 2>&1 -u admin:s3cr3tpass", f"curl -s x 2>&1 -u admin:{MARKER}"),
+        ("$(curl -u admin:s3cr3tpass https://x)", f"$(curl -u admin:{MARKER} https://x)"),
+        ("I ran curl -u admin:s3cr3tpass. Then it worked",
+         f"I ran curl -u admin:{MARKER}. Then it worked"),
+    ])
+    def test_the_password_is_replaced(self, text, expected):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected
+        assert redacted == ["/content"]
+
+    @pytest.mark.parametrize("text", [
+        "I ran curl and then ps -u root:wheel to check",
+        "curl https://x & docker run -u 1000:1000 alpine",
+        "Run `curl https://x` then `docker run -u 1000:1000 img`",
+        "We use curl. In the next paragraph, docker run -u 1000:1000",
+        "$(curl https://x) && docker run -u 1000:1000 img",
+        "(curl https://x) docker run -u 1000:1000 img",
+        "curl 'https://x; docker' ; docker run -u 1000:1000 img",
+        "curl -ou x:y https://x",
+    ])
+    def test_a_user_flag_outside_curl_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    @pytest.mark.parametrize("value", [
+        "curl '" * 170_000,
+        'curl "' * 170_000,
+        "curl " * 200_000,
+        "curl -u '" * 110_000,
+        "curl -sSu " * 100_000,
+        "curl " + "\\\n" * 330_000,
+        "curl " + "'a b' " * 170_000 + "-u a:bcdefgh",
+        "curl -u a:'" + "b" * 1_000_000,
+        "curl ." + " " * 1_000_000,
+        "curl " + ". " * 500_000,
+        "curl " + "\\" * 1_000_000,
+    ])
+    def test_the_command_scan_is_linear(self, value):
+        import time
+
+        started = time.perf_counter()
+        enforce("tool.requested", {"text": value})
+        assert time.perf_counter() - started < 2.0

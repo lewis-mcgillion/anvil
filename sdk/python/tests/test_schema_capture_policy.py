@@ -961,7 +961,17 @@ class TestStringRules:
         ("curl x\r\ny -u a:pw", "curl x\r\ny -u a:pw"),
         ("curl -u a:b -u c:d", f"curl -u a:{MARKER} -u c:{MARKER}"),
         ("curl x\ncurl -u a:pw", f"curl x\ncurl -u a:{MARKER}"),
-        ("curl -u 'a:b\nc'", "curl -u 'a:b\nc'"),
+        ("curl -u 'a:b\nc'", f"curl -u 'a:{MARKER}'"),
+        ("curl -u 'a:'", "curl -u 'a:'"),
+        ("curl --user= a:pw", "curl --user= a:pw"),
+        ("curl -u \"a:b\\\"c d\" x", f"curl -u \"a:{MARKER}\" x"),
+        ("curl -u a:'b'c'd' x", f"curl -u a:{MARKER} x"),
+        ("curl -u a:p\\ w x", f"curl -u a:{MARKER} x"),
+        ("curl x and -u a:pw", "curl x and -u a:pw"),
+        ("curl x\\\ny -u a:pw", f"curl x\\\ny -u a:{MARKER}"),
+        ("curl x. -u a:pw", f"curl x. -u a:{MARKER}"),
+        ("curl x.\tY -u a:pw", "curl x.\tY -u a:pw"),
+        ("curl -ou a:pw", "curl -ou a:pw"),
     ])
     def test_curl_user_rule(self, text, expected):
         assert enforce("x", {"v": text})[0]["v"] == expected
