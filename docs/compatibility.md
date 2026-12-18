@@ -444,6 +444,8 @@ That is a documented false positive: the event loses replay eligibility. A
 `-u` on a line with no `curl` word, or before the `curl` word on its line
 (`docker run -u 1000:1000`), `curl -u user` without a password, dict-repr
 values under 6 characters, `PWD=` and `headers["Accept"] = "…"` are kept.
+Inside a JSON-encoded string or a repr an encoded `\n` is no line break, so a
+`-u` on an encoded line after one holding `curl` is redacted too.
 A known gap remains: a `-u` after a quoted argument that spans lines
 (`curl -d '{…}' -u …` with line breaks in the body) is on a later line, so
 its password is kept.

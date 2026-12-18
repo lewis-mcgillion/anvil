@@ -974,6 +974,12 @@ class TestCurlCommandScope:
         "curl https://x \\\n-u admin:s3cr3tpass",
         "curl https://x\t-u admin:s3cr3tpass",
         "echo hi\r\ncurl -u admin:s3cr3tpass https://x",
+        "curl https://x \\\n  --user \\\n    admin:s3cr3tpass",
+        "curl https://x -u \\\n admin:s3cr3tpass",
+        "curl https://x -u \\\r\n admin:s3cr3tpass",
+        "curl https://x -u\t admin:s3cr3tpass",
+        "curl https://x -u\n admin:s3cr3tpass",
+        "curl https://x --user\t\tadmin:s3cr3tpass",
     ])
     def test_a_multi_line_command_inside_an_encoded_string(self, command):
         """#483 review 4: in JSON or a repr a line break or tab before `curl`

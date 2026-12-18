@@ -183,6 +183,9 @@ _CURL = re.compile(_WORD_START + r"curl(?![\w-])", re.IGNORECASE)
 _CURL_USER_FLAG = re.compile(
     _WORD_START + r"(?:-[#:0-6aBfgGIijJklLMnNOpqRsSvVZ]*u|--user(?=[=\s\\\"']|$))")
 _CURL_PASSWORD_LIMIT = 4096
+# An encoded blank or continuation between a flag and its argument: `\n`,
+# `\r` or `\t`, each optionally after an encoded backslash (`\\` then `\n`).
+_ENCODED_BLANK = re.compile(r"(?:\\\\)?\\[nrt]")
 # The header line of a YAML block scalar, `name: |` or `name: >-`, whose value
 # is the lines below it indented past the name's column. For a list item
 # (`- name: |`) that column is after the dash, not before it. The header is
@@ -229,7 +232,11 @@ def _line_end(value: str, start: int) -> int:
 
 
 def _skip_blanks(value: str, index: int, end: int) -> int:
-    """The first position from `index` that is not a blank or a continuation."""
+    """The first position from `index` that is not a blank or a continuation.
+
+    In a JSON-encoded string or a repr a blank may be encoded too, as
+    `_ENCODED_BLANK` describes.
+    """
     while index < end:
         if value[index] in " \t\r":
             index += 1
@@ -237,6 +244,8 @@ def _skip_blanks(value: str, index: int, end: int) -> int:
             index += 2
         elif value.startswith("\\\r\n", index):
             index += 3
+        elif (encoded := _ENCODED_BLANK.match(value, index, end)) is not None:
+            index = encoded.end()
         else:
             break
     return index

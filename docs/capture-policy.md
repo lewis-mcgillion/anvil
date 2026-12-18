@@ -135,8 +135,15 @@ quotes, brackets, commas and markup do not hide it: the exec form
 `curl` matches in any case (`Curl`, `CURL`). In a JSON-encoded string or a
 Python repr, a line break or tab is the two characters `\n`, `\r` or `\t`, so
 a word also starts right after one of them: a multi-line script such as
-`"cd /app\ncurl -u admin:…"` in tool arguments is redacted. As an encoded
-string has no real line break, its whole value counts as one curl line.
+`"cd /app\ncurl -u admin:…"` in tool arguments is redacted. An encoded blank
+or continuation between a flag and its argument (`-u\t admin:…`,
+`--user \\\n admin:…`) is skipped as a real one is. As an encoded string has
+no real line break, its whole value counts as one curl line, so another
+command's `-u` on a later encoded line is redacted too, and a password that
+ends the encoded line takes the encoded `\n` and the start of the next line
+with it. A blank encoded any other way right before `curl` (`\u000a`, `\f`, `\x0c`)
+or an ANSI colour code right before it (ESC `[32m` then `curl`) still hides
+the word, because its last character is a letter.
 
 The flag counts only on a curl line, and the line rule fails closed:
 
