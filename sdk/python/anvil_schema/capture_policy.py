@@ -103,20 +103,34 @@ _QUOTED_ASSIGNMENT = re.compile(
 # A single-quoted value, as in YAML, SQL and shell. It may hold spaces and
 # `''`, the YAML and SQL escape for one `'`, but not a line break. The pairs
 # are read possessively, so a value ends at the first `'` that is not part of
-# a pair and is never cut short at an escape. When it does not end that way
-# (no closing quote before the line ends, or more than 4096 characters), where
-# the value ends cannot be told, so it fails closed: `unclosed` runs to the end
-# of the line. Every match that starts reads its value at most twice and is
-# then consumed, and a value that fails is under 6 characters, so the scan
-# stays linear.
-_SINGLE_QUOTED = (r"'(?:(?P<single>(?:[^'\n]|''){6,4095}+)'(?!')"
+# a pair and is never cut short at an escape. Its length counts each `''` as
+# the one character it stands for: from 6 to 4096 of them. When it does not
+# end that way (no closing quote before the line ends, or 4097 or more
+# characters), where the value ends cannot be told, so it fails closed:
+# `unclosed` runs to the end of the line. Every match that starts reads its
+# value at most twice and is then consumed, and a value that fails is under 6
+# characters, so the scan stays linear.
+_SINGLE_QUOTED = (r"'(?:(?P<single>(?:[^'\n]|''){6,4096}+)'(?!')"
                   r"|(?P<unclosed>(?:[^'\n]|''){6,4096}+[^\n]*))")
+# The same value read as it was before `''` was an escape: it ends at the
+# next `'`. Reading `''` as an escape makes a value longer, and a longer value
+# can take in the name and separator of the assignment after it but stop at
+# the quote that opens that assignment's value, as in `'abcdef''` followed by
+# `, 'password': '…'`. So every rule that reads a single-quoted value first
+# runs with this reading, all of them in the order they ran before, and only
+# then do the escape-aware readings run, on that output (`_redact_values`):
+# every value the plain readings replace is replaced, as it was before, and
+# the escape-aware readings then replace the rest of a value that held `''`.
+_SINGLE_QUOTED_PLAIN = r"'(?P<single>[^'\n]{6,4096})'"
 # `name="value"` or `name: 'value'`, as in shell exports and YAML. A
 # double-quoted value may hold spaces but not its own quote or a line break:
 # honouring backslash escapes would let one opening quote scan past every
 # later one, so each start could cost the full 4096 steps. Without them a
 # value ends at the next quote of its kind, and the values a scan tries never
 # overlap.
+_QUOTED_VALUE_ASSIGNMENT_PLAIN = re.compile(
+    rf"(?<![A-Za-z0-9_.-])(?P<name>{_NAME})(?P<sep>\s{{0,16}}[:=]\s{{0,16}})"
+    r"(?:\"(?P<double>[^\"\n]{6,4096})\"|" + _SINGLE_QUOTED_PLAIN + ")")
 _QUOTED_VALUE_ASSIGNMENT = re.compile(
     rf"(?<![A-Za-z0-9_.-])(?P<name>{_NAME})(?P<sep>\s{{0,16}}[:=]\s{{0,16}})"
     r"(?:\"(?P<double>[^\"\n]{6,4096})\"|" + _SINGLE_QUOTED + ")")
@@ -133,6 +147,7 @@ _BARE_ASSIGNMENT = re.compile(
 # replaces more text, so it never keeps what they removed.
 _ASSIGNMENT_HEAD = re.compile(
     rf"(?<![A-Za-z0-9_.-])(?P<name>{_NAME})(?P<sep>\s{{0,16}}[:=]\s{{0,16}})")
+_QUOTED_VALUE_PLAIN = re.compile(r"\"(?P<double>[^\"\n]{6,4096})\"|" + _SINGLE_QUOTED_PLAIN)
 _QUOTED_VALUE = re.compile(r"\"(?P<double>[^\"\n]{6,4096})\"|" + _SINGLE_QUOTED)
 _BARE_VALUE = re.compile(r"[^\s,;\"']{6,4096}")
 # A credential's value may itself be another assignment whose value is quoted:
@@ -175,6 +190,11 @@ _REDACTED_BASIC = re.compile(rf"(?i)basic[ \t]{{1,16}}{re.escape(MARKER)}")
 _REPR_ASSIGNMENT = re.compile(
     rf"'(?P<name>{_NAME})'(?P<sep>\s{{0,16}}:\s{{0,16}})"
     r"(?:\"(?P<double>[^\"\n]{6,4096})\"|" + _SINGLE_QUOTED + ")")
+# The same pair with the plain single-quoted reading, run first
+# (`_SINGLE_QUOTED_PLAIN`).
+_REPR_ASSIGNMENT_PLAIN = re.compile(
+    rf"'(?P<name>{_NAME})'(?P<sep>\s{{0,16}}:\s{{0,16}})"
+    r"(?:\"(?P<double>[^\"\n]{6,4096})\"|" + _SINGLE_QUOTED_PLAIN + ")")
 # `\"name\": \"value\"`, a JSON document encoded inside a JSON string and
 # then carried in another string. The value ends at the first `\"`; any other
 # backslash pair is part of it. As for the JSON pair above, any non-empty
@@ -236,14 +256,15 @@ def _quoted_marker(match: re.Match[str]) -> str:
     of the line, so only its opening quote is kept, and the `\\r` of a `\\r\\n`
     line break.
     """
-    if match["unclosed"] is not None:
+    if match.groupdict().get("unclosed") is not None:
         return f"'{MARKER}" + ("\r" if match["unclosed"].endswith("\r") else "")
     quote = '"' if match["double"] is not None else "'"
     return f"{quote}{MARKER}{quote}"
 
 
 def _redact_repr_value(match: re.Match[str]) -> str:
-    held = next(group for group in (match["double"], match["single"], match["unclosed"])
+    held = next(group for group in (match["double"], match["single"],
+                                    match.groupdict().get("unclosed"))
                 if group is not None)
     if not is_credential_key(match["name"]) or _REDACTED_BASIC.fullmatch(held.rstrip("\r")):
         return match[0]
@@ -440,7 +461,7 @@ def _value_end(value: str, start: int, before: str) -> int | None:
     return None if bare is None else bare.end()
 
 
-def _redact_hidden_assignments(value: str) -> str:
+def _redact_hidden_assignments(value: str, *, escapes: bool) -> str:
     """Replace the value after every credential name, including names that
     sit inside an innocent assignment's value.
 
@@ -451,6 +472,11 @@ def _redact_hidden_assignments(value: str) -> str:
     quoted value, once as a nested assignment's head and once as a bare value.
     A value that runs to the end of its line is consumed with it. So every
     position costs a bounded number of steps and the scan stays linear.
+
+    It runs twice (`_SINGLE_QUOTED_PLAIN`): first with `escapes` false, where a
+    single-quoted value ends at the next `'` and a nested quoted value is left
+    alone, then with `escapes` true, where `''` is an escape and a nested
+    quoted value goes with the credential's value.
     """
     parts: list[str] = []
     position = search_from = 0
@@ -458,9 +484,12 @@ def _redact_hidden_assignments(value: str) -> str:
         search_from = head.end()
         if not is_credential_key(head["name"]):
             continue
-        if (quoted := _QUOTED_VALUE.match(value, head.end())) is not None:
+        quoted_value = _QUOTED_VALUE if escapes else _QUOTED_VALUE_PLAIN
+        if (quoted := quoted_value.match(value, head.end())) is not None:
             replacement, end = _quoted_marker(quoted), quoted.end()
         elif (nested := _NESTED_QUOTED_HEAD.match(value, head.end())) is not None:
+            if not escapes:
+                continue
             replacement, end = MARKER, _nested_value_end(value, nested.end())
             if end - head.end() < 6:
                 continue
@@ -558,14 +587,21 @@ def _redact_values(value: str) -> str:
     value = _redact_private_keys(value)
     value = _BASIC_AUTHORIZATION.sub(lambda match: f"{match['prefix']}{MARKER}", value)
     value = _redact_curl_users(value)
-    value = _REPR_ASSIGNMENT.sub(_redact_repr_value, value)
+    # The rules that read a single-quoted value first run with the plain
+    # reading, in the order they always ran (`_SINGLE_QUOTED_PLAIN`), and the
+    # escape-aware readings run after all of them, so they only ever replace
+    # more of what is left.
+    value = _REPR_ASSIGNMENT_PLAIN.sub(_redact_repr_value, value)
     value = _ESCAPED_QUOTED_ASSIGNMENT.sub(_redact_escaped_value, value)
     value = _redact_yaml_blocks(value)
     value = _QUOTED_ASSIGNMENT.sub(_redact_named, value)
-    value = _QUOTED_VALUE_ASSIGNMENT.sub(_redact_quoted_value, value)
+    value = _QUOTED_VALUE_ASSIGNMENT_PLAIN.sub(_redact_quoted_value, value)
     value = _BARE_ASSIGNMENT.sub(_redact_bare_value, value)
     value = _URL_PASSWORD.sub(lambda match: f"{match['prefix']}{MARKER}@", value)
-    return _redact_hidden_assignments(value)
+    value = _redact_hidden_assignments(value, escapes=False)
+    value = _REPR_ASSIGNMENT.sub(_redact_repr_value, value)
+    value = _QUOTED_VALUE_ASSIGNMENT.sub(_redact_quoted_value, value)
+    return _redact_hidden_assignments(value, escapes=True)
 
 
 def _is_credential_header(value: dict) -> bool:

@@ -1218,3 +1218,91 @@ class TestDoubledQuotesAndNestedAssignments:
         # Eight times the input; quadratic work would take about 64 times as
         # long. The slack absorbs timer noise on a busy machine.
         assert large < small * 24 + 0.05
+
+
+class TestDoubledQuotesKeepEverythingMainRedacted:
+    """#484 review: reading `''` as an escape must only add redactions.
+
+    An innocent dict-repr value ending in `''` used to run on through the
+    quote that opens the next key, so the password after it was kept. And a
+    closed single-quoted value of exactly 4096 characters is closed, as before.
+    """
+
+    @pytest.mark.parametrize("text, expected", [
+        ("{'note': 'abcdef'', 'password': 'Xsecretvalue'}",
+         f"{{'note': 'abcdef'', 'password': '{MARKER}'}}"),
+        ("{'a': 'it''s', 'b': ''''''''', 'password': 'Xsecretvalue'}",
+         f"{{'a': 'it''s', 'b': ''''''''', 'password': '{MARKER}'}}"),
+        ("{'note': 'abcdef'', 'password': \"Xsecretvalue\"}",
+         f"{{'note': 'abcdef'', 'password': \"{MARKER}\"}}"),
+        ("{'note': '" + "a" * 4097 + "', 'token': 'Xsecretvalue'}",
+         "{'note': '" + "a" * 4097 + f"', 'token': '{MARKER}'}}"),
+        # The ticket's cases stay redacted.
+        ("{'password': 'it''s Xsecretvalue'}", f"{{'password': '{MARKER}'}}"),
+        ("{'password': 'abcdefgh''s Xsecretvalue'}", f"{{'password': '{MARKER}'}}"),
+        # A credential's value read with `''` as an escape must not take in
+        # the next name and leave that name's value.
+        ("'password': 'Xsecretvalue''password: 'Ysecretvalue'",
+         f"'password': '{MARKER}'{MARKER}'"),
+        ("password: 'Xsecretvalue''abcdef''password: 'Ysecretvalue'",
+         f"password: '{MARKER}'{MARKER}'"),
+    ])
+    def test_a_password_after_an_innocent_doubled_quote_is_redacted(self, text, expected):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected and redacted == ["/content"]
+
+    @pytest.mark.parametrize("text, expected", [
+        ("{'token': '" + "a" * 4096 + "', 'x': 1}", f"{{'token': '{MARKER}', 'x': 1}}"),
+        ("token='" + "a" * 4096 + "' x", f"token='{MARKER}' x"),
+        ("e: token='" + "a" * 4096 + "' x", f"e: token='{MARKER}' x"),
+        # `''` counts as the one character it stands for.
+        ("token='" + "''" * 4096 + "' x", f"token='{MARKER}' x"),
+        # One character more and the end cannot be told: the line goes.
+        ("token='" + "a" * 4097 + "' x\ny", f"token='{MARKER}\ny"),
+        ("token='" + "''" * 4097 + "' x\ny", f"token='{MARKER}\ny"),
+    ])
+    def test_a_closed_value_of_4096_characters_is_closed(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected
+
+    def test_every_redaction_mains_policy_made_still_happens(self):
+        """A mixed corpus of innocent values (doubled quotes, unclosed and
+        4096-character values) next to credential forms. The policy on main
+        before #484 (af90609) removed the secret from every one of them."""
+        secret = "Xsecretvalue"
+        innocent_values = [
+            "'abcdef''", "'it''s'", "'''''''''", "'abcdef'", "'ab'", "\"ab'cd\"", "'x''y: '''",
+            "abcdefgh", "'abc''def ghi'", "'", "''", "'''", "a='b'", "k: 'v''",
+            "'" + "a" * 4096 + "'", "'" + "a" * 4095 + "''", "'" + "a" * 4097 + "'"]
+        credential_forms = [
+            "'{n}': '{s}'", "'{n}': \"{s}\"", "{n}: '{s}'", "{n}='{s}'", '{n}="{s}"',
+            "{n}: {s}", "{n}={s}", '"{n}": "{s}"', '\\"{n}\\": \\"{s}\\"',
+            "https://u:{s}@h/", "?{n}={s}&p=1", "{n}: '{s}''x'"]
+        templates = [
+            "{{'note': {iv}, {c}}}", "{{'a': {iv}, 'b': {iv}, {c}}}", "note: {iv}, {c}",
+            "x={iv} {c}", "{iv}\n{c}", "{c} {iv}", "[{iv}, {c}]", "e: {iv} {c};",
+            "'n': {iv},{c}", '"n": {iv}, {c}']
+        kept = [text
+                for template in templates
+                for innocent in innocent_values
+                for form in credential_forms
+                for name in ("password", "Authorization")
+                if secret in enforce("x", {"v": (text := template.format(
+                    iv=innocent, c=form.format(n=name, s=secret)))})[0]["v"]]
+        assert kept == []
+
+    @pytest.mark.parametrize("unit", ["'n': 'abcdef'', ", "'n': '''", "'n': 'abcdefgh', "])
+    def test_the_dict_repr_scan_is_linear(self, unit):
+        import time
+
+        def best_of_two(length):
+            text = unit * (length // len(unit))
+            timings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
+        # Twice the input; quadratic work would take about 4 times as long.
+        assert one < 2.0 and two < one * 3 + 0.05

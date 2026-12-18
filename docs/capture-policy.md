@@ -100,14 +100,25 @@ name stays readable:
   (`PASSWORD="ab\"cdefghijkl"` is stored unchanged).
 - A single-quoted value honours `''`, the YAML and SQL escape for one `'`,
   and ends at the first `'` that is not part of such a pair:
-  `password: 'it''s …'` becomes `password: '[REDACTED]'`. When a
+  `password: 'it''s …'` becomes `password: '[REDACTED]'`. Its length
+  counts each `''` as the one `'` it stands for, so `'it''s'` is 4
+  characters long, and a value of up to 4096 such characters that closes is
+  replaced up to its closing quote, with the text after it kept. When a
   single-quoted value after a credential name has no such end on its line
-  (no closing quote, or more than 4096 characters before it), where it ends
+  (no closing quote, or 4097 or more characters before it), where it ends
   cannot be told, so the policy fails closed and replaces the rest of the
   line: `password: 'it''s …` followed by a line break becomes
   `password: '[REDACTED]` followed by the line break, and the next line is
-  kept. The 6-character floor still applies, so `password: 'it''s'` and a
-  contraction such as `token: 'it's here'` are kept.
+  kept. The 6-character floor still applies, counted the same way, so
+  `password: 'it''s'` and a contraction such as `token: 'it's here'` are
+  kept. Every rule that reads a single-quoted value (this one, the hidden
+  name scan and the dict-repr rule below) first runs with the plain reading,
+  where the value ends at the next `'`, in the order the rules always ran,
+  and only then again with `''` as an escape, on what is left. A longer
+  reading could otherwise take in the next assignment's name and stop at the
+  quote that opens its value, as in `{'note': 'abcdef'', 'password': '…'}`,
+  so the plain pass keeps every redaction the policy made before `''` was
+  an escape.
 - A credential's value that is itself an assignment with a quoted value,
   such as `api_key: token='…'`, `api_key: k: "…"` or the same inside another
   quoted value (`a='api_key: token='…'`), is replaced through the nested
@@ -232,8 +243,9 @@ Some forms have no floor, because the context leaves no innocent reading:
 and a value beyond a bound is not fully removed:
 
 - A double-quoted value longer than 4096 characters is kept whole, because
-  its closing quote is out of reach. A single-quoted one after a credential
-  name is replaced to the end of its line instead. A bare value longer than 4096 characters, and
+  its closing quote is out of reach. A single-quoted one of 4097 or more
+  characters (each `''` counting as one) after a credential name is
+  replaced to the end of its line instead. A bare value longer than 4096 characters, and
   a `Basic` credential longer than 4096 base64 characters, lose their first
   4096 characters and keep the rest. So does a curl `-u` password longer
   than 4096 characters, quoted or not, and an unclosed quote in a `-u`
@@ -270,7 +282,10 @@ after `curl`, long runs of backslash-continued lines and of user flags, and
 `curl` words on every line, and 1 MB runs of `''` and `'''`, of
 `password: 'x''`, of nested assignments such as `a='b: c='` and
 `a='api_key: c='`, of unclosed single-quoted values, and of backslashes after
-a curl user flag. A single-quoted value reads its `''` pairs possessively, so
+a curl user flag, and 1 MB and 2 MB runs of dict-repr pairs such as
+`'n': 'abcdef'', `. Each rule that reads a single-quoted value runs once with
+the plain reading and once with the escape-aware one, so the work at most
+doubles. A single-quoted value reads its `''` pairs possessively, so
 a failed match never backtracks through them, and a value that runs to the
 end of its line is consumed with it. The curl rule finds each curl line's end with one
 search for a line break, reads each user flag's argument once, resumes the

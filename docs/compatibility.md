@@ -534,8 +534,10 @@ value nested in a credential's value (`a='api_key: token='…'`, where only
 is not part of a `''` pair, and a nested quoted value is replaced along with
 the credential's value. Where a value's end cannot be told, the policy fails
 closed and replaces the rest of the line: a single-quoted value after a
-credential name with no closing quote on its line, or longer than 4096
-characters (such values used to be kept whole), and a nested quoted value
+credential name with no closing quote on its line, or of 4097 or more
+characters, each `''` counting as one (such values used to be kept whole; a
+closed value of up to 4096 characters is still replaced up to its closing
+quote), and a nested quoted value
 that does not close or has text glued after its closing quote. Values under
 6 characters, contractions and prose apostrophes, and any value after a
 non-credential name are kept as before.
@@ -547,7 +549,13 @@ tool-call `arguments` inside a `tool_calls` list) no longer hides the
 password.
 
 The scan only adds redactions: nothing the policy removed before is kept
-now. This changes default redaction behavior, which this policy lists as
+now. Every rule that reads a single-quoted value still runs first with the
+old reading, ending at the next `'`, in the order the rules ran before, and
+only then do the rules run again with `''` as an escape, on what is left. So
+an innocent value that ends in `''`, as in `{'note': 'abcdef'', 'password':
+'…'}`, cannot hide the key after it. A test checks, over a mixed corpus of
+doubled quotes and unclosed and 4096-character values next to credential
+forms, that each secret the previous policy removed is still removed. This changes default redaction behavior, which this policy lists as
 breaking, and is made deliberately because a stored credential is a defect,
 not a contract. Events captured from now on that hold these forms are stored
 with `[REDACTED]` and lose replay eligibility. Stored events are not
