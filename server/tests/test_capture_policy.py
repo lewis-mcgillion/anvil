@@ -783,3 +783,91 @@ class TestRedactionKeepsEverythingMainRedacted:
     def test_url_userinfo_keeps_its_host(self, text, expected):
         result, _ = enforce("tool.requested", {"log": text})
         assert result["log"] == expected
+
+
+class TestCommandAndReprCredentials:
+    """#479: credential shapes from shell commands, Python reprs, escaped
+    JSON and indexed headers that the policy used to store verbatim."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("curl -u admin:s3cr3tpass https://x", f"curl -u admin:{MARKER} https://x"),
+        ("curl --user admin:s3cr3tpass https://x", f"curl --user admin:{MARKER} https://x"),
+        ("curl --user=admin:s3cr3tpass https://x", f"curl --user=admin:{MARKER} https://x"),
+        ("curl -uadmin:s3cr3tpass https://x", f"curl -uadmin:{MARKER} https://x"),
+        ("curl -s -X POST https://x -u 'admin:s3cr3t pass' -d @f",
+         f"curl -s -X POST https://x -u 'admin:{MARKER}' -d @f"),
+        ('run: curl -u "admin:s3cr3tpass" https://x', f'run: curl -u "admin:{MARKER}" https://x'),
+        ("curl https://x \\\n  -u admin:s3cr3tpass \\\n  -d @f",
+         f"curl https://x \\\n  -u admin:{MARKER} \\\n  -d @f"),
+        ("/usr/bin/curl -u admin:pw https://x", f"/usr/bin/curl -u admin:{MARKER} https://x"),
+        ("MYSQL_PWD=hunter2secret", f"MYSQL_PWD={MARKER}"),
+        ("export MYSQL_PWD='hunter2 secret'", f"export MYSQL_PWD='{MARKER}'"),
+        ("{'password': 'hunter2 secret'}", f"{{'password': '{MARKER}'}}"),
+        ("{'user': 'bob', 'api_key': \"it's a secret\"}",
+         f"{{'user': 'bob', 'api_key': \"{MARKER}\"}}"),
+        ('{\\"password\\": \\"hunter2secret\\"}', f'{{\\"password\\": \\"{MARKER}\\"}}'),
+        ('"{\\"user\\":\\"bob\\",\\"client_secret\\":\\"abcdefgh\\"}"',
+         f'"{{\\"user\\":\\"bob\\",\\"client_secret\\":\\"{MARKER}\\"}}"'),
+        ('headers["Authorization"] = "Basic dXNlcjpwYXNzd29yZA=="',
+         f'headers["Authorization"] = "Basic {MARKER}"'),
+        ("headers['Proxy-Authorization']='Basic dXNlcjpwYXNz'",
+         f"headers['Proxy-Authorization']='Basic {MARKER}'"),
+    ])
+    def test_the_secret_is_replaced_and_the_text_around_it_kept(self, text, expected):
+        result, redacted = enforce("message.created",
+                                   {"role": "user", "content": text, "replay_safe": True})
+        assert result["content"] == expected
+        assert redacted == ["/content"] and result["redactions"] == ["/content"]
+        assert result["replay_safe"] is False
+
+    def test_a_mysql_pwd_key_is_redacted_too(self):
+        result, redacted = enforce("tool.requested", {"env": {"MYSQL_PWD": "hunter2secret"}})
+        assert result["env"]["MYSQL_PWD"] == MARKER and redacted == ["/env/MYSQL_PWD"]
+
+    @pytest.mark.parametrize("text", [
+        "curl -u admin https://x",
+        "curl -u user https://x",
+        "curl --user admin https://x",
+        "docker run -u 1000:1000 alpine",
+        "sort -u names.txt && ps -u postgres:admin",
+        "curl -s https://x; docker run -u 1000:1000 alpine",
+        "curl -s https://x | xargs docker run -u 1000:1000 alpine",
+        "curl -s https://x\ndocker run -u 1000:1000 alpine",
+        "{'password': 'xxx'}",
+        "{'password': 'none', 'token': ''}",
+        "{'tokenizer': 'bpe-large-v2', 'sort_key': 'created_at'}",
+        '{\\"tokenizer\\": \\"bpe-large-v2\\"}',
+        'headers["Accept"] = "application/json"',
+        "headers['Accept'] = 'Basic dXNlcjpwYXNzd29yZA=='",
+        "PWD=/home/user/project OLDPWD=/home/user",
+        "mysql --host=db.internal --user=admin",
+    ])
+    def test_ordinary_text_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    @pytest.mark.parametrize("value", [
+        "curl -u " * 125_000,
+        "curl " * 200_000,
+        "curl -u a:" + "b" * 1_000_000,
+        "curl -u 'a:" + "b" * 1_000_000,
+        "curl " + "-u " * 330_000,
+        "curl \\\n" * 140_000,
+        "curl " + "x " * 500_000 + "-u a:bcdefgh",
+        "MYSQL_PWD=" * 100_000,
+        "'password': '" * 75_000,
+        "'a': '" * 170_000,
+        "'password': '" + "a" * 1_000_000,
+        '\\"password\\": \\"' * 55_000,
+        '\\"a\\": \\"' * 100_000,
+        '\\"password\\": \\"' + "\\x" * 500_000,
+        'headers["Authorization"] = "Basic ' * 28_000,
+        '["authorization"]' * 60_000,
+        '["Authorization"] = "Basic ' + "A" * 1_000_000,
+    ])
+    def test_new_rules_are_scanned_in_linear_time(self, value):
+        import time
+
+        started = time.perf_counter()
+        enforce("tool.requested", {"text": value})
+        assert time.perf_counter() - started < 2.0

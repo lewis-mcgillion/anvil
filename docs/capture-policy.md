@@ -46,8 +46,10 @@ that *ends* in `password`, `passwd`, `secret` or `token` also names a
 credential, so glued environment names such as `PGPASSWORD` and `MYSQLPASSWD`
 are caught, while `max_tokens`, `tokenizer`, `secretariat` and `passwordless`
 are kept. `key` and `auth` are not used as suffixes, because `monkey` and
-`oauth` end in them. A false positive is silent: nobody discovers the deleted
-evidence until they need it.
+`oauth` end in them. `MYSQL_PWD`, where MySQL clients read a password, is
+covered as a pair (`mysql pwd`); `pwd` alone is not a credential word, because
+`PWD` and `OLDPWD` hold the working directory. A false positive is silent:
+nobody discovers the deleted evidence until they need it.
 
 **Credential-shaped values**, regardless of the key holding them: `Bearer`
 tokens, `sk-` provider keys, AWS `AKIA`/`ASIA` identifiers, GitHub `gh*_`
@@ -55,6 +57,9 @@ tokens, Slack `xox*-` tokens, JWTs and PEM private key blocks. `Basic`
 credentials are removed only after an `Authorization` name, because `Basic` is
 an ordinary word: `Authorization: Basic dXNl…` becomes
 `Authorization: Basic [REDACTED]`, and `Proxy-Authorization` is covered too.
+The name may be a quoted subscript: `headers["Authorization"] = "Basic …"`
+becomes `headers["Authorization"] = "Basic [REDACTED]"`, while
+`headers["Accept"] = "…"` is kept.
 
 **Credentials written next to their name inside a string.** The name is judged
 by the same word-aware rule as a key, and only the value is replaced, so the
@@ -102,9 +107,26 @@ name stays readable:
   kept. The header and the lines after the block are kept.
 - JSON-encoded pairs inside a string value, such as a tool's `arguments`
   string: `"password": "…"` becomes `"password": "[REDACTED]"`. The value
-  stays a string; it is not parsed.
+  stays a string; it is not parsed. A JSON document escaped inside a string
+  is read the same way: `{\"password\": \"…\"}` becomes
+  `{\"password\": \"[REDACTED]\"}`. Its value ends at the first `\"`.
+- Python dict reprs, with the name in single quotes and the value in either
+  quote: `{'password': 'hunter2 secret'}` becomes
+  `{'password': '[REDACTED]'}`. The value ends at the next quote of its kind
+  on the same line. A value the `Basic` rule already reduced
+  (`{'Authorization': 'Basic [REDACTED]'}`) keeps its scheme.
 - The password in URL userinfo: `https://admin:…@db.internal/x` becomes
   `https://admin:[REDACTED]@db.internal/x`. A URL with no password is kept.
+
+**curl's user flag.** In a curl command, the password in `-u user:password`
+is replaced and the user kept: `curl -u admin:… https://x` becomes
+`curl -u admin:[REDACTED] https://x`. `-uuser:password`, `--user user:password`
+and `--user=user:password` are covered, and so is an argument in single or
+double quotes, whose password may hold spaces. `-u` means something else to
+other programs (`docker run -u 1000:1000`), so the flag only counts between
+the word `curl` and the end of its command: the next line break, `;`, `|` or
+`&&`. A line break after a backslash continues the command. An argument
+without a `:` (`curl -u admin`) names no password and is kept.
 
 **Credential-named header pairs.** In an object with `name` and `value` keys,
 as HTTP headers are often recorded, a credential-named `name` (`Authorization`,
@@ -112,7 +134,7 @@ as HTTP headers are often recorded, a credential-named `name` (`Authorization`,
 innocent headers are kept.
 
 **Values shorter than 6 characters are kept**, in every named form above
-(`password: x`, `TOKEN="abc"`, a YAML block of `short`). Short values after a
+(`password: x`, `TOKEN="abc"`, a YAML block of `short`, `{'password': 'xxx'}`). Short values after a
 credential-looking name are far more often flags, placeholders and enum values
 (`auth: none`, `token: true`) than secrets, and removing them would destroy
 evidence for little protection. The floor is deliberate. For a YAML block it
@@ -122,7 +144,8 @@ is 4 characters and is kept. `Basic` credentials after `Authorization` are the
 exception: any value of 4 or more base64 characters on the same line is
 removed, because the context leaves no innocent reading. Only spaces and tabs
 may follow `Basic`, so a bare `Authorization: Basic` at the end of a line
-leaves the next line alone.
+leaves the next line alone. A curl `-u` password is removed at any length,
+as a URL userinfo password is.
 
 **Size and layout limits let some values through.** Each pattern is bounded,
 and a value beyond a bound is not fully removed:
@@ -143,8 +166,11 @@ regex, and each scan resumes after the lines it walked. The tests in
 `server/tests/test_capture_policy.py` time each pattern on adversarial input
 such as long runs of `a="`, unterminated quotes, repeated block headers,
 deep indentation, long query strings, many `a=b&` pairs and nested `x=y=z`
-chains. The last scan for names inside innocent values reads each name once: an
-innocent one resumes the scan after its `=` or `:`, and a value is read only
+chains, and 1 MB runs of repeated `curl -u`, `'password': '`,
+`\"password\": \"` and `headers["Authorization"] = "Basic `. The curl rule
+reads each command once: it looks for the next `curl` only after the end of
+the previous command. The last scan for names inside innocent values
+reads each name once: an innocent one resumes the scan after its `=` or `:`, and a value is read only
 after a credential name.
 
 Nesting is walked to a bounded depth. A payload too deep to inspect is

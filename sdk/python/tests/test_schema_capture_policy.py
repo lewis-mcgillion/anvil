@@ -944,3 +944,61 @@ class TestStringRules:
     ])
     def test_hidden_assignment_rule(self, text, expected):
         assert enforce("x", {"v": text})[0]["v"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("curl -u a:b", f"curl -u a:{MARKER}"),
+        ("curl -u :pw", f"curl -u :{MARKER}"),
+        ("curl -u a: x", "curl -u a: x"),
+        ("curl -u\ta:pw", f"curl -u\ta:{MARKER}"),
+        ("curl --usera:pw", "curl --usera:pw"),
+        ("curl x-u a:pw", "curl x-u a:pw"),
+        ("curlx -u a:pw", "curlx -u a:pw"),
+        ("libcurl -u a:pw", "libcurl -u a:pw"),
+        ("curl.exe -u a:pw", f"curl.exe -u a:{MARKER}"),
+        ("curl x || y -u a:pw", "curl x || y -u a:pw"),
+        ("curl x && y -u a:pw", "curl x && y -u a:pw"),
+        ("curl x \\\r\n -u a:pw", f"curl x \\\r\n -u a:{MARKER}"),
+        ("curl x\r\ny -u a:pw", "curl x\r\ny -u a:pw"),
+        ("curl -u a:b -u c:d", f"curl -u a:{MARKER} -u c:{MARKER}"),
+        ("curl x\ncurl -u a:pw", f"curl x\ncurl -u a:{MARKER}"),
+        ("curl -u 'a:b\nc'", "curl -u 'a:b\nc'"),
+    ])
+    def test_curl_user_rule(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("'token': 'abcdef'", f"'token': '{MARKER}'"),
+        ("'token':\"abcdef\"", f"'token':\"{MARKER}\""),
+        ("'token': 'abcde'", "'token': 'abcde'"),
+        ("'token': 'abc\ndef'", "'token': 'abc\ndef'"),
+        ("'tokenizer': 'abcdef'", "'tokenizer': 'abcdef'"),
+        ("'authorization': 'Basic dXNlcjpw'", f"'authorization': 'Basic {MARKER}'"),
+        ("'authorization': 'Token abcdefgh'", f"'authorization': '{MARKER}'"),
+    ])
+    def test_dict_repr_rule(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ('\\"token\\": \\"a\\"', f'\\"token\\": \\"{MARKER}\\"'),
+        ('\\"token\\":\\"a\\\\nb\\"', f'\\"token\\":\\"{MARKER}\\"'),
+        ('\\"token\\": \\"\\"', '\\"token\\": \\"\\"'),
+        ('\\"tokenizer\\": \\"abcdef\\"', '\\"tokenizer\\": \\"abcdef\\"'),
+    ])
+    def test_escaped_json_rule(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ('h["Authorization"]="Basic dXNl"', f'h["Authorization"]="Basic {MARKER}"'),
+        ("h['authorization'] : 'basic dXNl'", f"h['authorization'] : 'basic {MARKER}'"),
+        ('h["Accept"] = "Basic dXNl"', 'h["Accept"] = "Basic dXNl"'),
+    ])
+    def test_indexed_basic_authorization_rule(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected
+
+    @pytest.mark.parametrize("key", ["MYSQL_PWD", "mysql_pwd", "mysqlPwd"])
+    def test_mysql_pwd_is_a_credential_name(self, key):
+        assert is_credential_key(key) is True
+
+    @pytest.mark.parametrize("key", ["PWD", "OLDPWD", "pwd", "pwd_file", "mysql_host"])
+    def test_a_working_directory_name_is_not(self, key):
+        assert is_credential_key(key) is False

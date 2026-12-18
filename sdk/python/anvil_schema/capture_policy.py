@@ -51,6 +51,9 @@ CREDENTIAL_WORDS = frozenset({
 CREDENTIAL_PAIRS = frozenset({
     "api key", "private key", "secret key", "session key", "access key",
     "signing key", "encryption key", "set cookie",
+    # MySQL clients read the password from `MYSQL_PWD`. `pwd` alone is not a
+    # credential word: `PWD` and `OLDPWD` hold the working directory.
+    "mysql pwd",
 })
 # Environment variables often glue a prefix onto the credential word with no
 # separator, as in `PGPASSWORD` or `MYSQLPASSWD`. A word that *ends* in one of
@@ -134,12 +137,44 @@ _URL_PASSWORD = re.compile(
     r"(?P<password>[^/\s@]{1,256})@")
 # `Authorization: Basic <base64>`. `Basic` is an ordinary English word, so
 # unlike `Bearer` it is only a credential straight after an Authorization
-# name (which also covers `Proxy-Authorization`). The scheme is kept. The gap
-# after `Basic` is spaces and tabs only, so a bare `Authorization: Basic` at the
-# end of a line never reaches into the next line.
+# name (which also covers `Proxy-Authorization`). The name may be a quoted
+# subscript, as in `headers["Authorization"] = "Basic ..."`. The scheme is
+# kept. The gap after `Basic` is spaces and tabs only, so a bare
+# `Authorization: Basic` at the end of a line never reaches into the next line.
 _BASIC_AUTHORIZATION = re.compile(
-    r"(?i)(?P<prefix>\bauthorization[\"']?\s{0,16}[:=]\s{0,16}[\"']?basic[ \t]{1,16})"
+    r"(?i)(?P<prefix>\bauthorization[\"']?\]?\s{0,16}[:=]\s{0,16}[\"']?basic[ \t]{1,16})"
     r"[A-Za-z0-9+/]{4,4096}={0,2}")
+# `'name': 'value'`, as in a Python dict repr. The value may use either
+# quote, because a repr switches to double quotes for a value holding `'`.
+# Like other quoted values it ends at the next quote of its kind on the same
+# line, and keeps the 6-character floor. A value the Authorization rule has
+# already reduced to `Basic [REDACTED]` is left as it is, so its scheme stays
+# readable.
+_REDACTED_BASIC = re.compile(rf"(?i)basic[ \t]{{1,16}}{re.escape(MARKER)}")
+_REPR_ASSIGNMENT = re.compile(
+    rf"'(?P<name>{_NAME})'(?P<sep>\s{{0,16}}:\s{{0,16}})"
+    r"(?:\"(?P<double>[^\"\n]{6,4096})\"|'(?P<single>[^'\n]{6,4096})')")
+# `\"name\": \"value\"`, a JSON document encoded inside a JSON string and
+# then carried in another string. The value ends at the first `\"`; any other
+# backslash pair is part of it. As for the JSON pair above, any non-empty
+# value is replaced.
+_ESCAPED_QUOTED_ASSIGNMENT = re.compile(
+    rf'\\"(?P<name>{_NAME})\\"(?P<sep>\s{{0,16}}:\s{{0,16}})'
+    r'\\"(?P<value>(?:[^"\\\n]|\\[^"\n]){1,4096})\\"')
+# curl's user flag, `curl -u user:password` (also `-uuser:password`,
+# `--user user:password` and `--user=user:password`), with the argument bare
+# or quoted. `-u` means something else to other programs (`docker run -u
+# 1000:1000`), so the flag only counts inside a curl command: from the word
+# `curl` to the next unescaped line break, `;`, `|` or `&&`. A line break
+# after a backslash continues the command. The user is kept; an argument
+# without a `:` names no password and is kept whole.
+_CURL = re.compile(r"(?<![\w-])curl(?![\w-])")
+_COMMAND_END = re.compile(r"(?<!\\)(?<!\\\r)\n|[;|]|&&")
+_CURL_USER = re.compile(
+    r"(?<!\S)(?P<flag>-u[ \t]{0,16}|--user(?:[ \t]{1,16}|=))(?:"
+    r"(?P<dq>\")[^\"\n:]{0,256}:(?P<double>[^\"\n]{1,4096})\""
+    r"|(?P<sq>')[^'\n:]{0,256}:(?P<single>[^'\n]{1,4096})'"
+    r"|[^\s\"':]{0,256}:(?P<bare>[^\s\"']{1,4096}))")
 # The header line of a YAML block scalar, `name: |` or `name: >-`, whose value
 # is the lines below it indented past the name's column. For a list item
 # (`- name: |`) that column is after the dash, not before it. The header is
@@ -156,6 +191,44 @@ def _redact_named(match: re.Match[str]) -> str:
     quote = '"' if match[0].startswith('"') else ""
     value = f'"{MARKER}"' if quote else MARKER
     return f'{quote}{match["name"]}{quote}{match["sep"]}{value}'
+
+
+def _redact_repr_value(match: re.Match[str]) -> str:
+    quote = '"' if match["double"] is not None else "'"
+    held = match["double"] if quote == '"' else match["single"]
+    if not is_credential_key(match["name"]) or _REDACTED_BASIC.fullmatch(held):
+        return match[0]
+    return f"'{match['name']}'{match['sep']}{quote}{MARKER}{quote}"
+
+
+def _redact_escaped_value(match: re.Match[str]) -> str:
+    if not is_credential_key(match["name"]):
+        return match[0]
+    return f'\\"{match["name"]}\\"{match["sep"]}\\"{MARKER}\\"'
+
+
+def _redact_curl_users(value: str) -> str:
+    """Replace the password in every curl `-u user:password` argument.
+
+    Each command is read once: the scan for the next `curl` resumes where the
+    previous command ended, and the flags inside a command are found by one
+    bounded pass over it, so the scan stays linear.
+    """
+    parts: list[str] = []
+    position = search_from = 0
+    while (curl := _CURL.search(value, search_from)) is not None:
+        end_match = _COMMAND_END.search(value, curl.end())
+        end = len(value) if end_match is None else end_match.start()
+        for flag in _CURL_USER.finditer(value, curl.end(), end):
+            group = "double" if flag["dq"] else "single" if flag["sq"] else "bare"
+            parts.append(value[position:flag.start(group)])
+            parts.append(MARKER)
+            position = flag.end(group)
+        search_from = max(end, curl.end())
+    if not parts:
+        return value
+    parts.append(value[position:])
+    return "".join(parts)
 
 
 def _redact_quoted_value(match: re.Match[str]) -> str:
@@ -291,6 +364,9 @@ def _redact_values(value: str) -> str:
         value = pattern.sub(MARKER, value)
     value = _redact_private_keys(value)
     value = _BASIC_AUTHORIZATION.sub(lambda match: f"{match['prefix']}{MARKER}", value)
+    value = _redact_curl_users(value)
+    value = _REPR_ASSIGNMENT.sub(_redact_repr_value, value)
+    value = _ESCAPED_QUOTED_ASSIGNMENT.sub(_redact_escaped_value, value)
     value = _redact_yaml_blocks(value)
     value = _QUOTED_ASSIGNMENT.sub(_redact_named, value)
     value = _QUOTED_VALUE_ASSIGNMENT.sub(_redact_quoted_value, value)
