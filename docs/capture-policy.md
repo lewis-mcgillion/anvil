@@ -127,6 +127,13 @@ before the `u`, so in `-ou` the `u` is `-o`'s file name and is not a user
 flag. An argument without a `:` (`curl -u admin`), or with nothing after it,
 names no password and is kept.
 
+A flag counts wherever no letter, digit, `_` or `-` comes right before it, so
+quotes, brackets, commas and markup do not hide it: the exec form
+`HEALTHCHECK CMD ["curl", "-u", "admin:…"]`, prose such as
+`'-u admin:…'` or `(-u admin:…)`, and shell spellings such as
+`curl "-u" admin:…` and `curl "--user=admin:…"` are all redacted. The word
+`curl` matches in any case (`Curl`, `CURL`).
+
 The flag counts only on a curl line, and the line rule fails closed:
 
 - A curl command spans from the word `curl` to the next line break that does
@@ -204,8 +211,10 @@ and a value beyond a bound is not fully removed:
   escaped quote (`\"password\": \"hunter2\\\"secret\"`) keeps the part
   after it. JSON escaped twice (`\\\"password\\\": …`) is not recognised.
 - For curl, `--proxy-user`/`-U` is not covered, nor Windows `^` line
-  continuation, an upper-case `CURL`, or a command recorded as an argument
-  list (`["curl", "-u", "admin:…"]`), where each word is a separate string.
+  continuation, nor a command recorded as structured data where each word is
+  a separate string value (a JSON array `["curl", "-u", "admin:…"]` sent as
+  an array, not as text), since each value is read on its own. The same list
+  written in one text value, as in a Dockerfile line, is redacted.
   A curl command inside a JSON-encoded string reads `\"` as an escaped
   quote, so a quoted password holding a space (`-u \"admin:s3cr3t pass\"`)
   keeps the part after the space.

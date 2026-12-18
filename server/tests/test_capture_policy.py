@@ -942,6 +942,53 @@ class TestCurlCommandScope:
         assert result["content"] == expected
         assert redacted == ["/content"]
 
+    @pytest.mark.parametrize("text", [
+        'HEALTHCHECK CMD ["curl", "-f", "-u", "admin:s3cr3tpass", "http://localhost/health"]',
+        'command: ["curl", "-u", "admin:s3cr3tpass", "http://svc"]',
+        "I ran curl with '-u admin:s3cr3tpass' and it failed",
+        'I ran curl with "-u admin:s3cr3tpass" and it failed',
+        "Use curl (-u admin:s3cr3tpass) for auth",
+        "curl **-u admin:s3cr3tpass**",
+        "<code>curl</code> <code>-u admin:s3cr3tpass</code>",
+        '{"tool": "curl", "flags": "-u admin:s3cr3tpass https://x"}',
+        'curl "-u" admin:s3cr3tpass https://x',
+        "curl '-uadmin:s3cr3tpass' https://x",
+        'curl "--user=admin:s3cr3tpass" https://x',
+        'curl "--user" admin:s3cr3tpass https://x',
+        "curl --user'admin:s3cr3tpass' https://x",
+        "curl $'-u' admin:s3cr3tpass https://x",
+        "Curl -u admin:s3cr3tpass https://x",
+        "CURL -u admin:s3cr3tpass https://x",
+    ])
+    def test_a_user_flag_after_punctuation_is_redacted(self, text):
+        """#483 review 3: a flag counts wherever no word character or dash
+        comes right before it, so quotes, brackets and markup do not hide it."""
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert "s3cr3tpass" not in result["content"] and "admin:" in result["content"]
+        assert redacted == ["/content"]
+
+    @pytest.mark.parametrize("text, expected", [
+        ("curl -u \radmin:s3cr3tpass https://x", f"curl -u \radmin:{MARKER} https://x"),
+        ("curl -u \\\r\n admin:s3cr3tpass https://x",
+         f"curl -u \\\r\n admin:{MARKER} https://x"),
+        ("curl -u admin:s3cr\\\r\n3tpass https://x", f"curl -u admin:{MARKER} https://x"),
+        ("curl -u admin\\:s3cr3tpass https://x", f"curl -u admin\\:{MARKER} https://x"),
+        ("curl -u a\\:" + "b" * 5000 + " https://x",
+         f"curl -u a\\:{MARKER}" + "b" * 904 + " https://x"),
+    ])
+    def test_escapes_and_crlf_continuations(self, text, expected):
+        result, _ = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected
+
+    @pytest.mark.parametrize("text", [
+        "docker run -u 1000:1000 alpine && echo curl-like",
+        "see recurl -u 1000:1000",
+        "x-u admin:pw and curl",
+    ])
+    def test_a_flag_inside_a_word_or_before_curl_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
     @pytest.mark.parametrize("flag", list("#0123456aBfgGIijJklLMnNOpqRsSvVZ:"))
     def test_every_no_argument_short_flag_may_come_before_u(self, flag):
         text = f"curl -{flag}u admin:s3cr3tpass https://x"
