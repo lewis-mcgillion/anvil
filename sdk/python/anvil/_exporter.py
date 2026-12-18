@@ -25,6 +25,15 @@ from ._types import Event, Sequence, timestamp, uuid7
 SERVER_EVENT_OVERHEAD = 64
 
 
+#: Default seconds of request timeout per MiB of request body. Measured on the
+#: in-process server with PostgreSQL (issue #492), ingesting a batch of
+#: realistic events with a body of at least 3,500,000 bytes takes up to about
+#: 0.46 s per MiB at p95, most of it in the mandatory redaction pass. Two
+#: seconds per MiB leaves over four times that for such a batch on a loaded
+#: server or with a slower policy. Smaller batches were not measured.
+REQUEST_TIMEOUT_PER_MIB = 2.0
+
+
 def encode(value: object) -> bytes:
     return json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode()
 
@@ -38,6 +47,10 @@ class ExporterConfig:
     request_timeout: float = 1.0
     max_attempts: int = 3
     max_retry_delay: float = 5.0
+    #: Seconds per MiB of request body. An event batch request may take
+    #: ``max(request_timeout, request_timeout_per_mib * MiB)``; 0 disables
+    #: scaling, so every request gets ``request_timeout``.
+    request_timeout_per_mib: float = REQUEST_TIMEOUT_PER_MIB
 
     def __post_init__(self) -> None:
         for value in (self.max_events, self.max_bytes, self.batch_events, self.batch_bytes, self.max_attempts):
@@ -48,6 +61,17 @@ class ExporterConfig:
         for value in (self.request_timeout, self.max_retry_delay):
             if not math.isfinite(value) or value <= 0:
                 raise ValueError("exporter timeouts must be finite and positive")
+        if not math.isfinite(self.request_timeout_per_mib) or self.request_timeout_per_mib < 0:
+            raise ValueError("request_timeout_per_mib must be finite and nonnegative")
+
+    def timeout_for(self, body_bytes: int) -> float:
+        """The timeout for one event batch request with a body of ``body_bytes``.
+
+        The server's ingest time grows with the batch, so the timeout does
+        too; ``request_timeout`` is the floor, so a small request to an
+        unresponsive server still fails as fast as before.
+        """
+        return max(self.request_timeout, self.request_timeout_per_mib * body_bytes / (1024 * 1024))
 
 
 @dataclass(frozen=True)
@@ -282,13 +306,14 @@ class Exporter:
         # Stays true only while every attempt got a refusal response; any
         # transport error or other status leaves the outcome ambiguous.
         refused = True
+        timeout = self.config.timeout_for(len(body))
         for attempt in range(self.config.max_attempts):
             if self._stop.is_set():
                 raise CaptureIncomplete("capture export stopped")
             try:
                 response = self._transport.post(
                     batch_path(entries[0].event["run_id"], self._project_id),
-                    body, key, self.config.request_timeout,
+                    body, key, timeout,
                 )
             except CaptureError:
                 if attempt + 1 == self.config.max_attempts:

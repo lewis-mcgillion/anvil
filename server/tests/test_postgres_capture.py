@@ -225,22 +225,39 @@ async def test_sdk_reuses_sequences_after_long_retry_after_429(engine, monkeypat
 
 
 class HeldFirstBatchTransport:
-    """Real HTTP transport that holds the first event batch until released, so a backlog builds up."""
+    """Real HTTP transport that holds the first event batch until released, so a backlog builds up.
+
+    Every request gets a fixed, generous socket timeout rather than the one the
+    exporter asks for, so whether a batch is accepted never depends on how fast
+    this machine ingests it. The timeouts the exporter asked for are recorded,
+    so a test can still check them exactly (issue #492). The idempotency key
+    of every batch attempt is recorded before it is sent, so an attempt that
+    raised, as a client timeout does, is counted too.
+    """
+
+    TIMEOUT = 120.0
 
     def __init__(self, inner):
         self.inner = inner
         self.release = threading.Event()
         self.statuses: list[int] = []
         self.sizes: list[int] = []
+        self.bodies: list[int] = []
+        self.timeouts: list[float] = []
+        self.keys: list[str] = []
 
     def post(self, path, body, idempotency_key, timeout):
         batch = path.split("?")[0].endswith("events:batch")
-        if batch and not self.statuses:
-            assert self.release.wait(60)
-        response = self.inner.post(path, body, idempotency_key, timeout)
+        if batch:
+            if not self.keys:
+                assert self.release.wait(60)
+            self.keys.append(idempotency_key)
+        response = self.inner.post(path, body, idempotency_key, self.TIMEOUT)
         if batch:
             self.statuses.append(response.status)
             self.sizes.append(len(json.loads(body)["events"]))
+            self.bodies.append(len(body))
+            self.timeouts.append(timeout)
         return response
 
 
@@ -263,12 +280,23 @@ async def test_sdk_batches_of_large_events_fit_the_servers_batch_limit(engine, m
             sdk.close(timeout=60)
         except CaptureIncomplete:
             pass  # Reported through the status assertions below, which name the cause.
-        return run.run_id, transport.statuses, transport.sizes, sdk.status
+        return run.run_id, transport, sdk.status
 
     with LiveServer(app) as endpoint:
-        run_id, statuses, sizes, status = await asyncio.to_thread(upload, endpoint)
+        run_id, transport, status = await asyncio.to_thread(upload, endpoint)
+    statuses, sizes = transport.statuses, transport.sizes
     assert 413 not in statuses, statuses
+    assert set(statuses) == {200}, statuses
+    # Each batch was attempted exactly once: no attempt raised, timed out or
+    # was retried, and every attempt got a response.
+    assert len(set(transport.keys)) == len(transport.keys) == len(statuses), (transport.keys, sizes)
+    assert sum(sizes) == 902, sizes
     assert max(sizes) > 300, sizes  # A batch near the 4 MiB boundary was formed.
+    assert max(transport.bodies) > 3.5 * 1024 * 1024, transport.bodies
+    # The exporter asked for a timeout scaled to each batch's size.
+    config = ExporterConfig()
+    assert transport.timeouts == [config.timeout_for(size) for size in transport.bodies]
+    assert max(transport.timeouts) > 7.0, transport.timeouts
     assert status.dropped_events == 0, status
     assert status.failed_batches == 0, status
 

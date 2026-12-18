@@ -303,3 +303,125 @@ def test_canonical_form_matches_an_independent_rfc8785_implementation():
         assert canonical_bytes(document) == rfc8785.dumps(document)
     as_tuple = {"b": (1, 2), "a": [3]}
     assert canonicalize(as_tuple) == '{"a":[3],"b":[1,2]}'
+
+
+def _member_order_cache_bytes(cache: dict) -> int:
+    """What a member-order cache holds: its table, tuples, keys and rendered ``"key":``s.
+
+    Each object is counted once, so a key shared by the cache key and its pair
+    is not counted twice.
+    """
+    import sys
+
+    seen: set[int] = set()
+    total = 0
+
+    def add(obj) -> None:
+        nonlocal total
+        if id(obj) not in seen:
+            seen.add(id(obj))
+            total += sys.getsizeof(obj)
+
+    add(cache)
+    for keys, order in cache.items():
+        add(keys)
+        add(order)
+        for key in keys:
+            add(key)
+        for pair in order:
+            add(pair)
+            add(pair[0])
+            add(pair[1])
+    return total
+
+
+def _adversarial_shape(index: int, members: int, chars_per_key: int) -> dict:
+    """Keys of control characters, each rendered as six characters, plus one
+    astral character, which makes CPython store the whole key and its rendering
+    at 4 bytes per character. Raw key length stays within the old 1024 bound."""
+    keys = []
+    for member in range(members):
+        tag = f"{index}.{member}"
+        keys.append("\U0001f600" + tag + "\x01" * (chars_per_key - 1 - len(tag)))
+    return dict.fromkeys(keys, 0)
+
+
+@pytest.mark.parametrize(
+    ("members", "chars_per_key"),
+    [(1, 1024), (1, 300), (1, 200), (4, 64), (16, 16), (32, 16), (64, 16)],
+)
+def test_a_full_member_order_cache_of_adversarial_keys_stays_within_32_mib(
+    monkeypatch, members, chars_per_key
+):
+    """Bound the cache by what it holds, not by raw key length (#489).
+
+    Before #489 the worst of these shapes filled the 4096-entry cache to about
+    126 MiB; the bound is now about 32 MiB.
+    """
+    import anvil_schema.canonical as shared
+
+    monkeypatch.setattr(shared, "_MEMBER_ORDERS", {}, raising=False)
+    for index in range(shared._MAX_MEMBER_ORDERS):
+        canonicalize(_adversarial_shape(index, members, chars_per_key))
+    assert len(shared._MEMBER_ORDERS) <= shared._MAX_MEMBER_ORDERS
+    assert _member_order_cache_bytes(shared._MEMBER_ORDERS) <= 32 * 2**20
+
+
+def test_a_shape_over_the_rendered_bound_is_not_cached_but_still_canonical(monkeypatch):
+    """1000 raw characters are within the old key-length bound, but render to
+    about 6000 characters at 4 bytes each (#489)."""
+    import anvil_schema.canonical as shared
+    import rfc8785
+
+    monkeypatch.setattr(shared, "_MEMBER_ORDERS", {}, raising=False)
+    key = "\U0001f600" + "\x01\x1f" * 500
+    document = {key: [1, "x"], "b": {key: None}}
+    expected = rfc8785.dumps(document)
+    assert canonical_bytes(document) == expected
+    assert canonical_bytes(document) == expected
+    assert (key,) not in shared._MEMBER_ORDERS
+    assert (key, "b") not in shared._MEMBER_ORDERS
+    assert canonical_bytes({"\U0001f600\x01": 1}) == rfc8785.dumps({"\U0001f600\x01": 1})
+    assert ("\U0001f600\x01",) in shared._MEMBER_ORDERS
+
+
+def test_every_object_shape_of_a_recorded_projection_is_still_cached(monkeypatch):
+    """The cold-seek path keeps its caching for ordinary recorded shapes (#477, #489)."""
+    import json
+    import pathlib
+
+    import anvil_schema.canonical as shared
+    from anvil_server.playback import PROJECTION_VERSION, PlaybackError, ProjectionIndex
+
+    corpus = pathlib.Path(__file__).resolve().parents[2] / "fixtures" / "conformance" / "v1"
+    shapes: set[tuple[str, ...]] = set()
+
+    def collect(value) -> None:
+        if isinstance(value, dict):
+            shapes.add(tuple(value))
+            for item in value.values():
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+
+    monkeypatch.setattr(shared, "_MEMBER_ORDERS", {}, raising=False)
+    projected = 0
+    for entry in json.loads((corpus / "manifest.json").read_text())["fixtures"]:
+        recording = json.loads((corpus / entry["file"]).read_text())
+        try:
+            index = ProjectionIndex(
+                recording["events"], version=PROJECTION_VERSION, run_id=recording["run"]["run_id"]
+            )
+        except PlaybackError:
+            continue
+        projection = index.full()
+        canonical_hash(projection)
+        canonicalize(recording["events"])
+        collect(projection)
+        collect(recording["events"])
+        projected += 1
+    assert projected
+    assert len(shapes) < shared._MAX_MEMBER_ORDERS
+    missing = {shape for shape in shapes if shape not in shared._MEMBER_ORDERS}
+    assert missing == set()

@@ -587,6 +587,21 @@ exported before this change that holds one of these forms can therefore no
 longer be imported. No published fixture or canonical hash changes. See
 [capture-policy.md](capture-policy.md#what-it-removes).
 
+## Python SDK batch timeout scales with batch size
+
+`ExporterConfig` has a new field, `request_timeout_per_mib` (default 2.0
+seconds per MiB). An event batch request now waits
+`max(request_timeout, request_timeout_per_mib * body MiB)` for the server
+instead of a flat `request_timeout`, so a full 4 MiB batch waits up to eight
+seconds rather than one. This changes a default, so it is listed here. It is
+additive: run creation keeps `request_timeout`; a batch keeps it whenever
+`request_timeout` is the larger bound (with the defaults, any batch up to
+512 KiB), so a timeout never shrinks; existing `ExporterConfig(...)` calls
+stay valid; and `request_timeout_per_mib=0` restores the flat timeout. A server that cannot answer is still detected:
+each attempt is bounded, and `max_attempts` is unchanged. The measurements
+behind the default are in `docs/sdk.md` and issue #492. No wire format,
+schema or server behavior changes.
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one
