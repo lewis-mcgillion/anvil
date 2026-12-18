@@ -531,16 +531,21 @@ cleartext: a single-quoted value holding `''`, the YAML and SQL escape for
 one `'` (`password: 'it''s …'`, `{'password': 'it''s …'}`), and a quoted
 value nested in a credential's value (`a='api_key: token='…'`, where only
 `token=` was replaced). A single-quoted value now ends at the first `'` that
-is not part of a `''` pair, and a nested quoted value is replaced along with
-the credential's value. Where a value's end cannot be told, the policy fails
+is not part of a `''` pair. A nested assignment after a credential name and
+its separator (a nested head such as `token=` or `k:`, then a quoted value)
+is now replaced, head and value together: `a='api_key: token='…'` becomes
+`a='api_key: [REDACTED]`. Where a value's end cannot be told, the policy fails
 closed and replaces the rest of the line: a single-quoted value after a
 credential name with no closing quote on its line, or of 4097 or more
 characters, each `''` counting as one (such values used to be kept whole; a
 closed value of up to 4096 characters is still replaced up to its closing
-quote), and a nested quoted value
-that does not close or has text glued after its closing quote. Values under
-6 characters, contractions and prose apostrophes, and any value after a
-non-credential name are kept as before.
+quote), and a nested quoted value that does not close on its line, is longer
+than 4096 characters, or has anything but a blank, `,`, `;` or the end of the
+string after its closing quote. This holds whatever the other rules replace
+inside the nested value or later on its line. Values under 6 characters
+(for a nested assignment, its head and value together), contractions and
+prose apostrophes, and any value after a non-credential name are kept as
+before.
 
 In the curl rule, an encoded blank or continuation between a user flag and
 its argument now counts after any run of backslashes, not one to eight, so
@@ -548,18 +553,24 @@ a continuation encoded three times (12 backslashes, as in a `command` inside
 tool-call `arguments` inside a `tool_calls` list) no longer hides the
 password.
 
-The policy now runs in two stages. The first is every rule as it was before
-this change, unchanged and in the same order, except for the curl rule's
-encoded blanks above, so its output holds every redaction those rules made.
-The second runs over that output and only replaces more text with
-`[REDACTED]`: the dict-repr and `name: '…'` rules read with `''` as an
-escape, a quoted value straight after a marker when the input had that value
-after a nested head of a credential, and the scan for names inside other
-values with `''` as an escape and nested values. So nothing the policy
+The policy now runs in stages. Stage 0 finds the nested values in the input
+and replaces nothing. Stage 1 is every rule as it was before this change,
+unchanged and in the same order, except for the curl rule's encoded blanks
+above, so its output holds every redaction those rules made. Each nested
+value is followed through stage 1's rules by position and then replaced in
+stage 1's output, so replacing it cannot hide from those rules anything they
+read inside it (a `curl` word whose line continues, a private key's first
+line, the quote that closes a credential's own value), and nothing they
+rewrite can keep it. Stage 2 runs over that output and only replaces more text
+with `[REDACTED]`: the dict-repr and `name: '…'` rules and the scan for names
+inside other values, each reading `''` as an escape. So nothing the policy
 removed before is kept now. Running the new readings between the old rules,
 as an earlier version of this change did, kept secrets the old rules removed,
 such as `x=password: api_key: …='x'` and an innocent value ending in `''`
-before `'password': '…'`. Tests hold each such input, and a fixed corpus of
+before `'password': '…'`. An earlier version that matched nested values in
+stage 1's output against values collected from the input kept a nested value
+whenever stage 1 changed text inside it or later on its line.
+Tests hold each such input, and a fixed corpus of
 6,664 texts (doubled quotes, unclosed and 4096-character values, chained
 names, nested heads and separators that cross a line, next to credential
 forms) checks that the secret is gone from every text except 12 that the

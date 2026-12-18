@@ -194,11 +194,69 @@ _ENCODED_BLANK = re.compile(r"\\++[nrt]")
 # The header line of a YAML block scalar, `name: |` or `name: >-`, whose value
 # is the lines below it indented past the name's column. For a list item
 # (`- name: |`) that column is after the dash, not before it. The header is
-# matched here and the lines are walked in `_redact_yaml_blocks`, without a
+# matched here and the lines are walked in `_yaml_block_edits`, without a
 # regex.
 _YAML_BLOCK_HEADER = re.compile(
     rf"(?m)^(?P<indent>[ \t]{{0,64}}(?:-[ \t]{{1,16}})?)(?P<name>{_NAME})[ \t]{{0,16}}:[ \t]{{0,16}}"
     r"[|>][1-9+-]{0,2}[ \t]{0,64}(?:#[^\r\n]{0,1024})?\r?$\n?")
+
+
+# Each rule of the first stage reports the text it replaces as edits: the
+# start and end of a slice of the string it read, and the text that takes the
+# slice's place. Edits are in order and do not overlap. `_redact_values`
+# applies them, and also carries the nested values found in the input
+# (`_nested_value_spans`) through them, so it knows where each one is in every
+# rule's output.
+_Edit = tuple[int, int, str]
+
+
+def _apply_edits(value: str, edits: list[_Edit]) -> str:
+    if not edits:
+        return value
+    parts: list[str] = []
+    position = 0
+    for start, end, replacement in edits:
+        parts.append(value[position:start])
+        parts.append(replacement)
+        position = end
+    parts.append(value[position:])
+    return "".join(parts)
+
+
+def _narrowed(value: str, edits: list[_Edit]) -> list[_Edit]:
+    """`edits` without the characters each one's slice of `value` and its
+    replacement begin and end with (the name and separator a rule keeps, for
+    instance), and without the edits that change nothing (a marker replaced
+    with itself). They change `value` the same way."""
+    narrowed: list[_Edit] = []
+    for start, end, replacement in edits:
+        edit = _narrowed_edit(start, value[start:end], replacement)
+        if edit[0] < edit[1] or edit[2]:
+            narrowed.append(edit)
+    return narrowed
+
+
+def _narrowed_edit(start: int, text: str, replacement: str) -> _Edit:
+    limit = min(len(text), len(replacement))
+    prefix = 0
+    while prefix < limit and text[prefix] == replacement[prefix]:
+        prefix += 1
+    suffix = 0
+    while suffix < limit - prefix and text[-1 - suffix] == replacement[-1 - suffix]:
+        suffix += 1
+    return start + prefix, start + len(text) - suffix, replacement[prefix:len(replacement) - suffix]
+
+
+def _sub_edits(pattern: re.Pattern[str], replace: Any, value: str) -> list[_Edit]:
+    """`pattern.sub(replace, value)` as edits: the same matches, in the same
+    order, each giving way to `replace(match)`. A match it returns unchanged
+    is no edit."""
+    edits: list[_Edit] = []
+    for match in pattern.finditer(value):
+        replacement = replace(match)
+        if replacement != match[0]:
+            edits.append((match.start(), match.end(), replacement))
+    return edits
 
 
 def _redact_named(match: re.Match[str]) -> str:
@@ -323,15 +381,15 @@ def _password_replacement(password: str, quote: str) -> str:
     return MARKER
 
 
-def _redact_curl_users(value: str) -> str:
+def _curl_user_edits(value: str) -> list[_Edit]:
     """Replace the password in every curl `-u user:password` argument.
 
     Each line from a `curl` word to its end is searched once for user flags,
     each flag's argument is read once by `_shell_word`, and the search for the
     next `curl` resumes at the end of the line, so the scan stays linear.
     """
-    parts: list[str] = []
-    position = search_from = 0
+    edits: list[_Edit] = []
+    search_from = 0
     while (curl := _CURL.search(value, search_from)) is not None:
         line_end = _line_end(value, curl.end())
         index = curl.end()
@@ -344,15 +402,10 @@ def _redact_curl_users(value: str) -> str:
             index = max(word_end, flag.end())
             if colon < 0 or not value[colon + 1:word_end].strip(_QUOTES):
                 continue
-            parts.append(value[position:colon + 1])
-            parts.append(MARKER if cut else
-                         _password_replacement(value[colon + 1:word_end], colon_quote))
-            position = word_end
+            edits.append((colon + 1, word_end, MARKER if cut else
+                          _password_replacement(value[colon + 1:word_end], colon_quote)))
         search_from = line_end
-    if not parts:
-        return value
-    parts.append(value[position:])
-    return "".join(parts)
+    return edits
 
 
 def _redact_quoted_value(match: re.Match[str]) -> str:
@@ -376,7 +429,7 @@ def _value_end(value: str, start: int, before: str) -> int | None:
     return None if bare is None else bare.end()
 
 
-def _redact_hidden_assignments(value: str) -> str:
+def _hidden_assignment_edits(value: str) -> list[_Edit]:
     """Replace the value after every credential name, including names that
     sit inside an innocent assignment's value.
 
@@ -386,8 +439,8 @@ def _redact_hidden_assignments(value: str) -> str:
     each bounded and a value is read at most twice, so every position costs a
     bounded number of steps and the scan stays linear.
     """
-    parts: list[str] = []
-    position = search_from = 0
+    edits: list[_Edit] = []
+    search_from = 0
     while (head := _ASSIGNMENT_HEAD.search(value, search_from)) is not None:
         search_from = head.end()
         if not is_credential_key(head["name"]):
@@ -400,16 +453,12 @@ def _redact_hidden_assignments(value: str) -> str:
             replacement, end = MARKER, bare_end
         else:
             continue
-        parts.append(value[position:head.end()])
-        parts.append(replacement)
-        position = search_from = end
-    if not parts:
-        return value
-    parts.append(value[position:])
-    return "".join(parts)
+        edits.append((head.end(), end, replacement))
+        search_from = end
+    return edits
 
 
-def _redact_yaml_blocks(value: str) -> str:
+def _yaml_block_edits(value: str) -> list[_Edit]:
     """Replace the lines of a credential-named YAML block scalar.
 
     The block is every following line that is blank or indented past the
@@ -419,8 +468,8 @@ def _redact_yaml_blocks(value: str) -> str:
     line break. Each scan resumes after the lines it walked, and an innocent
     header walks none, so every line is read a bounded number of times.
     """
-    parts: list[str] = []
-    position = search_from = 0
+    edits: list[_Edit] = []
+    search_from = 0
     while (header := _YAML_BLOCK_HEADER.search(value, search_from)) is not None:
         search_from = header.end()
         if not header[0].endswith("\n") or not is_credential_key(header["name"]):
@@ -447,13 +496,8 @@ def _redact_yaml_blocks(value: str) -> str:
             continue
         block = value[header.end():end]
         ending = block[len(block.rstrip("\r\n")):]
-        parts.append(value[position:header.end()])
-        parts.append(f"{content_indent}{MARKER}{ending}")
-        position = end
-    if not parts:
-        return value
-    parts.append(value[position:])
-    return "".join(parts)
+        edits.append((header.end(), end, f"{content_indent}{MARKER}{ending}"))
+    return edits
 
 # PEM private-key blocks are matched in two steps rather than with one
 # `BEGIN[\s\S]*?END` regex. That regex rescans to the end of the string for
@@ -465,47 +509,44 @@ _PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 _PRIVATE_KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
 
 
-def _redact_private_keys(value: str) -> str:
-    parts: list[str] = []
+def _private_key_edits(value: str) -> list[_Edit]:
+    edits: list[_Edit] = []
     position = 0
     while (begin := _PRIVATE_KEY_BEGIN.search(value, position)) is not None:
         end = _PRIVATE_KEY_END.search(value, begin.end())
         if end is None:
             break
-        parts.append(value[position:begin.start()])
-        parts.append(MARKER)
+        edits.append((begin.start(), end.end(), MARKER))
         position = end.end()
-    if not parts:
-        return value
-    parts.append(value[position:])
-    return "".join(parts)
+    return edits
 
 
-def _redact_values_as_before(value: str) -> str:
-    """The first stage of `_redact_values`: every rule as it ran before #484.
+def _marker(match: re.Match[str]) -> str:
+    return MARKER
 
-    It stays as it was, rule for rule and in the same order, so its output
-    holds every redaction the policy made before. The one change since is
-    that the curl rule skips an encoded blank after any run of backslashes
-    (`_ENCODED_BLANK`). The rules that widened the policy in #484 run after
-    it, in `_redact_doubled_quotes_and_nested_values`.
-    """
-    # Private keys are removed after the token patterns and before the named
-    # credentials, the order the single-regex version applied them in.
-    for pattern in CREDENTIAL_VALUES:
-        value = pattern.sub(MARKER, value)
-    value = _redact_private_keys(value)
-    value = _BASIC_AUTHORIZATION.sub(lambda match: f"{match['prefix']}{MARKER}", value)
-    value = _redact_curl_users(value)
-    value = _REPR_ASSIGNMENT.sub(_redact_repr_value, value)
-    value = _ESCAPED_QUOTED_ASSIGNMENT.sub(_redact_escaped_value, value)
-    value = _redact_yaml_blocks(value)
-    value = _QUOTED_ASSIGNMENT.sub(_redact_named, value)
-    value = _QUOTED_VALUE_ASSIGNMENT.sub(_redact_quoted_value, value)
-    value = _BARE_ASSIGNMENT.sub(_redact_named, value)
-    value = _URL_PASSWORD.sub(lambda match: f"{match['prefix']}{MARKER}@", value)
-    return _redact_hidden_assignments(value)
 
+# The first stage of `_redact_values`: every rule as it ran before #484, in the
+# same order, each reading the previous one's output. Private keys are removed
+# after the token patterns and before the named credentials, the order the
+# single-regex version applied them in. Each rule gives the same result as
+# before; it reports it as edits (`_Edit`) so that `_redact_values` can follow
+# the nested values through it. The one change since is that the curl rule
+# skips an encoded blank after any run of backslashes (`_ENCODED_BLANK`).
+_FIRST_STAGE = (
+    *(functools.partial(_sub_edits, pattern, _marker) for pattern in CREDENTIAL_VALUES),
+    _private_key_edits,
+    functools.partial(_sub_edits, _BASIC_AUTHORIZATION,
+                      lambda match: f"{match['prefix']}{MARKER}"),
+    _curl_user_edits,
+    functools.partial(_sub_edits, _REPR_ASSIGNMENT, _redact_repr_value),
+    functools.partial(_sub_edits, _ESCAPED_QUOTED_ASSIGNMENT, _redact_escaped_value),
+    _yaml_block_edits,
+    functools.partial(_sub_edits, _QUOTED_ASSIGNMENT, _redact_named),
+    functools.partial(_sub_edits, _QUOTED_VALUE_ASSIGNMENT, _redact_quoted_value),
+    functools.partial(_sub_edits, _BARE_ASSIGNMENT, _redact_named),
+    functools.partial(_sub_edits, _URL_PASSWORD, lambda match: f"{match['prefix']}{MARKER}@"),
+    _hidden_assignment_edits,
+)
 
 
 # The second stage of `_redact_values` (#484). It runs over the first stage's
@@ -534,27 +575,15 @@ _DOUBLED_QUOTE_REPR_ASSIGNMENT = re.compile(
 _DOUBLED_QUOTE_VALUE = re.compile(_SINGLE_QUOTED)
 # A credential's value may itself be another assignment whose value is quoted:
 # `api_key: token='…'` or `api_key: k: "…"`. Read as a bare value it stops at
-# the quote and leaves the quoted secret after it. The nested head is the bare
-# characters up to a separator that a quote follows, after at most 16 spaces
-# or tabs, and its value is read by `_nested_value_end`.
-_NESTED_QUOTED_HEAD = re.compile(r"[^\s,;\"']{0,4096}[:=][ \t]{0,16}(?=[\"'])")
+# the quote and leaves the quoted secret after it. Such values are found in
+# the input (`_nested_value_spans`): the nested head is a run of bare
+# characters (`_BARE_RUN`) that ends in a separator, then at most 16 spaces or
+# tabs (`_BLANKS`), and its value is read by `_nested_value_end`.
 _NESTED_QUOTED_VALUE = re.compile(r"'(?:[^'\n]|''){0,4096}+'(?!')|\"[^\"\n]{0,4096}\"")
 _BARE_RUN = re.compile(r"[^\s,;\"']*")
 _BLANKS = re.compile(r"[ \t]{0,16}")
-# The first stage replaces a nested head that is 6 or more characters long
-# (`token=` in `a='api_key: token='…'`) but not the quoted value after it, so
-# its output has the marker straight before that value:
-# `a='api_key: [REDACTED]'…'`. The same output comes from text that holds no
-# nested assignment, `x='token=abcdefgh' y` giving `x='token=[REDACTED]' y`,
-# where the quote after the marker closes the outer value. Only the input
-# tells them apart, so the nested values are first collected from the input
-# (`_nested_quoted_values`) and a quoted value after a marker is replaced only
-# when the input has it as a nested value (`_redact_nested_after_marker`).
-_MARKER_BEFORE_QUOTE = re.compile(re.escape(MARKER) + r"[ \t]{0,16}(?=[\"'])")
-# Nested values are compared on their length and first 4096 characters, so
-# a comparison costs a bounded number of steps.
-_NESTED_KEY_LIMIT = 4096
-# The second stage reads each name again, so it remembers recent answers.
+# The nested-value scan and the second stage read names again, so they
+# remember recent answers.
 _is_credential_name = functools.lru_cache(maxsize=1024)(is_credential_key)
 
 
@@ -619,19 +648,24 @@ def _nested_value_end(value: str, quote: int, line_end: _LineEnds) -> int:
     return max(line_end(quote), quote + 1)
 
 
-def _nested_key(value: str, start: int, end: int) -> tuple[int, str]:
-    return end - start, value[start:min(end, start + _NESTED_KEY_LIMIT)]
+def _nested_value_spans(value: str) -> list[tuple[int, int]]:
+    """Where the input holds a quoted value nested in a credential's value.
 
-
-def _nested_quoted_values(value: str) -> set[tuple[int, str]]:
-    """The quoted values nested in a credential's value in the input (keys
-    from `_nested_key`), as `_redact_nested_after_marker` looks them up.
+    After a credential name and its separator (`api_key: `), a nested head is
+    a run of bare characters that ends in `:` or `=` (`token=`, `k:`), with at
+    most 4096 characters before that separator, and a quote after at most 16
+    spaces or tabs. The value is read by `_nested_value_end`: to its closing
+    quote, or, when its end cannot be told, to the end of the line. Each span
+    runs from the end of the credential's separator to the end of the value,
+    so it holds the nested head and the value, and it must be 6 or more
+    characters long, so `api_key: k=''` is kept. Spans are in order and do not
+    overlap.
 
     Every name and separator is read once. A nested head's bare characters
     form one run, which is read once however many names start in it, and a
-    nested value found is consumed, so the scan stays linear.
+    span found is consumed, so the scan stays linear.
     """
-    found: set[tuple[int, str]] = set()
+    spans: list[tuple[int, int]] = []
     line_end = _LineEnds(value)
     run_end = -1
     search_from = 0
@@ -641,56 +675,77 @@ def _nested_quoted_values(value: str) -> set[tuple[int, str]]:
             continue
         if head.end() >= run_end:
             run_end = _BARE_RUN.match(value, head.end()).end()
-        # A nested head is at most 4096 bare characters and its separator,
-        # which ends the run, so a quote follows after its blanks.
         if not (head.end() < run_end <= head.end() + 4097 and value[run_end - 1] in ":="):
             continue
         quote = _BLANKS.match(value, run_end).end()
         if value[quote:quote + 1] not in ("'", '"'):
             continue
         end = _nested_value_end(value, quote, line_end)
-        found.add(_nested_key(value, quote, end))
-        search_from = max(search_from, end)
-    return found
-
-
-def _redact_nested_after_marker(value: str, nested: set[tuple[int, str]]) -> str:
-    """Replace a quoted value that follows a marker when the input had it as
-    a nested value (`_MARKER_BEFORE_QUOTE`): `a='api_key: [REDACTED]'…'`
-    becomes `a='api_key: [REDACTED]`."""
-    if not nested:
-        return value
-    lengths = {length for length, _ in nested}
-    line_end = _LineEnds(value)
-    parts: list[str] = []
-    position = search_from = 0
-    while (marker := _MARKER_BEFORE_QUOTE.search(value, search_from)) is not None:
-        search_from = marker.end()
-        end = _nested_value_end(value, marker.end(), line_end)
-        if end - marker.end() not in lengths or _nested_key(value, marker.end(), end) not in nested:
+        if end - head.end() < 6:
             continue
-        parts.append(value[position:marker.start()])
-        parts.append(MARKER)
-        position = search_from = end
-    if not parts:
-        return value
+        spans.append((head.end(), end))
+        search_from = end
+    return spans
+
+
+def _map_spans(spans: list[tuple[int, int]], edits: list[_Edit]) -> list[tuple[int, int]]:
+    """Where `spans` of a string are once `edits` are applied to it.
+
+    Text outside the edits moves by what the edits before it add or remove.
+    A span that starts or ends inside an edit grows to hold all of that
+    edit's replacement, so every character of the span is either still in it
+    or was replaced. Spans that come to touch or overlap are merged. Both
+    lists are in order, and each is walked once.
+    """
+    mapped: list[tuple[int, int]] = []
+    index = shift = 0
+    for start, end in spans:
+        while index < len(edits) and edits[index][1] <= start:
+            edit_start, edit_end, replacement = edits[index]
+            shift += len(replacement) - (edit_end - edit_start)
+            index += 1
+        new_start = (edits[index][0] if index < len(edits) and edits[index][0] < start
+                     else start) + shift
+        while index < len(edits) and edits[index][1] <= end:
+            edit_start, edit_end, replacement = edits[index]
+            shift += len(replacement) - (edit_end - edit_start)
+            index += 1
+        if index < len(edits) and edits[index][0] < end:
+            new_end = edits[index][0] + shift + len(edits[index][2])
+        else:
+            new_end = end + shift
+        if mapped and new_start <= mapped[-1][1]:
+            mapped[-1] = (mapped[-1][0], max(mapped[-1][1], new_end))
+        else:
+            mapped.append((new_start, new_end))
+    return mapped
+
+
+def _replace_spans(value: str, spans: list[tuple[int, int]]) -> str:
+    """Replace each span with the marker, or with nothing when a marker is
+    already right before or after it."""
+    parts: list[str] = []
+    position = 0
+    for start, end in spans:
+        parts.append(value[position:start])
+        if not (value.endswith(MARKER, 0, start) or value.startswith(MARKER, end)):
+            parts.append(MARKER)
+        position = end
     parts.append(value[position:])
     return "".join(parts)
 
 
 def _redact_doubled_quote_hidden_assignments(value: str) -> str:
-    """`_redact_hidden_assignments` with the second stage's readings: a
-    single-quoted value read with `''` as an escape (`_SINGLE_QUOTED`), and a
-    nested assignment's quoted value replaced with the credential's value.
+    """`_hidden_assignment_edits` with the second stage's reading: a
+    single-quoted value read with `''` as an escape (`_SINGLE_QUOTED`).
 
     Each name start is tried once: an innocent name resumes the scan after its
     separator, and a credential resumes it after the value it replaced. A
     name, a separator and a value are each bounded, and a value is read a
-    bounded number of times: once as a quoted value, once as a nested
-    assignment's head and once as a bare value. A value that runs to the end
-    of its line is consumed with it. So the scan stays linear.
+    bounded number of times: once as a quoted value and once as a bare value.
+    A value that runs to the end of its line is consumed with it. So the scan
+    stays linear.
     """
-    line_end = _LineEnds(value)
     parts: list[str] = []
     position = search_from = 0
     while (head := _ASSIGNMENT_HEAD.search(value, search_from)) is not None:
@@ -699,10 +754,6 @@ def _redact_doubled_quote_hidden_assignments(value: str) -> str:
             continue
         if (quoted := _DOUBLED_QUOTE_VALUE.match(value, head.end())) is not None:
             replacement, end = _quoted_marker(quoted), quoted.end()
-        elif (nested := _NESTED_QUOTED_HEAD.match(value, head.end())) is not None:
-            replacement, end = MARKER, _nested_value_end(value, nested.end(), line_end)
-            if end - head.end() < 6:
-                continue
         elif (bare_end := _value_end(value, head.end(),
                                      value[max(0, head.start() - 3):head.start()])) is not None:
             replacement, end = MARKER, bare_end
@@ -717,25 +768,38 @@ def _redact_doubled_quote_hidden_assignments(value: str) -> str:
     return "".join(parts)
 
 
-def _redact_doubled_quotes_and_nested_values(value: str, nested: set[tuple[int, str]]) -> str:
+def _redact_doubled_quotes(value: str) -> str:
     """The second stage of `_redact_values`, over the first stage's output."""
     value = _DOUBLED_QUOTE_REPR_ASSIGNMENT.sub(_redact_doubled_quote_repr_value, value)
     value = _DOUBLED_QUOTE_ASSIGNMENT.sub(_redact_doubled_quote_value, value)
-    value = _redact_nested_after_marker(value, nested)
     return _redact_doubled_quote_hidden_assignments(value)
 
 
 def _redact_values(value: str) -> str:
-    """Replace every credential the policy finds in a string, in two stages.
+    """Replace every credential the policy finds in a string.
 
-    The first stage is the policy as it was before #484
-    (`_redact_values_as_before`), so the result keeps every redaction it made.
-    The second reads single-quoted values with `''` as an escape and replaces
-    quoted values nested in a credential's value, over the first stage's
-    output, and only replaces more text.
+    Stage 0 finds the quoted values nested in a credential's value in the
+    input (`_nested_value_spans`) and replaces nothing. Stage 1
+    (`_FIRST_STAGE`) is every rule as it ran before #484, each over the
+    previous one's output, so the result keeps every redaction they made. The
+    nested values are followed through each of those rules (`_map_spans`) and
+    then replaced in stage 1's output, so what those rules rewrite inside a
+    nested value, or later on its line, cannot keep it, and replacing it
+    cannot hide anything those rules read inside it. Stage 2
+    (`_redact_doubled_quotes`) then reads single-quoted values with `''` as an
+    escape, and only replaces more text.
     """
-    nested = _nested_quoted_values(value)
-    return _redact_doubled_quotes_and_nested_values(_redact_values_as_before(value), nested)
+    spans = _nested_value_spans(value)
+    for rule in _FIRST_STAGE:
+        edits = rule(value)
+        if edits:
+            if spans:
+                spans = _map_spans(spans, _narrowed(value, edits))
+            value = _apply_edits(value, edits)
+    if spans:
+        value = _replace_spans(value, spans)
+    return _redact_doubled_quotes(value)
+
 
 def _is_credential_header(value: dict) -> bool:
     """A `{name, value}` pair, as HTTP headers are often recorded, naming a credential."""

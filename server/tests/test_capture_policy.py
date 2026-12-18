@@ -1426,3 +1426,97 @@ class TestTheSecondStageOnlyAddsRedactions:
         one, two = best_of_two(1_000_000), best_of_two(2_000_000)
         # Twice the input; quadratic work would take about 4 times as long.
         assert one < 2.0 and two < one * 3 + 0.05
+
+
+class TestNestedValuesAreFollowedThroughTheOtherRules:
+    """#484 third review: the nested-value rule matched the first stage's
+    output against quoted values collected from the input, so a nested value
+    was kept whenever the first stage rewrote text inside it or later on its
+    line. Nested values are now found in the input, followed through every
+    rule of the first stage by position, and replaced in its output
+    (`_nested_value_spans`, `_map_spans`)."""
+
+    @pytest.mark.parametrize("text, expected", [
+        # The review's cases: unclosed, text glued after the closing quote, a
+        # token inside the value, and a doubled quote with glued text.
+        ("a='api_key: token='c h b password=abcdefgh", f"a='api_key: {MARKER}"),
+        ("a='api_key: token='chbsecret'x password=abcdefgh", f"a='api_key: {MARKER}"),
+        ("a='api_key: token='hunter2 sk-aaaaaaaaaaaaaaaaaaaa'", f"a='api_key: {MARKER}"),
+        ("api_key: token='it''s SECVAL'x password=abcdefgh", f"api_key: {MARKER}"),
+        ("a='api_key: token='c h b password=abcdefgh\nnext: line",
+         f"a='api_key: {MARKER}\nnext: line"),
+        ("a='api_key: token='hunter2 sk-aaaaaaaaaaaaaaaaaaaa' tail",
+         f"a='api_key: {MARKER} tail"),
+    ])
+    def test_the_nested_value_goes_whatever_the_rules_rewrite_in_it(self, text, expected):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected and redacted == ["/content"]
+
+    @pytest.mark.parametrize("text", [
+        # A sample of the review's targeted fuzzer's finds.
+        "x: PGPASSWORD=token=\"SECB\"x password=abcdefgh",
+        "cfg=password=https://h:8:\t'SECAxhttps://u:pppppp@hAKIAAAAAAAAAAAAAAAAASECBtoken: "
+        "'q'' 'tail'",
+        "note Authorization: abcdef: 'SECBBearer abcdefghijk;'x https://u:pppppp@h",
+        "api_key=abcdef=\"SECA\tBearer abcdefghijkit''s,",
+        "cfg=token: u.v-w:\t\"SECAhttps://u:pppppp@h=  Bearer abcdefghijk sk-aaaaaaaaaaaaaaaaaaaa",
+        "abc x: secret: u.v-w:\t\"SECAhttps://u:pppppp@h,\",",
+        "cfg=Authorization=https://h:8: 'SECB[REDACTED]sk-aaaaaaaaaaaaaaaaaaaapassword=abcdefgh:"
+        "password=abcdefgh'\nnext",
+        "api_key=https://h:8:' Bearer abcdefghijk SECBSECB[REDACTED] token: 'abcdefgh'",
+        "{'k': 'api_key: abcdef:\t\"sk-aaaaaaaaaaaaaaaaaaaa\\:SECBAKIAAAAAAAAAAAAAAAAA=x "
+        "password=abcdefgh",
+        "cfg=PGPASSWORD=abcdef:\"sk-aaaaaaaaaaaaaaaaaaaatoken: 'q';\\SECAit''s\"x",
+        "a='secret=token: 'SECBAKIAAAAAAAAAAAAAAAAA= {'password': 'abcdefgh'}",
+        "x\nnote password=token: 'AKIAAAAAAAAAAAAAAAAASECAhttps://u:pppppp@hx password=abcdefgh",
+    ])
+    def test_a_secret_in_a_nested_value_is_removed(self, text):
+        result = enforce("x", {"v": text})[0]["v"]
+        assert "SECA" not in result and "SECB" not in result
+
+    @pytest.mark.parametrize("text, secrets", [
+        # Replacing the nested value in the input before the other rules ran
+        # would hide from them what they read inside it: a curl word whose
+        # line continues, a private key's first line, or the quote that
+        # closes a credential's own value.
+        ("api_key: k='curl x' \\\n  -u admin:s3cr3tpass", ["s3cr3tpass"]),
+        ("token: 'Xsecretvalue', api_key: k='-----BEGIN RSA PRIVATE KEY-----'\n"
+         "MIIEsecretbody\n-----END RSA PRIVATE KEY-----", ["Xsecretvalue", "MIIEsecretbody"]),
+        ("token: \"password'password': ']a='b: c='SECBBBB2password: s?token: \">-\n  Basic ",
+         ["SECBBBB2"]),
+        ("x='token: \"'SECAAAA1token==token: \"&\r\ntoken= -u |'SECBBBB2'}\\ ", ["SECAAAA1"]),
+        ("notetoken: \",=PASSWORD'SECCCCC3'token=passwordabcdefgh:\"SECBBBB2\"}curl -u ",
+         ["SECCCCC3"]),
+        ("token='password': '=SECCCCC3{:api_key: k='token'abcdef?@=SECBBBB2#api_key;   , ",
+         ["SECCCCC3"]),
+        ("token: \"]://:''SECAAAA1password: token: \"''://", ["SECAAAA1"]),
+        (": token: \"?{api_keySECBBBB2=SECAAAA1tokentokenSECBBBB2:\\token: \", token: \"=k",
+         ["SECAAAA1", "SECBBBB2"]),
+    ])
+    def test_what_the_earlier_rules_read_inside_a_nested_value_is_still_removed(self, text,
+                                                                               secrets):
+        result = enforce("x", {"v": text})[0]["v"]
+        assert [secret for secret in secrets if secret in result] == []
+
+    @pytest.mark.parametrize("unit", [
+        "api_key: c='", "api_key: token='abcdef' ", "a='api_key: token='c h b password=abcdefgh\n",
+        "api_key: k='x' sk-aaaaaaaaaaaaaaaaaaaa ",
+        "api_key: token='hunter2 sk-aaaaaaaaaaaaaaaaaaaa'x",
+        "password: k=\"Bearer abcdefghijk\", ", "api_key: " + "c" * 4096 + "='x' ",
+        "api_key: c=c=c='",
+    ])
+    def test_finding_and_following_nested_values_is_linear(self, unit):
+        import time
+
+        def best_of_two(length):
+            text = unit * (length // len(unit))
+            timings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
+        # Twice the input; quadratic work would take about 4 times as long.
+        assert one < 2.0 and two < one * 3 + 0.05

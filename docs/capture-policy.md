@@ -112,48 +112,52 @@ name stays readable:
   kept. The 6-character floor still applies, counted the same way, so
   `password: 'it''s'` and a contraction such as `token: 'it's here'` are
   kept. This reading applies to `name: '…'`, to `'name': '…'` in a dict
-  repr, and to the scan for names inside other values. It runs in the
-  second stage described below, so it only adds to what the other rules
+  repr, and to the scan for names inside other values. It runs in
+  stage 2, described below, so it only adds to what the other rules
   replace.
 - A credential's value that is itself an assignment with a quoted value,
   such as `api_key: token='…'`, `api_key: k: "…"` or the same inside another
-  quoted value (`a='api_key: token='…'`), is replaced through the nested
-  quoted value: `a='api_key: token='…'` becomes `a='api_key: [REDACTED]`. The
-  nested value ends at its closing quote when a blank, `,`, `;` or the end
-  of the string follows it. Otherwise (no closing quote on the line, or text
-  glued after it) the rest of the line is replaced. The 6-character floor
-  counts the nested head and value together, so `api_key: k=''` is kept.
-  This also runs in the second stage.
+  quoted value (`a='api_key: token='…'`), is replaced with the nested
+  assignment: `a='api_key: token='…'` becomes `a='api_key: [REDACTED]`. The
+  rule applies after a credential name and its separator. The nested head is
+  a run of characters other than blanks, `,`, `;` and quotes that ends in `:`
+  or `=`, with at most 4096 characters before that separator, and then at most
+  16 spaces or tabs and a `'` or `"`. A single-quoted nested value honours
+  `''` as above. It ends at its closing quote when a blank, `,`, `;` or the
+  end of the string follows that quote. Otherwise (no closing quote on the
+  line, text glued after the closing quote, or more than 4096 characters) its
+  end cannot be told, and the rest of the line is replaced. The nested head,
+  blanks and value together must be 6 or more characters long, so
+  `api_key: k=''` is kept. A name that is not a credential is not read this
+  way: `x='tokenizer: model='bpe large'` and `a='b: c='d e f'` are kept.
 
-The rules run in two stages. The first stage is every rule as it was before
-`''` became an escape, unchanged and in the same order (only the curl rule's
-encoded blanks were widened, as described below), so its output holds every
-redaction those rules made. The second stage runs over that output and only
-replaces more of it with `[REDACTED]`, so it can never keep what the first
-stage removed. Running the new readings between the old rules did keep
-secrets: a value read with `''` as an escape is longer, and could take in the
-next credential's name, as in `{'note': 'abcdef'', 'password': '…'}`. The
-second stage runs, in order:
+The rules run in stages:
 
-1. `'name': '…'` (a dict repr) with `''` as an escape, and with the
-   fail-closed rule for a value with no clear end.
-2. `name: '…'` and `name='…'` the same way.
-3. A quoted value straight after a marker. The first stage replaces a nested
-   head of 6 or more characters (`token=` in `a='api_key: token='…'`) but not
-   the quoted value after it, so its output is `a='api_key: [REDACTED]'…'`.
-   The same shape comes from text with no nested assignment, where the quote
-   closes an outer value: `curl -H 'Authorization: Bearer …' https://api`
-   becomes `curl -H 'Authorization: [REDACTED]' https://api`. Only the input
-   tells them apart, so the policy first collects, from the input, the quoted
-   values that follow a nested head after a credential name. A quoted value
-   after a marker, and after at most 16 spaces or tabs, is replaced only when
-   one of the collected values has the same length and the same first 4096
-   characters. It is read as a nested value is: to its closing quote, or to
-   the end of the line when its end cannot be told. So
-   `x='token=abcdefgh' y` keeps ` y`, as the input holds no nested value.
-4. The scan for names inside other values, with `''` as an escape and with a
-   nested assignment's quoted value replaced along with the credential's
-   value.
+0. The nested values above are found in the input, before any rule changes
+   it. Nothing is replaced yet.
+1. Every rule as it was before `''` became an escape, unchanged and in the
+   same order (only the curl rule's encoded blanks were widened, as
+   described below), each over the previous rule's output. So this stage's
+   output holds every redaction those rules made. Each nested value found
+   in stage 0 is followed through these rules by position: text the rules
+   keep moves with what they add or remove before it, and a rule's
+   replacement that overlaps a nested value is taken into it whole.
+   After the last rule, each nested value, as it now stands, is replaced
+   with `[REDACTED]` (with nothing, when a `[REDACTED]` already touches it).
+   So what these rules rewrite inside a nested value or later on its line
+   (another credential, an `sk-` token, URL userinfo) cannot keep it, and
+   replacing it cannot hide anything these rules read inside it, such as a
+   `curl` word whose line continues, the first line of a private key, or the
+   quote that closes a credential's own value.
+2. The new readings, over stage 1's output. They only replace more of it
+   with `[REDACTED]`, so they can never keep what stage 1 removed. Running
+   them between the old rules did keep secrets: a value read with `''` as an
+   escape is longer, and could take in the next credential's name, as in
+   `{'note': 'abcdef'', 'password': '…'}`. In order:
+   1. `'name': '…'` (a dict repr) with `''` as an escape, and with the
+      fail-closed rule for a value with no clear end.
+   2. `name: '…'` and `name='…'` the same way.
+   3. The scan for names inside other values, with `''` as an escape.
 
 - YAML block scalars: under `password: |` (or `>`, `|-`, `>+` and other
   indicators, optionally followed by a `#` comment), every following line
@@ -170,7 +174,7 @@ second stage runs, in order:
 - Python dict reprs, with the name in single quotes and the value in either
   quote: `{'password': 'hunter2 secret'}` becomes
   `{'password': '[REDACTED]'}`. The value ends at the next quote of its kind
-  on the same line, and then, in the second stage, a single-quoted one is
+  on the same line, and then, in stage 2, a single-quoted one is
   read again as described above (`''` is an escape, and a value with no
   clear end runs to the end of the line). A value the `Basic` rule already
   reduced (`{'Authorization': 'Basic [REDACTED]'}`) keeps its scheme.
@@ -312,17 +316,19 @@ after `curl`, long runs of backslash-continued lines and of user flags, and
 `password: 'x''`, of nested assignments such as `a='b: c='` and
 `a='api_key: c='`, of unclosed single-quoted values, and of backslashes after
 a curl user flag, and 1 MB and 2 MB runs of dict-repr pairs such as
-`'n': 'abcdef'', ` and of inputs for the second stage: chained names
+`'n': 'abcdef'', ` and of inputs for stage 2: chained names
 (`x=password: api_key: abcdef='`), markers before a quote, nested values
-after a marker and separators that cross a line. The second stage is a fixed
-number of passes over the first stage's output plus one pass over the input
-to collect nested values. A single-quoted value reads its `''` pairs
-possessively, so a failed match never backtracks through them, and a value
-that runs to the end of its line is consumed with it. The pass that collects
-nested values reads each run of bare characters once however many names start
-in it, and consumes each nested value it finds; the line end it needs is
-found once per line. A quoted value after a marker is compared on at most its
-first 4096 characters. The curl rule finds each curl line's end with one
+after a marker and separators that cross a line, and 1 MB and 2 MB runs of
+nested values: unclosed, closed, glued to more text, holding tokens that
+stage 1 replaces, and with nested heads of 4096 characters. Stage 0 is one
+pass over the input: it reads each run of bare characters once however many
+names start in it, consumes each nested value it finds, and finds the line
+end it needs once per line. Following the nested values through stage 1 walks
+each rule's replacements and the nested values once, side by side. Stage 2 is
+a fixed number of passes over stage 1's output. A single-quoted value reads
+its `''` pairs possessively, so a failed match never backtracks through them,
+and a value that runs to the end of its line is consumed with it. The curl
+rule finds each curl line's end with one
 search for a line break, reads each user flag's argument once, resumes the
 flag search after that argument, and looks for the next `curl` only after the
 end of the line. The last scan for names inside innocent values
