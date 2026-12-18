@@ -148,13 +148,44 @@ in local status even if that bounded control budget is exhausted.
 
 The worker sends immutable JSON with an `Idempotency-Key`. Timeouts,
 transport errors, 429 and 5xx retry identical bytes and keys, at most three
-attempts by default. HTTP attempts use a one-second socket timeout and a
-64 KiB response bound. Retry-After seconds and HTTP dates are honored,
-with exponential backoff and jitter; if the wait exceeds the five-second
+attempts by default. Each event batch attempt gets a socket timeout scaled
+to its body, `max(request_timeout, request_timeout_per_mib * MiB)`: one second
+for bodies up to 512 KiB and two seconds per MiB above that, so a full 4 MiB
+batch gets eight seconds. Run creation keeps the flat one-second
+`request_timeout`. Responses are bounded to 64 KiB. Retry-After seconds and
+HTTP dates are honored, with exponential backoff and jitter; if the wait exceeds the five-second
 default retry-delay budget, capture fails instead of retrying early or
 stalling the application. 4xx conflicts, redirects and malformed
 acknowledgements are explicit failures, not unchanged retries. Positive
 acknowledgements must account for every event as accepted or duplicate.
+
+The server answers a batch only after it has validated, redacted,
+hashed and stored all of it, so its time grows with the batch. Measured on the
+in-process server against PostgreSQL (issue #492), batches with bodies of
+at least 3,500,000 bytes (mean body 4.05 to 4.15 MB per workload) of realistic
+events (10 KB messages, JSON tool arguments, model responses) took 1.4 to
+1.7 s at p50 and up to 1.83 s at p95, about 0.46 s per MiB; the mandatory
+redaction pass is 70 to 83% of that. Smaller batches were not measured. A
+flat one-second timeout therefore expired before a full batch could be
+answered, and the retries resent the whole batch until it was dropped. For
+those full batches, two seconds per MiB gives more than four times the
+measured p95, for a loaded server or a slower but correct policy, while a
+small request to a server that does not answer still fails within
+`request_timeout`. A failure is not hidden: the longest a full batch can
+wait per attempt is eight seconds, and `max_attempts` still bounds the
+retries. Set `request_timeout_per_mib=0` for a flat `request_timeout`; a
+larger `request_timeout` raises the floor for every request. `flush` and
+`close` deadlines are unchanged and do not wait for a longer request: one
+still in progress at `close` finishes on its own timeout, and its batch is
+spooled if a spool is configured.
+
+The cost is that a server which never answers is detected later. A full
+batch now holds the single export worker for up to about 3 × 8 s, plus
+retry backoff, before it fails, where a flat one-second timeout gave up after
+about three seconds. Events captured meanwhile wait in the bounded queue; if
+it fills, the excess is recorded as `buffer_overflow` capture gaps. A
+`flush(5)` call raises `CaptureIncomplete` at its five-second deadline, long
+before that batch has failed.
 
 Gap summaries keep delivered sequences contiguous under queue pressure.
 Once a network attempt has an ambiguous result, the server may have accepted

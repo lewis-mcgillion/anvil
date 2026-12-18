@@ -405,6 +405,71 @@ def test_a_backlog_of_large_events_is_sent_in_batches_the_server_accepts() -> No
         assert sum(server_measured_bytes(event) for event in batch) <= 4 * 1024 * 1024
 
 
+class TimeoutRecordingTransport(RecordingTransport):
+    """Records the timeout each request asks for but never waits for it.
+
+    The hold ends only when the test releases it, never because the requested
+    timeout ran out, so no attempt times out and the recorded timeouts do not
+    depend on how fast this machine queues the backlog (issue #492).
+    """
+
+    def post(self, path: str, body: bytes, idempotency_key: str, timeout: float) -> Response:
+        self.entered.set()
+        assert self.release.wait(60), "the test never released the held batch"
+        # Released, so the parent records the call and answers without waiting.
+        return super().post(path, body, idempotency_key, timeout)
+
+
+def _backlog_batch_calls(config: ExporterConfig) -> list[tuple[bytes, float]]:
+    """Queue a backlog behind a held first batch and return each batch request's body and timeout."""
+    transport = TimeoutRecordingTransport()
+    sdk = client(transport, exporter=config, redaction=RedactionPolicy(allow=("/content",)))
+    transport.release.clear()
+    with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
+        for index in range(900):
+            run.message("user", f"{index:06d}" + "x" * 10_000)
+        assert transport.entered.wait(30)
+        transport.release.set()
+    sdk.close(timeout=60)
+    assert not sdk.status.incomplete, sdk.status
+    batches = [(body, key, timeout) for path, body, key, timeout in transport.calls
+               if path.split("?")[0].endswith("events:batch")]
+    # Each batch was attempted exactly once, so the timeouts below are the
+    # ones the exporter chose for each batch, not those of a retry.
+    keys = [key for _, key, _ in batches]
+    assert len(set(keys)) == len(keys), keys
+    return [(body, timeout) for body, _, timeout in batches]
+
+
+def test_request_timeout_scales_with_the_size_of_the_batch() -> None:
+    # A full batch costs the server more than a second to redact and store
+    # (issue #492), so its request gets time in proportion to its bytes;
+    # request_timeout stays the floor, so small requests still fail fast.
+    calls = _backlog_batch_calls(ExporterConfig())
+    mib = 1024 * 1024
+    assert [timeout for _, timeout in calls] == [max(1.0, 2.0 * len(body) / mib) for body, _ in calls]
+    largest = max(calls, key=lambda call: len(call[0]))
+    assert len(largest[0]) > 3.5 * mib
+    assert largest[1] > 7.0
+
+
+def test_request_timeout_scaling_is_configurable() -> None:
+    mib = 1024 * 1024
+    calls = _backlog_batch_calls(ExporterConfig(request_timeout=0.5, request_timeout_per_mib=5.0))
+    assert [timeout for _, timeout in calls] == [max(0.5, 5.0 * len(body) / mib) for body, _ in calls]
+    assert max(timeout for _, timeout in calls) > 5.0 * 3.5  # A full batch gets the per-MiB rate.
+    fixed = _backlog_batch_calls(ExporterConfig(request_timeout=30.0, request_timeout_per_mib=0.0))
+    assert {timeout for _, timeout in fixed} == {30.0}
+
+
+def test_exporter_config_timeout_for_a_request_body() -> None:
+    config = ExporterConfig()
+    assert config.timeout_for(0) == 1.0
+    assert config.timeout_for(512 * 1024) == 1.0
+    assert config.timeout_for(4 * 1024 * 1024) == 8.0
+    assert ExporterConfig(request_timeout=10.0).timeout_for(4 * 1024 * 1024) == 10.0
+
+
 @pytest.mark.parametrize("first", [
     Response(429, {"Retry-After": "0"}, b""),
     Response(503, {}, b""),
@@ -495,6 +560,8 @@ def test_policy_rejects_invalid_pointers_patterns_and_json() -> None:
     {"max_events": 0}, {"max_bytes": -1}, {"batch_events": 501},
     {"batch_bytes": 4 * 1024 * 1024 + 1}, {"request_timeout": float("nan")},
     {"max_attempts": 0}, {"max_retry_delay": 0},
+    {"request_timeout_per_mib": -1.0}, {"request_timeout_per_mib": float("nan")},
+    {"request_timeout_per_mib": float("inf")},
 ])
 def test_invalid_exporter_config(kwargs) -> None:
     with pytest.raises(ValueError):
