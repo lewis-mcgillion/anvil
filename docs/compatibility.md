@@ -548,14 +548,22 @@ a continuation encoded three times (12 backslashes, as in a `command` inside
 tool-call `arguments` inside a `tool_calls` list) no longer hides the
 password.
 
-The scan only adds redactions: nothing the policy removed before is kept
-now. Every rule that reads a single-quoted value still runs first with the
-old reading, ending at the next `'`, in the order the rules ran before, and
-only then do the rules run again with `''` as an escape, on what is left. So
-an innocent value that ends in `''`, as in `{'note': 'abcdef'', 'password':
-'…'}`, cannot hide the key after it. A test checks, over a mixed corpus of
-doubled quotes and unclosed and 4096-character values next to credential
-forms, that each secret the previous policy removed is still removed. This changes default redaction behavior, which this policy lists as
+The policy now runs in two stages. The first is every rule as it was before
+this change, unchanged and in the same order, except for the curl rule's
+encoded blanks above, so its output holds every redaction those rules made.
+The second runs over that output and only replaces more text with
+`[REDACTED]`: the dict-repr and `name: '…'` rules read with `''` as an
+escape, a quoted value straight after a marker when the input had that value
+after a nested head of a credential, and the scan for names inside other
+values with `''` as an escape and nested values. So nothing the policy
+removed before is kept now. Running the new readings between the old rules,
+as an earlier version of this change did, kept secrets the old rules removed,
+such as `x=password: api_key: …='x'` and an innocent value ending in `''`
+before `'password': '…'`. Tests hold each such input, and a fixed corpus of
+6,664 texts (doubled quotes, unclosed and 4096-character values, chained
+names, nested heads and separators that cross a line, next to credential
+forms) checks that the secret is gone from every text except 12 that the
+previous policy kept too. This changes default redaction behavior, which this policy lists as
 breaking, and is made deliberately because a stored credential is a defect,
 not a contract. Events captured from now on that hold these forms are stored
 with `[REDACTED]` and lose replay eligibility. Stored events are not

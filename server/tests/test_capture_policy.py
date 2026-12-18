@@ -1264,10 +1264,21 @@ class TestDoubledQuotesKeepEverythingMainRedacted:
     def test_a_closed_value_of_4096_characters_is_closed(self, text, expected):
         assert enforce("x", {"v": text})[0]["v"] == expected
 
-    def test_every_redaction_mains_policy_made_still_happens(self):
-        """A mixed corpus of innocent values (doubled quotes, unclosed and
-        4096-character values) next to credential forms. The policy on main
-        before #484 (af90609) removed the secret from every one of them."""
+    def test_a_corpus_keeps_the_secret_only_where_the_policy_before_484_did(self):
+        """A fixed corpus of 6,664 texts: 14 templates x 17 innocent values
+        x 14 credential forms x 2 names. Innocent values hold doubled quotes,
+        unclosed values and values of 4096 characters and more. Templates and
+        forms include chained credential names (`x=password: …`), a nested
+        head before the credential (`a='api_key: k=…`), a credential value
+        that is itself a nested head (`password: Xsecretvalue='x'`) and a
+        separator that crosses a line (`password:\\nXsecretvalue='x'`).
+
+        It checks the stored text only: the secret must be gone from every
+        text except 12, where a credential's own quoted value (`' password:
+        '`) takes in the next name. The policy before #484 (af90609) kept
+        exactly those 12 too, which was checked against it when the corpus
+        was written; this test does not run that policy.
+        """
         secret = "Xsecretvalue"
         innocent_values = [
             "'abcdef''", "'it''s'", "'''''''''", "'abcdef'", "'ab'", "\"ab'cd\"", "'x''y: '''",
@@ -1276,19 +1287,128 @@ class TestDoubledQuotesKeepEverythingMainRedacted:
         credential_forms = [
             "'{n}': '{s}'", "'{n}': \"{s}\"", "{n}: '{s}'", "{n}='{s}'", '{n}="{s}"',
             "{n}: {s}", "{n}={s}", '"{n}": "{s}"', '\\"{n}\\": \\"{s}\\"',
-            "https://u:{s}@h/", "?{n}={s}&p=1", "{n}: '{s}''x'"]
+            "https://u:{s}@h/", "?{n}={s}&p=1", "{n}: '{s}''x'",
+            "{n}: {s}='x'", "{n}:\n{s}='x'"]
         templates = [
             "{{'note': {iv}, {c}}}", "{{'a': {iv}, 'b': {iv}, {c}}}", "note: {iv}, {c}",
             "x={iv} {c}", "{iv}\n{c}", "{c} {iv}", "[{iv}, {c}]", "e: {iv} {c};",
-            "'n': {iv},{c}", '"n": {iv}, {c}']
+            "'n': {iv},{c}", '"n": {iv}, {c}',
+            "x=password: {iv} {c}", "x=password: {c} {iv}", "a='api_key: k={iv} {c}",
+            "token: {iv} {c}"]
+        names = ("password", "Authorization")
         kept = [text
                 for template in templates
                 for innocent in innocent_values
                 for form in credential_forms
-                for name in ("password", "Authorization")
+                for name in names
                 if secret in enforce("x", {"v": (text := template.format(
                     iv=innocent, c=form.format(n=name, s=secret)))})[0]["v"]]
-        assert kept == []
+        kept_before = {f"{prefix}' {name}{separator}'{secret}'{tail}"
+                       for prefix in ("x=password: ", "token: ")
+                       for name in names
+                       for separator, tail in ((": ", ""), ("=", ""), (": ", "'x'"))}
+        assert len(templates) * len(innocent_values) * len(credential_forms) * 2 == 6664
+        assert set(kept) == kept_before and len(kept) == 12
+
+
+class TestTheSecondStageOnlyAddsRedactions:
+    """#484 second review: the `''` reading used to run between the earlier
+    rules, and kept secrets they had removed. The policy now runs every
+    earlier rule first, unchanged, and the new readings after them, on their
+    output (`_redact_values`).
+    """
+
+    @pytest.mark.parametrize("text, secrets", [
+        # The second review's cases.
+        ("x=password: api_key: Xsecretvalue='x'", ["Xsecretvalue"]),
+        ("{\"log\": \"cfg=password: token: c2VjcmV0cGFzc3dvcmQ=\"}", ["c2VjcmV0cGFzc3dvcmQ="]),
+        ("token: 'it''s abc password:\nXsecretvalue='x'", ["Xsecretvalue"]),
+        ("note=password: password: Xsecretvalue='x'", ["Xsecretvalue"]),
+        ("abcdef=password: password: Xsecretvalue='x'", ["Xsecretvalue"]),
+        ("https://h/?password: token: Xsecretvalue='x'", ["Xsecretvalue"]),
+        ("token: 'it''s here\npassword:\n  c2VjcmV0cGFzc3dvcmQ='", ["c2VjcmV0cGFzc3dvcmQ="]),
+        ("{'note': 'it''s here, password:\n  c2VjcmV0cGFzc3dvcmQ=\"}", ["c2VjcmV0cGFzc3dvcmQ="]),
+        ("token: 'it''s fine' and password:\nXsecretvalue='x'", ["Xsecretvalue"]),
+        ("password: 'abc''def\npassword: Xsecretvalue='x'", ["Xsecretvalue"]),
+        ("secret: 'unterminated value here\napi_key: dGhpc2lzYXNlY3JldA=='",
+         ["dGhpc2lzYXNlY3JldA=="]),
+        ("echo cfg=password: token: c2VjcmV0cGFzc3dvcmQ=\"", ["c2VjcmV0cGFzc3dvcmQ="]),
+        ("note: 'it''s ok, see password:\n  c2VjcmV0cGFzc3dvcmQ='x'", ["c2VjcmV0cGFzc3dvcmQ="]),
+        # The first review's cases.
+        ("{'note': 'abcdef'', 'password': 'Xsecretvalue'}", ["Xsecretvalue"]),
+        ("{'a': 'it''s', 'b': ''''''''', 'password': 'Xsecretvalue'}", ["Xsecretvalue"]),
+        ("{'password': 'Xsecretvalue'', 'note': 'keep me please'}", ["Xsecretvalue"]),
+        ("'password': 'Xsecretvalue''password: 'Ysecretvalue'", ["Xsecretvalue", "Ysecretvalue"]),
+        # The second review's differential fuzz cases.
+        ("]https://u:token: \"'password': ',password: \nSECBBBB2it\\ittoken: \"tokenapi_key: "
+         "k=notetoken: \";k: 'api_key -u \\n", ["SECBBBB2"]),
+        ("abcdef}abcdefabcdef=password: password: \\SECCCCC3=password: 'token=sa='b: c='it:",
+         ["SECCCCC3"]),
+        ("a='b: c=';'SECBBBB2''PASSWORD: api_keyabcdefgh:x='password\n=SECAAAA1a='b: c='",
+         ["SECAAAA1"]),
+        ("api_key: k=x='abcdefgh:k\tpassword: '''SECAAAA1''note'api_key\n=SECBBBB2a='b: "
+         "c=''password': '#@k: 'SECCCCC3':\tPASSWORD -u ", ["SECBBBB2"]),
+        ("|\n  'password'api_key{, abcdef'password': '   ?token=\n@SECBBBB2:SECCCCC3password: "
+         "'abcdefgh:Basic ", ["SECBBBB2", "SECCCCC3"]),
+        ("a='b: c='notetoken=#token: \"\"api_key, token=\r\nSECAAAA1=: 'password'|x=': "
+         "password: '", ["SECAAAA1"]),
+        ("'token'passwordAuthorizationpassword: 'token=, password: \r\n\\=SECBBBB2Authorization"
+         "SECCCCC3=''", ["SECBBBB2", "SECCCCC3"]),
+        ("s'password': '\tSECCCCC3 api_key\\ncurl note:password\r\n=SECAAAA1password: '",
+         ["SECAAAA1"]),
+        ("password: 'abcdefgh:  =SECAAAA1\\\"api_keycurl =token=\r\n[SECBBBB2|password: '|curl  "
+         "|\n  SECCCCC3|", ["SECBBBB2"]),
+        ("k: 'SECCCCC3:[password: [@=SECBBBB2passwordpassword: SECBBBB2@abcdefgh:''#password: "
+         "''token'\r\n  api_key: k={'password': '", ["SECBBBB2"]),
+        ("\"k\tSECCCCC3#\"SECCCCC3a='b: c='[abcdef=password: token=\r\nabcdefgh:SECBBBB2x="
+         "'SECAAAA1:, ://}", ["SECBBBB2"]),
+    ])
+    def test_a_secret_the_earlier_rules_removed_stays_removed(self, text, secrets):
+        result = enforce("x", {"v": text})[0]["v"]
+        assert [secret for secret in secrets if secret in result] == []
+
+    @pytest.mark.parametrize("text, expected", [
+        # The earlier rules leave the marker straight before the nested value.
+        ("x=password: api_key: Xsecretvalue='x'", f"x=password: {MARKER} {MARKER}"),
+        ("a='api_key: token='chbsecret' tail", f"a='api_key: {MARKER} tail"),
+        ("password='api_key: token='chbsecret'", f"password='{MARKER}"),
+    ])
+    def test_a_nested_value_after_the_marker_goes_with_it(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        # A quote after the marker that closes an outer value is kept: the
+        # input holds no nested assignment there.
+        ("curl -H 'Authorization: Bearer abcdefgh' https://api",
+         f"curl -H 'Authorization: {MARKER}' https://api"),
+        ("x='token=abcdefgh' y", f"x='token={MARKER}' y"),
+        ("{'url': 'https://h/?token=abcdefgh', 'x': 1}",
+         f"{{'url': 'https://h/?token={MARKER}', 'x': 1}}"),
+        ("run 'export TOKEN=abcdefgh' now", f"run 'export TOKEN={MARKER}' now"),
+        ("x='token=abcdefgh' y\na='api_key: k='v w'", f"x='token={MARKER}' y\na='api_key: {MARKER}"),
+    ])
+    def test_a_quote_closing_an_outer_value_after_the_marker_is_kept(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected
+
+    @pytest.mark.parametrize("unit", [
+        "api_key: c=c='", "x=password: api_key: abcdef='", "token: 'it''s\npassword:\n",
+        "a='api_key: token='abcdef' ", "[REDACTED]'x", "api_key: token='a''b",
+    ])
+    def test_the_second_stage_is_linear(self, unit):
+        import time
+
+        def best_of_two(length):
+            text = unit * (length // len(unit))
+            timings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
+        # Twice the input; quadratic work would take about 4 times as long.
+        assert one < 2.0 and two < one * 3 + 0.05
 
     @pytest.mark.parametrize("unit", ["'n': 'abcdef'', ", "'n': '''", "'n': 'abcdefgh', "])
     def test_the_dict_repr_scan_is_linear(self, unit):
