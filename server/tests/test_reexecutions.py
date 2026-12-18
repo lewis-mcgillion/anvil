@@ -146,15 +146,21 @@ class _Accepting:
         return Response(200, {}, json.dumps({"accepted": len(events), "duplicates": 0}).encode())
 
 
-def sdk_recorded_events(agent):
-    """Capture the example agent with the Python SDK, then the server's capture policy."""
+def sdk_recorded_events(agent, *, tool_helper=False):
+    """Capture the example agent with the Python SDK, then the server's capture policy.
+
+    With ``tool_helper`` each tool request goes through ``RunCapture.tool_requested``.
+    """
     transport = _Accepting()
     policy = RedactionPolicy(allow=("/request", "/response", "/arguments", "/result"))
     with AnvilClient(transport=transport, redaction=policy) as sdk:
         with sdk.run("example", adapter=agent.ADAPTER, adapter_version=agent.ADAPTER_VERSION,
                      run_id=uuid7(), stream_id=uuid7()) as run:
             def emit(kind, payload):
-                run.emit(kind, payload)
+                if tool_helper and kind == "tool.requested":
+                    run.tool_requested(payload["tool_name"], payload["arguments"])
+                else:
+                    run.emit(kind, payload)
 
             capture(emit, agent, [])
     events = []
@@ -181,6 +187,16 @@ async def test_runner_replays_a_run_captured_with_the_python_sdk(runner):
                                     "input_tokens": 40, "output_tokens": 10}
     assert supervised.evidence["consumed"] == 3
     assert supervised.evidence["provider_calls"] == 0
+
+
+def test_a_tool_recorded_with_the_sdk_helper_cannot_become_a_fixture(runner):
+    """docs/recorded-reexecution.md: `RunCapture.tool_requested` records no
+    `arguments_schema_digest`, so its tool calls cannot be served strictly."""
+    events = sdk_recorded_events(runner.example_agent, tool_helper=True)
+    [requested] = [event["payload"] for event in events if event["type"] == "tool.requested"]
+    assert "arguments_schema_digest" not in requested
+    with pytest.raises(ReexecutionError, match="cannot become a strict fixture"):
+        recorded_fixtures(events)
 
 
 @pytest.mark.asyncio

@@ -48,7 +48,8 @@ _SENSITIVE = {
 # the first word or every word before it is a usage word, so `access_tokens`
 # and `github_tokens` are still scrubbed. Numbers before it are skipped.
 #
-# Three Anthropic usage shapes are kept as well, each exactly: a Messages
+# Three Anthropic usage shapes are kept as well, each with exactly these words
+# before `tokens` (later words that name no credential are kept): a Messages
 # request's `budget_tokens`, `thinking_tokens`, and cache usage by lifetime
 # `ephemeral_<digits><s|m|h|d>_input_tokens` (`ephemeral_5m_input_tokens`,
 # `ephemeral_1h_input_tokens`). None of these words is a usage word anywhere

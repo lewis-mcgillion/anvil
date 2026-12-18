@@ -47,12 +47,17 @@ test captures through the server's ingest path. Model calls captured with the
 Python SDK are replay-safe too: its redaction keeps usage counts and generation
 limits (`usage.input_tokens`, `usage.output_tokens`,
 `generation.max_output_tokens`) and scrubs credential keys such as `token` and
-`access_token`. Two things are still needed. The SDK copies no request,
+`access_token`. Three things are still needed. The SDK copies no request,
 response, tool arguments or result unless its `RedactionPolicy` allows them, so
 a replayable capture allows `/request`, `/response`, `/arguments` and
-`/result`. And `RunCapture.model_completed` records no usage, which a fixture
+`/result`. `RunCapture.model_completed` records no usage, which a fixture
 requires, so record the completion with
 `run.emit("model.completed", {"model": ..., "response": ..., "usage": ...})`.
+And `RunCapture.tool_requested` records no `arguments_schema_digest`, which a
+tool fixture also requires (without it the run is refused with "Recorded call
+cannot become a strict fixture"), so record the request with
+`run.emit("tool.requested", {"tool_name": ..., "arguments": ...,
+"arguments_schema_digest": ...})`, the digest as `docs/sdk.md` defines it.
 `server/tests/test_reexecutions.py::test_runner_replays_a_run_captured_with_the_python_sdk`
 captures the example agent with the SDK, applies the server's capture policy
 and replays it through the runner protocol and supervisor, without a
