@@ -539,6 +539,19 @@ each attempt is bounded, and `max_attempts` is unchanged. The measurements
 behind the default are in `docs/sdk.md` and issue #492. No wire format,
 schema or server behavior changes.
 
+## Python SDK spool drain timeout scales with batch size
+
+`Spool.drain` has a new keyword, `timeout_per_mib` (default 2.0 seconds per
+MiB, the exporter's default). Each drain batch request now waits
+`max(timeout, timeout_per_mib * body MiB)` instead of a flat `timeout`, so with
+the default five-second `timeout` a full 4 MiB batch waits up to eight seconds.
+This changes a default, so it is listed here. It is additive: `timeout` is
+still the floor, so no request waits less than the caller asked (with the
+defaults, any batch up to 2.5 MiB keeps five seconds); existing calls stay
+valid; and `timeout_per_mib=0` restores the flat timeout. The drain still
+stops at the first failure, so a server that cannot answer delays it by at
+most one bounded request. No wire format, schema or server behavior changes.
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one

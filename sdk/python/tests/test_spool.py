@@ -366,6 +366,64 @@ class TestRecoveryAndDrain:
                 for e in json.loads(body)["events"]] == ids
         assert spool.status.records == 0
 
+    def test_a_drain_scales_its_timeout_with_the_batch_like_the_exporter(self, spool) -> None:
+        # A batch near 4 MiB takes the server well over a second to ingest
+        # (issue #492), so a drain request gets the exporter's per-MiB time;
+        # the caller's timeout (default 5 s) stays the floor (issue #494).
+        mib = 1024 * 1024
+        small_run, large_run = uuid7(), uuid7()
+        spool.store(event(small_run))
+        for _ in range(15):
+            item = event(large_run)
+            size = len(json.dumps(item, separators=(",", ":")).encode())
+            item["payload"]["content"] += "x" * (256 * 1024 - size)
+            assert spool.store(item)
+
+        transport = _Accepting()
+        assert spool.drain(transport) == 16
+        timeouts = {path.split("/")[2]: (len(body), timeout)
+                    for path, body, _, timeout in transport.calls}
+        assert timeouts[small_run][1] == 5.0
+        size, timeout = timeouts[large_run]
+        assert size > 3.5 * mib
+        assert timeout == ExporterConfig(request_timeout=5.0).timeout_for(size)
+        assert timeout == 2.0 * size / mib
+        assert timeout > 7.0
+
+    def test_a_drain_timeout_keeps_the_callers_floor_and_can_be_flat(self, tmp_path) -> None:
+        mib = 1024 * 1024
+
+        def timeouts(**options) -> list[tuple[int, float]]:
+            spool = Spool(SpoolConfig(directory=tmp_path / str(len(list(tmp_path.iterdir())))))
+            run = uuid7()
+            for _ in range(15):
+                item = event(run)
+                size = len(json.dumps(item, separators=(",", ":")).encode())
+                item["payload"]["content"] += "x" * (256 * 1024 - size)
+                assert spool.store(item)
+            transport = _Accepting()
+            assert spool.drain(transport, **options) == 15
+            return [(len(body), timeout) for _, body, _, timeout in transport.calls]
+
+        [(size, timeout)] = timeouts(timeout=30.0)
+        assert size > 3.5 * mib and timeout == 30.0
+        [(size, timeout)] = timeouts(timeout=1.0, timeout_per_mib=5.0)
+        assert timeout == 5.0 * size / mib
+        [(_, timeout)] = timeouts(timeout_per_mib=0.0)
+        assert timeout == 5.0
+
+    @pytest.mark.parametrize("options", [
+        {"timeout_per_mib": -1.0}, {"timeout_per_mib": float("nan")},
+        {"timeout_per_mib": float("inf")},
+    ])
+    def test_an_impossible_drain_timeout_rate_is_rejected(self, spool, options) -> None:
+        spool.store(event())
+        transport = _Accepting()
+        with pytest.raises(ValueError):
+            spool.drain(transport, **options)
+        assert transport.calls == []
+        assert spool.status.records == 1
+
     def test_a_drain_uses_a_fresh_idempotency_key_per_batch(self, spool) -> None:
         for _ in range(2):
             spool.store(event())
