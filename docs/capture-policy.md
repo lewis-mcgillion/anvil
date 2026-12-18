@@ -127,30 +127,38 @@ before the `u`, so in `-ou` the `u` is `-o`'s file name and is not a user
 flag. An argument without a `:` (`curl -u admin`), or with nothing after it,
 names no password and is kept.
 
-The command is read as shell words, one character at a time:
+The flag counts only on a curl line, and the line rule fails closed:
 
-- Single quotes, double quotes and backslash escapes are honoured. The
-  argument may be quoted (`-u 'admin:s3cr3t pass'`), partly quoted
-  (`-u admin:'s3cr3t pass'`) or escaped (`-u admin:p\;ss`), and the user
-  and password split at the first `:` of its text, quoted or not. Quotes
-  around the password are kept, so the word stays balanced:
-  `-u "admin:p@ss;w0rd!"` becomes `-u "admin:[REDACTED]"`.
-- `-u` means something else to other programs (`docker run -u 1000:1000`),
-  so the flag only counts between the word `curl` and the end of its command.
-  The command ends at an unquoted, unescaped line break, `;`, `|`, `&` (single
-  or doubled, but not the `&` of a redirection such as `2>&1`), backtick or
-  `)`. In prose it also ends at a sentence end, a `.` followed by spaces and a
-  letter, and at the words `and`, `then`, `or` and `but`. So
-  ``Run `curl https://x` then `docker run -u 1000:1000 img` `` and
-  `I ran curl and then ps -u root:wheel` are kept, while a `;` inside a
-  quoted header (`-H 'Content-Type: application/json; charset=utf-8'`) does
-  not end the command.
-- A backslash before a line break continues the command, including between
-  the flag and its argument (`-u \` then `admin:…` on the next line). A line
-  break inside quotes does not end the command, so a multi-line `-d '{…}'`
-  body does not hide a later `-u`.
-- An unclosed quote runs to the end of the string, so a `-u` after it is read
-  as part of the quoted text and kept.
+- A curl command spans from the word `curl` to the next line break that does
+  not follow a backslash. A backslash before a line break continues it,
+  including between the flag and its argument (`-u \` then `admin:…` on the
+  next line). Nothing else ends it: quotes are not tracked, and `;`, `|`,
+  `&`, backticks, `)`, sentence ends and words such as `and` or `then` end
+  nothing. So a `;` in a quoted header, an `&` in an unquoted URL query
+  (`curl https://x/api?a=1&b=2 -u admin:…`), an apostrophe in prose
+  (`curl's basic auth`) or a flag described in prose
+  (`Try curl https://api and add -u admin:…`) cannot hide a password.
+- `-u` means something else to other programs (`docker run -u 1000:1000`).
+  A `-u` on a line with no `curl` word, or before the `curl` word on its
+  line, is kept. A `-u` of another command later on the same line is
+  **redacted**: `curl https://x && docker run -u 1000:[REDACTED]` and
+  `I ran curl and then ps -u root:[REDACTED]`. This false positive is
+  documented and deliberate. It costs that event its replay eligibility,
+  which is cheaper than a leaked password.
+- The argument is read as one shell word: bare, quoted
+  (`-u 'admin:s3cr3t pass'`), partly quoted (`-u admin:'s3cr3t pass'`) or
+  escaped (`-u admin:p\;ss`). The user and password split at the first `:`
+  of its text, quoted or not, and the quotes around the password are kept so
+  the word stays balanced: `-u "admin:p@ss;w0rd!"` becomes
+  `-u "admin:[REDACTED]"`. A bare word ends only at whitespace, so a
+  trailing `.` or backtick goes with the password.
+- A quote that does not close before the line ends is redacted to the end
+  of the line, and no further: `curl -u 'admin:hunter2 and see.` loses
+  everything after `admin:` on that line, and the next line is kept.
+- Known gap: a quoted argument that spans lines ends the command early,
+  because quotes are not tracked. In `curl -d '{` + line break + `…}' -u
+  admin:…` the `-u` is on a later line, so its password is kept. Put `-u`
+  before a multi-line body, or use a netrc file, to keep it out of captures.
 
 **Credential-named header pairs.** In an object with `name` and `value` keys,
 as HTTP headers are often recorded, a credential-named `name` (`Authorization`,
@@ -171,7 +179,8 @@ Some forms have no floor, because the context leaves no innocent reading:
 
 - A JSON-encoded pair (`"password": "x"`) and an escaped JSON pair
   (`\"password\": \"x\"`) have any non-empty value removed.
-- A URL userinfo password and a curl `-u` password are removed at any length.
+- A URL userinfo password and a curl `-u` password are removed at any length,
+  up to the 4096-character bound below.
 - `Basic` credentials after `Authorization`: any value of 4 or more base64
   characters on the same line is removed. Only spaces and tabs may follow
   `Basic`, so a bare `Authorization: Basic` at the end of a line leaves the
@@ -183,7 +192,9 @@ and a value beyond a bound is not fully removed:
 - A quoted value longer than 4096 characters is kept whole, because its
   closing quote is out of reach. A bare value longer than 4096 characters, and
   a `Basic` credential longer than 4096 base64 characters, lose their first
-  4096 characters and keep the rest.
+  4096 characters and keep the rest. So does a curl `-u` password longer
+  than 4096 characters, quoted or not, and an unclosed quote in a `-u`
+  argument removes at most 4096 characters after the `:`.
 - A name longer than 128 characters, or more than 16 spaces or tabs on either
   side of the `=` or `:`, is not recognised as a named assignment.
 - A YAML block header indented more than 64 columns (before any list dash), or
@@ -207,10 +218,11 @@ such as long runs of `a="`, unterminated quotes, repeated block headers,
 deep indentation, long query strings, many `a=b&` pairs and nested `x=y=z`
 chains, and 1 MB runs of repeated `curl -u`, `'password': '`,
 `\"password\": \"` and `headers["Authorization"] = "Basic `, unclosed quotes
-after `curl`, and `curl` words with no command end. The curl rule reads each
-command once, in one pass of a quote-tracking state machine rather than a
-regex, and looks for the next `curl` only after the end of the previous
-command. The last scan for names inside innocent values
+after `curl`, long runs of backslash-continued lines and of user flags, and
+`curl` words on every line. The curl rule finds each curl line's end with one
+search for a line break, reads each user flag's argument once, resumes the
+flag search after that argument, and looks for the next `curl` only after the
+end of the line. The last scan for names inside innocent values
 reads each name once: an innocent one resumes the scan after its `=` or `:`, and a value is read only
 after a credential name.
 

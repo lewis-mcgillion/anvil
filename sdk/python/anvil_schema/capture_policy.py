@@ -165,14 +165,17 @@ _ESCAPED_QUOTED_ASSIGNMENT = re.compile(
 # `--user user:password`, `--user=user:password` and combined short flags
 # such as `-sSu`), with the argument bare, quoted or partly quoted. `-u` means
 # something else to other programs (`docker run -u 1000:1000`), so the flag
-# only counts inside a curl command. The command is read as shell words by
-# `_redact_curl_users`, a character walk rather than a regex, so quoting
-# decides where it ends. The user is kept; an argument without a `:` names no
-# password and is kept whole.
+# only counts after a `curl` word on the same line: from that word to the next
+# line break that does not follow a backslash. Nothing else ends the command,
+# not quotes, `;`, `|`, `&`, backticks or prose, so the rule fails closed: a
+# `-u` of another command later on the line is redacted too. The user is
+# kept; an argument without a `:` names no password and is kept whole.
 _CURL = re.compile(r"(?<![\w-])curl(?![\w-])")
 # A short-flag word whose last flag is `u`. Only curl's flags that take no
 # argument may come before it: in `-ou`, `u` is `-o`'s file name.
-_CURL_USER_FLAG = re.compile(r"-[sSvkLiIfgGnNOjJlqR]*u|--user(?==|$)")
+_CURL_USER_FLAG = re.compile(
+    r"(?<![^\s`])(?:-[#:0-6aBfgGIijJklLMnNOpqRsSvVZ]*u|--user(?=[=\s\\]|$))")
+_CURL_PASSWORD_LIMIT = 4096
 # The header line of a YAML block scalar, `name: |` or `name: >-`, whose value
 # is the lines below it indented past the name's column. For a list item
 # (`- name: |`) that column is after the dash, not before it. The header is
@@ -206,88 +209,69 @@ def _redact_escaped_value(match: re.Match[str]) -> str:
 
 
 _QUOTES = "'\""
-_COMMAND_ENDS = frozenset(";|&`)\n")
-# Unquoted connectives that end a curl command written in prose, as in
-# `I ran curl and then ps -u root:wheel`. No curl argument is one of these
-# words on its own.
-_PROSE_CONNECTIVES = frozenset({"and", "then", "or", "but"})
 
 
-def _curl_words(value: str, start: int) -> tuple[list[tuple[int, int, int, str]], int]:
-    """Read the shell words of the command that starts at `start`.
+def _line_end(value: str, start: int) -> int:
+    """Where the line that holds `start` ends: its first line break that does
+    not follow a backslash (`\\\n` or `\\\r\n` continues it)."""
+    while (newline := value.find("\n", start)) >= 0:
+        if value[newline - 1:newline] != "\\" and value[newline - 2:newline] != "\\\r":
+            return newline
+        start = newline + 1
+    return len(value)
 
-    Returns each word as `(start, end, colon, quote)` and where the command
-    ends. `colon` is the position of the word's first literal `:` (-1 if it
-    has none) and `quote` the quote open at that `:`. Quotes and backslash
-    escapes are honoured, so a `;` inside `'...'` does not end the command.
-    It ends at an unquoted, unescaped line break, `;`, `|`, `&` (not one in a
-    redirection such as `2>&1`), backtick or `)`, or at a sentence end in
-    prose: a `.` followed by spaces and a letter, or a word such as `and` or
-    `then`. A backslash before a line
-    break continues the command. Every character is read once, apart from the
-    spaces after a `.`, which are read once more; so the walk is linear.
+
+def _skip_blanks(value: str, index: int, end: int) -> int:
+    """The first position from `index` that is not a blank or a continuation."""
+    while index < end:
+        if value[index] in " \t\r":
+            index += 1
+        elif value.startswith("\\\n", index):
+            index += 2
+        elif value.startswith("\\\r\n", index):
+            index += 3
+        else:
+            break
+    return index
+
+
+def _shell_word(value: str, start: int, end: int) -> tuple[int, int, str, bool]:
+    """Read the shell word at `start`, no further than `end`.
+
+    Returns where the word stops, the position of its first literal `:` (-1
+    if none), the quote open at that `:`, and whether the word is cut short:
+    by a quote still open at `end`, or by the bound of
+    `_CURL_PASSWORD_LIMIT` characters after the `:`. Each character is read
+    once.
     """
-    words: list[tuple[int, int, int, str]] = []
-    length = len(value)
-    quote = ""
-    word_start = colon = -1
-    colon_quote = ""
+    quote = colon_quote = ""
+    colon = -1
     index = start
-    while index < length:
+    while index < end:
         char = value[index]
         if quote == "'":
             if char == "'":
                 quote = ""
-            elif char == ":" and colon < 0:
-                colon, colon_quote = index, quote
-            index += 1
-            continue
-        if char == "\\":
-            following = value[index + 1:index + 3]
-            if following[:1] == "\n" or following == "\r\n":
-                # A continuation joins the lines without adding a character.
-                index += 1 + (2 if following == "\r\n" else 1)
-                continue
-            if word_start < 0:
-                word_start = index
-            if following[:1] == ":" and colon < 0:
+        elif char == "\\":
+            if colon < 0 and value[index + 1:index + 2] == ":":
                 colon, colon_quote = index + 1, quote
-            index += 2
+                end = min(end, colon + 1 + _CURL_PASSWORD_LIMIT)
+            index += 3 if value.startswith("\r\n", index + 1) else 2
             continue
-        if quote == '"':
+        elif quote == '"':
             if char == '"':
                 quote = ""
-            elif char == ":" and colon < 0:
-                colon, colon_quote = index, quote
-            index += 1
-            continue
-        if char in _COMMAND_ENDS and not (
-                char == "&" and (value[index - 1:index] == ">" or value[index + 1:index + 2] == ">")):
-            break
-        if char == "." and value[index + 1:index + 2] in (" ", "\t"):
-            after = index + 1
-            while after < length and value[after] in " \t":
-                after += 1
-            if after < length and value[after].isalpha():
-                break
-        if char in " \t\r":
-            if word_start >= 0:
-                if value[word_start:index] in _PROSE_CONNECTIVES:
-                    return words, word_start
-                words.append((word_start, index, colon, colon_quote))
-                word_start = colon = -1
-            index += 1
-            continue
-        if word_start < 0:
-            word_start = index
-        if char in _QUOTES:
+        elif char in " \t\r\n":
+            return index, colon, colon_quote, False
+        elif char in _QUOTES:
             quote = char
-        elif char == ":" and colon < 0:
-            colon, colon_quote = index, ""
+        if char == ":" and colon < 0:
+            colon, colon_quote = index, quote
+            end = min(end, colon + 1 + _CURL_PASSWORD_LIMIT)
         index += 1
-    if word_start >= 0:
-        words.append((word_start, index, colon, colon_quote))
-    return words, index
+    stop = min(index, end)
+    cut = bool(quote) or (colon >= 0 and stop == colon + 1 + _CURL_PASSWORD_LIMIT)
+    return stop, colon, colon_quote, cut
 
 
 def _closes_before_end(password: str) -> bool:
@@ -321,31 +305,29 @@ def _password_replacement(password: str, quote: str) -> str:
 def _redact_curl_users(value: str) -> str:
     """Replace the password in every curl `-u user:password` argument.
 
-    Each command is walked once by `_curl_words`, and the scan for the next
-    `curl` resumes where the previous command ended, so the scan stays linear.
+    Each line from a `curl` word to its end is searched once for user flags,
+    each flag's argument is read once by `_shell_word`, and the search for the
+    next `curl` resumes at the end of the line, so the scan stays linear.
     """
     parts: list[str] = []
     position = search_from = 0
     while (curl := _CURL.search(value, search_from)) is not None:
-        words, end = _curl_words(value, curl.end())
-        expect_value = False
-        for word_start, word_end, colon, colon_quote in words:
-            if expect_value:
-                value_start, expect_value = word_start, False
-            elif (flag := _CURL_USER_FLAG.match(value, word_start, word_end)) is not None:
-                assigned = value[flag.end():flag.end() + 1] == "="
-                value_start = flag.end() + assigned
-                if value_start == word_end and not assigned:
-                    expect_value = True
-                    continue
+        line_end = _line_end(value, curl.end())
+        index = curl.end()
+        while (flag := _CURL_USER_FLAG.search(value, index, line_end)) is not None:
+            if value[flag.end():flag.end() + 1] == "=":
+                value_start = flag.end() + 1
             else:
-                continue
-            if colon < value_start or not value[colon + 1:word_end].strip(_QUOTES):
+                value_start = _skip_blanks(value, flag.end(), line_end)
+            word_end, colon, colon_quote, cut = _shell_word(value, value_start, line_end)
+            index = max(word_end, flag.end())
+            if colon < 0 or not value[colon + 1:word_end].strip(_QUOTES):
                 continue
             parts.append(value[position:colon + 1])
-            parts.append(_password_replacement(value[colon + 1:word_end], colon_quote))
+            parts.append(MARKER if cut else
+                         _password_replacement(value[colon + 1:word_end], colon_quote))
             position = word_end
-        search_from = max(end, curl.end())
+        search_from = line_end
     if not parts:
         return value
     parts.append(value[position:])
