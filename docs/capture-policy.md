@@ -132,7 +132,11 @@ quotes, brackets, commas and markup do not hide it: the exec form
 `HEALTHCHECK CMD ["curl", "-u", "admin:…"]`, prose such as
 `'-u admin:…'` or `(-u admin:…)`, and shell spellings such as
 `curl "-u" admin:…` and `curl "--user=admin:…"` are all redacted. The word
-`curl` matches in any case (`Curl`, `CURL`).
+`curl` matches in any case (`Curl`, `CURL`). In a JSON-encoded string or a
+Python repr, a line break or tab is the two characters `\n`, `\r` or `\t`, so
+a word also starts right after one of them: a multi-line script such as
+`"cd /app\ncurl -u admin:…"` in tool arguments is redacted. As an encoded
+string has no real line break, its whole value counts as one curl line.
 
 The flag counts only on a curl line, and the line rule fails closed:
 
@@ -214,7 +218,10 @@ and a value beyond a bound is not fully removed:
   continuation, nor a command recorded as structured data where each word is
   a separate string value (a JSON array `["curl", "-u", "admin:…"]` sent as
   an array, not as text), since each value is read on its own. The same list
-  written in one text value, as in a Dockerfile line, is redacted.
+  written on one line of text, as in a Dockerfile line, is redacted, but a
+  list spread over several lines is not: a pretty-printed JSON array or a
+  YAML block list (`- curl` / `- -u` / `- admin:…`) keeps the password,
+  because the flag is not on the `curl` word's line.
   A curl command inside a JSON-encoded string reads `\"` as an escaped
   quote, so a quoted password holding a space (`-u \"admin:s3cr3t pass\"`)
   keeps the part after the space.

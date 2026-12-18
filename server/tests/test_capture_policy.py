@@ -967,6 +967,24 @@ class TestCurlCommandScope:
         assert "s3cr3tpass" not in result["content"] and "admin:" in result["content"]
         assert redacted == ["/content"]
 
+    @pytest.mark.parametrize("command", [
+        "cd /app\ncurl -u admin:s3cr3tpass https://x",
+        "set -e\n\tcurl -fsS -u admin:s3cr3tpass https://x",
+        "#!/bin/sh\ncurl --user admin:s3cr3tpass https://x",
+        "curl https://x \\\n-u admin:s3cr3tpass",
+        "curl https://x\t-u admin:s3cr3tpass",
+        "echo hi\r\ncurl -u admin:s3cr3tpass https://x",
+    ])
+    def test_a_multi_line_command_inside_an_encoded_string(self, command):
+        """#483 review 4: in JSON or a repr a line break or tab before `curl`
+        or `-u` is the two characters `\\n` or `\\t`, which do not hide it."""
+        import json
+
+        for encoded in (json.dumps({"command": command}), repr(command)):
+            result, redacted = enforce("tool.requested", {"arguments": encoded})
+            assert "s3cr3tpass" not in result["arguments"], encoded
+            assert "admin:" in result["arguments"] and redacted == ["/arguments"]
+
     @pytest.mark.parametrize("text, expected", [
         ("curl -u \radmin:s3cr3tpass https://x", f"curl -u \radmin:{MARKER} https://x"),
         ("curl -u \\\r\n admin:s3cr3tpass https://x",

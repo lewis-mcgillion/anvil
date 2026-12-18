@@ -170,14 +170,18 @@ _ESCAPED_QUOTED_ASSIGNMENT = re.compile(
 # not quotes, `;`, `|`, `&`, backticks or prose, so the rule fails closed: a
 # `-u` of another command later on the line is redacted too. The user is
 # kept; an argument without a `:` names no password and is kept whole.
-_CURL = re.compile(r"(?<![\w-])curl(?![\w-])", re.IGNORECASE)
+# In a JSON-encoded string or a repr, a line break or tab before a word is
+# the two characters `\n`, `\r` or `\t`. Their letter must not hide the word,
+# so a word also starts right after one of them.
+_WORD_START = r"(?:(?<![\w-])|(?<=\\[nrt]))"
+_CURL = re.compile(_WORD_START + r"curl(?![\w-])", re.IGNORECASE)
 # A short-flag word whose last flag is `u`. Only curl's flags that take no
 # argument may come before it: in `-ou`, `u` is `-o`'s file name. A flag
 # starts wherever no word character or dash comes right before it, so a
 # quote, bracket, comma or markup does not hide it: `["curl", "-u", ...]`,
 # `'-u admin:pw'`, `(-u admin:pw)` and `curl "-u" admin:pw` all count.
 _CURL_USER_FLAG = re.compile(
-    r"(?<![\w-])(?:-[#:0-6aBfgGIijJklLMnNOpqRsSvVZ]*u|--user(?=[=\s\\\"']|$))")
+    _WORD_START + r"(?:-[#:0-6aBfgGIijJklLMnNOpqRsSvVZ]*u|--user(?=[=\s\\\"']|$))")
 _CURL_PASSWORD_LIMIT = 4096
 # The header line of a YAML block scalar, `name: |` or `name: >-`, whose value
 # is the lines below it indented past the name's column. For a list item
