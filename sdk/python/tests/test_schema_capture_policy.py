@@ -1369,3 +1369,101 @@ class TestNestedValuesAreFollowedThroughTheOtherRules:
                                                                                secrets):
         result = enforce("x", {"v": text})[0]["v"]
         assert [secret for secret in secrets if secret in result] == []
+
+
+def _redact_values_without_shortcuts(value: str) -> str:
+    """`_redact_values` with every stage run on every input: the nested values
+    (stage 0), every rule as it ran before #484 (stage 1) and the `''`
+    readings (stage 2)."""
+    from anvil_schema import capture_policy as policy
+
+    spans = policy._nested_value_spans(value)
+    for rule in policy._FIRST_STAGE:
+        edits = rule(value)
+        if edits:
+            if spans:
+                spans = policy._map_spans(spans, policy._narrowed(value, edits))
+            value = policy._apply_edits(value, edits)
+    if spans:
+        value = policy._replace_spans(value, spans)
+    return policy._redact_doubled_quotes(value)
+
+
+class TestOrdinaryTextSkipsTheReadingsThatCannotMatch:
+    """The SDK gives the server one second to take a batch, and #484's
+    readings made ordinary text, which they can never match, about 30% slower
+    to check. A nested value and every `''` reading need a credential name
+    followed by `:` or `=`, and the `''` assignment readings need a `'`, so
+    text without them skips those readings. The result is the same."""
+
+    ORDINARY = [
+        "000001" + "x" * 10000,
+        json.dumps({"query": "latest quarterly revenue", "limit": 20,
+                    "filters": {"region": "emea", "tags": ["finance", "q3"]}}),
+        "2026-12-18T10:22:31Z INFO request_id=4f1c2a9b method=GET path=/v1/runs status=200 "
+        "duration_ms=41 user_agent=Mozilla/5.0 (X11; Linux x86_64) cache=hit",
+        "Here is a summary: the agent read the files and it's done. Next steps: run the tests.\n"
+        "1. Check the logs.\n2. Don't deploy on Friday, it's 'risky'.",
+    ]
+    ORDINARY_IDS = ["large-event", "tool-arguments", "log-line", "model-response"]
+
+    @pytest.mark.parametrize("text", ORDINARY, ids=ORDINARY_IDS)
+    def test_text_without_a_credential_name_skips_the_nested_and_doubled_quote_readings(
+            self, text, monkeypatch):
+        from anvil_schema import capture_policy as policy
+        expected = _redact_values_without_shortcuts(text)
+
+        def unreachable(value):
+            raise AssertionError("a reading that cannot match ran")
+
+        monkeypatch.setattr(policy, "_nested_value_spans", unreachable)
+        monkeypatch.setattr(policy, "_redact_doubled_quotes", unreachable)
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected == text and redacted == []
+
+    @pytest.mark.parametrize("text", [
+        "password=abcdefgh and token: Xsecretvalue",
+        '{"api_key": "Xsecretvalue", "user": "bob", "note": "token=Xsecretvalue"}',
+        "export PGPASSWORD=Xsecretvalue; curl -u admin:Xsecretvalue https://x",
+    ])
+    def test_text_without_a_single_quote_skips_the_doubled_quote_assignments(self, text,
+                                                                           monkeypatch):
+        from anvil_schema import capture_policy as policy
+        expected = _redact_values_without_shortcuts(text)
+
+        class Unreachable:
+            def sub(self, replace, value):
+                raise AssertionError("a `''` reading ran on text without `'`")
+
+        monkeypatch.setattr(policy, "_DOUBLED_QUOTE_ASSIGNMENT", Unreachable())
+        monkeypatch.setattr(policy, "_DOUBLED_QUOTE_REPR_ASSIGNMENT", Unreachable())
+        result = enforce("x", {"v": text})[0]["v"]
+        assert result == expected and "Xsecretvalue" not in result
+
+    @pytest.mark.parametrize("name", [
+        *sorted(CREDENTIAL_WORDS), *(pair.replace(" ", "_") for pair in sorted(CREDENTIAL_PAIRS)),
+        *(f"MY{suffix.upper()}" for suffix in CREDENTIAL_SUFFIXES),
+        "PGPASSWORD", "MYSQL_PWD", "X-Api-Key", "setCookie", "SessionKey", "AUTH", "client_secret",
+        "Proxy-Authorization", "AWS_SECRET_ACCESS_KEY", "Passphrase", "\u212aey_api",
+    ])
+    def test_every_credential_name_still_gets_the_doubled_quote_reading(self, name):
+        text = f"note: x\n{name}: 'it''s Xsecretvalue'"
+        result = enforce("x", {"v": text})[0]["v"]
+        if is_credential_key(name):
+            assert "Xsecretvalue" not in result
+        assert result == _redact_values_without_shortcuts(text)
+
+    @pytest.mark.parametrize("text", [
+        *ORDINARY,
+        "password: 'it''s Xsecretvalue'", "api_key: 'don''t-leak-me'",
+        "a='api_key: token='chbsecret'", "{'password': 'it''s Xsecretvalue'}",
+        "api_key: token=\"Xsecretvalue\" tail", "token: " + "y" * 5000 + " tail",
+        "token: " + "y" * 5000 + "\ntoken: '" + "z" * 5000, "tokenizer: 'it''s fine'",
+        "{\"log\": \"line1\\napi_key: hunter22xyz\"}", "PASSWORD=abcdefgh ''",
+        "secret=\"abc\" 'x''y'",
+        "https://h/p?access_token=abcdefghij&page=2", "Authorization: Basic dXNlcjpwYXNz",
+        "token= [REDACTED]" + "q" * 4100, "\u212aEY=abcdefgh", "api\u212aey: 'it''s Xsecretvalue'",
+    ], ids=lambda text: repr(text[:40]))
+    def test_the_result_is_the_same_as_running_every_reading(self, text):
+        from anvil_schema import capture_policy as policy
+        assert policy._redact_values(text) == _redact_values_without_shortcuts(text)

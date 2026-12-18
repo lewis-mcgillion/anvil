@@ -549,6 +549,22 @@ _FIRST_STAGE = (
 )
 
 
+def _as_text_rule(rule: Any) -> Any:
+    """A rule of `_FIRST_STAGE` as a function from text to text, for text
+    with no nested value to follow: `pattern.sub` itself for a regex rule,
+    which gives the same text as its edits applied."""
+    if isinstance(rule, functools.partial) and rule.func is _sub_edits:
+        pattern, replace = rule.args
+        return functools.partial(pattern.sub, replace)
+    return lambda value: _apply_edits(value, rule(value))
+
+
+# `_FIRST_STAGE` without its last rule, `_hidden_assignment_edits`, as text
+# functions. `_redact_values` runs these when it has no nested value to follow,
+# and the last rule as edits, to know whether it made one.
+_FIRST_STAGE_TEXT = tuple(_as_text_rule(rule) for rule in _FIRST_STAGE[:-1])
+
+
 # The second stage of `_redact_values` (#484). It runs over the first stage's
 # output and only replaces more text with the marker, so it keeps every
 # redaction the first stage made: interleaving these readings with the first
@@ -769,10 +785,35 @@ def _redact_doubled_quote_hidden_assignments(value: str) -> str:
 
 
 def _redact_doubled_quotes(value: str) -> str:
-    """The second stage of `_redact_values`, over the first stage's output."""
-    value = _DOUBLED_QUOTE_REPR_ASSIGNMENT.sub(_redact_doubled_quote_repr_value, value)
-    value = _DOUBLED_QUOTE_ASSIGNMENT.sub(_redact_doubled_quote_value, value)
+    """The second stage of `_redact_values`, over the first stage's output.
+
+    Both assignment readings start their value with a `'`, so text without
+    one skips them.
+    """
+    if "'" in value:
+        value = _DOUBLED_QUOTE_REPR_ASSIGNMENT.sub(_redact_doubled_quote_repr_value, value)
+        value = _DOUBLED_QUOTE_ASSIGNMENT.sub(_redact_doubled_quote_value, value)
     return _redact_doubled_quote_hidden_assignments(value)
+
+
+# Every credential name (`is_credential_key`) holds one of these, in any
+# letter case: each credential word and each word ending in a credential
+# suffix holds one, and so does the last word of each credential pair. A
+# nested value and every reading of the second stage start at a credential
+# name followed by `:` or `=`, so text without both cannot match them, and
+# skips them. Most text an agent records is like that.
+_CREDENTIAL_NAME_PARTS = ("auth", "token", "secret", "pass", "credential", "cookie", "key",
+                          "bearer", "pwd")
+
+
+def _may_hold_credential_assignment(value: str) -> bool:
+    if ":" not in value and "=" not in value:
+        return False
+    lowered = value.lower()
+    for part in _CREDENTIAL_NAME_PARTS:
+        if part in lowered:
+            return True
+    return False
 
 
 def _redact_values(value: str) -> str:
@@ -788,17 +829,36 @@ def _redact_values(value: str) -> str:
     cannot hide anything those rules read inside it. Stage 2
     (`_redact_doubled_quotes`) then reads single-quoted values with `''` as an
     escape, and only replaces more text.
+
+    Stages 0 and 2 are skipped where they cannot match
+    (`_may_hold_credential_assignment`). Without a `'`, stage 2 reads a
+    credential's value as the last rule of stage 1 does, or not at all
+    (`_redact_doubled_quote_hidden_assignments`), so when that rule made no
+    edit and stage 0 found nothing, stage 2 has nothing to do either. With no
+    nested value to follow, stage 1 needs no edits: its rules run as text
+    functions (`_FIRST_STAGE_TEXT`), and only the last reports its edits.
     """
-    spans = _nested_value_spans(value)
-    for rule in _FIRST_STAGE:
-        edits = rule(value)
-        if edits:
-            if spans:
-                spans = _map_spans(spans, _narrowed(value, edits))
-            value = _apply_edits(value, edits)
+    original = value
+    may_match = _may_hold_credential_assignment(value)
+    spans = (_nested_value_spans(value) if may_match and ("'" in value or '"' in value)
+             else [])
     if spans:
+        for rule in _FIRST_STAGE:
+            edits = rule(value)
+            if edits:
+                spans = _map_spans(spans, _narrowed(value, edits))
+                value = _apply_edits(value, edits)
         value = _replace_spans(value, spans)
-    return _redact_doubled_quotes(value)
+    else:
+        for text_rule in _FIRST_STAGE_TEXT:
+            value = text_rule(value)
+        edits = _FIRST_STAGE[-1](value)
+        if not edits and "'" not in value:
+            return value
+        value = _apply_edits(value, edits)
+    if value != original:
+        may_match = _may_hold_credential_assignment(value)
+    return _redact_doubled_quotes(value) if may_match else value
 
 
 def _is_credential_header(value: dict) -> bool:

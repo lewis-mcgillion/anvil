@@ -303,6 +303,20 @@ and a value beyond a bound is not fully removed:
   quote, so a quoted password holding a space (`-u \"admin:s3cr3t pass\"`)
   keeps the part after the space.
 
+Stages 0 and 2 are skipped where they cannot match, so text that holds no
+credential assignment costs what it did before `''` became an escape. That is
+most of what an agent records: a server must take an SDK batch of a few
+megabytes within the SDK's one-second request timeout. Every credential name
+holds `auth`, `token`, `secret`, `pass`, `credential`, `cookie`, `key`,
+`bearer` or `pwd` in some letter case, and every nested value and stage-2
+reading starts at a name followed by `:` or `=`. Text without both skips
+stages 0 and 2. With no nested value to follow, stage 1 runs as plain text
+replacements, without tracking positions. Text
+with no quote skips stage 0, and text with no `'` skips stage 2's first two
+readings. Without a `'`, stage 2's last scan reads values as stage 1's last
+rule does, so when that rule replaced nothing and stage 0 found nothing, stage
+2 is skipped too. The result is the same either way.
+
 Every pattern is bounded, so scanning stays linear in the length of the string
 however it is crafted. YAML blocks are walked line by line rather than with a
 regex, and each scan resumes after the lines it walked. The tests in
