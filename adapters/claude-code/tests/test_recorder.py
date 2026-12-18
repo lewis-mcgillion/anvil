@@ -832,6 +832,32 @@ def test_version_support_malformed(version):
     assert version_support(version) == "unsupported"
 
 
+LONG_DIGITS = "9" * 5000  # past Python's 4300-digit int conversion limit
+
+
+def short_id(value: object) -> str:
+    return repr(value)[:24]
+
+
+@pytest.mark.parametrize("version", [
+    "2.1." + LONG_DIGITS, LONG_DIGITS + ".0.0", "2." + LONG_DIGITS + ".0", "1." + LONG_DIGITS + ".0",
+    "..", "2..348", ".1.348", "2.1.", "+2.1.348", "-2.1.348", "2.-1.348", "2.1.+349", "2.1.348 ",
+    "\t2.1.348", "2 .1.348", "\uff12.1.0", "2.\u0661.349", "2.2.0-beta.1", "3.0.0-rc.1", "2.2.0+build.5",
+    b"2.1.348", bytearray(b"2.1.348"), True, object()], ids=short_id)
+def test_version_support_never_raises_on_odd_input(version):
+    assert version_support(version) == "unsupported"
+
+
+@pytest.mark.parametrize("version", ["2.1.999999999", "999999999.0.0", "2.999999999.0"])
+def test_version_support_accepts_parts_of_up_to_nine_digits(version):
+    assert version_support(version) == "unverified"
+
+
+@pytest.mark.parametrize("version", ["2.1.1000000000", "1000000000.0.0", "2.1000000000.0"])
+def test_version_support_refuses_parts_of_ten_digits_or_more(version):
+    assert version_support(version) == "unsupported"
+
+
 @pytest.mark.parametrize("version", VERIFIED_CLAUDE_CODE)
 def test_a_verified_version_uploads_a_complete_run_without_a_version_gap(tmp_path, version):
     with LocalAnvil(KEY) as anvil:
@@ -895,6 +921,19 @@ def test_a_malformed_version_is_not_uploaded(tmp_path, version):
     # The local gap holds no transcript content, not even the version string. Its
     # timestamp is left out: "19.953" contains "9.9", which made this test flaky.
     assert version not in json.dumps({k: v for k, v in gap.items() if k != "detected_at"})
+
+
+@pytest.mark.parametrize("version", ["2.1." + LONG_DIGITS, LONG_DIGITS + ".0.0", "2..348",
+                                     "+2.1.348", " 2.1.348", "\uff12.1.0", "2.2.0-beta.1"], ids=short_id)
+def test_an_odd_version_takes_the_unsupported_path_not_a_crash(tmp_path, version):
+    with LocalAnvil(KEY) as anvil:
+        env = config(tmp_path, anvil.url)
+        result = upload_buffer(record_session(tmp_path, env, version=version), env)
+    assert anvil.requests == []
+    assert result["state"] == "capture_gap" and result["run_id"] is None
+    [gap] = gaps(env)
+    assert gap["reason"] != "sdk_crash"
+    assert gap["detail"] == "unsupported Claude Code version"
 
 
 def test_missing_hook_evidence_becomes_a_gap_and_seals_incomplete(tmp_path):

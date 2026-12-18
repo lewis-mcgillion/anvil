@@ -31,7 +31,12 @@ treats the session by `anvil_claude_code.version_support`:
 | On the verified list | Recorded and uploaded as described below |
 | A plain `major.minor.patch` newer than `2.1.348` (`MINIMUM_CLAUDE_CODE`) but not on the list, including one between two verified versions | Recorded and uploaded the same way, with one more `capture.gap` (the unverified-version gap, below). The run is sealed incomplete |
 | Older than `2.1.348` | Not uploaded. A local capture gap says `unsupported Claude Code version` |
-| Missing, or not a plain `major.minor.patch` of ASCII digits without leading zeros (`v2.1.351`, `2.1.351-beta.1`, `2.1`) | Not uploaded, with the same local gap |
+| Missing, not a string, or not a plain `major.minor.patch` of ASCII digits without leading zeros and at most nine digits a part (`v2.1.351`, `2.1.351-beta.1`, `2.1`, ` 2.1.351`, `2.1.1000000000`) | Not uploaded, with the same local gap |
+
+A pre-release or build version is not a plain `major.minor.patch`, so it is
+`unsupported` whatever it is a pre-release of: `2.1.351-beta.1` of a verified
+version and `2.2.0-beta.1` of a newer one alike are not uploaded.
+`version_support` never raises: any value it cannot classify is `unsupported`.
 
 The unverified-version gap is the run's first event after `run.started`:
 
@@ -817,10 +822,13 @@ a tool call, several at the end, in a resumed session) and a redacted reason.
 
 Unit tests in `tests/test_recorder.py` cover `version_support` for every
 verified version, newer unverified versions, older versions and malformed
-strings (prefixes, suffixes, leading zeros, non-ASCII digits, non-strings), and
-upload a session with each: a verified version is sealed complete with no gap,
-a newer unverified one is sealed incomplete with the version gap first, and an
-older or malformed one sends nothing and leaves a local gap.
+strings (prefixes, suffixes, leading zeros, non-ASCII digits, non-strings,
+empty parts, signs, whitespace, pre-releases, parts over nine digits or past
+Python's int conversion limit), and upload a session with each: a verified
+version is sealed complete with no gap, a newer unverified one is sealed
+incomplete with the version gap first, and an older or malformed one sends
+nothing and leaves a local `unsupported Claude Code version` gap, never an
+`sdk_crash` one.
 
 `tests/test_plugin.py` drives real `claude` binaries. Every test runs once for
 each version in `VERIFIED_CLAUDE_CODE`, against an installed binary of that
