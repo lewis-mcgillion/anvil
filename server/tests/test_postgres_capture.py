@@ -230,7 +230,9 @@ class HeldFirstBatchTransport:
     Every request gets a fixed, generous socket timeout rather than the one the
     exporter asks for, so whether a batch is accepted never depends on how fast
     this machine ingests it. The timeouts the exporter asked for are recorded,
-    so a test can still check them exactly (issue #492).
+    so a test can still check them exactly (issue #492). The idempotency key
+    of every batch attempt is recorded before it is sent, so an attempt that
+    raised, as a client timeout does, is counted too.
     """
 
     TIMEOUT = 120.0
@@ -246,15 +248,16 @@ class HeldFirstBatchTransport:
 
     def post(self, path, body, idempotency_key, timeout):
         batch = path.split("?")[0].endswith("events:batch")
-        if batch and not self.statuses:
-            assert self.release.wait(60)
+        if batch:
+            if not self.keys:
+                assert self.release.wait(60)
+            self.keys.append(idempotency_key)
         response = self.inner.post(path, body, idempotency_key, self.TIMEOUT)
         if batch:
             self.statuses.append(response.status)
             self.sizes.append(len(json.loads(body)["events"]))
             self.bodies.append(len(body))
             self.timeouts.append(timeout)
-            self.keys.append(idempotency_key)
         return response
 
 
@@ -284,8 +287,9 @@ async def test_sdk_batches_of_large_events_fit_the_servers_batch_limit(engine, m
     statuses, sizes = transport.statuses, transport.sizes
     assert 413 not in statuses, statuses
     assert set(statuses) == {200}, statuses
-    # One request per batch: no attempt timed out or was retried.
-    assert len(set(transport.keys)) == len(transport.keys), sizes
+    # Each batch was attempted exactly once: no attempt raised, timed out or
+    # was retried, and every attempt got a response.
+    assert len(set(transport.keys)) == len(transport.keys) == len(statuses), (transport.keys, sizes)
     assert sum(sizes) == 902, sizes
     assert max(sizes) > 300, sizes  # A batch near the 4 MiB boundary was formed.
     assert max(transport.bodies) > 3.5 * 1024 * 1024, transport.bodies

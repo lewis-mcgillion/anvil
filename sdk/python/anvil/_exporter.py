@@ -26,10 +26,11 @@ SERVER_EVENT_OVERHEAD = 64
 
 
 #: Default seconds of request timeout per MiB of request body. Measured on the
-#: in-process server with PostgreSQL (issue #492), ingesting a full 4 MiB batch
-#: of realistic events takes up to about 0.46 s per MiB at p95, most of it in
-#: the mandatory redaction pass. Two seconds per MiB leaves over four times
-#: that for a loaded server or a slower policy.
+#: in-process server with PostgreSQL (issue #492), ingesting a batch of
+#: realistic events with a body of at least 3,500,000 bytes takes up to about
+#: 0.46 s per MiB at p95, most of it in the mandatory redaction pass. Two
+#: seconds per MiB leaves over four times that for such a batch on a loaded
+#: server or with a slower policy. Smaller batches were not measured.
 REQUEST_TIMEOUT_PER_MIB = 2.0
 
 
