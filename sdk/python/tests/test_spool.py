@@ -366,6 +366,29 @@ class TestRecoveryAndDrain:
                 for e in json.loads(body)["events"]] == ids
         assert spool.status.records == 0
 
+    def test_a_backlog_of_large_events_drains_in_batches_the_server_accepts(
+            self, tmp_path) -> None:
+        spool = Spool(SpoolConfig(directory=tmp_path / "spool",
+                                  max_bytes=32 * 1024 * 1024, max_records=100))
+        run = uuid7()
+        # Twenty of these, comma-joined in the envelope, sit 12 bytes under
+        # 4 MiB of SDK wire bytes; the server's measure is 23 bytes more each.
+        per_event = (4 * 1024 * 1024 - 12) // 20 - 1
+        ids = []
+        for _ in range(45):
+            item = event(run)
+            size = len(json.dumps(item, separators=(",", ":")).encode())
+            item["payload"]["content"] += "x" * (per_event - size)
+            assert spool.store(item)
+            ids.append(item["event_id"])
+
+        transport = _Accepting()
+        assert spool.drain(transport) == len(ids)
+        batches = [json.loads(body)["events"] for _, body, _, _ in transport.calls]
+        assert [e["event_id"] for batch in batches for e in batch] == ids
+        for batch in batches:
+            assert sum(_server_measured_bytes(e) for e in batch) <= 4 * 1024 * 1024
+
     def test_a_drain_uses_a_fresh_idempotency_key_per_batch(self, spool) -> None:
         for _ in range(2):
             spool.store(event())
@@ -571,6 +594,17 @@ def _wait_for(condition) -> None:
         if time.monotonic() > deadline:
             raise AssertionError("condition not reached")
         time.sleep(0.005)
+
+
+def _server_measured_bytes(event: dict) -> int:
+    """Bytes the server counts for one event: its own re-serialization of every field.
+
+    The server adds ``replay_safe`` and writes microsecond timestamps; it does
+    not escape non-ASCII text, so the payload never grows.
+    """
+    stored = {**event, "occurred_at": event["occurred_at"][:-1] + "000Z",
+              "replay_safe": event.get("replay_safe", False)}
+    return len(json.dumps(stored, ensure_ascii=False, separators=(",", ":")).encode())
 
 
 class _Accepting:

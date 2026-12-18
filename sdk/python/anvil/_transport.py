@@ -36,6 +36,13 @@ class CaptureRejected(CaptureError):
 REJECTIONS = frozenset({400, 409, 422})
 
 
+#: Bytes the server may count per event beyond its SDK encoding. The server
+#: measures each event as its own re-serialization, which adds
+#: ``"replay_safe":false`` (20 bytes) and microsecond timestamps (3 bytes); it
+#: writes text unescaped, so a payload never grows. The rest is headroom.
+SERVER_EVENT_OVERHEAD = 64
+
+
 @dataclass(frozen=True)
 class Response:
     status: int

@@ -13,16 +13,9 @@ from collections import deque
 from dataclasses import dataclass
 
 from ._spool import Spool, SpoolError
-from ._transport import (CaptureError, CaptureIncomplete, Transport, acknowledged, batch_path,
-                         retry_after)
+from ._transport import (SERVER_EVENT_OVERHEAD, CaptureError, CaptureIncomplete, Transport,
+                         acknowledged, batch_path, retry_after)
 from ._types import Event, Sequence, timestamp, uuid7
-
-
-#: Bytes the server may count per event beyond its SDK encoding. The server
-#: measures each event as its own re-serialization, which adds
-#: ``"replay_safe":false`` (20 bytes) and microsecond timestamps (3 bytes); it
-#: writes text unescaped, so a payload never grows. The rest is headroom.
-SERVER_EVENT_OVERHEAD = 64
 
 
 def encode(value: object) -> bytes:
