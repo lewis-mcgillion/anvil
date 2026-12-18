@@ -425,6 +425,44 @@ such as `https://h/p?access_token=…`, can therefore no longer be imported. No
 published fixture or canonical hash changes. See
 [capture-policy.md](capture-policy.md#what-it-removes).
 
+## Server redaction of command, repr and escaped-JSON credentials
+
+The server's mandatory capture policy used to store these credentials in
+cleartext: the password in curl's user flag (`curl -u admin:…`,
+`--user admin:…`), `MYSQL_PWD=…` (and a `MYSQL_PWD` payload key), Python dict
+reprs (`{'password': '…'}`), JSON escaped inside a string
+(`{\"password\": \"…\"}`) and `Basic` credentials after a quoted
+subscript (`headers["Authorization"] = "Basic …"`). It now replaces each
+secret with `[REDACTED]` and keeps the text around it, including the curl
+user and the `Basic` scheme. The scan only adds redactions: nothing the
+policy removed before is kept now. A curl command spans from the word `curl`
+to the next line break that does not follow a backslash; quotes, `;`, `|`,
+`&`, backticks and prose end nothing, so the rule fails closed. Every user
+flag in that span has its password replaced, including a `-u` of another
+command later on the same line (`curl … && docker run -u 1000:[REDACTED]`).
+That is a documented false positive: the event loses replay eligibility. A
+`-u` on a line with no `curl` word, or before the `curl` word on its line
+(`docker run -u 1000:1000`), `curl -u user` without a password, dict-repr
+values under 6 characters, `PWD=` and `headers["Accept"] = "…"` are kept.
+Inside a JSON-encoded string or a repr an encoded `\n` is no line break, so a
+`-u` on an encoded line after one holding `curl` is redacted too.
+A known gap remains: a `-u` after a quoted argument that spans lines
+(`curl -d '{…}' -u …` with line breaks in the body) is on a later line, so
+its password is kept.
+This changes default redaction behavior, which this policy lists as
+breaking, and is made deliberately because a stored credential is a defect,
+not a contract. Events captured from now on that hold these forms are stored
+with `[REDACTED]` and lose replay eligibility. Stored events are not
+rewritten. Local recorder mode applies the same policy, so its recordings
+change the same way.
+
+Verified import applies the same policy and refuses with `400 invalid_request`
+any archive that it would redact (`import_verified_recording`). An archive
+exported before this change that holds one of these forms, such as
+`curl -u admin:…` in a tool's arguments, can therefore no longer be imported.
+No published fixture or canonical hash changes. See
+[capture-policy.md](capture-policy.md#what-it-removes).
+
 ## Replay-safe Claude Agent SDK captures
 
 The Claude Agent SDK adapter (`anvil-claude-agent-sdk` 0.1.0) used to set

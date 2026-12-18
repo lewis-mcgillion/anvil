@@ -783,3 +783,334 @@ class TestRedactionKeepsEverythingMainRedacted:
     def test_url_userinfo_keeps_its_host(self, text, expected):
         result, _ = enforce("tool.requested", {"log": text})
         assert result["log"] == expected
+
+
+class TestCommandAndReprCredentials:
+    """#479: credential shapes from shell commands, Python reprs, escaped
+    JSON and indexed headers that the policy used to store verbatim."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("curl -u admin:s3cr3tpass https://x", f"curl -u admin:{MARKER} https://x"),
+        ("curl --user admin:s3cr3tpass https://x", f"curl --user admin:{MARKER} https://x"),
+        ("curl --user=admin:s3cr3tpass https://x", f"curl --user=admin:{MARKER} https://x"),
+        ("curl -uadmin:s3cr3tpass https://x", f"curl -uadmin:{MARKER} https://x"),
+        ("curl -s -X POST https://x -u 'admin:s3cr3t pass' -d @f",
+         f"curl -s -X POST https://x -u 'admin:{MARKER}' -d @f"),
+        ('run: curl -u "admin:s3cr3tpass" https://x', f'run: curl -u "admin:{MARKER}" https://x'),
+        ("curl https://x \\\n  -u admin:s3cr3tpass \\\n  -d @f",
+         f"curl https://x \\\n  -u admin:{MARKER} \\\n  -d @f"),
+        ("/usr/bin/curl -u admin:pw https://x", f"/usr/bin/curl -u admin:{MARKER} https://x"),
+        ("MYSQL_PWD=hunter2secret", f"MYSQL_PWD={MARKER}"),
+        ("export MYSQL_PWD='hunter2 secret'", f"export MYSQL_PWD='{MARKER}'"),
+        ("{'password': 'hunter2 secret'}", f"{{'password': '{MARKER}'}}"),
+        ("{'user': 'bob', 'api_key': \"it's a secret\"}",
+         f"{{'user': 'bob', 'api_key': \"{MARKER}\"}}"),
+        ('{\\"password\\": \\"hunter2secret\\"}', f'{{\\"password\\": \\"{MARKER}\\"}}'),
+        ('"{\\"user\\":\\"bob\\",\\"client_secret\\":\\"abcdefgh\\"}"',
+         f'"{{\\"user\\":\\"bob\\",\\"client_secret\\":\\"{MARKER}\\"}}"'),
+        ('headers["Authorization"] = "Basic dXNlcjpwYXNzd29yZA=="',
+         f'headers["Authorization"] = "Basic {MARKER}"'),
+        ("headers['Proxy-Authorization']='Basic dXNlcjpwYXNz'",
+         f"headers['Proxy-Authorization']='Basic {MARKER}'"),
+    ])
+    def test_the_secret_is_replaced_and_the_text_around_it_kept(self, text, expected):
+        result, redacted = enforce("message.created",
+                                   {"role": "user", "content": text, "replay_safe": True})
+        assert result["content"] == expected
+        assert redacted == ["/content"] and result["redactions"] == ["/content"]
+        assert result["replay_safe"] is False
+
+    def test_a_mysql_pwd_key_is_redacted_too(self):
+        result, redacted = enforce("tool.requested", {"env": {"MYSQL_PWD": "hunter2secret"}})
+        assert result["env"]["MYSQL_PWD"] == MARKER and redacted == ["/env/MYSQL_PWD"]
+
+    @pytest.mark.parametrize("text", [
+        "curl -u admin https://x",
+        "curl -u user https://x",
+        "curl --user admin https://x",
+        "docker run -u 1000:1000 alpine",
+        "sort -u names.txt && ps -u postgres:admin",
+        "curl -s https://x\ndocker run -u 1000:1000 alpine",
+        "docker run -u 1000:1000 alpine && curl https://x",
+        "{'password': 'xxx'}",
+        "{'password': 'none', 'token': ''}",
+        "{'tokenizer': 'bpe-large-v2', 'sort_key': 'created_at'}",
+        '{\\"tokenizer\\": \\"bpe-large-v2\\"}',
+        'headers["Accept"] = "application/json"',
+        "headers['Accept'] = 'Basic dXNlcjpwYXNzd29yZA=='",
+        "PWD=/home/user/project OLDPWD=/home/user",
+        "mysql --host=db.internal --user=admin",
+    ])
+    def test_ordinary_text_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    @pytest.mark.parametrize("value", [
+        "curl -u " * 125_000,
+        "curl " * 200_000,
+        "curl -u a:" + "b" * 1_000_000,
+        "curl -u 'a:" + "b" * 1_000_000,
+        "curl " + "-u " * 330_000,
+        "curl \\\n" * 140_000,
+        "curl " + "x " * 500_000 + "-u a:bcdefgh",
+        "MYSQL_PWD=" * 100_000,
+        "'password': '" * 75_000,
+        "'a': '" * 170_000,
+        "'password': '" + "a" * 1_000_000,
+        '\\"password\\": \\"' * 55_000,
+        '\\"a\\": \\"' * 100_000,
+        '\\"password\\": \\"' + "\\x" * 500_000,
+        'headers["Authorization"] = "Basic ' * 28_000,
+        '["authorization"]' * 60_000,
+        '["Authorization"] = "Basic ' + "A" * 1_000_000,
+    ])
+    def test_new_rules_are_scanned_in_linear_time(self, value):
+        import time
+
+        started = time.perf_counter()
+        enforce("tool.requested", {"text": value})
+        assert time.perf_counter() - started < 2.0
+
+
+class TestCurlCommandScope:
+    """#483 review and the #479 amendment: a curl command spans from the
+    `curl` word to the next line break that does not follow a backslash. No
+    quoting, `;`, `|`, `&`, backtick, sentence end or connective ends it
+    sooner, so every user flag on the rest of the line is redacted."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("curl -H 'Content-Type: application/json; charset=utf-8' -u admin:s3cr3tpass https://x",
+         f"curl -H 'Content-Type: application/json; charset=utf-8' -u admin:{MARKER} https://x"),
+        ('curl -H "Accept: text/html; q=0.9" -u admin:s3cr3tpass https://x',
+         f'curl -H "Accept: text/html; q=0.9" -u admin:{MARKER} https://x'),
+        ('curl -u "admin:p@ss;w0rd!" https://x', f'curl -u "admin:{MARKER}" https://x'),
+        ("curl -u 'admin:p|ss&w0rd' https://x", f"curl -u 'admin:{MARKER}' https://x"),
+        ("curl -u admin:p\\;ss https://x", f"curl -u admin:{MARKER} https://x"),
+        ("curl -d 'a | b && c' -u admin:s3cr3tpass https://x",
+         f"curl -d 'a | b && c' -u admin:{MARKER} https://x"),
+        ("curl -u admin:'s3cr3t pass' https://x", f"curl -u admin:'{MARKER}' https://x"),
+        ('curl -u admin:"s3cr3t pass" https://x', f'curl -u admin:"{MARKER}" https://x'),
+        ("curl -u ad'min:s3cr3t pa'ss https://x", f"curl -u ad'min:{MARKER}' https://x"),
+        ("curl --user='admin:s3cr3t pass' https://x", f"curl --user='admin:{MARKER}' https://x"),
+        ("curl -su admin:s3cr3tpass https://x", f"curl -su admin:{MARKER} https://x"),
+        ("curl -sSu admin:s3cr3tpass https://x", f"curl -sSu admin:{MARKER} https://x"),
+        ("curl -sSuadmin:s3cr3tpass https://x", f"curl -sSuadmin:{MARKER} https://x"),
+        ("curl -u \\\n admin:s3cr3tpass https://x", f"curl -u \\\n admin:{MARKER} https://x"),
+        ("curl --user \\\n admin:s3cr3tpass https://x",
+         f"curl --user \\\n admin:{MARKER} https://x"),
+        ("curl -s x 2>&1 -u admin:s3cr3tpass", f"curl -s x 2>&1 -u admin:{MARKER}"),
+        ("$(curl -u admin:s3cr3tpass https://x)", f"$(curl -u admin:{MARKER} https://x)"),
+        # The `.` belongs to the shell word, so it goes with the password.
+        ("I ran curl -u admin:s3cr3tpass. Then it worked",
+         f"I ran curl -u admin:{MARKER} Then it worked"),
+        # An apostrophe or quote after a curl word no longer hides a later curl.
+        ("Using curl's -u flag: curl -u admin:s3cr3tpass https://x",
+         f"Using curl's -u flag: curl -u admin:{MARKER} https://x"),
+        ("## curl's basic auth\n\n```\ncurl -u admin:s3cr3tpass https://x\n```",
+         f"## curl's basic auth\n\n```\ncurl -u admin:{MARKER} https://x\n```"),
+        ("curl doesn't work when I run curl -u admin:s3cr3tpass https://api",
+         f"curl doesn't work when I run curl -u admin:{MARKER} https://api"),
+        ("echo 'testing curl'; curl -u admin:s3cr3tpass https://x",
+         f"echo 'testing curl'; curl -u admin:{MARKER} https://x"),
+        ('git commit -m "add curl" && curl -u admin:s3cr3tpass https://x',
+         f'git commit -m "add curl" && curl -u admin:{MARKER} https://x'),
+        # An `&` in an unquoted URL query does not end the command.
+        ("curl https://x/api?page=1&limit=10 -u admin:s3cr3tpass",
+         f"curl https://x/api?page=1&limit=10 -u admin:{MARKER}"),
+        ("curl https://x/api?a=1&b=2 --user admin:s3cr3tpass",
+         f"curl https://x/api?a=1&b=2 --user admin:{MARKER}"),
+        # Prose connectives, sentence ends and backticks end nothing.
+        ("Try curl https://api and add -u admin:s3cr3tpass",
+         f"Try curl https://api and add -u admin:{MARKER}"),
+        ("Run curl https://api. Use -u admin:s3cr3tpass for auth.",
+         f"Run curl https://api. Use -u admin:{MARKER} for auth."),
+        ("I called `curl` with -u admin:s3cr3tpass", f"I called `curl` with -u admin:{MARKER}"),
+        ("curl --data and -u admin:s3cr3tpass", f"curl --data and -u admin:{MARKER}"),
+        ("curl -H X-Mode: or -u admin:s3cr3tpass", f"curl -H X-Mode: or -u admin:{MARKER}"),
+        ("curl -d then -u admin:s3cr3tpass", f"curl -d then -u admin:{MARKER}"),
+        ("Run `curl https://x` with `-u admin:s3cr3tpass`",
+         f"Run `curl https://x` with `-u admin:{MARKER}"),
+        # A quote that does not close before the line ends is redacted to
+        # the end of the line, and no further.
+        ("Try curl -u 'admin:hunter2 and see.\n\nParagraph two ... It's fine here",
+         f"Try curl -u 'admin:{MARKER}\n\nParagraph two ... It's fine here"),
+        ('curl -u "admin:pw\nrest of the document\nmore',
+         f'curl -u "admin:{MARKER}\nrest of the document\nmore'),
+    ])
+    def test_the_password_is_replaced(self, text, expected):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected
+        assert redacted == ["/content"]
+
+    @pytest.mark.parametrize("text", [
+        'HEALTHCHECK CMD ["curl", "-f", "-u", "admin:s3cr3tpass", "http://localhost/health"]',
+        'command: ["curl", "-u", "admin:s3cr3tpass", "http://svc"]',
+        "I ran curl with '-u admin:s3cr3tpass' and it failed",
+        'I ran curl with "-u admin:s3cr3tpass" and it failed',
+        "Use curl (-u admin:s3cr3tpass) for auth",
+        "curl **-u admin:s3cr3tpass**",
+        "<code>curl</code> <code>-u admin:s3cr3tpass</code>",
+        '{"tool": "curl", "flags": "-u admin:s3cr3tpass https://x"}',
+        'curl "-u" admin:s3cr3tpass https://x',
+        "curl '-uadmin:s3cr3tpass' https://x",
+        'curl "--user=admin:s3cr3tpass" https://x',
+        'curl "--user" admin:s3cr3tpass https://x',
+        "curl --user'admin:s3cr3tpass' https://x",
+        "curl $'-u' admin:s3cr3tpass https://x",
+        "Curl -u admin:s3cr3tpass https://x",
+        "CURL -u admin:s3cr3tpass https://x",
+    ])
+    def test_a_user_flag_after_punctuation_is_redacted(self, text):
+        """#483 review 3: a flag counts wherever no word character or dash
+        comes right before it, so quotes, brackets and markup do not hide it."""
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert "s3cr3tpass" not in result["content"] and "admin:" in result["content"]
+        assert redacted == ["/content"]
+
+    @pytest.mark.parametrize("command", [
+        "cd /app\ncurl -u admin:s3cr3tpass https://x",
+        "set -e\n\tcurl -fsS -u admin:s3cr3tpass https://x",
+        "#!/bin/sh\ncurl --user admin:s3cr3tpass https://x",
+        "curl https://x \\\n-u admin:s3cr3tpass",
+        "curl https://x\t-u admin:s3cr3tpass",
+        "echo hi\r\ncurl -u admin:s3cr3tpass https://x",
+        "curl https://x \\\n  --user \\\n    admin:s3cr3tpass",
+        "curl https://x -u \\\n admin:s3cr3tpass",
+        "curl https://x -u \\\r\n admin:s3cr3tpass",
+        "curl https://x -u\t admin:s3cr3tpass",
+        "curl https://x -u\n admin:s3cr3tpass",
+        "curl https://x --user\t\tadmin:s3cr3tpass",
+    ])
+    def test_a_multi_line_command_inside_an_encoded_string(self, command):
+        """#483 review 4: in JSON or a repr a line break or tab before `curl`
+        or `-u` is the two characters `\\n` or `\\t`, which do not hide it."""
+        import json
+
+        inner = json.dumps({"command": command})
+        for encoded in (inner, repr(command), json.dumps({"name": "bash", "arguments": inner}),
+                        repr(inner)):
+            result, redacted = enforce("tool.requested", {"arguments": encoded})
+            assert "s3cr3tpass" not in result["arguments"], encoded
+            assert "admin:" in result["arguments"] and redacted == ["/arguments"]
+
+    @pytest.mark.parametrize("text, expected", [
+        ("curl -u \radmin:s3cr3tpass https://x", f"curl -u \radmin:{MARKER} https://x"),
+        ("curl -u \\\r\n admin:s3cr3tpass https://x",
+         f"curl -u \\\r\n admin:{MARKER} https://x"),
+        ("curl -u admin:s3cr\\\r\n3tpass https://x", f"curl -u admin:{MARKER} https://x"),
+        ("curl -u admin\\:s3cr3tpass https://x", f"curl -u admin\\:{MARKER} https://x"),
+        ("curl -u a\\:" + "b" * 5000 + " https://x",
+         f"curl -u a\\:{MARKER}" + "b" * 904 + " https://x"),
+    ])
+    def test_escapes_and_crlf_continuations(self, text, expected):
+        result, _ = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected
+
+    @pytest.mark.parametrize("text", [
+        "docker run -u 1000:1000 alpine && echo curl-like",
+        "see recurl -u 1000:1000",
+        "x-u admin:pw and curl",
+    ])
+    def test_a_flag_inside_a_word_or_before_curl_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    @pytest.mark.parametrize("flag", list("#0123456aBfgGIijJklLMnNOpqRsSvVZ:"))
+    def test_every_no_argument_short_flag_may_come_before_u(self, flag):
+        text = f"curl -{flag}u admin:s3cr3tpass https://x"
+        result, _ = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == f"curl -{flag}u admin:{MARKER} https://x"
+
+    def test_a_curl_command_inside_tool_arguments(self):
+        import json
+
+        arguments = json.dumps({"description": "Use curl's basic auth",
+                                "command": "curl -u admin:s3cr3tpass https://x"})
+        result, redacted = enforce("tool.requested", {"arguments": arguments})
+        assert result["arguments"] == arguments.replace("s3cr3tpass", MARKER)
+        assert redacted == ["/arguments"]
+
+    @pytest.mark.parametrize("text, expected", [
+        # A documented false positive: another command's `-u` on the same
+        # line after curl is redacted. It costs only replay eligibility.
+        ("I ran curl and then ps -u root:wheel to check",
+         f"I ran curl and then ps -u root:{MARKER} to check"),
+        ("curl https://x & docker run -u 1000:1000 alpine",
+         f"curl https://x & docker run -u 1000:{MARKER} alpine"),
+        ("curl https://x && docker run -u 1000:1000 alpine",
+         f"curl https://x && docker run -u 1000:{MARKER} alpine"),
+        ("curl -s https://x; docker run -u 1000:1000 alpine",
+         f"curl -s https://x; docker run -u 1000:{MARKER} alpine"),
+        ("curl -s https://x | xargs docker run -u 1000:1000 alpine",
+         f"curl -s https://x | xargs docker run -u 1000:{MARKER} alpine"),
+        ("Run `curl https://x` then `docker run -u 1000:1000 img`",
+         f"Run `curl https://x` then `docker run -u 1000:{MARKER} img`"),
+        ("We use curl. In the next paragraph, docker run -u 1000:1000",
+         f"We use curl. In the next paragraph, docker run -u 1000:{MARKER}"),
+        ("$(curl https://x) && docker run -u 1000:1000 img",
+         f"$(curl https://x) && docker run -u 1000:{MARKER} img"),
+        ("(curl https://x) docker run -u 1000:1000 img",
+         f"(curl https://x) docker run -u 1000:{MARKER} img"),
+        ("curl 'https://x; docker' ; docker run -u 1000:1000 img",
+         f"curl 'https://x; docker' ; docker run -u 1000:{MARKER} img"),
+        ("I couldn't get curl's auth working, so I ran docker's run -u 1000:1000 instead",
+         f"I couldn't get curl's auth working, so I ran docker's run -u 1000:{MARKER} instead"),
+    ])
+    def test_a_user_flag_later_on_the_curl_line_is_redacted(self, text, expected):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected and redacted == ["/content"]
+
+    @pytest.mark.parametrize("text", [
+        "curl -ou x:y https://x",
+        "docker run -u 1000:1000 img && curl https://x",
+        "ps -u root:wheel; curl https://x",
+        "curl https://x\ndocker run -u 1000:1000 img",
+        "curl https://x\r\ndocker run -u 1000:1000 img",
+        "curl doesn't work.\n\nSecond paragraph here.\n\nThat's why docker run -u 1000:1000 alpine fails",
+    ])
+    def test_a_user_flag_off_the_curl_line_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    def test_a_user_flag_after_a_multi_line_quoted_argument_is_a_known_gap(self):
+        # The line rule does not track quotes, so a quoted argument that spans
+        # lines ends the command early. docs/capture-policy.md records this.
+        text = "curl -d '{\n  \"a\": 1\n}' -u admin:s3cr3tpass https://x"
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    def test_an_unclosed_quote_redacts_at_most_4096_characters(self):
+        text = "curl -u 'admin:" + "b" * 5000 + " -u admin:s3cr3tpass"
+        result, _ = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == "curl -u 'admin:" + MARKER + "b" * 904 + f" -u admin:{MARKER}"
+
+    @pytest.mark.parametrize("value", [
+        "curl '" * 170_000,
+        'curl "' * 170_000,
+        "curl " * 200_000,
+        "curl -u '" * 110_000,
+        "curl -sSu " * 100_000,
+        "curl " + "\\\n" * 330_000,
+        "curl " + "'a b' " * 170_000 + "-u a:bcdefgh",
+        "curl -u a:'" + "b" * 1_000_000,
+        "curl ." + " " * 1_000_000,
+        "curl " + ". " * 500_000,
+        "curl " + "\\" * 1_000_000,
+        "curl\n" * 200_000,
+        "curl \\\n" * 140_000,
+        "curl " + "-u " * 330_000,
+        "curl " + "-u '" * 250_000,
+        "curl -u " + "\\\n " * 330_000,
+        "curl -u " + "'a'" * 330_000,
+        "curl -u 'a:" + "b" * 1_000_000 + "\n" + "-u a:b " * 100_000,
+        "curl -u \"" + "\\\"" * 500_000,
+        "-u a:bcdefgh " * 70_000,
+        "curl -" + "s" * 1_000_000,
+        "curl " + "-u a:bcdefgh " * 70_000,
+    ])
+    def test_the_command_scan_is_linear(self, value):
+        import time
+
+        started = time.perf_counter()
+        enforce("tool.requested", {"text": value})
+        assert time.perf_counter() - started < 2.0

@@ -51,6 +51,9 @@ CREDENTIAL_WORDS = frozenset({
 CREDENTIAL_PAIRS = frozenset({
     "api key", "private key", "secret key", "session key", "access key",
     "signing key", "encryption key", "set cookie",
+    # MySQL clients read the password from `MYSQL_PWD`. `pwd` alone is not a
+    # credential word: `PWD` and `OLDPWD` hold the working directory.
+    "mysql pwd",
 })
 # Environment variables often glue a prefix onto the credential word with no
 # separator, as in `PGPASSWORD` or `MYSQLPASSWD`. A word that *ends* in one of
@@ -134,12 +137,56 @@ _URL_PASSWORD = re.compile(
     r"(?P<password>[^/\s@]{1,256})@")
 # `Authorization: Basic <base64>`. `Basic` is an ordinary English word, so
 # unlike `Bearer` it is only a credential straight after an Authorization
-# name (which also covers `Proxy-Authorization`). The scheme is kept. The gap
-# after `Basic` is spaces and tabs only, so a bare `Authorization: Basic` at the
-# end of a line never reaches into the next line.
+# name (which also covers `Proxy-Authorization`). The name may be a quoted
+# subscript, as in `headers["Authorization"] = "Basic ..."`. The scheme is
+# kept. The gap after `Basic` is spaces and tabs only, so a bare
+# `Authorization: Basic` at the end of a line never reaches into the next line.
 _BASIC_AUTHORIZATION = re.compile(
-    r"(?i)(?P<prefix>\bauthorization[\"']?\s{0,16}[:=]\s{0,16}[\"']?basic[ \t]{1,16})"
+    r"(?i)(?P<prefix>\bauthorization[\"']?\]?\s{0,16}[:=]\s{0,16}[\"']?basic[ \t]{1,16})"
     r"[A-Za-z0-9+/]{4,4096}={0,2}")
+# `'name': 'value'`, as in a Python dict repr. The value may use either
+# quote, because a repr switches to double quotes for a value holding `'`.
+# Like other quoted values it ends at the next quote of its kind on the same
+# line, and keeps the 6-character floor. A value the Authorization rule has
+# already reduced to `Basic [REDACTED]` is left as it is, so its scheme stays
+# readable.
+_REDACTED_BASIC = re.compile(rf"(?i)basic[ \t]{{1,16}}{re.escape(MARKER)}")
+_REPR_ASSIGNMENT = re.compile(
+    rf"'(?P<name>{_NAME})'(?P<sep>\s{{0,16}}:\s{{0,16}})"
+    r"(?:\"(?P<double>[^\"\n]{6,4096})\"|'(?P<single>[^'\n]{6,4096})')")
+# `\"name\": \"value\"`, a JSON document encoded inside a JSON string and
+# then carried in another string. The value ends at the first `\"`; any other
+# backslash pair is part of it. As for the JSON pair above, any non-empty
+# value is replaced.
+_ESCAPED_QUOTED_ASSIGNMENT = re.compile(
+    rf'\\"(?P<name>{_NAME})\\"(?P<sep>\s{{0,16}}:\s{{0,16}})'
+    r'\\"(?P<value>(?:[^"\\\n]|\\[^"\n]){1,4096})\\"')
+# curl's user flag, `curl -u user:password` (also `-uuser:password`,
+# `--user user:password`, `--user=user:password` and combined short flags
+# such as `-sSu`), with the argument bare, quoted or partly quoted. `-u` means
+# something else to other programs (`docker run -u 1000:1000`), so the flag
+# only counts after a `curl` word on the same line: from that word to the next
+# line break that does not follow a backslash. Nothing else ends the command,
+# not quotes, `;`, `|`, `&`, backticks or prose, so the rule fails closed: a
+# `-u` of another command later on the line is redacted too. The user is
+# kept; an argument without a `:` names no password and is kept whole.
+# In a JSON-encoded string or a repr, a line break or tab before a word is
+# the two characters `\n`, `\r` or `\t`. Their letter must not hide the word,
+# so a word also starts right after one of them.
+_WORD_START = r"(?:(?<![\w-])|(?<=\\[nrt]))"
+_CURL = re.compile(_WORD_START + r"curl(?![\w-])", re.IGNORECASE)
+# A short-flag word whose last flag is `u`. Only curl's flags that take no
+# argument may come before it: in `-ou`, `u` is `-o`'s file name. A flag
+# starts wherever no word character or dash comes right before it, so a
+# quote, bracket, comma or markup does not hide it: `["curl", "-u", ...]`,
+# `'-u admin:pw'`, `(-u admin:pw)` and `curl "-u" admin:pw` all count.
+_CURL_USER_FLAG = re.compile(
+    _WORD_START + r"(?:-[#:0-6aBfgGIijJklLMnNOpqRsSvVZ]*u|--user(?=[=\s\\\"']|$))")
+_CURL_PASSWORD_LIMIT = 4096
+# An encoded blank or continuation between a flag and its argument: `\n`,
+# `\r` or `\t` after one to eight backslashes, so a string encoded twice or
+# three times (`\\t`, or `\\\\\\n` for a continuation encoded twice) counts.
+_ENCODED_BLANK = re.compile(r"\\{1,8}[nrt]")
 # The header line of a YAML block scalar, `name: |` or `name: >-`, whose value
 # is the lines below it indented past the name's column. For a list item
 # (`- name: |`) that column is after the dash, not before it. The header is
@@ -156,6 +203,152 @@ def _redact_named(match: re.Match[str]) -> str:
     quote = '"' if match[0].startswith('"') else ""
     value = f'"{MARKER}"' if quote else MARKER
     return f'{quote}{match["name"]}{quote}{match["sep"]}{value}'
+
+
+def _redact_repr_value(match: re.Match[str]) -> str:
+    quote = '"' if match["double"] is not None else "'"
+    held = match["double"] if quote == '"' else match["single"]
+    if not is_credential_key(match["name"]) or _REDACTED_BASIC.fullmatch(held):
+        return match[0]
+    return f"'{match['name']}'{match['sep']}{quote}{MARKER}{quote}"
+
+
+def _redact_escaped_value(match: re.Match[str]) -> str:
+    if not is_credential_key(match["name"]):
+        return match[0]
+    return f'\\"{match["name"]}\\"{match["sep"]}\\"{MARKER}\\"'
+
+
+_QUOTES = "'\""
+
+
+def _line_end(value: str, start: int) -> int:
+    """Where the line that holds `start` ends: its first line break that does
+    not follow a backslash (`\\\n` or `\\\r\n` continues it)."""
+    while (newline := value.find("\n", start)) >= 0:
+        if value[newline - 1:newline] != "\\" and value[newline - 2:newline] != "\\\r":
+            return newline
+        start = newline + 1
+    return len(value)
+
+
+def _skip_blanks(value: str, index: int, end: int) -> int:
+    """The first position from `index` that is not a blank or a continuation.
+
+    In a JSON-encoded string or a repr a blank may be encoded too, as
+    `_ENCODED_BLANK` describes.
+    """
+    while index < end:
+        if value[index] in " \t\r":
+            index += 1
+        elif value.startswith("\\\n", index):
+            index += 2
+        elif value.startswith("\\\r\n", index):
+            index += 3
+        elif (encoded := _ENCODED_BLANK.match(value, index, end)) is not None:
+            index = encoded.end()
+        else:
+            break
+    return index
+
+
+def _shell_word(value: str, start: int, end: int) -> tuple[int, int, str, bool]:
+    """Read the shell word at `start`, no further than `end`.
+
+    Returns where the word stops, the position of its first literal `:` (-1
+    if none), the quote open at that `:`, and whether the word is cut short:
+    by a quote still open at `end`, or by the bound of
+    `_CURL_PASSWORD_LIMIT` characters after the `:`. Each character is read
+    once.
+    """
+    quote = colon_quote = ""
+    colon = -1
+    index = start
+    while index < end:
+        char = value[index]
+        if quote == "'":
+            if char == "'":
+                quote = ""
+        elif char == "\\":
+            if colon < 0 and value[index + 1:index + 2] == ":":
+                colon, colon_quote = index + 1, quote
+                end = min(end, colon + 1 + _CURL_PASSWORD_LIMIT)
+            index += 3 if value.startswith("\r\n", index + 1) else 2
+            continue
+        elif quote == '"':
+            if char == '"':
+                quote = ""
+        elif char in " \t\r\n":
+            return index, colon, colon_quote, False
+        elif char in _QUOTES:
+            quote = char
+        if char == ":" and colon < 0:
+            colon, colon_quote = index, quote
+            end = min(end, colon + 1 + _CURL_PASSWORD_LIMIT)
+        index += 1
+    stop = min(index, end)
+    cut = bool(quote) or (colon >= 0 and stop == colon + 1 + _CURL_PASSWORD_LIMIT)
+    return stop, colon, colon_quote, cut
+
+
+def _closes_before_end(password: str) -> bool:
+    """Whether the quote that opens `password` closes before its last character."""
+    opened, index = password[0], 1
+    while index < len(password) - 1:
+        if opened == '"' and password[index] == "\\":
+            index += 2
+            continue
+        if password[index] == opened:
+            return True
+        index += 1
+    return index >= len(password)
+
+
+def _password_replacement(password: str, quote: str) -> str:
+    """The marker, with the quotes that keep the password's word balanced.
+
+    `quote` is the quote open at the `:`. A password that is one quoted
+    string of its own, as in `admin:'s3cr3t pass'`, keeps its quotes.
+    """
+    if quote:
+        return f"{MARKER}{quote}"
+    opened = password[:1]
+    if (opened in _QUOTES and len(password) > 1 and password[-1] == opened
+            and not _closes_before_end(password)):
+        return f"{opened}{MARKER}{opened}"
+    return MARKER
+
+
+def _redact_curl_users(value: str) -> str:
+    """Replace the password in every curl `-u user:password` argument.
+
+    Each line from a `curl` word to its end is searched once for user flags,
+    each flag's argument is read once by `_shell_word`, and the search for the
+    next `curl` resumes at the end of the line, so the scan stays linear.
+    """
+    parts: list[str] = []
+    position = search_from = 0
+    while (curl := _CURL.search(value, search_from)) is not None:
+        line_end = _line_end(value, curl.end())
+        index = curl.end()
+        while (flag := _CURL_USER_FLAG.search(value, index, line_end)) is not None:
+            if value[flag.end():flag.end() + 1] == "=":
+                value_start = flag.end() + 1
+            else:
+                value_start = _skip_blanks(value, flag.end(), line_end)
+            word_end, colon, colon_quote, cut = _shell_word(value, value_start, line_end)
+            index = max(word_end, flag.end())
+            if colon < 0 or not value[colon + 1:word_end].strip(_QUOTES):
+                continue
+            parts.append(value[position:colon + 1])
+            parts.append(MARKER if cut else
+                         _password_replacement(value[colon + 1:word_end], colon_quote))
+            position = word_end
+        search_from = line_end
+    if not parts:
+        return value
+    parts.append(value[position:])
+    return "".join(parts)
 
 
 def _redact_quoted_value(match: re.Match[str]) -> str:
@@ -291,6 +484,9 @@ def _redact_values(value: str) -> str:
         value = pattern.sub(MARKER, value)
     value = _redact_private_keys(value)
     value = _BASIC_AUTHORIZATION.sub(lambda match: f"{match['prefix']}{MARKER}", value)
+    value = _redact_curl_users(value)
+    value = _REPR_ASSIGNMENT.sub(_redact_repr_value, value)
+    value = _ESCAPED_QUOTED_ASSIGNMENT.sub(_redact_escaped_value, value)
     value = _redact_yaml_blocks(value)
     value = _QUOTED_ASSIGNMENT.sub(_redact_named, value)
     value = _QUOTED_VALUE_ASSIGNMENT.sub(_redact_quoted_value, value)
