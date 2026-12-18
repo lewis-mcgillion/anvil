@@ -21,7 +21,11 @@ MINIMUM_CLAUDE_CODE = VERIFIED_CLAUDE_CODE[0]
 # one version that records cleanly; it is the minimum.
 SUPPORTED_CLAUDE_CODE = MINIMUM_CLAUDE_CODE
 
-_VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+# Each part is ASCII digits without a leading zero, at most nine of them: a
+# longer part is no Claude Code version, and could exceed Python's limit on
+# converting digit strings to int.
+_PART = r"(0|[1-9][0-9]{0,8})"
+_VERSION = re.compile(rf"{_PART}\.{_PART}\.{_PART}")
 
 
 def version_support(version: object) -> str:
@@ -30,8 +34,9 @@ def version_support(version: object) -> str:
     ``verified``: on ``VERIFIED_CLAUDE_CODE``, recorded as is. ``unverified``: a
     plain ``major.minor.patch`` newer than the minimum but not on the list,
     recorded with a ``capture.gap`` saying its formats are unverified.
-    ``unsupported``: older than the minimum, or not a plain version string,
-    so not uploaded.
+    ``unsupported``: older than the minimum, or not a plain version string
+    (a pre-release or build suffix, a part over nine digits, anything not a
+    ``str``), so not uploaded. Never raises.
     """
     if not isinstance(version, str):
         return "unsupported"
