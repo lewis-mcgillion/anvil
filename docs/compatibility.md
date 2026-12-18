@@ -88,8 +88,12 @@ mode) seals runs with the same code. `anvil_server.policy`,
 This is additive: no REST, event schema, manifest or archive format changed,
 and every hash is computed as before. Because the package's public API grows,
 `anvil-schema` goes from 1.0.0 to 1.1.0, a minor version, and the Claude Code
-plugin's `sdk` extra requires `anvil-schema>=1.1.0`. `anvil_schema.recording`
-also gains `jsonb_value`, which renders a payload as PostgreSQL `jsonb` reads
+plugin's `sdk` extra requires `anvil-schema>=1.1.0`. The Google ADK and Claude
+Agent SDK adapters' `sdk` extras, which pinned `anvil-schema==1.0.0`, require
+`anvil-schema>=1.1.0,<2`, so every adapter installs beside the current SDK and
+beside the others; `tests/test_adapter_sdk_requirements.py` fails if any
+adapter's requirement excludes the SDK version in the repository.
+`anvil_schema.recording` also gains `jsonb_value`, which renders a payload as PostgreSQL `jsonb` reads
 it back; `stored_document` applies it, so a recorder without a server hashes
 what the server's seal hashes.
 
