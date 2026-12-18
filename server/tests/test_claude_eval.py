@@ -499,6 +499,19 @@ def test_built_in_calls_are_checked_exactly_in_the_working_directory():
     assert not input_matches(grader(files, "call-4-Write"), {**write[1], "mode": "append"})
 
 
+def test_a_relative_path_fails_recorded_calls_and_call_n_only_without_a_directory():
+    """`call-<n>` matches a built-in call's `file_path` by its `/<relative path>` suffix;
+    `recorded-calls` matches it as the working directory plus that path."""
+    files = export_claude_eval(PINNED.read_bytes())
+    calls = recorded_calls()
+    read = grader(files, "call-2-Read")
+    for path, call_n_passes in (("./notes.txt", True), (f"{CWD}/./notes.txt", True),
+                                ("notes.txt", False)):
+        relative = [calls[0], ("Read", {"file_path": path}), *calls[2:]]
+        assert input_matches(read, relative[1][1]) is call_n_passes, path
+        assert not trace_passes(files, relative), path
+
+
 def test_refuses_file_paths_a_grader_could_not_tell_apart():
     def nested(events):
         for event in events:

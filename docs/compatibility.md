@@ -470,9 +470,12 @@ or a lifetime such as `5m` as a credential, so every Claude Code capture held
 a redaction and could never seal replay-eligible. This changes default
 redaction behavior, which this policy lists as breaking, and is made
 deliberately: the rule's stated intent is to keep usage counts, and the
-change only keeps these shapes, each exactly (in any spelling the key rule
-already splits the same way, such as `budgetTokens`): `budget_tokens`,
-`thinking_tokens` and `ephemeral_<digits><s|m|h|d>_input_tokens`. `budget`,
+change only keeps these shapes, each with exactly these words before `tokens`
+(in any spelling the key rule already splits the same way, such as
+`budgetTokens`): `budget_tokens`, `thinking_tokens` and
+`ephemeral_<digits><s|m|h|d>_input_tokens`. Words after `tokens` that name no
+credential are kept, as for every usage key (`thinking_tokens_value`, like
+`max_tokens_jwt`). `budget`,
 `thinking` and `ephemeral` do not become usage words, so
 `max_thinking_tokens` is still scrubbed as before; ephemeral tokens are a
 credential, so `ephemeral_tokens`, `ephemeralTokens`, `cached_ephemeral_tokens`
