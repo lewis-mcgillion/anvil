@@ -137,7 +137,9 @@ Python repr, a line break or tab is the two characters `\n`, `\r` or `\t`, so
 a word also starts right after one of them: a multi-line script such as
 `"cd /app\ncurl -u admin:…"` in tool arguments is redacted. An encoded blank
 or continuation between a flag and its argument (`-u\t admin:…`,
-`--user \\\n admin:…`) is skipped as a real one is. As an encoded string has
+`--user \\\n admin:…`) is skipped as a real one is, also when the string
+was encoded again, as in JSON arguments that are themselves a JSON string
+inside a recorded tool call (up to eight backslashes before the letter). As an encoded string has
 no real line break, its whole value counts as one curl line, so another
 command's `-u` on a later encoded line is redacted too, and a password that
 ends the encoded line takes the encoded `\n` and the start of the next line

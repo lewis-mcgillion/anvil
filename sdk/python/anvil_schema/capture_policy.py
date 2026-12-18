@@ -184,8 +184,9 @@ _CURL_USER_FLAG = re.compile(
     _WORD_START + r"(?:-[#:0-6aBfgGIijJklLMnNOpqRsSvVZ]*u|--user(?=[=\s\\\"']|$))")
 _CURL_PASSWORD_LIMIT = 4096
 # An encoded blank or continuation between a flag and its argument: `\n`,
-# `\r` or `\t`, each optionally after an encoded backslash (`\\` then `\n`).
-_ENCODED_BLANK = re.compile(r"(?:\\\\)?\\[nrt]")
+# `\r` or `\t` after one to eight backslashes, so a string encoded twice or
+# three times (`\\t`, or `\\\\\\n` for a continuation encoded twice) counts.
+_ENCODED_BLANK = re.compile(r"\\{1,8}[nrt]")
 # The header line of a YAML block scalar, `name: |` or `name: >-`, whose value
 # is the lines below it indented past the name's column. For a list item
 # (`- name: |`) that column is after the dash, not before it. The header is

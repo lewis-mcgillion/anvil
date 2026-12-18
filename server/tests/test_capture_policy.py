@@ -986,7 +986,9 @@ class TestCurlCommandScope:
         or `-u` is the two characters `\\n` or `\\t`, which do not hide it."""
         import json
 
-        for encoded in (json.dumps({"command": command}), repr(command)):
+        inner = json.dumps({"command": command})
+        for encoded in (inner, repr(command), json.dumps({"name": "bash", "arguments": inner}),
+                        repr(inner)):
             result, redacted = enforce("tool.requested", {"arguments": encoded})
             assert "s3cr3tpass" not in result["arguments"], encoded
             assert "admin:" in result["arguments"] and redacted == ["/arguments"]
