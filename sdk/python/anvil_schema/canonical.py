@@ -139,18 +139,23 @@ def _sort_key(key: str) -> bytes:
 #: Worst case: 4096 entries of at most 8000 bytes each is 31.25 MiB, plus about
 #: 0.3 MiB for the dict's own table, so a full cache stays under 32 MiB.
 #: Before #489, keys bounded only by raw length let it reach about 126 MiB.
+#: The byte bound also limits the members: even one-character keys take over
+#: 150 bytes each, so no shape of more than about 50 members fits.
 _MEMBER_ORDERS: dict[tuple[str, ...], tuple[tuple[str, str], ...]] = {}
 _MAX_MEMBER_ORDERS = 4096
-_MAX_CACHED_MEMBERS = 64
 _MAX_CACHED_ENTRY_BYTES = 8000
 
 
-def _entry_bytes(keys: tuple[str, ...], order: tuple[tuple[str, str], ...]) -> int:
-    """Bytes a cache entry holds: both tuples, each pair, each key and each ``"key":``."""
+def _entry_fits(keys: tuple[str, ...], order: tuple[tuple[str, str], ...]) -> bool:
+    """Whether a cache entry fits in ``_MAX_CACHED_ENTRY_BYTES``: both tuples,
+    each pair, each key and each ``"key":``. Stops counting once it is over,
+    since a shape that never fits is measured again on every object."""
     size = sys.getsizeof(keys) + sys.getsizeof(order)
     for pair in order:
         size += sys.getsizeof(pair) + sys.getsizeof(pair[0]) + sys.getsizeof(pair[1])
-    return size
+        if size > _MAX_CACHED_ENTRY_BYTES:
+            return False
+    return True
 
 
 def _members(value: dict) -> tuple[tuple[str, str], ...]:
@@ -164,10 +169,7 @@ def _members(value: dict) -> tuple[tuple[str, str], ...]:
     order = _MEMBER_ORDERS.get(keys)
     if order is None:
         order = tuple((key, _format_string(key) + ":") for key in sorted(keys, key=_sort_key))
-        if (
-            len(keys) <= _MAX_CACHED_MEMBERS
-            and _entry_bytes(keys, order) <= _MAX_CACHED_ENTRY_BYTES
-        ):
+        if _entry_fits(keys, order):
             if len(_MEMBER_ORDERS) >= _MAX_MEMBER_ORDERS:
                 _MEMBER_ORDERS.clear()
             _MEMBER_ORDERS[keys] = order
