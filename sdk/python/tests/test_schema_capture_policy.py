@@ -635,6 +635,61 @@ class TestRedactionKeepsEverythingMainRedacted:
         assert result["log"] == expected
 
 
+class TestDoubledQuotesAndNestedAssignments:
+    """#484: a single-quoted value holding the `''` escape, and a credential
+    assignment nested in another quoted value, used to be stored whole."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("password: 'it''s Xsecretvalue'", f"password: '{MARKER}'"),
+        ("x: 1\npassword: 'it''s Xsecretvalue'", f"x: 1\npassword: '{MARKER}'"),
+        ("api_key: 'don''t-leak-me'", f"api_key: '{MARKER}'"),
+        ("{'password': 'it''s Xsecretvalue'}", f"{{'password': '{MARKER}'}}"),
+        ("env: DB_PASSWORD='it''s Xsecretvalue' ./run", f"env: DB_PASSWORD='{MARKER}' ./run"),
+        ("password: 'a''''b Xsecretvalue' tail", f"password: '{MARKER}' tail"),
+        ("a='api_key: token='chbsecret'", f"a='api_key: {MARKER}"),
+        ("a='api_key: token='c h b'", f"a='api_key: {MARKER}"),
+        ("a='api_key: token='c h b' tail", f"a='api_key: {MARKER} tail"),
+        ("a='api_key: token=\"c h b\" tail", f"a='api_key: {MARKER} tail"),
+        ("a='api_key: k='c h b'", f"a='api_key: {MARKER}"),
+        ("api_key: token: 'c h b'", f"api_key: {MARKER}"),
+        ("a='api_key: token=''c h b'", f"a='api_key: {MARKER}"),
+    ])
+    def test_the_secret_is_replaced_and_the_text_around_it_kept(self, text, expected):
+        result, redacted = enforce("message.created",
+                                   {"role": "user", "content": text, "replay_safe": True})
+        assert result["content"] == expected
+        assert redacted == ["/content"] and result["replay_safe"] is False
+
+    @pytest.mark.parametrize("text, expected", [
+        ("password: 'it''s Xsecretvalue\nnext: line", f"password: '{MARKER}\nnext: line"),
+        ("password: 'abcdef''ghi jkl\r\nnext: line", f"password: '{MARKER}\r\nnext: line"),
+        ("{'password': 'it''s Xsecret\n'x': 1}", f"{{'password': '{MARKER}\n'x': 1}}"),
+        ("a='api_key: token='c h b\nnext: line", f"a='api_key: {MARKER}\nnext: line"),
+        ("a='api_key: token=\"c h b\nnext: line", f"a='api_key: {MARKER}\nnext: line"),
+        pytest.param("password: '" + "a" * 5000 + "' tail\nnext", f"password: '{MARKER}\nnext",
+                     id="past-the-4096-bound"),
+    ])
+    def test_a_value_whose_end_is_unclear_is_redacted_to_the_end_of_the_line(self, text,
+                                                                           expected):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected and redacted == ["/content"]
+
+    @pytest.mark.parametrize("text", [
+        "It's a nice day, isn't it? Don't worry, it''s fine.",
+        "name: 'it''s fine and dandy'",
+        "note: 'O''Brien said it''s here'",
+        "title: 'it''s'\npassword: 'it''s'",
+        "token: 'it's here'",
+        "{'note': 'it''s a long story'}",
+        "a='b: c='d e f'",
+        "x='tokenizer: model='bpe large'",
+        "summary: 'don''t panic, it''s only a test'",
+    ])
+    def test_ordinary_text_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+
 class TestCredentialKeyRule:
     """``is_credential_key`` directly: words, glued suffixes and word pairs."""
 
@@ -857,6 +912,17 @@ class TestStringRules:
         ("token='abcdef'", f"token='{MARKER}'"),
         ('token="abcdef"', f'token="{MARKER}"'),
         ("token='abc\ndef'", "token='abc\ndef'"),
+        # #484: `''` is one `'`; a value with no clear end runs to the line end.
+        ("token='ab''cdef'", f"token='{MARKER}'"),
+        ("token='ab''c'", "token='ab''c'"),
+        ("token='abcdef'''", f"token='{MARKER}'"),
+        ("token='abcdef\nx'", f"token='{MARKER}\nx'"),
+        ("token='abcdef''\nx", f"token='{MARKER}\nx"),
+        ("token='abc'' de\r\nx", f"token='{MARKER}\r\nx"),
+        ("token='ab'cdefgh", "token='ab'cdefgh"),
+        ("tokenizer='ab''cdef'", "tokenizer='ab''cdef'"),
+        ("token='" + "a" * 4095 + "'", f"token='{MARKER}'"),
+        ("token='" + "a" * 4096 + "' x\ny", f"token='{MARKER}\ny"),
     ])
     def test_assignment_rules(self, text, expected):
         assert enforce("x", {"v": text})[0]["v"] == expected
@@ -941,6 +1007,17 @@ class TestStringRules:
         ("e: a=b token=abcdefgh c=d token=ijklmnop", f"e: a=b token={MARKER} c=d token={MARKER}"),
         # A credential name with no value does not end the scan.
         ("e: token=; u=https://h/?password=abcdefgh", f"e: token=; u=https://h/?password={MARKER}"),
+        # #484: a quoted value nested in a credential's value goes with it.
+        ("e: token=k='abcd' x", f"e: token={MARKER} x"),
+        ("e: token=k=\"ab cd\";x", f"e: token={MARKER};x"),
+        ("e: token=k:  'ab cd',x", f"e: token={MARKER},x"),
+        ("e: token=k='ab'cd x\ny", f"e: token={MARKER}\ny"),
+        ("e: token=k='abc\r\ny", f"e: token={MARKER}\r\ny"),
+        ("e: token=k=''", "e: token=k=''"),
+        ("e: token=k='a'", "e: token=k='a'"),
+        ("e: token=k='ab'", f"e: token={MARKER}"),
+        ("e: tokenizer=k='ab cd' x", "e: tokenizer=k='ab cd' x"),
+        ("e: token='it''s ok'", f"e: token='{MARKER}'"),
     ])
     def test_hidden_assignment_rule(self, text, expected):
         assert enforce("x", {"v": text})[0]["v"] == expected
@@ -977,6 +1054,10 @@ class TestStringRules:
         ("curl -u a:pw\r -u b:pw", f"curl -u a:{MARKER}\r -u b:{MARKER}"),
         ("curl --user\\\n a:pw", f"curl --user\\\n a:{MARKER}"),
         ("curl -u\\\n a:pw", f"curl -u\\\n a:{MARKER}"),
+        # #484: any run of backslashes before an encoded blank is skipped.
+        ("curl -u " + "\\" * 12 + "n a:pw", "curl -u " + "\\" * 12 + f"n a:{MARKER}"),
+        ("curl -u " + "\\" * 9 + "t" + "\\" * 30 + "r a:pw",
+         "curl -u " + "\\" * 9 + "t" + "\\" * 30 + f"r a:{MARKER}"),
         ("curl --user=\\\na:pw", f"curl --user=\\\na:{MARKER}"),
         ("-u a:pw curl x", "-u a:pw curl x"),
         ("curl x\n-u a:pw", "curl x\n-u a:pw"),
@@ -992,6 +1073,10 @@ class TestStringRules:
         ("'tokenizer': 'abcdef'", "'tokenizer': 'abcdef'"),
         ("'authorization': 'Basic dXNlcjpw'", f"'authorization': 'Basic {MARKER}'"),
         ("'authorization': 'Token abcdefgh'", f"'authorization': '{MARKER}'"),
+        ("'token': 'ab''cdef'", f"'token': '{MARKER}'"),
+        ("'token': 'ab''c'", "'token': 'ab''c'"),
+        ("'token': 'abcdef\n'x'", f"'token': '{MARKER}\n'x'"),
+        ("'authorization': 'Basic dXNlcjpw\nx", f"'authorization': 'Basic {MARKER}\nx"),
     ])
     def test_dict_repr_rule(self, text, expected):
         assert enforce("x", {"v": text})[0]["v"] == expected

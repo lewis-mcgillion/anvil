@@ -524,6 +524,42 @@ scrubbed. Keys that name a credential are still scrubbed too
 The server's mandatory policy never redacted these keys. Events captured
 before keep their `[REDACTED]` values and `replay_safe: false`.
 
+## Server redaction of doubled quotes and nested quoted assignments
+
+The server's mandatory capture policy used to store these credentials in
+cleartext: a single-quoted value holding `''`, the YAML and SQL escape for
+one `'` (`password: 'it''s …'`, `{'password': 'it''s …'}`), and a quoted
+value nested in a credential's value (`a='api_key: token='…'`, where only
+`token=` was replaced). A single-quoted value now ends at the first `'` that
+is not part of a `''` pair, and a nested quoted value is replaced along with
+the credential's value. Where a value's end cannot be told, the policy fails
+closed and replaces the rest of the line: a single-quoted value after a
+credential name with no closing quote on its line, or longer than 4096
+characters (such values used to be kept whole), and a nested quoted value
+that does not close or has text glued after its closing quote. Values under
+6 characters, contractions and prose apostrophes, and any value after a
+non-credential name are kept as before.
+
+In the curl rule, an encoded blank or continuation between a user flag and
+its argument now counts after any run of backslashes, not one to eight, so
+a continuation encoded three times (12 backslashes, as in a `command` inside
+tool-call `arguments` inside a `tool_calls` list) no longer hides the
+password.
+
+The scan only adds redactions: nothing the policy removed before is kept
+now. This changes default redaction behavior, which this policy lists as
+breaking, and is made deliberately because a stored credential is a defect,
+not a contract. Events captured from now on that hold these forms are stored
+with `[REDACTED]` and lose replay eligibility. Stored events are not
+rewritten. Local recorder mode applies the same policy, so its recordings
+change the same way.
+
+Verified import applies the same policy and refuses with `400 invalid_request`
+any archive that it would redact (`import_verified_recording`). An archive
+exported before this change that holds one of these forms can therefore no
+longer be imported. No published fixture or canonical hash changes. See
+[capture-policy.md](capture-policy.md#what-it-removes).
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one

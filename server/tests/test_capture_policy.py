@@ -987,8 +987,10 @@ class TestCurlCommandScope:
         import json
 
         inner = json.dumps({"command": command})
-        for encoded in (inner, repr(command), json.dumps({"name": "bash", "arguments": inner}),
-                        repr(inner)):
+        call = json.dumps({"name": "bash", "arguments": inner})
+        # #484: encoded three times, a continuation is 12 backslashes and `n`.
+        for encoded in (inner, repr(command), call, repr(inner),
+                        json.dumps({"tool_calls": [call]})):
             result, redacted = enforce("tool.requested", {"arguments": encoded})
             assert "s3cr3tpass" not in result["arguments"], encoded
             assert "admin:" in result["arguments"] and redacted == ["/arguments"]
@@ -1114,3 +1116,105 @@ class TestCurlCommandScope:
         started = time.perf_counter()
         enforce("tool.requested", {"text": value})
         assert time.perf_counter() - started < 2.0
+
+
+class TestDoubledQuotesAndNestedAssignments:
+    """#484: a single-quoted value holding the `''` escape, and a credential
+    assignment nested in another quoted value, used to be stored whole."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("password: 'it''s Xsecretvalue'", f"password: '{MARKER}'"),
+        ("x: 1\npassword: 'it''s Xsecretvalue'", f"x: 1\npassword: '{MARKER}'"),
+        ("api_key: 'don''t-leak-me'", f"api_key: '{MARKER}'"),
+        ("{'password': 'it''s Xsecretvalue'}", f"{{'password': '{MARKER}'}}"),
+        ("env: DB_PASSWORD='it''s Xsecretvalue' ./run", f"env: DB_PASSWORD='{MARKER}' ./run"),
+        ("password: 'a''''b Xsecretvalue' tail", f"password: '{MARKER}' tail"),
+        ("a='api_key: token='chbsecret'", f"a='api_key: {MARKER}"),
+        ("a='api_key: token='c h b'", f"a='api_key: {MARKER}"),
+        ("a='api_key: token='c h b' tail", f"a='api_key: {MARKER} tail"),
+        ("a='api_key: token=\"c h b\" tail", f"a='api_key: {MARKER} tail"),
+        ("a='api_key: k='c h b'", f"a='api_key: {MARKER}"),
+        ("api_key: token: 'c h b'", f"api_key: {MARKER}"),
+        ("a='api_key: token=''c h b'", f"a='api_key: {MARKER}"),
+    ])
+    def test_the_secret_is_replaced_and_the_text_around_it_kept(self, text, expected):
+        result, redacted = enforce("message.created",
+                                   {"role": "user", "content": text, "replay_safe": True})
+        assert result["content"] == expected
+        assert redacted == ["/content"] and result["replay_safe"] is False
+
+    @pytest.mark.parametrize("text, expected", [
+        # Where the quoted value ends cannot be told, so the rest of its line
+        # is replaced, and the next line is kept.
+        ("password: 'it''s Xsecretvalue\nnext: line", f"password: '{MARKER}\nnext: line"),
+        ("password: 'abcdef''ghi jkl\r\nnext: line", f"password: '{MARKER}\r\nnext: line"),
+        ("{'password': 'it''s Xsecret\n'x': 1}", f"{{'password': '{MARKER}\n'x': 1}}"),
+        ("a='api_key: token='c h b\nnext: line", f"a='api_key: {MARKER}\nnext: line"),
+        ("a='api_key: token=\"c h b\nnext: line", f"a='api_key: {MARKER}\nnext: line"),
+        pytest.param("password: '" + "a" * 5000 + "' tail\nnext", f"password: '{MARKER}\nnext",
+                     id="past-the-4096-bound"),
+    ])
+    def test_a_value_whose_end_is_unclear_is_redacted_to_the_end_of_the_line(self, text,
+                                                                           expected):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected and redacted == ["/content"]
+
+    @pytest.mark.parametrize("text", [
+        "It's a nice day, isn't it? Don't worry, it''s fine.",
+        "name: 'it''s fine and dandy'",
+        "note: 'O''Brien said it''s here'",
+        "title: 'it''s'\npassword: 'it''s'",
+        "token: 'it's here'",
+        "{'note': 'it''s a long story'}",
+        "a='b: c='d e f'",
+        "x='tokenizer: model='bpe large'",
+        "summary: 'don''t panic, it''s only a test'",
+    ])
+    def test_ordinary_text_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    @pytest.mark.parametrize("value", [
+        "password: '" + "''" * 500_000,
+        "password: '" + "''" * 500_000 + "'",
+        "''" * 500_000,
+        "'''" * 340_000,
+        "'password': '" + "''" * 500_000,
+        "password: 'x''" * 75_000,
+        "a: 'x''y: '''" * 80_000,
+        "a='b: c='" * 110_000,
+        "a='api_key: c='" * 70_000,
+        "api_key: " + "c=" * 500_000 + "'",
+        "api_key: c='" * 85_000,
+        "api_key: token: '" * 60_000,
+        "password: 'abcdefg" * 60_000,
+        "curl -u " + "\\" * 1_000_000,
+        "curl " + ("-u " + "\\" * 40) * 23_000,
+        "curl -u " + "\\" * 1_000_000 + "n a:bcdefgh",
+    ])
+    def test_the_changed_rules_are_scanned_in_linear_time(self, value):
+        import time
+
+        started = time.perf_counter()
+        enforce("tool.requested", {"text": value})
+        assert time.perf_counter() - started < 2.0
+
+    @pytest.mark.parametrize("unit", [
+        "''", "a='b: c='", "a: 'x''y: '''", "api_key: c='", "password: 'x''", "-u \\\\\\",
+    ])
+    def test_scan_time_scales_linearly_with_input_length(self, unit):
+        import time
+
+        def best_of_three(length):
+            text = "curl " + unit * (length // len(unit))
+            timings = []
+            for _ in range(3):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        small, large = best_of_three(125_000), best_of_three(1_000_000)
+        # Eight times the input; quadratic work would take about 64 times as
+        # long. The slack absorbs timer noise on a busy machine.
+        assert large < small * 24 + 0.05
