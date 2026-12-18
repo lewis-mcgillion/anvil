@@ -938,6 +938,19 @@ def test_redaction_keeps_plural_token_usage_keys(key: str) -> None:
     assert payload["redactions"] == []
 
 
+@pytest.mark.parametrize("key", [
+    "thinking_tokens_value", "budget_tokens_used", "ephemeral_5m_input_tokens_value",
+    "max_tokens_jwt", "input_tokens_value",
+])
+def test_redaction_keeps_usage_keys_followed_by_non_credential_words(key: str) -> None:
+    """Only the words before `tokens` are matched exactly; later words that name no credential are kept."""
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: 7}},
+    )
+    assert payload["request"] == {key: 7}
+    assert payload["redactions"] == []
+
+
 def test_redaction_keeps_claude_code_usage_and_thinking_budget() -> None:
     """Claude Code sends a thinking budget and reports cache usage by lifetime.
 
