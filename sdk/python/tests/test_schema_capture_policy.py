@@ -1447,10 +1447,12 @@ class TestOrdinaryTextSkipsTheReadingsThatCannotMatch:
         "Proxy-Authorization", "AWS_SECRET_ACCESS_KEY", "Passphrase", "\u212aey_api",
     ])
     def test_every_credential_name_still_gets_the_doubled_quote_reading(self, name):
-        text = f"note: x\n{name}: 'it''s Xsecretvalue'"
+        # The value holds no credential word, so only the name can let the
+        # prefilter through: dropping any word from its list fails this test.
+        text = f"note: x\n{name}: 'it''s hunter2xyz'"
         result = enforce("x", {"v": text})[0]["v"]
         if is_credential_key(name):
-            assert "Xsecretvalue" not in result
+            assert "hunter2xyz" not in result
         assert result == _redact_values_without_shortcuts(text)
 
     @pytest.mark.parametrize("text", [
