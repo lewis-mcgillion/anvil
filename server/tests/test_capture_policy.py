@@ -1718,3 +1718,92 @@ class TestAJsonArgvListRunsToTheBracketThatClosesIt:
         one, two = best_of_two(1_000_000), best_of_two(2_000_000)
         # Twice the input; quadratic work would take about 4 times as long.
         assert one < 2.0 and two < one * 3 + 0.05
+
+
+class TestFlowListsAndEscapedQuotesInReprs:
+    """#498: curl argv written as a YAML flow list, and a dict repr's
+    double-quoted value with an escaped quote."""
+
+    @pytest.mark.parametrize("text, expected", [
+        # The issue's rows.
+        ("[curl, -u, admin:hunter2secret]", f"[curl, -u, admin:{MARKER}]"),
+        ('args: [curl, -u, "admin:hunter2secret"]', f'args: [curl, -u, "admin:{MARKER}"]'),
+        ("{'password': \"abc\\\"defghij\"}", f"{{'password': \"{MARKER}\"}}"),
+        # Bare and quoted items, `--user`, `-uUSER:PW` and `--user=USER:PW`.
+        ("[curl, --user, admin:hunter2secret, https://x.io]",
+         f"[curl, --user, admin:{MARKER}, https://x.io]"),
+        ("cmd: [curl, -s, -u, admin:hunter2secret, https://x.io]\nnext: line",
+         f"cmd: [curl, -s, -u, admin:{MARKER}, https://x.io]\nnext: line"),
+        ("[sudo, curl, -u, admin:hunter2secret]", f"[sudo, curl, -u, admin:{MARKER}]"),
+        ("args: [curl,\n  -u, admin:hunter2secret,\n  https://x]",
+         f"args: [curl,\n  -u, admin:{MARKER},\n  https://x]"),
+        ("args: [curl,\n  --user=admin:hunter2secret, https://x]",
+         f"args: [curl,\n  --user=admin:{MARKER}, https://x]"),
+        ("args: [curl,\n  -uadmin:hunter2secret, https://x]",
+         f"args: [curl,\n  -uadmin:{MARKER}, https://x]"),
+        ("args: [curl,\n  '-u', 'admin:hunter2secret', x]",
+         f"args: [curl,\n  '-u', 'admin:{MARKER}', x]"),
+        ("args: [curl,\n  \"--user=admin:hunter2secret\", x]",
+         f"args: [curl,\n  \"--user=admin:{MARKER}\", x]"),
+        ("[curl, -u, \"admin:pa\\\"ss2secret\", x]", f"[curl, -u, \"admin:{MARKER}\", x]"),
+        ("[curl, -u, 'admin:it''s2secret', x]", f"[curl, -u, 'admin:{MARKER}', x]"),
+        # A `]` inside a quoted item does not end the list.
+        ("[curl, -d, \"[1,2]\", -u, admin:hunter2secret]",
+         f"[curl, -d, \"[1,2]\", -u, admin:{MARKER}]"),
+        # An unclosed quote: the first `]` ends the list, as before.
+        ("[curl, -u, \"admin:hunter2secret]", f"[curl, -u, \"admin:{MARKER}]"),
+        # A marker an earlier stage wrote does not end the list.
+        ("[curl, -uadmin:hunter2secret,\n -u, bob:secondsecret]",
+         f"[curl, -uadmin:{MARKER}\n -u, bob:{MARKER}]"),
+        # Dict reprs read strictly.
+        ("{'password': \"abc\\\"defghij\", 'user': 'bob'}",
+         f"{{'password': \"{MARKER}\", 'user': 'bob'}}"),
+        ("{'api_key': \"abcdefgh\\\"ij\"}", f"{{'api_key': \"{MARKER}"),
+        ("{'password': \"abcdefgh", f"{{'password': \"{MARKER}"),
+    ])
+    def test_the_credential_is_replaced_and_the_rest_kept(self, text, expected):
+        result, redacted = enforce("tool.requested", {"command": text, "replay_safe": True})
+        assert result["command"] == expected
+        assert redacted == ["/command"] and result["replay_safe"] is False
+
+    @pytest.mark.parametrize("text", [
+        "[docker, run, -u, 1000:1000]",
+        "[curl, -u, admin]",
+        "[curl, -s]\n-u, admin:hunter2secret",
+        "use wget, curl, then -u, admin:hunter2secret",
+        "{'note': \"abc\\\"defghij\"}",
+        "{'password': \"ab\\\"c\"}",
+    ])
+    def test_ordinary_text_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    @pytest.mark.parametrize("prefix, unit, suffix", [
+        ("[curl, ", "-u, a:b, ", "]"),
+        ("[curl, ", "-u, a:b, ", ""),
+        ("", "[curl, -u, ", ""),
+        ("", "[curl, -u, a:bcdefgh, ", "]"),
+        ("[curl, ", "-u, 'a:b''", "]"),
+        ("[curl, ", '-u, "a:b\\"', "]"),
+        ("", "[x, curl, ", "]"),
+        ("", "{'password': \"a\\\"b", ""),
+        ("", "{'password': \"abcdef\\\"g\", ", ""),
+        ("", "{'note': \"", ""),
+    ], ids=["flow-flags-closed", "flow-flags-open", "flow-lists-open", "flow-lists-closed",
+            "flow-single-quoted", "flow-escaped-quotes", "flow-curl-items", "repr-escaped-dq",
+            "repr-values", "repr-innocent"])
+    def test_scan_time_scales_linearly_with_input_length(self, prefix, unit, suffix):
+        import time
+
+        def best_of_two(length):
+            text = prefix + unit * (length // len(unit)) + suffix
+            timings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
+        # Twice the input; quadratic work would take about 4 times as long.
+        assert one < 2.0 and two < one * 3 + 0.05

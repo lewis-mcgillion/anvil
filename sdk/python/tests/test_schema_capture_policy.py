@@ -2196,3 +2196,281 @@ class TestAJsonArgvListRunsToTheBracketThatClosesIt:
         # input; quadratic work would take about 64 times as long.
         small, large = best_of_two(64_000), best_of_two(512_000)
         assert large < 1.0 and large < small * 12 + 0.05
+
+
+ISSUE_498_CASES = [
+    ("[curl, -u, admin:hunter2secret]", f"[curl, -u, admin:{MARKER}]"),
+    ('args: [curl, -u, "admin:hunter2secret"]', f'args: [curl, -u, "admin:{MARKER}"]'),
+    ("{'password': \"abc\\\"defghij\"}", f"{{'password': \"{MARKER}\"}}"),
+    ("[curl, --user, admin:hunter2secret, https://x.io]",
+     f"[curl, --user, admin:{MARKER}, https://x.io]"),
+    ("cmd: [curl, -s, -u, admin:hunter2secret, https://x.io]\nnext: line",
+     f"cmd: [curl, -s, -u, admin:{MARKER}, https://x.io]\nnext: line"),
+    ("[curl,-u,admin:hunter2secret]", f"[curl,-u,admin:{MARKER}"),
+    ("[sudo, curl, -u, admin:hunter2secret]", f"[sudo, curl, -u, admin:{MARKER}]"),
+    ("[curl, -u, admin:hunter2secret ]", f"[curl, -u, admin:{MARKER} ]"),
+    ("args: [curl,\n  -u, admin:hunter2secret,\n  https://x]",
+     f"args: [curl,\n  -u, admin:{MARKER},\n  https://x]"),
+    ("args: [curl,\n  --user=admin:hunter2secret, https://x]",
+     f"args: [curl,\n  --user=admin:{MARKER}, https://x]"),
+    ("args: [curl,\n  -uadmin:hunter2secret, https://x]",
+     f"args: [curl,\n  -uadmin:{MARKER}, https://x]"),
+    ("args: [curl,\n  -sSu, admin:hunter2secret]", f"args: [curl,\n  -sSu, admin:{MARKER}]"),
+    ("args: [curl,\n  '-u', 'admin:hunter2secret', x]",
+     f"args: [curl,\n  '-u', 'admin:{MARKER}', x]"),
+    ("args: [curl,\n  \"--user=admin:hunter2secret\", x]",
+     f"args: [curl,\n  \"--user=admin:{MARKER}\", x]"),
+    ("args: [curl,\n  \"-u admin:hunter2secret\", x]",
+     f"args: [curl,\n  \"-u admin:{MARKER}\", x]"),
+    ("[curl, -u, \"admin:pa\\\"ss2secret\", x]", f"[curl, -u, \"admin:{MARKER}\", x]"),
+    ("[curl, -u, 'admin:it''s2secret', x]", f"[curl, -u, 'admin:{MARKER}', x]"),
+    ("[curl, -d, \"[1,2]\", -u, admin:hunter2secret]",
+     f"[curl, -d, \"[1,2]\", -u, admin:{MARKER}]"),
+    ("['curl', '-u', 'admin:hunter2secret']", f"['curl', '-u', 'admin:{MARKER}"),
+    ("[curl, -u, \"admin:hunter2secret]", f"[curl, -u, \"admin:{MARKER}]"),
+    ("[curl, -uadmin:hunter2secret,\n -u, bob:secondsecret]",
+     f"[curl, -uadmin:{MARKER}\n -u, bob:{MARKER}]"),
+    ("{'password': \"abc\\\"defghij\", 'user': 'bob'}",
+     f"{{'password': \"{MARKER}\", 'user': 'bob'}}"),
+    ("{'api_key': \"abcdefgh\\\"ij\"}", f"{{'api_key': \"{MARKER}"),
+    ("{'password': \"abcdefgh", f"{{'password': \"{MARKER}"),
+    ("{'password' : \"abcdef\"ghi}", f"{{'password' : \"{MARKER}"),
+]
+
+ISSUE_498_KEPT = [
+    "[docker, run, -u, 1000:1000]",
+    "[curl, -u, admin]",
+    "[curl, -s]\n-u, admin:hunter2secret",
+    "use wget, curl, then -u, admin:hunter2secret",
+    "[curl, [x], -u, admin:hunter2secret",
+    "{'note': \"abc\\\"defghij\"}",
+    "{'password': \"ab\\\"c\"}",
+    "{'password': \"[REDACTED]\"}",
+]
+
+
+class TestFlowListsAndEscapedQuotesInReprs:
+    """#498: curl argv written as a YAML flow list, and a dict repr's
+    double-quoted value with an escaped quote. Each case pins the whole
+    output."""
+
+    @pytest.mark.parametrize("text, expected", ISSUE_498_CASES,
+                             ids=[_selectable_id(text[:48]) for text, _ in ISSUE_498_CASES])
+    def test_the_value_is_replaced_and_the_rest_kept(self, text, expected):
+        result, redacted = enforce("tool.requested", {"v": text, "replay_safe": True})
+        assert result["v"] == expected
+        assert redacted == ["/v"] and result["replay_safe"] is False
+
+    @pytest.mark.parametrize("text", ISSUE_498_KEPT,
+                             ids=[_selectable_id(text[:48]) for text in ISSUE_498_KEPT])
+    def test_ordinary_text_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    @pytest.mark.parametrize("text", [text for text, _ in ISSUE_498_CASES] + ISSUE_498_KEPT,
+                             ids=[_selectable_id(text[:48]) for text, _ in ISSUE_498_CASES]
+                             + [_selectable_id(text[:48]) for text in ISSUE_498_KEPT])
+    def test_the_result_is_the_same_as_running_every_reading(self, text):
+        from anvil_schema import capture_policy as policy
+        assert policy._redact_values(text) == _redact_values_without_shortcuts(text)
+
+    @pytest.mark.parametrize("prefix, unit, suffix", [
+        ("[curl, ", "-u, a:b, ", "]"),
+        ("[curl, ", "-u, a:b, ", ""),
+        ("", "[curl, -u, ", ""),
+        ("", "[curl, -u, a:bcdefgh, ", "]"),
+        ("[curl, ", "-u, 'a:b''", "]"),
+        ("[curl, ", '-u, "a:b\\"', "]"),
+        ("", "[x, curl, ", "]"),
+        ("", "{'password': \"a\\\"b", ""),
+        ("", "{'password': \"abcdef\\\"g\", ", ""),
+        ("", "{'note': \"", ""),
+    ], ids=["flow-flags-closed", "flow-flags-open", "flow-lists-open", "flow-lists-closed",
+            "flow-single-quoted", "flow-escaped-quotes", "flow-curl-items", "repr-escaped-dq",
+            "repr-values", "repr-innocent"])
+    def test_the_new_readings_are_linear(self, prefix, unit, suffix):
+        import time
+
+        def best_of_two(length):
+            text = prefix + unit * (length // len(unit)) + suffix
+            timings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        # The server suite runs these at 1 MB and 2 MB. Eight times the
+        # input; quadratic work would take about 64 times as long.
+        small, large = best_of_two(64_000), best_of_two(512_000)
+        assert large < 1.0 and large < small * 12 + 0.05
+
+
+class TestTheFlowListAndReprHelpersPinned:
+    """The #498 helpers, each pinned to exact outputs on its edge cases."""
+
+    @pytest.mark.parametrize("text, index, expected", [
+        (", -u, [REDACTED], x]", 0, (19, 19)),
+        (", [REDACTED", 0, (-1, 2)),
+        (", [x]]", 0, (-1, 2)),
+    ], ids=_param_id)
+    def test_the_closing_bracket_skips_a_marker(self, text, index, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._json_argv_close(text, index) == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("[curl, -u, a:b]", 14),
+        ("['curl', -u, a:b]", 16),
+        ("x: [sudo, curl,\n -u, a:b]\nnext", 24),
+        ("[curl, \"]\", -u, a:b]", 19),
+        ("[curl, [x], -u, a:b]", 9),
+        ("[curl, \"-u, a:b]", 15),
+        ("[curl, -u, a:b", None),
+        ("[curl -u, a:b]", None),
+        ("wget, curl, -u, a:b]", None),
+        ("[x]curl, -u, a:b]", None),
+        ("[x], curl, -u, a:b]", None),
+        ("[\"curl\", -u, a:b]", None),
+    ], ids=_param_id)
+    def test_a_flow_list_runs_to_its_closing_bracket(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        curl = policy._next_curl(text, 0)
+        assert policy._ArgvEnds(text).flow(curl) == expected
+
+    def test_a_flow_list_shares_the_failed_scan(self):
+        from anvil_schema import capture_policy as policy
+        text = "[curl, -d, \"x], [curl, -u, a:b]"
+        ends = policy._ArgvEnds(text)
+        first = policy._next_curl(text, 0)
+        assert ends.flow(first) == 13
+        assert ends.scanned == len(text) and ends.bracket == 13
+        second = policy._next_curl(text, 14)
+        assert ends.flow(second) == len(text) - 1
+        assert ends.scanned == len(text) and ends.bracket == len(text) - 1
+        assert policy._redact_values(text) == f"[curl, -d, \"x], [curl, -u, a:{MARKER}]"
+
+    @pytest.mark.parametrize("text, end, expected", [
+        (", -u, a:bc, x", 13, [(8, 10, MARKER)]),
+        (", -u, a:bc ", 11, [(8, 10, MARKER)]),
+        (", -u,\n a:bc", 11, [(9, 11, MARKER)]),
+        (", --user, a:bc", 14, [(12, 14, MARKER)]),
+        (", --user=a:bc, x", 16, [(11, 13, MARKER)]),
+        (", -ua:bc, x", 11, [(6, 8, MARKER)]),
+        (", -u a:bc, x", 12, [(7, 9, MARKER)]),
+        (", '-u', 'a:bc', x", 17, [(11, 13, MARKER)]),
+        (", '-ua:bc', x", 13, [(7, 9, MARKER)]),
+        (", \"-u a:bc\", x", 14, [(8, 10, MARKER)]),
+        (", -u, \"a:b\\\"c\", x", 17, [(9, 13, MARKER)]),
+        (", -u, 'a:b''c', x", 17, [(9, 13, MARKER)]),
+        (", -u, \"a:bc", 11, [(9, 11, MARKER)]),
+        (", -u, 'a:bc", 11, [(9, 11, MARKER)]),
+        (", -u, a:b c, x", 14, [(8, 11, MARKER)]),
+        (", -u, abc, x", 12, []),
+        (", -u, a:, x", 11, []),
+        (", -u, a: , x", 12, []),
+        (", -u, \"a:\", x", 13, []),
+        (", -u, a:[REDACTED], x", 21, []),
+        (", -u, a:b, -u, c:d", 18, [(8, 9, MARKER), (17, 18, MARKER)]),
+        (", -o, -u, a:b", 13, [(12, 13, MARKER)]),
+        (", -ou, a:b", 10, []),
+        (", -u, a:b, x", 9, [(8, 9, MARKER)]),
+    ], ids=_param_id)
+    def test_a_flow_list_flag_reads_the_next_item(self, text, end, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._flow_flag_edits(text, 0, end) == expected
+
+    @pytest.mark.parametrize("text, start, end, quote, expected", [
+        ("ab, c", 0, 5, "", 2),
+        ("ab c", 0, 4, "", 4),
+        ("ab  , c", 0, 7, "", 2),
+        ("ab\n, c", 0, 6, "", 2),
+        ("ab", 0, 2, "", 2),
+        ('a"b, c', 0, 6, "", 3),
+        ('ab", c', 0, 6, '"', 2),
+        ('a\\"b", c', 0, 8, '"', 4),
+        ('a\\\\", c', 0, 7, '"', 3),
+        ('ab', 0, 2, '"', 2),
+        ('a\\', 0, 2, '"', 2),
+        ("ab', c", 0, 6, "'", 2),
+        ("a''b', c", 0, 8, "'", 4),
+        ("ab''", 0, 4, "'", 4),
+        ("ab'", 0, 3, "'", 2),
+        ("ab", 0, 2, "'", 2),
+    ], ids=_param_id)
+    def test_a_flow_item_ends_at_its_comma_or_closing_quote(self, text, start, end, quote,
+                                                           expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._flow_item_end(text, start, end, quote) == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("{'password': \"abc\\\"defghij\"}", f"{{'password': \"{MARKER}\"}}"),
+        ("{'password':\"abc\\\"defghij\"}", f"{{'password':\"{MARKER}\"}}"),
+        ("{'password'\n:\n\"abc\\\"defghij\"}", f"{{'password'\n:\n\"{MARKER}\"}}"),
+        ("{'password': \"abcdefgh\r\nx", f"{{'password': \"{MARKER}\r\nx"),
+        ("{'password': \"[REDACTED]\"}", "{'password': \"[REDACTED]\"}"),
+        ("{'password': \"[REDACTED]\"x}", f"{{'password': \"{MARKER}"),
+        ("{'authorization': \"Basic [REDACTED]\"}", "{'authorization': \"Basic [REDACTED]\"}"),
+        ("{'authorization': \"Basic [REDACTED]",
+         "{'authorization': \"Basic [REDACTED]"),
+        ("{'note': \"abc\\\"defghij\"}", "{'note': \"abc\\\"defghij\"}"),
+        ("{'password': 'abc\\'defghij'}", "{'password': 'abc\\'defghij'}"),
+        ("{'password': \"ab\\\"c\"}", "{'password': \"ab\\\"c\"}"),
+        ("{password: \"abc\\\"defghij\"}", "{password: \"abc\\\"defghij\"}"),
+        ("{'password': \"abc\\\"defghij\", 'token': \"klm\\\"nopqrs\"}",
+         f"{{'password': \"{MARKER}\", 'token': \"{MARKER}\"}}"),
+        ("{'password': \"abc\\\"de 'token': \"x\"}",
+         f"{{'password': \"{MARKER}"),
+    ], ids=_param_id)
+    def test_a_repr_value_is_read_strictly(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._redact_strict_repr_values(text) == expected
+
+    def test_text_without_both_quotes_skips_the_repr_reading(self, monkeypatch):
+        from anvil_schema import capture_policy as policy
+
+        def unreachable(value):
+            raise AssertionError("the repr reading ran")
+
+        monkeypatch.setattr(policy, "_redact_strict_repr_values", unreachable)
+        assert policy._third_stage("password: \"abc\\\"defghij\"", True, None) == (
+            f"password: \"{MARKER}\"")
+        assert policy._third_stage("{'password': 'abcdefgh'}", True, None) == (
+            "{'password': 'abcdefgh'}")
+        assert policy._third_stage("{'password': \"abc\\\"de\"}", False, None) == (
+            "{'password': \"abc\\\"de\"}")
+
+    @pytest.mark.parametrize("text, expected", [
+        ("[curl, -u, a:b]", True),
+        ("['CURL', -u, a:b]", True),
+        ("[x] curl, y: z", True),
+        ("x curl, y: z", False),
+        ("[x] curl. y: z", False),
+        ("[x] curl ,y: z", False),
+        ("[x] xcurl, y: z", False),
+        ("[x] -curl, y: z", False),
+    ], ids=_param_id)
+    def test_a_curl_before_a_comma_may_be_a_flow_list_item(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._may_hold_flow_list(text) is expected
+
+    def test_text_without_a_flow_list_skips_the_flow_list_scan(self, monkeypatch):
+        from anvil_schema import capture_policy as policy
+
+        def unreachable(value):
+            raise AssertionError("the flow list scan ran")
+
+        monkeypatch.setattr(policy, "_flow_list_edits", unreachable)
+        assert policy._third_stage("curl, -u, a:b", False, None) == "curl, -u, a:b"
+        assert policy._third_stage("[curl, -u, ab]", False, None) == "[curl, -u, ab]"
+        assert policy._third_stage("[x] curl -u, a:b", False, None) == "[x] curl -u, a:b"
+
+    @pytest.mark.parametrize("text, expected", [
+        ("[curl, -u, a:b] [curl, --user, c:d]", [(13, 14, MARKER), (33, 34, MARKER)]),
+        ("[curl, [curl, -u, a:b]", [(20, 21, MARKER)]),
+        ("curl, -u, a:b]", []),
+        ("[curl, -u, a:b", []),
+        ("[x, curl, -u, a:b, [y], curl, -u, c:d]", [(16, 17, MARKER)]),
+    ], ids=_param_id)
+    def test_each_flow_list_is_read_once(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._flow_list_edits(text) == expected

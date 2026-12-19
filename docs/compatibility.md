@@ -647,6 +647,51 @@ exported before this change that holds one of these forms can therefore no
 longer be imported. No published fixture or canonical hash changes. See
 [capture-policy.md](capture-policy.md#what-it-removes).
 
+## Server redaction of curl in YAML flow lists and escaped quotes in dict reprs
+
+The server's mandatory capture policy used to store these credentials in
+cleartext (#498): a curl password in an argv list written as a YAML flow
+list (`[curl, -u, admin:…]`, `args: [curl, -u, "admin:…"]`), and a dict
+repr's double-quoted value holding an escaped quote
+(`{'password': "abc\"defghij"}`). Each is now replaced:
+
+- A bare or single-quoted `curl` item followed by a `,` in a `[` list runs to
+  the `]` that closes the list, found as for a JSON argv list (#497), or to
+  the first `]` when nesting or an open string makes the list ambiguous. A
+  user flag's argument is the next item, or the rest of the flag's own item
+  (`-uadmin:…`, `--user=admin:…`). The password from the item's first `:`
+  to the item's end is replaced; the item's quotes and the items after it
+  are kept: `[curl, -u, admin:hunter2secret, https://x]` is now stored as
+  `[curl, -u, admin:[REDACTED], https://x]`. A list that the first stage
+  already read on the `curl` word's line keeps that stage's result.
+- A credential's double-quoted value in a dict repr (`'password': "…"`) is
+  read strictly, as `password: "…"` has been since #496: backslash escapes
+  are honoured, and a value of 6 or more characters with no closing quote,
+  or with text glued after it, runs to the end of the line. So
+  `{'api_key': "abcdefgh\"ij"}`, which was stored as
+  `{'api_key': "[REDACTED]"ij"}`, is now `{'api_key': "[REDACTED]`.
+- When a pretty-printed JSON argv list holds a `[REDACTED]` marker between
+  its strings, where an earlier rule replaced the end of an item, the marker
+  no longer counts as a nested list, so the list now runs to the `]` that
+  closes it rather than to the marker's `]`.
+
+These readings run in stage 3 and only replace more text. A differential
+check against the previous policy over the #491 corpus, that corpus with
+these forms added, every string in the capture-policy tests and 520,000
+generated inputs found no credential it replaced that is now kept. This
+changes default redaction behavior, which this policy lists as breaking, and
+is made deliberately because a stored credential is a defect, not a
+contract. Events captured from now on that hold these forms are stored with
+`[REDACTED]` and lose replay eligibility. Stored events are not rewritten.
+Local recorder mode applies the same policy, so its recordings change the
+same way.
+
+Verified import applies the same policy and refuses with `400 invalid_request`
+any archive that it would redact (`import_verified_recording`). An archive
+exported before this change that holds one of these forms can therefore no
+longer be imported. No published fixture or canonical hash changes. See
+[capture-policy.md](capture-policy.md#what-it-removes).
+
 ## Python SDK batch timeout scales with batch size
 
 `ExporterConfig` has a new field, `request_timeout_per_mib` (default 2.0
