@@ -36,6 +36,26 @@ class CaptureRejected(CaptureError):
 REJECTIONS = frozenset({400, 409, 422})
 
 
+#: Default seconds of request timeout per MiB of request body. Measured on the
+#: in-process server with PostgreSQL (issue #492), ingesting a batch of
+#: realistic events with a body of at least 3,500,000 bytes takes up to about
+#: 0.46 s per MiB at p95, most of it in the mandatory redaction pass. Two
+#: seconds per MiB leaves over four times that for such a batch on a loaded
+#: server or with a slower policy. Smaller batches were not measured.
+REQUEST_TIMEOUT_PER_MIB = 2.0
+
+
+def scaled_timeout(floor: float, per_mib: float, body_bytes: int) -> float:
+    """The timeout for one event batch request with a body of ``body_bytes``.
+
+    ``max(floor, per_mib * MiB)``: the server's ingest time grows with the
+    batch, so the timeout does too, and ``floor`` keeps a small request to an
+    unresponsive server failing as fast as the caller asked. The exporter and
+    the spool drain both use this rule.
+    """
+    return max(floor, per_mib * body_bytes / (1024 * 1024))
+
+
 @dataclass(frozen=True)
 class Response:
     status: int

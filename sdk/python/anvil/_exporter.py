@@ -13,8 +13,8 @@ from collections import deque
 from dataclasses import dataclass
 
 from ._spool import Spool, SpoolError
-from ._transport import (CaptureError, CaptureIncomplete, Transport, acknowledged, batch_path,
-                         retry_after)
+from ._transport import (REQUEST_TIMEOUT_PER_MIB, CaptureError, CaptureIncomplete, Transport,
+                         acknowledged, batch_path, retry_after, scaled_timeout)
 from ._types import Event, Sequence, timestamp, uuid7
 
 
@@ -23,15 +23,6 @@ from ._types import Event, Sequence, timestamp, uuid7
 #: ``"replay_safe":false`` (20 bytes) and microsecond timestamps (3 bytes); it
 #: writes text unescaped, so a payload never grows. The rest is headroom.
 SERVER_EVENT_OVERHEAD = 64
-
-
-#: Default seconds of request timeout per MiB of request body. Measured on the
-#: in-process server with PostgreSQL (issue #492), ingesting a batch of
-#: realistic events with a body of at least 3,500,000 bytes takes up to about
-#: 0.46 s per MiB at p95, most of it in the mandatory redaction pass. Two
-#: seconds per MiB leaves over four times that for such a batch on a loaded
-#: server or with a slower policy. Smaller batches were not measured.
-REQUEST_TIMEOUT_PER_MIB = 2.0
 
 
 def encode(value: object) -> bytes:
@@ -71,7 +62,7 @@ class ExporterConfig:
         too; ``request_timeout`` is the floor, so a small request to an
         unresponsive server still fails as fast as before.
         """
-        return max(self.request_timeout, self.request_timeout_per_mib * body_bytes / (1024 * 1024))
+        return scaled_timeout(self.request_timeout, self.request_timeout_per_mib, body_bytes)
 
 
 @dataclass(frozen=True)
