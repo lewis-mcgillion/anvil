@@ -15,6 +15,7 @@ secret itself appearing somewhere, which is the failure that actually matters.
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -635,6 +636,61 @@ class TestRedactionKeepsEverythingMainRedacted:
         assert result["log"] == expected
 
 
+class TestDoubledQuotesAndNestedAssignments:
+    """#484: a single-quoted value holding the `''` escape, and a credential
+    assignment nested in another quoted value, used to be stored whole."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("password: 'it''s Xsecretvalue'", f"password: '{MARKER}'"),
+        ("x: 1\npassword: 'it''s Xsecretvalue'", f"x: 1\npassword: '{MARKER}'"),
+        ("api_key: 'don''t-leak-me'", f"api_key: '{MARKER}'"),
+        ("{'password': 'it''s Xsecretvalue'}", f"{{'password': '{MARKER}'}}"),
+        ("env: DB_PASSWORD='it''s Xsecretvalue' ./run", f"env: DB_PASSWORD='{MARKER}' ./run"),
+        ("password: 'a''''b Xsecretvalue' tail", f"password: '{MARKER}' tail"),
+        ("a='api_key: token='chbsecret'", f"a='api_key: {MARKER}"),
+        ("a='api_key: token='c h b'", f"a='api_key: {MARKER}"),
+        ("a='api_key: token='c h b' tail", f"a='api_key: {MARKER} tail"),
+        ("a='api_key: token=\"c h b\" tail", f"a='api_key: {MARKER} tail"),
+        ("a='api_key: k='c h b'", f"a='api_key: {MARKER}"),
+        ("api_key: token: 'c h b'", f"api_key: {MARKER}"),
+        ("a='api_key: token=''c h b'", f"a='api_key: {MARKER}"),
+    ])
+    def test_the_secret_is_replaced_and_the_text_around_it_kept(self, text, expected):
+        result, redacted = enforce("message.created",
+                                   {"role": "user", "content": text, "replay_safe": True})
+        assert result["content"] == expected
+        assert redacted == ["/content"] and result["replay_safe"] is False
+
+    @pytest.mark.parametrize("text, expected", [
+        ("password: 'it''s Xsecretvalue\nnext: line", f"password: '{MARKER}\nnext: line"),
+        ("password: 'abcdef''ghi jkl\r\nnext: line", f"password: '{MARKER}\r\nnext: line"),
+        ("{'password': 'it''s Xsecret\n'x': 1}", f"{{'password': '{MARKER}\n'x': 1}}"),
+        ("a='api_key: token='c h b\nnext: line", f"a='api_key: {MARKER}\nnext: line"),
+        ("a='api_key: token=\"c h b\nnext: line", f"a='api_key: {MARKER}\nnext: line"),
+        pytest.param("password: '" + "a" * 5000 + "' tail\nnext", f"password: '{MARKER}\nnext",
+                     id="past-the-4096-bound"),
+    ])
+    def test_a_value_whose_end_is_unclear_is_redacted_to_the_end_of_the_line(self, text,
+                                                                           expected):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected and redacted == ["/content"]
+
+    @pytest.mark.parametrize("text", [
+        "It's a nice day, isn't it? Don't worry, it''s fine.",
+        "name: 'it''s fine and dandy'",
+        "note: 'O''Brien said it''s here'",
+        "title: 'it''s'\npassword: 'it''s'",
+        "token: 'it's here'",
+        "{'note': 'it''s a long story'}",
+        "a='b: c='d e f'",
+        "x='tokenizer: model='bpe large'",
+        "summary: 'don''t panic, it''s only a test'",
+    ])
+    def test_ordinary_text_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+
 class TestCredentialKeyRule:
     """``is_credential_key`` directly: words, glued suffixes and word pairs."""
 
@@ -857,6 +913,18 @@ class TestStringRules:
         ("token='abcdef'", f"token='{MARKER}'"),
         ('token="abcdef"', f'token="{MARKER}"'),
         ("token='abc\ndef'", "token='abc\ndef'"),
+        # #484: `''` is one `'`; a value with no clear end runs to the line end.
+        ("token='ab''cdef'", f"token='{MARKER}'"),
+        ("token='ab''c'", "token='ab''c'"),
+        ("token='abcdef'''", f"token='{MARKER}'"),
+        ("token='abcdef\nx'", f"token='{MARKER}\nx'"),
+        ("token='abcdef''\nx", f"token='{MARKER}\nx"),
+        ("token='abc'' de\r\nx", f"token='{MARKER}\r\nx"),
+        ("token='ab'cdefgh", "token='ab'cdefgh"),
+        ("tokenizer='ab''cdef'", "tokenizer='ab''cdef'"),
+        ("token='" + "a" * 4095 + "'", f"token='{MARKER}'"),
+        ("token='" + "a" * 4096 + "' x\ny", f"token='{MARKER}' x\ny"),
+        ("token='" + "a" * 4097 + "' x\ny", f"token='{MARKER}\ny"),
     ])
     def test_assignment_rules(self, text, expected):
         assert enforce("x", {"v": text})[0]["v"] == expected
@@ -941,6 +1009,17 @@ class TestStringRules:
         ("e: a=b token=abcdefgh c=d token=ijklmnop", f"e: a=b token={MARKER} c=d token={MARKER}"),
         # A credential name with no value does not end the scan.
         ("e: token=; u=https://h/?password=abcdefgh", f"e: token=; u=https://h/?password={MARKER}"),
+        # #484: a quoted value nested in a credential's value goes with it.
+        ("e: token=k='abcd' x", f"e: token={MARKER} x"),
+        ("e: token=k=\"ab cd\";x", f"e: token={MARKER};x"),
+        ("e: token=k:  'ab cd',x", f"e: token={MARKER},x"),
+        ("e: token=k='ab'cd x\ny", f"e: token={MARKER}\ny"),
+        ("e: token=k='abc\r\ny", f"e: token={MARKER}\r\ny"),
+        ("e: token=k=''", "e: token=k=''"),
+        ("e: token=k='a'", "e: token=k='a'"),
+        ("e: token=k='ab'", f"e: token={MARKER}"),
+        ("e: tokenizer=k='ab cd' x", "e: tokenizer=k='ab cd' x"),
+        ("e: token='it''s ok'", f"e: token='{MARKER}'"),
     ])
     def test_hidden_assignment_rule(self, text, expected):
         assert enforce("x", {"v": text})[0]["v"] == expected
@@ -977,6 +1056,10 @@ class TestStringRules:
         ("curl -u a:pw\r -u b:pw", f"curl -u a:{MARKER}\r -u b:{MARKER}"),
         ("curl --user\\\n a:pw", f"curl --user\\\n a:{MARKER}"),
         ("curl -u\\\n a:pw", f"curl -u\\\n a:{MARKER}"),
+        # #484: any run of backslashes before an encoded blank is skipped.
+        ("curl -u " + "\\" * 12 + "n a:pw", "curl -u " + "\\" * 12 + f"n a:{MARKER}"),
+        ("curl -u " + "\\" * 9 + "t" + "\\" * 30 + "r a:pw",
+         "curl -u " + "\\" * 9 + "t" + "\\" * 30 + f"r a:{MARKER}"),
         ("curl --user=\\\na:pw", f"curl --user=\\\na:{MARKER}"),
         ("-u a:pw curl x", "-u a:pw curl x"),
         ("curl x\n-u a:pw", "curl x\n-u a:pw"),
@@ -992,6 +1075,10 @@ class TestStringRules:
         ("'tokenizer': 'abcdef'", "'tokenizer': 'abcdef'"),
         ("'authorization': 'Basic dXNlcjpw'", f"'authorization': 'Basic {MARKER}'"),
         ("'authorization': 'Token abcdefgh'", f"'authorization': '{MARKER}'"),
+        ("'token': 'ab''cdef'", f"'token': '{MARKER}'"),
+        ("'token': 'ab''c'", "'token': 'ab''c'"),
+        ("'token': 'abcdef\n'x'", f"'token': '{MARKER}\n'x'"),
+        ("'authorization': 'Basic dXNlcjpw\nx", f"'authorization': 'Basic {MARKER}\nx"),
     ])
     def test_dict_repr_rule(self, text, expected):
         assert enforce("x", {"v": text})[0]["v"] == expected
@@ -1020,3 +1107,593 @@ class TestStringRules:
     @pytest.mark.parametrize("key", ["PWD", "OLDPWD", "pwd", "pwd_file", "mysql_host"])
     def test_a_working_directory_name_is_not(self, key):
         assert is_credential_key(key) is False
+
+
+class TestDoubledQuotesKeepEverythingMainRedacted:
+    """#484 review: reading `''` as an escape must only add redactions.
+
+    An innocent dict-repr value ending in `''` used to run on through the
+    quote that opens the next key, so the password after it was kept. And a
+    closed single-quoted value of exactly 4096 characters is closed, as before.
+    """
+
+    @pytest.mark.parametrize("text, expected", [
+        ("{'note': 'abcdef'', 'password': 'Xsecretvalue'}",
+         f"{{'note': 'abcdef'', 'password': '{MARKER}'}}"),
+        ("{'a': 'it''s', 'b': ''''''''', 'password': 'Xsecretvalue'}",
+         f"{{'a': 'it''s', 'b': ''''''''', 'password': '{MARKER}'}}"),
+        ("{'note': 'abcdef'', 'password': \"Xsecretvalue\"}",
+         f"{{'note': 'abcdef'', 'password': \"{MARKER}\"}}"),
+        ("{'note': '" + "a" * 4097 + "', 'token': 'Xsecretvalue'}",
+         "{'note': '" + "a" * 4097 + f"', 'token': '{MARKER}'}}"),
+        # The ticket's cases stay redacted.
+        ("{'password': 'it''s Xsecretvalue'}", f"{{'password': '{MARKER}'}}"),
+        ("{'password': 'abcdefgh''s Xsecretvalue'}", f"{{'password': '{MARKER}'}}"),
+        # A credential's value read with `''` as an escape must not take in
+        # the next name and leave that name's value.
+        ("'password': 'Xsecretvalue''password: 'Ysecretvalue'",
+         f"'password': '{MARKER}'{MARKER}'"),
+        ("password: 'Xsecretvalue''abcdef''password: 'Ysecretvalue'",
+         f"password: '{MARKER}'{MARKER}'"),
+    ])
+    def test_a_password_after_an_innocent_doubled_quote_is_redacted(self, text, expected):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected and redacted == ["/content"]
+
+    @pytest.mark.parametrize("text, expected", [
+        ("{'token': '" + "a" * 4096 + "', 'x': 1}", f"{{'token': '{MARKER}', 'x': 1}}"),
+        ("token='" + "a" * 4096 + "' x", f"token='{MARKER}' x"),
+        ("e: token='" + "a" * 4096 + "' x", f"e: token='{MARKER}' x"),
+        # `''` counts as the one character it stands for.
+        ("token='" + "''" * 4096 + "' x", f"token='{MARKER}' x"),
+        # One character more and the end cannot be told: the line goes.
+        ("token='" + "a" * 4097 + "' x\ny", f"token='{MARKER}\ny"),
+        ("token='" + "''" * 4097 + "' x\ny", f"token='{MARKER}\ny"),
+    ])
+    def test_a_closed_value_of_4096_characters_is_closed(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected
+
+    def test_a_corpus_keeps_the_secret_only_where_the_policy_before_484_did(self):
+        """A fixed corpus of 6,664 texts: 14 templates x 17 innocent values
+        x 14 credential forms x 2 names. Innocent values hold doubled quotes,
+        unclosed values and values of 4096 characters and more. Templates and
+        forms include chained credential names (`x=password: …`), a nested
+        head before the credential (`a='api_key: k=…`), a credential value
+        that is itself a nested head (`password: Xsecretvalue='x'`) and a
+        separator that crosses a line (`password:\\nXsecretvalue='x'`).
+
+        It checks the stored text only: the secret must be gone from every
+        text except 12, where a credential's own quoted value (`' password:
+        '`) takes in the next name. The policy before #484 (af90609) kept
+        exactly those 12 too, which was checked against it when the corpus
+        was written; this test does not run that policy.
+        """
+        secret = "Xsecretvalue"
+        innocent_values = [
+            "'abcdef''", "'it''s'", "'''''''''", "'abcdef'", "'ab'", "\"ab'cd\"", "'x''y: '''",
+            "abcdefgh", "'abc''def ghi'", "'", "''", "'''", "a='b'", "k: 'v''",
+            "'" + "a" * 4096 + "'", "'" + "a" * 4095 + "''", "'" + "a" * 4097 + "'"]
+        credential_forms = [
+            "'{n}': '{s}'", "'{n}': \"{s}\"", "{n}: '{s}'", "{n}='{s}'", '{n}="{s}"',
+            "{n}: {s}", "{n}={s}", '"{n}": "{s}"', '\\"{n}\\": \\"{s}\\"',
+            "https://u:{s}@h/", "?{n}={s}&p=1", "{n}: '{s}''x'",
+            "{n}: {s}='x'", "{n}:\n{s}='x'"]
+        templates = [
+            "{{'note': {iv}, {c}}}", "{{'a': {iv}, 'b': {iv}, {c}}}", "note: {iv}, {c}",
+            "x={iv} {c}", "{iv}\n{c}", "{c} {iv}", "[{iv}, {c}]", "e: {iv} {c};",
+            "'n': {iv},{c}", '"n": {iv}, {c}',
+            "x=password: {iv} {c}", "x=password: {c} {iv}", "a='api_key: k={iv} {c}",
+            "token: {iv} {c}"]
+        names = ("password", "Authorization")
+        kept = [text
+                for template in templates
+                for innocent in innocent_values
+                for form in credential_forms
+                for name in names
+                if secret in enforce("x", {"v": (text := template.format(
+                    iv=innocent, c=form.format(n=name, s=secret)))})[0]["v"]]
+        kept_before = {f"{prefix}' {name}{separator}'{secret}'{tail}"
+                       for prefix in ("x=password: ", "token: ")
+                       for name in names
+                       for separator, tail in ((": ", ""), ("=", ""), (": ", "'x'"))}
+        assert len(templates) * len(innocent_values) * len(credential_forms) * 2 == 6664
+        assert set(kept) == kept_before and len(kept) == 12
+
+
+class TestTheSecondStageOnlyAddsRedactions:
+    """#484 second review: the `''` reading used to run between the earlier
+    rules, and kept secrets they had removed. The policy now runs every
+    earlier rule first, unchanged, and the new readings after them, on their
+    output (`_redact_values`).
+    """
+
+    @pytest.mark.parametrize("text, secrets", [
+        # The second review's cases.
+        ("x=password: api_key: Xsecretvalue='x'", ["Xsecretvalue"]),
+        ("{\"log\": \"cfg=password: token: c2VjcmV0cGFzc3dvcmQ=\"}", ["c2VjcmV0cGFzc3dvcmQ="]),
+        ("token: 'it''s abc password:\nXsecretvalue='x'", ["Xsecretvalue"]),
+        ("note=password: password: Xsecretvalue='x'", ["Xsecretvalue"]),
+        ("abcdef=password: password: Xsecretvalue='x'", ["Xsecretvalue"]),
+        ("https://h/?password: token: Xsecretvalue='x'", ["Xsecretvalue"]),
+        ("token: 'it''s here\npassword:\n  c2VjcmV0cGFzc3dvcmQ='", ["c2VjcmV0cGFzc3dvcmQ="]),
+        ("{'note': 'it''s here, password:\n  c2VjcmV0cGFzc3dvcmQ=\"}", ["c2VjcmV0cGFzc3dvcmQ="]),
+        ("token: 'it''s fine' and password:\nXsecretvalue='x'", ["Xsecretvalue"]),
+        ("password: 'abc''def\npassword: Xsecretvalue='x'", ["Xsecretvalue"]),
+        ("secret: 'unterminated value here\napi_key: dGhpc2lzYXNlY3JldA=='",
+         ["dGhpc2lzYXNlY3JldA=="]),
+        ("echo cfg=password: token: c2VjcmV0cGFzc3dvcmQ=\"", ["c2VjcmV0cGFzc3dvcmQ="]),
+        ("note: 'it''s ok, see password:\n  c2VjcmV0cGFzc3dvcmQ='x'", ["c2VjcmV0cGFzc3dvcmQ="]),
+        # The first review's cases.
+        ("{'note': 'abcdef'', 'password': 'Xsecretvalue'}", ["Xsecretvalue"]),
+        ("{'a': 'it''s', 'b': ''''''''', 'password': 'Xsecretvalue'}", ["Xsecretvalue"]),
+        ("{'password': 'Xsecretvalue'', 'note': 'keep me please'}", ["Xsecretvalue"]),
+        ("'password': 'Xsecretvalue''password: 'Ysecretvalue'", ["Xsecretvalue", "Ysecretvalue"]),
+        # The second review's differential fuzz cases.
+        ("]https://u:token: \"'password': ',password: \nSECBBBB2it\\ittoken: \"tokenapi_key: "
+         "k=notetoken: \";k: 'api_key -u \\n", ["SECBBBB2"]),
+        ("abcdef}abcdefabcdef=password: password: \\SECCCCC3=password: 'token=sa='b: c='it:",
+         ["SECCCCC3"]),
+        ("a='b: c=';'SECBBBB2''PASSWORD: api_keyabcdefgh:x='password\n=SECAAAA1a='b: c='",
+         ["SECAAAA1"]),
+        ("api_key: k=x='abcdefgh:k\tpassword: '''SECAAAA1''note'api_key\n=SECBBBB2a='b: "
+         "c=''password': '#@k: 'SECCCCC3':\tPASSWORD -u ", ["SECBBBB2"]),
+        ("|\n  'password'api_key{, abcdef'password': '   ?token=\n@SECBBBB2:SECCCCC3password: "
+         "'abcdefgh:Basic ", ["SECBBBB2", "SECCCCC3"]),
+        ("a='b: c='notetoken=#token: \"\"api_key, token=\r\nSECAAAA1=: 'password'|x=': "
+         "password: '", ["SECAAAA1"]),
+        ("'token'passwordAuthorizationpassword: 'token=, password: \r\n\\=SECBBBB2Authorization"
+         "SECCCCC3=''", ["SECBBBB2", "SECCCCC3"]),
+        ("s'password': '\tSECCCCC3 api_key\\ncurl note:password\r\n=SECAAAA1password: '",
+         ["SECAAAA1"]),
+        ("password: 'abcdefgh:  =SECAAAA1\\\"api_keycurl =token=\r\n[SECBBBB2|password: '|curl  "
+         "|\n  SECCCCC3|", ["SECBBBB2"]),
+        ("k: 'SECCCCC3:[password: [@=SECBBBB2passwordpassword: SECBBBB2@abcdefgh:''#password: "
+         "''token'\r\n  api_key: k={'password': '", ["SECBBBB2"]),
+        ("\"k\tSECCCCC3#\"SECCCCC3a='b: c='[abcdef=password: token=\r\nabcdefgh:SECBBBB2x="
+         "'SECAAAA1:, ://}", ["SECBBBB2"]),
+    ])
+    def test_a_secret_the_earlier_rules_removed_stays_removed(self, text, secrets):
+        result = enforce("x", {"v": text})[0]["v"]
+        assert [secret for secret in secrets if secret in result] == []
+
+    @pytest.mark.parametrize("text, expected", [
+        # The earlier rules leave the marker straight before the nested value.
+        ("x=password: api_key: Xsecretvalue='x'", f"x=password: {MARKER} {MARKER}"),
+        ("a='api_key: token='chbsecret' tail", f"a='api_key: {MARKER} tail"),
+        ("password='api_key: token='chbsecret'", f"password='{MARKER}"),
+    ])
+    def test_a_nested_value_after_the_marker_goes_with_it(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        # A quote after the marker that closes an outer value is kept: the
+        # input holds no nested assignment there.
+        ("curl -H 'Authorization: Bearer abcdefgh' https://api",
+         f"curl -H 'Authorization: {MARKER}' https://api"),
+        ("x='token=abcdefgh' y", f"x='token={MARKER}' y"),
+        ("{'url': 'https://h/?token=abcdefgh', 'x': 1}",
+         f"{{'url': 'https://h/?token={MARKER}', 'x': 1}}"),
+        ("run 'export TOKEN=abcdefgh' now", f"run 'export TOKEN={MARKER}' now"),
+        ("x='token=abcdefgh' y\na='api_key: k='v w'", f"x='token={MARKER}' y\na='api_key: {MARKER}"),
+    ])
+    def test_a_quote_closing_an_outer_value_after_the_marker_is_kept(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected
+
+    @pytest.mark.parametrize("unit", [
+        "api_key: c=c='", "x=password: api_key: abcdef='", "token: 'it''s\npassword:\n",
+        "a='api_key: token='abcdef' ", "[REDACTED]'x", "api_key: token='a''b",
+    ])
+    def test_the_second_stage_is_linear(self, unit):
+        import time
+
+        def best_of_two(length):
+            text = unit * (length // len(unit))
+            timings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        # The server suite runs this at 1 MB and 2 MB. Here the sizes are
+        # smaller, so mutation testing, which runs this test for every mutant
+        # of the second stage, stays within its time budget. Eight times the
+        # input; linear work takes about 8 times as long and quadratic work
+        # about 64 times. The bounds keep the server's: half a second per MB,
+        # and 1.5 times the linear ratio.
+        small, large = best_of_two(64_000), best_of_two(512_000)
+        assert large < 1.0 and large < small * 12 + 0.05
+
+
+class TestNestedValuesAreFollowedThroughTheOtherRules:
+    """#484 third review: the nested-value rule matched the first stage's
+    output against quoted values collected from the input, so a nested value
+    was kept whenever the first stage rewrote text inside it or later on its
+    line. Nested values are now found in the input, followed through every
+    rule of the first stage by position, and replaced in its output
+    (`_nested_value_spans`, `_map_spans`)."""
+
+    @pytest.mark.parametrize("text, expected", [
+        # The review's cases: unclosed, text glued after the closing quote, a
+        # token inside the value, and a doubled quote with glued text.
+        ("a='api_key: token='c h b password=abcdefgh", f"a='api_key: {MARKER}"),
+        ("a='api_key: token='chbsecret'x password=abcdefgh", f"a='api_key: {MARKER}"),
+        ("a='api_key: token='hunter2 sk-aaaaaaaaaaaaaaaaaaaa'", f"a='api_key: {MARKER}"),
+        ("api_key: token='it''s SECVAL'x password=abcdefgh", f"api_key: {MARKER}"),
+        ("a='api_key: token='c h b password=abcdefgh\nnext: line",
+         f"a='api_key: {MARKER}\nnext: line"),
+        ("a='api_key: token='hunter2 sk-aaaaaaaaaaaaaaaaaaaa' tail",
+         f"a='api_key: {MARKER} tail"),
+    ])
+    def test_the_nested_value_goes_whatever_the_rules_rewrite_in_it(self, text, expected):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected and redacted == ["/content"]
+
+    @pytest.mark.parametrize("text", [
+        # A sample of the review's targeted fuzzer's finds.
+        "x: PGPASSWORD=token=\"SECB\"x password=abcdefgh",
+        "cfg=password=https://h:8:\t'SECAxhttps://u:pppppp@h" + "AKIA" + "A" * 16
+        + "SECBtoken: 'q'' 'tail'",
+        "note Authorization: abcdef: 'SECBBearer abcdefghijk;'x https://u:pppppp@h",
+        "api_key=abcdef=\"SECA\tBearer abcdefghijkit''s,",
+        "cfg=token: u.v-w:\t\"SECAhttps://u:pppppp@h=  Bearer abcdefghijk sk-aaaaaaaaaaaaaaaaaaaa",
+        "abc x: secret: u.v-w:\t\"SECAhttps://u:pppppp@h,\",",
+        "cfg=Authorization=https://h:8: 'SECB[REDACTED]sk-aaaaaaaaaaaaaaaaaaaapassword=abcdefgh:"
+        "password=abcdefgh'\nnext",
+        "api_key=https://h:8:' Bearer abcdefghijk SECBSECB[REDACTED] token: 'abcdefgh'",
+        "{'k': 'api_key: abcdef:\t\"sk-aaaaaaaaaaaaaaaaaaaa\\:SECB" + "AKIA" + "A" * 16
+        + "=x password=abcdefgh",
+        "cfg=PGPASSWORD=abcdef:\"sk-aaaaaaaaaaaaaaaaaaaatoken: 'q';\\SECAit''s\"x",
+        "a='secret=token: 'SECB" + "AKIA" + "A" * 16 + "= {'password': 'abcdefgh'}",
+        "x\nnote password=token: '" + "AKIA" + "A" * 16
+        + "SECAhttps://u:pppppp@hx password=abcdefgh",
+    ])
+    def test_a_secret_in_a_nested_value_is_removed(self, text):
+        result = enforce("x", {"v": text})[0]["v"]
+        assert "SECA" not in result and "SECB" not in result
+
+    @pytest.mark.parametrize("text, secrets", [
+        # Replacing the nested value in the input before the other rules ran
+        # would hide from them what they read inside it: a curl word whose
+        # line continues, a private key's first line, or the quote that
+        # closes a credential's own value.
+        ("api_key: k='curl x' \\\n  -u admin:s3cr3tpass", ["s3cr3tpass"]),
+        ("token: 'Xsecretvalue', api_key: k='-----BEGIN RSA " "PRIVATE KEY-----'\n"
+         "MIIEsecretbody\n-----END RSA PRIVATE KEY-----", ["Xsecretvalue", "MIIEsecretbody"]),
+        ("token: \"password'password': ']a='b: c='SECBBBB2password: s?token: \">-\n  Basic ",
+         ["SECBBBB2"]),
+        ("x='token: \"'SECAAAA1token==token: \"&\r\ntoken= -u |'SECBBBB2'}\\ ", ["SECAAAA1"]),
+        ("notetoken: \",=PASSWORD'SECCCCC3'token=passwordabcdefgh:\"SECBBBB2\"}curl -u ",
+         ["SECCCCC3"]),
+        ("token='password': '=SECCCCC3{:api_key: k='token'abcdef?@=SECBBBB2#api_key;   , ",
+         ["SECCCCC3"]),
+        ("token: \"]://:''SECAAAA1password: token: \"''://", ["SECAAAA1"]),
+        (": token: \"?{api_keySECBBBB2=SECAAAA1tokentokenSECBBBB2:\\token: \", token: \"=k",
+         ["SECAAAA1", "SECBBBB2"]),
+    ])
+    def test_what_the_earlier_rules_read_inside_a_nested_value_is_still_removed(self, text,
+                                                                               secrets):
+        result = enforce("x", {"v": text})[0]["v"]
+        assert [secret for secret in secrets if secret in result] == []
+
+
+def _redact_values_without_shortcuts(value: str) -> str:
+    """`_redact_values` with every stage run on every input: the nested values
+    (stage 0), every rule as it ran before #484 (stage 1) and the `''`
+    readings (stage 2)."""
+    from anvil_schema import capture_policy as policy
+
+    spans = policy._nested_value_spans(value)
+    for rule in policy._FIRST_STAGE:
+        edits = rule(value)
+        if edits:
+            if spans:
+                spans = policy._map_spans(spans, policy._narrowed(value, edits))
+            value = policy._apply_edits(value, edits)
+    if spans:
+        value = policy._replace_spans(value, spans)
+    return policy._redact_doubled_quotes(value)
+
+
+def _selectable_id(text):
+    """A test id pytest can select again by node id. mutmut runs each mutant's
+    tests by node id, and pytest cannot find an id that holds a backslash
+    escape such as `repr()` writes for a newline or a non-ASCII letter."""
+    return re.sub(r"[^A-Za-z0-9_=:'\" -]", "?", text)
+
+
+class TestOrdinaryTextSkipsTheReadingsThatCannotMatch:
+    """The SDK gives the server one second to take a batch, and #484's
+    readings made ordinary text, which they can never match, about 30% slower
+    to check. A nested value and every `''` reading need a credential name
+    followed by `:` or `=`, and the `''` assignment readings need a `'`, so
+    text without them skips those readings. The result is the same."""
+
+    ORDINARY = [
+        "000001" + "x" * 10000,
+        json.dumps({"query": "latest quarterly revenue", "limit": 20,
+                    "filters": {"region": "emea", "tags": ["finance", "q3"]}}),
+        "2026-12-18T10:22:31Z INFO request_id=4f1c2a9b method=GET path=/v1/runs status=200 "
+        "duration_ms=41 user_agent=Mozilla/5.0 (X11; Linux x86_64) cache=hit",
+        "Here is a summary: the agent read the files and it's done. Next steps: run the tests.\n"
+        "1. Check the logs.\n2. Don't deploy on Friday, it's 'risky'.",
+    ]
+    ORDINARY_IDS = ["large-event", "tool-arguments", "log-line", "model-response"]
+
+    @pytest.mark.parametrize("text", ORDINARY, ids=ORDINARY_IDS)
+    def test_text_without_a_credential_name_skips_the_nested_and_doubled_quote_readings(
+            self, text, monkeypatch):
+        from anvil_schema import capture_policy as policy
+        expected = _redact_values_without_shortcuts(text)
+
+        def unreachable(value):
+            raise AssertionError("a reading that cannot match ran")
+
+        monkeypatch.setattr(policy, "_nested_value_spans", unreachable)
+        monkeypatch.setattr(policy, "_redact_doubled_quotes", unreachable)
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected == text and redacted == []
+
+    @pytest.mark.parametrize("text", [
+        "password=abcdefgh and token: Xsecretvalue",
+        '{"api_key": "Xsecretvalue", "user": "bob", "note": "token=Xsecretvalue"}',
+        "export PGPASSWORD=Xsecretvalue; curl -u admin:Xsecretvalue https://x",
+    ])
+    def test_text_without_a_single_quote_skips_the_doubled_quote_assignments(self, text,
+                                                                           monkeypatch):
+        from anvil_schema import capture_policy as policy
+        expected = _redact_values_without_shortcuts(text)
+
+        class Unreachable:
+            def sub(self, replace, value):
+                raise AssertionError("a `''` reading ran on text without `'`")
+
+        monkeypatch.setattr(policy, "_DOUBLED_QUOTE_ASSIGNMENT", Unreachable())
+        monkeypatch.setattr(policy, "_DOUBLED_QUOTE_REPR_ASSIGNMENT", Unreachable())
+        result = enforce("x", {"v": text})[0]["v"]
+        assert result == expected and "Xsecretvalue" not in result
+
+    @pytest.mark.parametrize("name", [
+        *sorted(CREDENTIAL_WORDS), *(pair.replace(" ", "_") for pair in sorted(CREDENTIAL_PAIRS)),
+        *(f"MY{suffix.upper()}" for suffix in CREDENTIAL_SUFFIXES),
+        "PGPASSWORD", "MYSQL_PWD", "X-Api-Key", "setCookie", "SessionKey", "AUTH", "client_secret",
+        "Proxy-Authorization", "AWS_SECRET_ACCESS_KEY", "Passphrase", "\u212aey_api",
+    ])
+    def test_every_credential_name_still_gets_the_doubled_quote_reading(self, name):
+        # The value holds no credential word, so only the name can let the
+        # prefilter through: dropping any word from its list fails this test.
+        text = f"note: x\n{name}: 'it''s hunter2xyz'"
+        result = enforce("x", {"v": text})[0]["v"]
+        if is_credential_key(name):
+            assert "hunter2xyz" not in result
+        assert result == _redact_values_without_shortcuts(text)
+
+    @pytest.mark.parametrize("text", [
+        *ORDINARY,
+        "password: 'it''s Xsecretvalue'", "api_key: 'don''t-leak-me'",
+        "a='api_key: token='chbsecret'", "{'password': 'it''s Xsecretvalue'}",
+        "api_key: token=\"Xsecretvalue\" tail", "token: " + "y" * 5000 + " tail",
+        "token: " + "y" * 5000 + "\ntoken: '" + "z" * 5000, "tokenizer: 'it''s fine'",
+        "{\"log\": \"line1\\napi_key: hunter22xyz\"}", "PASSWORD=abcdefgh ''",
+        "secret=\"abc\" 'x''y'",
+        "https://h/p?access_token=abcdefghij&page=2", "Authorization: Basic dXNlcjpwYXNz",
+        "token= [REDACTED]" + "q" * 4100, "\u212aEY=abcdefgh", "api\u212aey: 'it''s Xsecretvalue'",
+    ], ids=lambda text: _selectable_id(text[:40]))
+    def test_the_result_is_the_same_as_running_every_reading(self, text):
+        from anvil_schema import capture_policy as policy
+        assert policy._redact_values(text) == _redact_values_without_shortcuts(text)
+
+
+class TestTheFirstStageHelpersPinned:
+    """The helpers `_redact_values` uses to follow nested values through the
+    first stage, each pinned to exact outputs on its edge cases: where an
+    edit is narrowed to, where a span moves and when spans merge, where a
+    line ends, and what a quoted value becomes."""
+
+    @pytest.mark.parametrize("start, text, replacement, expected", [
+        (10, "abcXYZdef", "abcMdef", (13, 16, "M")),
+        (10, "Xab", "Yab", (10, 11, "Y")),
+        (10, "abX", "abY", (12, 13, "Y")),
+        (10, "ab", "aXYb", (11, 11, "XY")),
+        (10, "aXYb", "ab", (11, 13, "")),
+        # The prefix and suffix do not overlap: `aXa` to `a` deletes `Xa`.
+        (10, "aXa", "a", (11, 13, "")),
+        (10, "aaa", "aa", (12, 13, "")),
+        (10, "ab", "ab", (12, 12, "")),
+        (10, "", "M", (10, 10, "M")),
+        (10, "abc", "", (10, 13, "")),
+        (0, "key=secret", "key=[REDACTED]", (4, 10, "[REDACTED]")),
+    ])
+    def test_an_edit_is_narrowed_to_what_it_changes(self, start, text, replacement, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._narrowed_edit(start, text, replacement) == expected
+
+    def test_narrowing_drops_only_the_edits_that_change_nothing(self):
+        from anvil_schema import capture_policy as policy
+        value = "a=[REDACTED] b=secret c=xyz d"
+        edits = [(0, 12, "a=[REDACTED]"), (13, 21, "b=[REDACTED]"), (22, 25, "c="),
+                 (26, 26, "!"), (28, 29, "d")]
+        assert policy._narrowed(value, edits) == [(15, 21, "[REDACTED]"), (24, 25, ""),
+                                                  (26, 26, "!")]
+        assert policy._narrowed(value, []) == []
+        assert policy._narrowed(value, [(0, 1, "a")]) == []
+
+    @pytest.mark.parametrize("value, starts, expected", [
+        ("ab\r\ncd\nef", [0, 1, 4, 7], [2, 2, 6, 9]),
+        ("\nab", [0, 1], [0, 3]),
+        ("\r\nx", [0, 1, 2], [0, 1, 3]),
+        ("\n\nab", [0, 1, 2], [0, 1, 4]),
+        ("ab\r", [0], [3]),
+        ("a\rb\nc", [0, 4], [3, 5]),
+        ("abc", [0, 3], [3, 3]),
+        ("", [0], [0]),
+        ("x\r\n\r\ny", [0, 3, 5], [1, 3, 6]),
+    ])
+    def test_a_line_ends_before_its_line_break(self, value, starts, expected):
+        from anvil_schema import capture_policy as policy
+        line_end = policy._LineEnds(value)
+        assert [line_end(start) for start in starts] == expected
+
+    @pytest.mark.parametrize("value, quote, expected", [
+        ("k='abcdef' tail", 2, 10),
+        ("k='abcdef'", 2, 10),
+        ("k='abcdef'\ttail", 2, 10),
+        ("k='abcdef'\r\ntail", 2, 10),
+        ("k='abcdef'\ntail", 2, 10),
+        ("k='abcdef',tail", 2, 10),
+        ("k='abcdef';tail", 2, 10),
+        ("k='it''s' x", 2, 9),
+        ('k="abcdef" x', 2, 10),
+        ('k="a\'b" x', 2, 7),
+        # Text glued after the closing quote, or no closing quote: to the line end.
+        ("k='abcdef'x tail\nnext", 2, 16),
+        ("k='abcdef'X tail\nnext", 2, 16),
+        ("k='abcdef'x tail\r\nnext", 2, 16),
+        ("k='abc\nmore", 2, 6),
+        ("k='abc", 2, 6),
+        ("k='\n", 2, 3),
+        ("k='", 2, 3),
+        ('k="abc\'', 2, 7),
+    ])
+    def test_a_nested_value_ends_at_its_quote_or_its_line(self, value, quote, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._nested_value_end(value, quote, policy._LineEnds(value)) == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("'abcdef' x", "'[REDACTED]'"),
+        ("'it''s ok' x", "'[REDACTED]'"),
+        ("'abcdefg", "'[REDACTED]"),
+        ("'abcdefg\r\nnext", "'[REDACTED]\r"),
+        ("'abc\rdefg", "'[REDACTED]"),
+    ])
+    def test_a_quoted_value_keeps_its_quotes(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._quoted_marker(policy._DOUBLED_QUOTE_VALUE.match(text)) == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ('"abcdefg"', '"[REDACTED]"'),
+        ("'abcdefg'", "'[REDACTED]'"),
+    ])
+    def test_a_double_quoted_value_keeps_its_double_quotes(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._quoted_marker(policy._QUOTED_VALUE.match(text)) == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("'password': 'it''s secret' tail", "'password': '[REDACTED]' tail"),
+        ("'password' :  'abcdefgh'", "'password' :  '[REDACTED]'"),
+        ("'password': 'abcdefgh\r\nnext", "'password': '[REDACTED]\r\nnext"),
+        ("'password': 'abcdefgh", "'password': '[REDACTED]"),
+        ("'username': 'it''s secret'", "'username': 'it''s secret'"),
+        ("'authorization': 'Basic [REDACTED]'", "'authorization': 'Basic [REDACTED]'"),
+        ("'authorization': 'basic\t[REDACTED]\r\nnext",
+         "'authorization': 'basic\t[REDACTED]\r\nnext"),
+        ("'authorization': 'Basic [REDACTED] x'", "'authorization': '[REDACTED]'"),
+        ("'authorization': 'Bearer [REDACTED]'", "'authorization': '[REDACTED]'"),
+        # Only a `\r` is taken off the end of the value before it is compared.
+        ("'authorization': 'Basic [REDACTED]  '", "'authorization': '[REDACTED]'"),
+        ("'authorization': 'Basic [REDACTED]X'", "'authorization': '[REDACTED]'"),
+    ])
+    def test_a_repr_value_read_with_doubled_quotes(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._DOUBLED_QUOTE_REPR_ASSIGNMENT.sub(
+            policy._redact_doubled_quote_repr_value, text) == expected
+
+    @pytest.mark.parametrize("spans, edits, expected", [
+        ([(10, 20)], [], [(10, 20)]),
+        ([], [(0, 2, "abcd")], []),
+        # Before the span: it moves by what the edit adds or removes.
+        ([(10, 20)], [(0, 2, "abcd")], [(12, 22)]),
+        ([(10, 20)], [(5, 10, "")], [(5, 15)]),
+        ([(10, 20)], [(3, 3, "xyz"), (5, 6, "")], [(12, 22)]),
+        # Starting before the span and ending inside it: the span grows to hold it.
+        ([(10, 20)], [(8, 12, "XY")], [(8, 18)]),
+        ([(10, 20)], [(10, 12, "")], [(10, 18)]),
+        ([(10, 20)], [(9, 10, "AB")], [(11, 21)]),
+        # Starting inside the span and ending after it: the span holds the replacement.
+        ([(10, 20)], [(15, 25, "ABC")], [(10, 18)]),
+        ([(10, 20)], [(19, 21, "")], [(10, 19)]),
+        ([(10, 20)], [(19, 21, "WXYZ")], [(10, 23)]),
+        ([(10, 20)], [(20, 25, "Q")], [(10, 20)]),
+        ([(10, 20)], [(0, 2, "abcd"), (15, 25, "ABC")], [(12, 20)]),
+        ([(10, 20)], [(0, 5, ""), (15, 25, "ABC")], [(5, 13)]),
+        # An insertion right at the end of the span goes into it.
+        ([(10, 20)], [(20, 20, "abc")], [(10, 23)]),
+        ([(10, 20), (30, 40)], [(20, 20, "abc")], [(10, 23), (33, 43)]),
+        ([(10, 20)], [(5, 25, "M")], [(5, 6)]),
+        ([(10, 20)], [(12, 14, "abcdef"), (16, 17, "")], [(10, 23)]),
+        # Several spans and edits, each list walked once.
+        ([(2, 4), (10, 12)], [(0, 1, "xx"), (5, 6, ""), (7, 7, "abc")], [(3, 5), (13, 15)]),
+        ([(2, 4), (10, 12), (30, 31)], [(3, 11, ""), (20, 21, "qqqq")], [(2, 4), (25, 26)]),
+        # Spans that come to touch or overlap are merged.
+        ([(0, 5), (5, 10)], [], [(0, 10)]),
+        ([(0, 5), (6, 10)], [], [(0, 5), (6, 10)]),
+        ([(0, 5), (6, 10)], [(4, 7, "")], [(0, 7)]),
+        ([(0, 5), (6, 10)], [(5, 6, "")], [(0, 9)]),
+        ([(0, 5), (6, 8)], [(3, 10, "LONGREPLACEMENT")], [(0, 18)]),
+        ([(0, 2), (4, 6), (8, 10)], [(1, 9, "")], [(0, 2)]),
+    ])
+    def test_spans_follow_the_edits(self, spans, edits, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._map_spans(spans, edits) == expected
+
+    @pytest.mark.parametrize("value, spans, expected", [
+        ("abc XYZ def", [(4, 7)], "abc [REDACTED] def"),
+        ("abc XYZ def", [], "abc XYZ def"),
+        ("XYZ", [(0, 3)], "[REDACTED]"),
+        ("aXbYc", [(1, 2), (3, 4)], "a[REDACTED]b[REDACTED]c"),
+        ("[REDACTED]XYZ tail", [(10, 13)], "[REDACTED] tail"),
+        ("x[REDACTED]XYZ", [(11, 14)], "x[REDACTED]"),
+        ("XYZ[REDACTED] tail", [(0, 3)], "[REDACTED] tail"),
+        ("XYZ[REDACTED]", [(0, 3)], "[REDACTED]"),
+        ("a [REDACTED] XYZ [REDACTED] b", [(13, 16)], "a [REDACTED] [REDACTED] [REDACTED] b"),
+        ("REDACTED]XYZ", [(9, 12)], "REDACTED][REDACTED]"),
+        ("XYZ[REDACTED", [(0, 3)], "[REDACTED][REDACTED"),
+        ("ab", [(1, 1)], "a[REDACTED]b"),
+    ])
+    def test_a_span_becomes_one_marker(self, value, spans, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._replace_spans(value, spans) == expected
+
+    TEXTS = [
+        "password=abcdefgh token: 'Xsecretvalue' AKIA" + "A" * 16,
+        "curl -u admin:s3cr3tpass https://h",
+        "data:\n  password: |\n    s3cr3tline\n",
+        "{'password': 'Xsecretvalue'} https://u:pppppp@h",
+        "nothing to see here",
+    ]
+
+    def test_a_regex_rule_runs_as_its_own_substitution(self):
+        from anvil_schema import capture_policy as policy
+        import functools
+        rules = [rule for rule in policy._FIRST_STAGE
+                 if isinstance(rule, functools.partial) and rule.func is policy._sub_edits]
+        assert len(rules) == len(policy._FIRST_STAGE) - 4
+        for rule in rules:
+            pattern, replace = rule.args
+            text_rule = policy._as_text_rule(rule)
+            assert isinstance(text_rule, functools.partial)
+            assert text_rule.func == pattern.sub and text_rule.args == (replace,)
+            assert text_rule.keywords == {}
+            for text in self.TEXTS:
+                assert text_rule(text) == policy._apply_edits(text, rule(text))
+
+    def test_an_edit_rule_runs_as_its_edits_applied(self):
+        from anvil_schema import capture_policy as policy
+        import functools
+        rules = [policy._private_key_edits, policy._curl_user_edits, policy._yaml_block_edits,
+                 policy._hidden_assignment_edits]
+        assert [rule for rule in policy._FIRST_STAGE
+                if not isinstance(rule, functools.partial)] == rules
+        expected = {
+            policy._curl_user_edits: "curl -u admin:[REDACTED] https://h",
+            policy._yaml_block_edits: "data:\n  password: |\n    [REDACTED]\n",
+        }
+        for rule in rules:
+            text_rule = policy._as_text_rule(rule)
+            assert not isinstance(text_rule, functools.partial)
+            for text in self.TEXTS:
+                assert text_rule(text) == policy._apply_edits(text, rule(text))
+        assert policy._as_text_rule(policy._curl_user_edits)(self.TEXTS[1]) == expected[
+            policy._curl_user_edits]
+        assert policy._as_text_rule(policy._yaml_block_edits)(self.TEXTS[2]) == expected[
+            policy._yaml_block_edits]

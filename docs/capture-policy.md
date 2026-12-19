@@ -92,12 +92,73 @@ name stays readable:
 - Quoted values after `=` or `:`, as in shell exports and YAML:
   `export DB_PASSWORD="correct horse battery staple"` becomes
   `export DB_PASSWORD="[REDACTED]"`, and `API_TOKEN='…'` likewise. The quotes
-  are kept. A quoted value ends at the next quote of its kind on the same
-  line; backslash escapes are not honoured. An escaped quote therefore ends
+  are kept. A double-quoted value ends at the next `"` on the same line;
+  backslash escapes are not honoured. An escaped quote therefore ends
   the value early: if 6 or more characters come before it, only they are
   replaced and the rest survives (`PASSWORD="abcdefgh\"ijkl"` becomes
   `PASSWORD="[REDACTED]"ijkl"`); if fewer do, the whole value is kept
   (`PASSWORD="ab\"cdefghijkl"` is stored unchanged).
+- A single-quoted value honours `''`, the YAML and SQL escape for one `'`,
+  and ends at the first `'` that is not part of such a pair:
+  `password: 'it''s …'` becomes `password: '[REDACTED]'`. Its length
+  counts each `''` as the one `'` it stands for, so `'it''s'` is 4
+  characters long, and a value of up to 4096 such characters that closes is
+  replaced up to its closing quote, with the text after it kept. When a
+  single-quoted value after a credential name has no such end on its line
+  (no closing quote, or 4097 or more characters before it), where it ends
+  cannot be told, so the policy fails closed and replaces the rest of the
+  line: `password: 'it''s …` followed by a line break becomes
+  `password: '[REDACTED]` followed by the line break, and the next line is
+  kept. The 6-character floor still applies, counted the same way, so
+  `password: 'it''s'` and a contraction such as `token: 'it's here'` are
+  kept. This reading applies to `name: '…'`, to `'name': '…'` in a dict
+  repr, and to the scan for names inside other values. It runs in
+  stage 2, described below, so it only adds to what the other rules
+  replace.
+- A credential's value that is itself an assignment with a quoted value,
+  such as `api_key: token='…'`, `api_key: k: "…"` or the same inside another
+  quoted value (`a='api_key: token='…'`), is replaced with the nested
+  assignment: `a='api_key: token='…'` becomes `a='api_key: [REDACTED]`. The
+  rule applies after a credential name and its separator. The nested head is
+  a run of characters other than blanks, `,`, `;` and quotes that ends in `:`
+  or `=`, with at most 4096 characters before that separator, and then at most
+  16 spaces or tabs and a `'` or `"`. A single-quoted nested value honours
+  `''` as above. It ends at its closing quote when a blank, `,`, `;` or the
+  end of the string follows that quote. Otherwise (no closing quote on the
+  line, text glued after the closing quote, or more than 4096 characters) its
+  end cannot be told, and the rest of the line is replaced. The nested head,
+  blanks and value together must be 6 or more characters long, so
+  `api_key: k=''` is kept. A name that is not a credential is not read this
+  way: `x='tokenizer: model='bpe large'` and `a='b: c='d e f'` are kept.
+
+The rules run in stages:
+
+0. The nested values above are found in the input, before any rule changes
+   it. Nothing is replaced yet.
+1. Every rule as it was before `''` became an escape, unchanged and in the
+   same order (only the curl rule's encoded blanks were widened, as
+   described below), each over the previous rule's output. So this stage's
+   output holds every redaction those rules made. Each nested value found
+   in stage 0 is followed through these rules by position: text the rules
+   keep moves with what they add or remove before it, and a rule's
+   replacement that overlaps a nested value is taken into it whole.
+   After the last rule, each nested value, as it now stands, is replaced
+   with `[REDACTED]` (with nothing, when a `[REDACTED]` already touches it).
+   So what these rules rewrite inside a nested value or later on its line
+   (another credential, an `sk-` token, URL userinfo) cannot keep it, and
+   replacing it cannot hide anything these rules read inside it, such as a
+   `curl` word whose line continues, the first line of a private key, or the
+   quote that closes a credential's own value.
+2. The new readings, over stage 1's output. They only replace more of it
+   with `[REDACTED]`, so they can never keep what stage 1 removed. Running
+   them between the old rules did keep secrets: a value read with `''` as an
+   escape is longer, and could take in the next credential's name, as in
+   `{'note': 'abcdef'', 'password': '…'}`. In order:
+   1. `'name': '…'` (a dict repr) with `''` as an escape, and with the
+      fail-closed rule for a value with no clear end.
+   2. `name: '…'` and `name='…'` the same way.
+   3. The scan for names inside other values, with `''` as an escape.
+
 - YAML block scalars: under `password: |` (or `>`, `|-`, `>+` and other
   indicators, optionally followed by a `#` comment), every following line
   that is blank or indented past the column where the name starts is the
@@ -113,8 +174,10 @@ name stays readable:
 - Python dict reprs, with the name in single quotes and the value in either
   quote: `{'password': 'hunter2 secret'}` becomes
   `{'password': '[REDACTED]'}`. The value ends at the next quote of its kind
-  on the same line. A value the `Basic` rule already reduced
-  (`{'Authorization': 'Basic [REDACTED]'}`) keeps its scheme.
+  on the same line, and then, in stage 2, a single-quoted one is
+  read again as described above (`''` is an escape, and a value with no
+  clear end runs to the end of the line). A value the `Basic` rule already
+  reduced (`{'Authorization': 'Basic [REDACTED]'}`) keeps its scheme.
 - The password in URL userinfo: `https://admin:…@db.internal/x` becomes
   `https://admin:[REDACTED]@db.internal/x`. A URL with no password is kept.
 
@@ -139,7 +202,10 @@ a word also starts right after one of them: a multi-line script such as
 or continuation between a flag and its argument (`-u\t admin:…`,
 `--user \\\n admin:…`) is skipped as a real one is, also when the string
 was encoded again, as in JSON arguments that are themselves a JSON string
-inside a recorded tool call (up to eight backslashes before the letter). As an encoded string has
+inside a recorded tool call. Any run of backslashes before the letter counts:
+a continuation is 3 backslashes and `n` encoded once, 6 encoded twice and 12
+encoded three times (a `command` inside tool-call `arguments` inside a
+`tool_calls` list). As an encoded string has
 no real line break, its whole value counts as one curl line, so another
 command's `-u` on a later encoded line is redacted too, and a password that
 ends the encoded line takes the encoded `\n` and the start of the next line
@@ -209,8 +275,10 @@ Some forms have no floor, because the context leaves no innocent reading:
 **Size and layout limits let some values through.** Each pattern is bounded,
 and a value beyond a bound is not fully removed:
 
-- A quoted value longer than 4096 characters is kept whole, because its
-  closing quote is out of reach. A bare value longer than 4096 characters, and
+- A double-quoted value longer than 4096 characters is kept whole, because
+  its closing quote is out of reach. A single-quoted one of 4097 or more
+  characters (each `''` counting as one) after a credential name is
+  replaced to the end of its line instead. A bare value longer than 4096 characters, and
   a `Basic` credential longer than 4096 base64 characters, lose their first
   4096 characters and keep the rest. So does a curl `-u` password longer
   than 4096 characters, quoted or not, and an unclosed quote in a `-u`
@@ -235,6 +303,20 @@ and a value beyond a bound is not fully removed:
   quote, so a quoted password holding a space (`-u \"admin:s3cr3t pass\"`)
   keeps the part after the space.
 
+Stages 0 and 2 are skipped where they cannot match, so text that holds no
+credential assignment costs what it did before `''` became an escape. That is
+most of what an agent records: a server must take an SDK batch of a few
+megabytes within the SDK's one-second request timeout. Every credential name
+holds `auth`, `token`, `secret`, `pass`, `credential`, `cookie`, `key`,
+`bearer` or `pwd` in some letter case, and every nested value and stage-2
+reading starts at a name followed by `:` or `=`. Text without both skips
+stages 0 and 2. With no nested value to follow, stage 1 runs as plain text
+replacements, without tracking positions. Text
+with no quote skips stage 0, and text with no `'` skips stage 2's first two
+readings. Without a `'`, stage 2's last scan reads values as stage 1's last
+rule does, so when that rule replaced nothing and stage 0 found nothing, stage
+2 is skipped too. The result is the same either way.
+
 Every pattern is bounded, so scanning stays linear in the length of the string
 however it is crafted. YAML blocks are walked line by line rather than with a
 regex, and each scan resumes after the lines it walked. The tests in
@@ -244,7 +326,23 @@ deep indentation, long query strings, many `a=b&` pairs and nested `x=y=z`
 chains, and 1 MB runs of repeated `curl -u`, `'password': '`,
 `\"password\": \"` and `headers["Authorization"] = "Basic `, unclosed quotes
 after `curl`, long runs of backslash-continued lines and of user flags, and
-`curl` words on every line. The curl rule finds each curl line's end with one
+`curl` words on every line, and 1 MB runs of `''` and `'''`, of
+`password: 'x''`, of nested assignments such as `a='b: c='` and
+`a='api_key: c='`, of unclosed single-quoted values, and of backslashes after
+a curl user flag, and 1 MB and 2 MB runs of dict-repr pairs such as
+`'n': 'abcdef'', ` and of inputs for stage 2: chained names
+(`x=password: api_key: abcdef='`), markers before a quote, nested values
+after a marker and separators that cross a line, and 1 MB and 2 MB runs of
+nested values: unclosed, closed, glued to more text, holding tokens that
+stage 1 replaces, and with nested heads of 4096 characters. Stage 0 is one
+pass over the input: it reads each run of bare characters once however many
+names start in it, consumes each nested value it finds, and finds the line
+end it needs once per line. Following the nested values through stage 1 walks
+each rule's replacements and the nested values once, side by side. Stage 2 is
+a fixed number of passes over stage 1's output. A single-quoted value reads
+its `''` pairs possessively, so a failed match never backtracks through them,
+and a value that runs to the end of its line is consumed with it. The curl
+rule finds each curl line's end with one
 search for a line break, reads each user flag's argument once, resumes the
 flag search after that argument, and looks for the next `curl` only after the
 end of the line. The last scan for names inside innocent values
