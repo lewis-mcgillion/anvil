@@ -92,12 +92,23 @@ name stays readable:
 - Quoted values after `=` or `:`, as in shell exports and YAML:
   `export DB_PASSWORD="correct horse battery staple"` becomes
   `export DB_PASSWORD="[REDACTED]"`, and `API_TOKEN='…'` likewise. The quotes
-  are kept. A double-quoted value ends at the next `"` on the same line;
-  backslash escapes are not honoured. An escaped quote therefore ends
-  the value early: if 6 or more characters come before it, only they are
-  replaced and the rest survives (`PASSWORD="abcdefgh\"ijkl"` becomes
-  `PASSWORD="[REDACTED]"ijkl"`); if fewer do, the whole value is kept
-  (`PASSWORD="ab\"cdefghijkl"` is stored unchanged).
+  are kept. Stage 1 ends a double-quoted value at the next `"` on the same
+  line, and stage 3 (#496) then reads it again with backslash escapes
+  honoured, so an escaped quote does not end it:
+  `password: "abc\"defghij"` becomes `password: "[REDACTED]"`. A
+  double-quoted value of 6 or more characters after a credential name that
+  has no closing quote on its line, or has text glued after its closing
+  quote (below), runs to the end of the line: `password: "abcdefgh` becomes
+  `password: "[REDACTED]`, and `PASSWORD="abcdefgh\"ijkl"`, which stage 1
+  makes `PASSWORD="[REDACTED]"ijkl"`, becomes `PASSWORD="[REDACTED]`.
+- Text glued straight after the quote that closes a credential's quoted
+  value leaves where the value ends unclear, as in the shell word
+  `password='abcdef'ghi`, so the rest of the line is replaced:
+  `password='[REDACTED]`. The quote counts as closing the value when a
+  blank, the end of the string, the other kind of quote, a `[REDACTED]`
+  marker or one of `` , ; : . ! ? ) ] } > | & < \ ` `` follows it, so
+  `password: 'abcdef'. Then …` keeps the sentence. Values under 6
+  characters before the glued text are kept (`token='ab'cdefgh`).
 - A single-quoted value honours `''`, the YAML and SQL escape for one `'`,
   and ends at the first `'` that is not part of such a pair:
   `password: 'it''s …'` becomes `password: '[REDACTED]'`. Its length
@@ -110,8 +121,12 @@ name stays readable:
   line: `password: 'it''s …` followed by a line break becomes
   `password: '[REDACTED]` followed by the line break, and the next line is
   kept. The 6-character floor still applies, counted the same way, so
-  `password: 'it''s'` and a contraction such as `token: 'it's here'` are
-  kept. This reading applies to `name: '…'`, to `'name': '…'` in a dict
+  `password: 'it''s'` is kept. In stage 3 an apostrophe between a letter
+  or digit and a letter (`it's`) does not end a single-quoted value either,
+  and a value read through one is replaced when it holds 12 or more
+  characters: `password: 'it's a long secret phrase'` becomes
+  `password: '[REDACTED]'`, while a short phrase such as
+  `token: 'it's here'` (9 characters) is kept. This reading applies to `name: '…'`, to `'name': '…'` in a dict
   repr, and to the scan for names inside other values. It runs in
   stage 2, described below, so it only adds to what the other rules
   replace.
@@ -128,7 +143,15 @@ name stays readable:
   line, text glued after the closing quote, or more than 4096 characters) its
   end cannot be told, and the rest of the line is replaced. The nested head,
   blanks and value together must be 6 or more characters long, so
-  `api_key: k=''` is kept. A name that is not a credential is not read this
+  `api_key: k=''` is kept. One exception keeps a base64 value's `=`
+  padding from reading as a nested head: when the bare run ends in `=`,
+  holds more than `=`, and is followed straight away by a quote that a
+  `,`, a closing bracket or the end of the string follows, and the line
+  holds an odd number of that quote before the credential name, the quote
+  closes the value the name sits in. Only the run is replaced, so
+  `{"auth": "token=YWJjZGVmZ2g=", "note": "keep this text"}` keeps its
+  `note` field (#496; before, everything after `token=` on the line was
+  replaced). A name that is not a credential is not read this
   way: `x='tokenizer: model='bpe large'` and `a='b: c='d e f'` are kept.
 
 The rules run in stages:
@@ -158,6 +181,23 @@ The rules run in stages:
       fail-closed rule for a value with no clear end.
    2. `name: '…'` and `name='…'` the same way.
    3. The scan for names inside other values, with `''` as an escape.
+3. The #496 readings, over stage 2's output. Like stage 2 they only replace
+   more of it, so nothing the earlier stages removed is kept:
+   1. The scan for credential names reads a quoted value strictly: a
+      double-quoted value honours backslash escapes, a single-quoted value
+      honours `''` and apostrophes inside words, text glued after the
+      closing quote or a missing closing quote runs the value to the end of
+      its line, all as described above.
+   2. A name glued to an encoded line break, tab or form feed, or to an
+      ANSI colour code, is read without the letters the encoding left at its
+      start: in the JSON-encoded string `"line\napi_key=…"` the name is
+      `api_key`, not `napi_key`, and the value is replaced. The encodings are
+      `\n`, `\r`, `\t`, `\f`, `\v`, `\u0009` to `\u000d`, `\u0020`,
+      `\x09` to `\x0d` and `\x20`, and ANSI codes such as ESC `[32m`, raw
+      or written as `\u001b[`, `\x1b[`, `\033[` or `\e[`.
+   3. The curl commands stage 1 does not read: a `curl` word glued to one
+      of those encodings, and an argv list over several lines, described
+      under curl's user flag below.
 
 - YAML block scalars: under `password: |` (or `>`, `|-`, `>+` and other
   indicators, optionally followed by a `#` comment), every following line
@@ -209,9 +249,22 @@ encoded three times (a `command` inside tool-call `arguments` inside a
 no real line break, its whole value counts as one curl line, so another
 command's `-u` on a later encoded line is redacted too, and a password that
 ends the encoded line takes the encoded `\n` and the start of the next line
-with it. A blank encoded any other way right before `curl` (`\u000a`, `\f`, `\x0c`)
-or an ANSI colour code right before it (ESC `[32m` then `curl`) still hides
-the word, because its last character is a letter.
+with it. In stage 3, a `curl` word glued to any of the other encodings
+stage 3 reads (`\u000a`, `\f`, `\x0c` and the rest listed above) or to an
+ANSI colour code (ESC `[32m` then `curl`) counts as well, so
+`echo\u000acurl -u admin:…` and a coloured `curl -u admin:…` in terminal
+output are redacted.
+
+A command written as an argv list over several lines is read in stage 3 as
+one command: a JSON array with `"curl"` as one of its strings runs to the
+end of the line its first `]` is on, and a YAML block list with `curl` as an
+item (`- curl`, `- 'curl'`) runs over the list items that follow it. In a
+YAML list a flag's argument is the next item, so `- curl` / `- -u` /
+`- admin:…` becomes `- admin:[REDACTED]`. In a JSON array the argument is
+read as a shell word from the quote after the flag, as for the same array on
+one line, so `["curl",` / `"-u",` / `"admin:…"]` loses everything after
+`admin:` to the end of the line the `]` is on. A JSON array with no `]` is
+not read this way.
 
 The flag counts only on a curl line, and the line rule fails closed:
 
@@ -295,10 +348,10 @@ and a value beyond a bound is not fully removed:
   continuation, nor a command recorded as structured data where each word is
   a separate string value (a JSON array `["curl", "-u", "admin:…"]` sent as
   an array, not as text), since each value is read on its own. The same list
-  written on one line of text, as in a Dockerfile line, is redacted, but a
-  list spread over several lines is not: a pretty-printed JSON array or a
-  YAML block list (`- curl` / `- -u` / `- admin:…`) keeps the password,
-  because the flag is not on the `curl` word's line.
+  written as text is redacted, on one line or, since #496, as a
+  pretty-printed JSON array or a YAML block list. A YAML flow list
+  (`[curl, -u, admin:…]`) keeps the password, because the `,` after `-u` is
+  read as its argument.
   A curl command inside a JSON-encoded string reads `\"` as an escaped
   quote, so a quoted password holding a space (`-u \"admin:s3cr3t pass\"`)
   keeps the part after the space.
@@ -317,6 +370,18 @@ readings. Without a `'`, stage 2's last scan reads values as stage 1's last
 rule does, so when that rule replaced nothing and stage 0 found nothing, stage
 2 is skipped too. The result is the same either way.
 
+Stage 3 is skipped the same way. Its curl part runs only on text that holds
+a `:` and a `curl` word glued to what comes before it or quoted or alone at
+the end of its line, as an argv item is. Its scan for credential names runs
+only on text that may hold a credential assignment and holds a quote, a
+backslash or an ESC character, and it does not look for the names again:
+the last scan of stage 2 (or of stage 1, when stage 2 is skipped and stage 1
+changed nothing) notes each name stage 3 may read differently, a credential
+name with a quote after it whose value stage 2 did not already read the same
+way, or a name glued to an encoding, and stage 3 reads only those. On the
+benchmark texts of #491 (a large event, JSON tool arguments, a log line and
+a model response) the policy costs within 5% of what it did before #496.
+
 Every pattern is bounded, so scanning stays linear in the length of the string
 however it is crafted. YAML blocks are walked line by line rather than with a
 regex, and each scan resumes after the lines it walked. The tests in
@@ -334,7 +399,11 @@ a curl user flag, and 1 MB and 2 MB runs of dict-repr pairs such as
 (`x=password: api_key: abcdef='`), markers before a quote, nested values
 after a marker and separators that cross a line, and 1 MB and 2 MB runs of
 nested values: unclosed, closed, glued to more text, holding tokens that
-stage 1 replaces, and with nested heads of 4096 characters. Stage 0 is one
+stage 1 replaces, and with nested heads of 4096 characters, and, for
+stage 3 (#496), 1 MB and 2 MB runs of escaped double quotes, apostrophes,
+contractions, quoted values with glued text, ANSI codes, encoded line breaks
+before `curl` and before names, JSON and YAML argv lists, and base64 values
+before a closing quote. Stage 0 is one
 pass over the input: it reads each run of bare characters once however many
 names start in it, consumes each nested value it finds, and finds the line
 end it needs once per line. Following the nested values through stage 1 walks
@@ -347,7 +416,12 @@ search for a line break, reads each user flag's argument once, resumes the
 flag search after that argument, and looks for the next `curl` only after the
 end of the line. The last scan for names inside innocent values
 reads each name once: an innocent one resumes the scan after its `=` or `:`, and a value is read only
-after a credential name.
+after a credential name. Stage 3 reads each name stage 2 noted once, reads
+at most 4096 characters of its value possessively, and consumes a value it
+replaces. Its curl part looks for a JSON array's `]` once and remembers
+it, or that there is none, walks a YAML list's lines once, resumes after
+each command, and looks for an encoding before a glued `curl` word or name
+in a window of 48 characters.
 
 Nesting is walked to a bounded depth. A payload too deep to inspect is
 rejected rather than stored unexamined — the policy never stores what it could

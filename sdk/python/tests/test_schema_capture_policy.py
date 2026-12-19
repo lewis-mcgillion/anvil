@@ -1166,7 +1166,8 @@ class TestDoubledQuotesKeepEverythingMainRedacted:
         text except 12, where a credential's own quoted value (`' password:
         '`) takes in the next name. The policy before #484 (af90609) kept
         exactly those 12 too, which was checked against it when the corpus
-        was written; this test does not run that policy.
+        was written; this test does not run that policy. Since #496 the
+        policy removes those 12 as well.
         """
         secret = "Xsecretvalue"
         innocent_values = [
@@ -1197,7 +1198,11 @@ class TestDoubledQuotesKeepEverythingMainRedacted:
                        for name in names
                        for separator, tail in ((": ", ""), ("=", ""), (": ", "'x'"))}
         assert len(templates) * len(innocent_values) * len(credential_forms) * 2 == 6664
-        assert set(kept) == kept_before and len(kept) == 12
+        # #496: the closing quote of `' password: '` has the secret glued
+        # after it, so where that value ends cannot be told and the rest of
+        # the line is replaced. Those 12 are removed now too, and nothing
+        # else is kept.
+        assert set(kept) <= kept_before and kept == []
 
 
 class TestTheSecondStageOnlyAddsRedactions:
@@ -1379,8 +1384,8 @@ class TestNestedValuesAreFollowedThroughTheOtherRules:
 
 def _redact_values_without_shortcuts(value: str) -> str:
     """`_redact_values` with every stage run on every input: the nested values
-    (stage 0), every rule as it ran before #484 (stage 1) and the `''`
-    readings (stage 2)."""
+    (stage 0), every rule as it ran before #484 (stage 1), the `''`
+    readings (stage 2) and the strict quoted readings (stage 3, #496)."""
     from anvil_schema import capture_policy as policy
 
     spans = policy._nested_value_spans(value)
@@ -1392,7 +1397,7 @@ def _redact_values_without_shortcuts(value: str) -> str:
             value = policy._apply_edits(value, edits)
     if spans:
         value = policy._replace_spans(value, spans)
-    return policy._redact_doubled_quotes(value)
+    return policy._third_stage(policy._redact_doubled_quotes(value), True)
 
 
 def _selectable_id(text):
@@ -1697,3 +1702,387 @@ class TestTheFirstStageHelpersPinned:
             policy._curl_user_edits]
         assert policy._as_text_rule(policy._yaml_block_edits)(self.TEXTS[2]) == expected[
             policy._yaml_block_edits]
+
+
+def _param_id(value):
+    """`_selectable_id` for a parameter of any type, cut to 48 characters."""
+    return _selectable_id(str(value)[:48])
+
+
+ISSUE_496_CASES = [
+    ('password: "abc\\"defghij"', f'password: "{MARKER}"'),
+    ('password: "abcdefgh', f'password: "{MARKER}'),
+    ('password: "abcdefgh\r\nnext: line', f'password: "{MARKER}\r\nnext: line'),
+    ("password: 'it's a long secret phrase'", f"password: '{MARKER}'"),
+    ("password: 'it's a long secret phrase", f"password: '{MARKER}"),
+    ("password='abcdef'ghi", f"password='{MARKER}"),
+    ("password='abcdef'ghi\r\nnext", f"password='{MARKER}\r\nnext"),
+    ('password="abcdef"ghi', f'password="{MARKER}'),
+    ('PASSWORD="abcdefgh\\"ijkl"', f'PASSWORD="{MARKER}'),
+    ('"line\\napi_key=abcdefghijkl"', f'"line\\napi_key={MARKER}"'),
+    ('"line\\tapi_key: \'abcdefgh\'ijk"', f'"line\\tapi_key: \'{MARKER}'),
+    ('"\\x0capi_key=abcdefghijkl"', f'"\\x0capi_key={MARKER}"'),
+    ("\x1b[32mapi_key=abcdefghijkl", f"\x1b[32mapi_key={MARKER}"),
+    ("\x1b[1;32mapi_key=abcdefghijkl", f"\x1b[1;32mapi_key={MARKER}"),
+    ("\\u001b[32mapi_key=abcdefghijkl", f"\\u001b[32mapi_key={MARKER}"),
+    ("\x1b[32mcurl -u admin:hunter2secret https://x", f"\x1b[32mcurl -u admin:{MARKER} https://x"),
+    ("\\e[0mcurl -u admin:hunter2secret https://x", f"\\e[0mcurl -u admin:{MARKER} https://x"),
+    ("echo\\u000acurl -u admin:hunter2secret https://x",
+     f"echo\\u000acurl -u admin:{MARKER} https://x"),
+    ("echo\\fcurl -u admin:hunter2secret https://x", f"echo\\fcurl -u admin:{MARKER} https://x"),
+    ("echo\\vcurl -u admin:hunter2secret x", f"echo\\vcurl -u admin:{MARKER} x"),
+    ("echo\\x20curl -u admin:hunter2secret x", f"echo\\x20curl -u admin:{MARKER} x"),
+    ('["curl",\n  "-u",\n  "admin:hunter2secret"]', f'["curl",\n  "-u",\n  "admin:{MARKER}'),
+    ('["curl",\n  "-u",\n  "admin:hunter2secret"]\nnext: "-u a:b"',
+     f'["curl",\n  "-u",\n  "admin:{MARKER}\nnext: "-u a:b"'),
+    ("- curl\n- -u\n- admin:hunter2secret", f"- curl\n- -u\n- admin:{MARKER}"),
+    ("- 'curl'\n- -u\n- admin:hunter2secret\nx: -u a:bcdefgh",
+     f"- 'curl'\n- -u\n- admin:{MARKER}\nx: -u a:bcdefgh"),
+    ("  - curl\r\n  - --user\r\n  - \"admin:hunter2secret\"\r\n",
+     f"  - curl\r\n  - --user\r\n  - \"admin:{MARKER}\"\r\n"),
+    ('{"auth": "token=YWJjZGVmZ2g=", "note": "keep this text"}',
+     f'{{"auth": "{MARKER}", "note": "keep this text"}}'),
+    ('{"note": "token=YWJjZGVmZ2g=", "keep": "keep this text"}',
+     f'{{"note": "token={MARKER}", "keep": "keep this text"}}'),
+    ('["token=YWJjZGVmZ2g="]', f'["token={MARKER}"]'),
+    ('"token=YWJjZGVmZ2g="', f'"token={MARKER}"'),
+    ("{'auth': 'token=YWJjZGVmZ2g==', 'note': 'keep this text'}",
+     f"{{'auth': '{MARKER}', 'note': 'keep this text'}}"),
+    ("password: 'abcdef'. Then more prose here", f"password: '{MARKER}'. Then more prose here"),
+    ('password: "abcdef"\'', f'password: "{MARKER}"\''),
+    ('password: "abcdef"\\n', f'password: "{MARKER}"\\n'),
+    ('authorization: "Basic dXNlcjpw==', f'authorization: "Basic {MARKER}'),
+]
+
+ISSUE_496_KEPT = [
+    '{"data": "aGVsbG8gd29ybGQ=", "note": "keep this text"}',
+    '{"note": "token=", "x": "keep this text"}',
+    "{'note': 'token=', 'x': 'keep this text'}",
+    "token: 'it's here'",
+    "password: 'it's'",
+    "password: 'it's a word' x",
+    'password: "ab"',
+    'password: "abc',
+    "password='ab'cd",
+    'password="ab"cdefgh',
+    "\x1b[32mnote: hello world\x1b[0m",
+    "[32mapi_key=abcdefghijkl",
+    '"line\\nmonkey=abcdefghijkl"',
+    '"line\\nn=abcdefghijkl"',
+    "echo\\u000aps -u root:abcdefgh",
+    "xcurl -u admin:abcdefgh",
+    "- echo\n- -u\n- admin:hunter2secret",
+    "- curl -s\n- -u\n- admin:hunter2secret",
+    '["docker",\n "run",\n "-u",\n "1000:1000"]',
+    '["curl",\n "-u",\n "admin:hunter2secret"',
+    "curl\n-u admin:hunter2secret",
+]
+
+
+class TestEscapedQuotesEncodedBreaksAndArgvLists:
+    """#496: escaped and unclosed quotes, text glued after a closing quote, a
+    name or `curl` glued to an encoded break or an ANSI code, curl argv lists
+    over several lines, and a base64 value's `=` padding before the quote
+    that closes its field. Each case pins the whole output."""
+
+    @pytest.mark.parametrize("text, expected", ISSUE_496_CASES,
+                             ids=[_selectable_id(text[:48]) for text, _ in ISSUE_496_CASES])
+    def test_the_value_is_replaced_and_the_rest_kept(self, text, expected):
+        result, redacted = enforce("tool.requested", {"v": text, "replay_safe": True})
+        assert result["v"] == expected
+        assert redacted == ["/v"] and result["replay_safe"] is False
+
+    @pytest.mark.parametrize("text", ISSUE_496_KEPT,
+                             ids=[_selectable_id(text[:48]) for text in ISSUE_496_KEPT])
+    def test_ordinary_text_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    @pytest.mark.parametrize("text", [text for text, _ in ISSUE_496_CASES] + ISSUE_496_KEPT,
+                             ids=[_selectable_id(text[:48]) for text, _ in ISSUE_496_CASES]
+                             + [_selectable_id(text[:48]) for text in ISSUE_496_KEPT])
+    def test_the_result_is_the_same_as_running_every_reading(self, text):
+        from anvil_schema import capture_policy as policy
+        assert policy._redact_values(text) == _redact_values_without_shortcuts(text)
+
+    @pytest.mark.parametrize("unit", [
+        '\\"', "a'", "password: 'it's ", "password='ab'c ", "\x1b[32mcurl ", "\\u000acurl -u a",
+        '["curl",\n', "- curl\n- -u\n", '{"a": "token=x=", ', "\\napi_key=", "password: \"a\\\"b",
+    ], ids=["escaped-dq", "apostrophes", "contractions", "glued", "ansi-curl", "encoded-curl",
+            "json-argv", "yaml-argv", "base64", "encoded-name", "unclosed-dq"])
+    def test_the_third_stage_is_linear(self, unit):
+        import time
+
+        def best_of_two(length):
+            text = "password: " + unit * (length // len(unit))
+            timings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        # The server suite runs these at 1 MB and 2 MB. Eight times the
+        # input; quadratic work would take about 64 times as long.
+        small, large = best_of_two(64_000), best_of_two(512_000)
+        assert large < 1.0 and large < small * 12 + 0.05
+
+
+class TestTheThirdStageHelpersPinned:
+    """The #496 helpers, each pinned to exact outputs on its edge cases."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ('{"a": "token=YWJj=", "b": 1}', [(13, 18)]),
+        ('{"a": "token=YWJj=" , "b": 1}', [(13, 29)]),
+        ('{"a": "token=YWJj="}', [(13, 18)]),
+        ('["token=YWJj="]', [(8, 13)]),
+        ('"token=YWJj="', [(7, 12)]),
+        ('"token=YWJj=";', [(7, 14)]),
+        ('{"a": "token==", "b": 1}', [(13, 24)]),
+        ("x: token=YWJj=', 'b'", [(9, 20)]),
+        ('x: token=YWJj=", "b"', [(9, 20)]),
+        ("'x: token=YWJj=', 'b'", [(10, 15)]),
+        ('"a" "b" "token=YWJj=", "c"', [(15, 20)]),
+        ('"a" "token=YWJj=", "c"', [(11, 16)]),
+        ('"a" token=YWJj=", "c"', [(10, 21)]),
+        ('"a"\n"token=YWJj=", "c"', [(11, 16)]),
+        ("\"a\" 'token=YWJj=', 'c'", [(11, 16)]),
+        ('{"a": "token=YWJj= ", "b": 1}', [(13, 29)]),
+        ('{"a": "token=YWJj:", "b": 1}', [(13, 28)]),
+    ], ids=_param_id)
+    def test_a_base64_value_before_a_closing_quote_is_its_own_span(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._nested_value_spans(text) == expected
+
+    def test_quote_counts_restart_on_each_line(self):
+        from anvil_schema import capture_policy as policy
+        counts = policy._QuoteCounts("a\"b'c\"\nd\"e'f\n'")
+        assert counts(0, '"') == 0
+        assert counts(3, '"') == 1 and counts(3, "'") == 0
+        assert counts(6, '"') == 2 and counts(6, "'") == 1
+        assert counts(7, '"') == 0 and counts(7, "'") == 0
+        assert counts(9, '"') == 1
+        assert counts(14, "'") == 1 and counts(14, '"') == 0
+
+    @pytest.mark.parametrize("text, expected", [
+        ("curl x", 0), ("xcurl x", None), ("-curl x", None), ("\\ncurl x", 2),
+        ("\\fcurl x", 2), ("\\vcurl x", 2), ("\\u000acurl x", 6), ("\\u000Dcurl x", 6),
+        ("\\u0009curl x", 6), ("\\u0020curl x", 6), ("\\u000ecurl x", None), ("\\x0ccurl x", 4),
+        ("\\x20curl x", 4), ("\\x0ecurl x", None), ("\x1b[mcurl x", 3), ("\x1b[1;32mcurl x", 7),
+        ("\\u001B[32mcurl x", 10), ("\\x1b[0mcurl x", 7), ("\\033[0mcurl x", 7),
+        ("\\e[0mcurl x", 5), ("[32mcurl x", None), ("\x1b[32xcurl x", None),
+        ("\x1b[" + "1;" * 20 + "mcurl x", None), ("xcurl \\ncurl x", 8), ("curling x", None),
+    ], ids=_param_id)
+    def test_a_curl_word_may_follow_an_encoded_break(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        found = policy._next_curl(text, 0)
+        assert (None if found is None else found.start()) == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ('["curl",\n "-u",\n "a:b"]\nnext', (23, False)),
+        ('["curl", "-u", "a:b"]\nnext', (21, False)),
+        ('[ "curl" ,\n "-u"]', (17, False)),
+        ('["sudo",\n "curl",\n "-u"\n]\nx', (25, False)),
+        ('["curl",\n "-u"', None),
+        ('"curl",\n "-u"]', None),
+        ("x curl\n", None),
+        ("- curl\n- -u\n- a:b\nnext", (17, True)),
+        ("- curl\n- -u\n- a:b", (17, True)),
+        ("  -  'curl' \n  - -u\n\n- a", (19, True)),
+        ("- curl\r\n- -u\r\n", (13, True)),
+        ("- curl -s\n- -u", None),
+        ("-- curl\n- -u", None),
+        ("x - curl\n- -u", None),
+    ], ids=_param_id)
+    def test_an_argv_list_runs_to_its_end(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        curl = policy._next_curl(text, 0)
+        assert policy._ArgvEnds(text)(curl, policy._line_end(text, curl.end())) == expected
+
+    def test_a_missing_bracket_is_looked_for_once(self):
+        from anvil_schema import capture_policy as policy
+        text = '["curl",\n"-u"\n["curl",\n"-u"'
+        ends = policy._ArgvEnds(text)
+        first = policy._next_curl(text, 0)
+        assert ends(first, policy._line_end(text, first.end())) is None
+        assert ends.bracket == len(text)
+        second = policy._next_curl(text, first.end())
+        assert ends(second, policy._line_end(text, second.end())) is None
+
+    def test_a_bracket_found_is_reused_and_then_looked_for_again(self):
+        from anvil_schema import capture_policy as policy
+        text = '["curl",\n"curl",\n"-u"]\n["curl",\n"-u",\n"a:bc"]'
+        ends = policy._ArgvEnds(text)
+        first = policy._next_curl(text, 0)
+        assert ends(first, policy._line_end(text, first.end())) == (22, False)
+        second = policy._next_curl(text, first.end())
+        assert ends(second, policy._line_end(text, second.end())) == (22, False)
+        third = policy._next_curl(text, 23)
+        assert ends(third, policy._line_end(text, third.end())) == (len(text), False)
+        assert ends.bracket == len(text) - 1
+
+    @pytest.mark.parametrize("text, expected", [
+        ("curl -u a:bcdef x", []),
+        ("\\ncurl -u a:bcdef x", []),
+        ("\\fcurl -u a:bcdef x", [(12, 17, MARKER)]),
+        ("\\fcurl -u a:bcdef x\ncurl -u c:defgh", [(12, 17, MARKER)]),
+        ("\\fcurl -u a:bc\\\n -u d:efgh\nx -u g:h", [(12, 16, MARKER), (22, 26, MARKER)]),
+        ('["curl",\n"-u",\n"a:bc"]\n-u d:ef', [(18, 22, MARKER)]),
+        ("- curl\n- -u\n- 'a:bc'\n-u d:ef", [(17, 20, f"{MARKER}'")]),
+        ("- curl\n- -u\n  - a:bc", [(18, 20, MARKER)]),
+        ("- curl\n- -u\n- a\n- -u\n- b:c", [(25, 26, MARKER)]),
+        ("- curl\n- --user=a:bc", [(18, 20, MARKER)]),
+    ], ids=_param_id)
+    def test_late_curl_edits(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._late_curl_edits(text) == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("curl -u a:b", False), ("CURL -u a:b", False), ("xcurl", True), ("-curl", True),
+        ("_curl", True), ("\"curl", True), ("'curl", True), ("curl\"", True), ("curl'", True),
+        ("curl", True), ("curl\n", True), ("curl\r\n", True), ("curl  \t\n", True),
+        ("curl  \t", True), ("curl  x\n", False), ("cUrL", True), ("no word here", False),
+        ("curl x curl", True), ("curls", False), ("curl-x", False), ("- curl -s", False),
+    ], ids=_param_id)
+    def test_a_late_curl_needs_a_glued_or_listed_word(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._may_hold_late_curl(text) is expected
+
+    @pytest.mark.parametrize("text, start, expected", [
+        ("\\napi_key=x", 1, True), ("\\rpassword=x", 1, True), ("\\ttoken=x", 1, True),
+        ("\\fsecret=x", 1, True), ("\\vauth=x", 1, True), ("\\u000aapi_key=x", 1, True),
+        ("\\u0020api_key=x", 1, True), ("\\x0capi_key=x", 1, True), ("\\x20api_key=x", 1, True),
+        ("\\napi=x", 1, False), ("\\nkey=x", 1, False), ("\\bapi_key=x", 1, False),
+        ("\\n=x", 1, False), ("x\\napi_key=x", 2, True), ("napi_key=x", 0, False),
+        ("\x1b[32mapi_key=x", 2, True), ("\x1b[1;32mapi_key=x", 4, True),
+        ("\x1b[mapi_key=x", 2, True), ("\\u001b[0mapi_key=x", 7, True),
+        ("\\033[0mapi_key=x", 5, True), ("[32mapi_key=x", 1, False),
+        ("\x1b[32mapi=x", 2, False), ("\x1b[32xapi_key=x", 2, False),
+        ("\x1b[123456789mapi_key=x", 2, False),
+    ], ids=_param_id)
+    def test_a_name_glued_to_an_encoded_break(self, text, start, expected):
+        from anvil_schema import capture_policy as policy
+        head = policy._ASSIGNMENT_HEAD.match(text, start)
+        assert policy._encoded_name(text, head) is expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("'abcdef' x", f"'{MARKER}'"), ("'abcdef'", f"'{MARKER}'"), ("'abcdef'\r\n", f"'{MARKER}'"),
+        ("'abcde' x", None), ("'it''s a'", f"'{MARKER}'"), ("'abcdef'x", f"'{MARKER}"),
+        ("'abcdef'x\r\ny", f"'{MARKER}\r"), ("'abcdef'\"x", f"'{MARKER}'"),
+        (f"'abcdef'{MARKER}", f"'{MARKER}'"), ("'abcdef'[x", f"'{MARKER}"),
+        ("'it's a long one'", f"'{MARKER}'"), ("'it's a long'", None), ("'it's a long1'", f"'{MARKER}'"),
+        ("'it's a long one", f"'{MARKER}"), ("'it's a long", None), ("'it'S a long one'", f"'{MARKER}'"),
+        ("'it'3 a long one'", None), ("'a 'b a long one'", None), ("' it's a long one'", f"'{MARKER}'"),
+        ("'ab\nabcdef'", None), ('"abcdef" x', f'"{MARKER}"'), ('"ab\\"cd"', None), ('"ab\\"cde"', f'"{MARKER}"'),
+        ('"abcde\\\\"fg"', f'"{MARKER}'), ('"ab\\\\"cd"', None), ('"abcde"', None), ('"abcdef"x', f'"{MARKER}'),
+        ('"abcdef"\'', f'"{MARKER}"'), ('"abcdef', f'"{MARKER}'), ('"abcde', None),
+        ('"abcdef\r\nx', f'"{MARKER}\r'), ('"abc\\\ndef"', None), ("x", None),
+        ("'" + "a" * 4096 + "' x", f"'{MARKER}'"), ("'" + "a" * 4097 + "' x\ny", f"'{MARKER}"),
+        ('"' + "a" * 4096 + '" x', f'"{MARKER}"'), ('"' + "a" * 4097 + '" x\ny', f'"{MARKER}'),
+    ], ids=_param_id)
+    def test_the_strict_reading_of_a_quoted_value(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        quoted = policy._STRICT_QUOTED_VALUE.match(text)
+        assert (None if quoted is None else policy._strict_marker(quoted)) == expected
+
+    @pytest.mark.parametrize("text, start, closed, expected", [
+        ("x 'abcdef' y", 2, True, True), ("x 'abcdef'", 2, True, True),
+        ("x 'abcdef'\"", 2, True, True), ("x 'abcdef'g", 2, True, False),
+        ("x 'abcdef'[", 2, True, False), ("x 'abcdef'\\", 2, True, True),
+        (f'x "{MARKER}" y', 2, False, True), (f'x "{MARKER}"', 2, False, True),
+        (f'x "{MARKER}"\'', 2, False, True), (f'x "{MARKER}"g', 2, False, False),
+        (f'x "{MARKER}x"', 2, False, False), ('x "abcdef" y', 2, False, False),
+        ("x 'ab", 2, False, False),
+    ], ids=_param_id)
+    def test_a_value_read_the_same_strictly_is_left(self, text, start, closed, expected):
+        from anvil_schema import capture_policy as policy
+        quoted = policy._DOUBLED_QUOTE_VALUE.match(text, start) if closed else None
+        assert policy._read_the_same_strictly(text, start, quoted) is expected
+
+    @pytest.mark.parametrize("text, expected_value, expected_heads", [
+        ("password: 'abcdef' x", f"password: '{MARKER}' x", []),
+        ("password: 'abcdef'x", f"password: '{MARKER}'x", [0]),
+        ('password: "abcdef" x', 'password: "abcdef" x', [0]),
+        (f'password: "{MARKER}" x', f'password: "{MARKER}" x', []),
+        ("password: abcdefgh 'x'", f"password: {MARKER} 'x'", []),
+        ("note: 'x' \\napi_key: 'y'", "note: 'x' \\napi_key: 'y'", [11]),
+        ("a=password: abcdefgh token: 'x'", f"a=password: {MARKER} token: 'x'", [23]),
+        ("tokenizer: 'abcdefgh'g", "tokenizer: 'abcdefgh'g", []),
+    ], ids=_param_id)
+    def test_the_second_stage_notes_where_the_third_may_differ(self, text, expected_value,
+                                                                expected_heads):
+        from anvil_schema import capture_policy as policy
+        heads = []
+        assert policy._redact_doubled_quote_hidden_assignments(text, heads) == expected_value
+        assert heads == expected_heads
+
+    @pytest.mark.parametrize("text, expected_heads", [
+        ("password: 'ab' x", [0]), ('password: "ab"', [0]), ("password: ab", []),
+        ("note: 'x' \\napi_key: ab", [11]), ("tokenizer: 'ab'", []), ("note: \\x", []),
+    ], ids=_param_id)
+    def test_the_first_stage_notes_where_the_third_may_differ(self, text, expected_heads):
+        from anvil_schema import capture_policy as policy
+        heads = []
+        assert policy._hidden_assignment_edits(text, heads) == []
+        assert heads == expected_heads
+
+    @pytest.mark.parametrize("text, starts, expected", [
+        ("password: 'abcdef'g", [0], f"password: '{MARKER}"),
+        ("password: 'abcdef'g", [], "password: 'abcdef'g"),
+        ("password: 'abcdef'g", None, f"password: '{MARKER}"),
+        ("password: 'abcdef' g", None, f"password: '{MARKER}' g"),
+        (f"password: '{MARKER}' g", None, f"password: '{MARKER}' g"),
+        ("\\napi_key: abcdefgh", None, f"\\napi_key: {MARKER}"),
+        ("api_key: abcdefgh", None, "api_key: abcdefgh"),
+        ("api_key: 'abcdef'g token: 'x'y", None, f"api_key: '{MARKER}"),
+        ("api_key: 'ab'g token: 'abcdef'y", None, f"api_key: '{MARKER}"),
+        ("api_key: 'ab' token: 'abcdef'y", None, f"api_key: 'ab' token: '{MARKER}"),
+        ("api_key: 'abcdef'g\ntoken: 'abcdef'y", [0, 19], f"api_key: '{MARKER}\ntoken: '{MARKER}"),
+        ("api_key: 'abcdef'g\ntoken: 'abcdef'y", [0, 18], f"api_key: '{MARKER}\ntoken: 'abcdef'y"),
+        ("Authorization: 'Basic [REDACTED]'x", None, f"Authorization: '{MARKER}"),
+        ("Authorization: 'Basic [REDACTED]' x", None, "Authorization: 'Basic [REDACTED]' x"),
+        ('Authorization: "Basic [REDACTED]', None, 'Authorization: "Basic [REDACTED]'),
+        ("Authorization: 'basic [REDACTED]", None, "Authorization: 'basic [REDACTED]"),
+        ("Authorization: 'Bearer abcdef", None, f"Authorization: '{MARKER}"),
+        ("tokenizer: 'abcdef'g", None, "tokenizer: 'abcdef'g"),
+        ("note: x", [0], "note: x"),
+    ], ids=_param_id)
+    def test_the_strict_reading_at_each_name(self, text, starts, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._redact_strict_quotes(text, starts) == expected
+
+    @pytest.mark.parametrize("text, may_match, heads, expected", [
+        ("password: 'abcdef'g", True, None, f"password: '{MARKER}"),
+        ("password: 'abcdef'g", False, None, "password: 'abcdef'g"),
+        ("password: 'abcdef'g", True, [], "password: 'abcdef'g"),
+        ("password: 'abcdef'g", True, [0], f"password: '{MARKER}"),
+        ("\\ncurl -u a:bcdef", False, None, "\\ncurl -u a:bcdef"),
+        ("\\fcurl -u a:bcdef", False, None, f"\\fcurl -u a:{MARKER}"),
+        ("\\fcurl -u abcdef", False, None, "\\fcurl -u abcdef"),
+        ("\\fcurl -u a\\:bcdef", False, None, f"\\fcurl -u a\\:{MARKER}"),
+    ], ids=_param_id)
+    def test_the_third_stage_runs_where_it_can_find_something(self, text, may_match, heads,
+                                                              expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._third_stage(text, may_match, heads) == expected
+
+    def test_text_without_a_quote_backslash_or_escape_skips_the_strict_reading(self,
+                                                                                monkeypatch):
+        from anvil_schema import capture_policy as policy
+
+        def unreachable(value, starts=None):
+            raise AssertionError("the strict reading ran")
+
+        monkeypatch.setattr(policy, "_redact_strict_quotes", unreachable)
+        assert policy._redact_values("password=abcdefgh token: x") == (
+            f"password={MARKER} token: x")
+        assert policy._third_stage("password: x", True, None) == "password: x"
+
+    def test_a_curl_without_a_colon_skips_the_late_curl_scan(self, monkeypatch):
+        from anvil_schema import capture_policy as policy
+
+        def unreachable(value):
+            raise AssertionError("the late curl scan ran")
+
+        monkeypatch.setattr(policy, "_late_curl_edits", unreachable)
+        assert policy._third_stage("\\fcurl -u abc", False, None) == "\\fcurl -u abc"
