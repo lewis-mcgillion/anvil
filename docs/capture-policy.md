@@ -436,6 +436,30 @@ a model response) the policy costs within 5% of what it did before #496,
 and within 7% of what it did before #498 on those texts and a Python repr
 of tool arguments.
 
+Stage 1 skips its rules the same way (#500). A rule that reads a name runs
+only on text that may hold a credential assignment, the YAML block rule
+only on such text with a `|` or `>`, and each token pattern only on text
+that holds its fixed start (`sk-`, `AKIA` or `ASIA`, `gh` and its letter
+and `_`, `xox`, `eyJ`, `bearer` in any case). The private-key rule needs
+`PRIVATE KEY-----`, the Basic rule `author` and `zat` in any case, the curl
+rule `curl` in any case and the URL rule `://`. A scan for credential
+names, as stage 1's last rule, stage 0, stage 2's last scan and stage 3
+make, no longer stops at every name followed by `:` or `=`: it finds the
+credential name parts in the text in lower case and reads only the names
+that hold one, which are the only names it acts on. A name is a whole run
+of name characters, so no name starts inside another, and the scan finds
+the same names and resumes at the same places. Text whose lower case is a
+different length (it holds a character such as `İ`) is scanned for every
+name as before. The result is the same either way: on the #491 corpus, the
+strings of both capture-policy test files, 225,000 generated texts over
+five seeds and the events of `benchmarks/redaction.py`, `_redact_values`
+and `enforce` return exactly what they did before #500, and
+`sdk/python/tests/data/capture_policy_frozen.json` keeps a sample of those
+outputs as a test. On that benchmark's realistic mix (10 KB messages, JSON
+tool arguments, model responses, log lines and shell commands, about 4 MB a
+batch) a batch's redaction takes about 55% less time, and every kind of text
+takes less.
+
 Every pattern is bounded, so scanning stays linear in the length of the string
 however it is crafted. YAML blocks are walked line by line rather than with a
 regex, and each scan resumes after the lines it walked. The tests in

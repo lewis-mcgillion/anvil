@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 
 import pytest
 
@@ -2514,3 +2515,153 @@ class TestAMarkerDoesNotMoveWhereAJsonArgvListEnds:
         result, redacted = enforce("tool.requested", {"command": text, "replay_safe": True})
         assert result["command"] == expected
         assert redacted == ["/command"] and result["replay_safe"] is False
+
+
+_FROZEN = json.loads((Path(__file__).parent / "data" / "capture_policy_frozen.json").read_text())["cases"]
+
+
+class TestRedactionIsUnchangedByItsShortcuts:
+    """#500: redaction skips the scans that cannot change a text, and finds
+    credential names without stopping at every name, with no change in what
+    it returns.
+
+    `data/capture_policy_frozen.json` holds what `_redact_values` and
+    `enforce` returned before #500 (at 751d923) for a sample of the inputs
+    that change was checked against: the #491 corpus, generated texts of
+    credential-shaped and ordinary fragments, and the event kinds of
+    `benchmarks/redaction.py`. Some of its strings spell a character as a
+    JSON escape, so the secret scan does not read them as credentials.
+    """
+
+    @pytest.mark.parametrize("case", _FROZEN, ids=[case["id"] for case in _FROZEN])
+    def test_the_output_is_what_it_was_before(self, case):
+        from anvil_schema import capture_policy as policy
+        text = case["text"]
+        assert policy._redact_values(text) == case["redacted"]
+        payload = {"content": text, "arguments": {"note": text, "items": [text]}}
+        result, pointers = enforce("x", payload)
+        redacted = case["redacted"]
+        assert result == {"content": redacted, "arguments": {"note": redacted, "items": [redacted]},
+                          **({"redactions": pointers, "replay_safe": False} if pointers else {})}
+        assert pointers == case["pointers"]
+
+    RULES = ["bearer", "openai", "aws", "github", "slack", "jwt", "private_key", "basic", "curl",
+             "repr", "escaped", "yaml", "json_pair", "quoted", "bare", "url_password"]
+    NAMED = ["repr", "escaped", "json_pair", "quoted", "bare"]
+
+    @pytest.mark.parametrize("text, expected", [
+        ("the agent asked the search tool for recent results", []),
+        ("run curl -s example.com", ["curl"]),
+        ("a: b, c=d", []),
+        ("token: abc", NAMED),
+        ("MAX_TOKENS=12", NAMED),
+        ("Pwd= x", NAMED),
+        ("key: |", ["repr", "escaped", "yaml", "json_pair", "quoted", "bare"]),
+        ("key: >", ["repr", "escaped", "yaml", "json_pair", "quoted", "bare"]),
+        ("key | x", []),
+        ("see https://example.com/a", ["url_password"]),
+        ("BEARER", ["bearer"]),
+        ("a sk- b", ["openai"]),
+        ("ASIA", ["aws"]),
+        ("AKIA", ["aws"]),
+        ("ghs_", ["github"]),
+        ("ghx_", []),
+        ("xox", ["slack"]),
+        ("eyJ", ["jwt"]),
+        ("RSA PRIVATE KEY-----", ["private_key"]),
+        ("AUTHORIZATION", ["basic"]),
+        ("authoriSation", []),
+        ("CURL", ["curl"]),
+    ], ids=["prose", "curl", "innocent-names", "credential-name", "upper-case-name", "pwd-name",
+            "yaml-literal", "yaml-folded", "yaml-without-name", "url", "bearer", "openai", "aws-asia",
+            "aws-akia", "github", "not-github", "slack", "jwt", "private-key", "basic",
+            "not-authorization", "upper-case-curl"])
+    def test_a_first_stage_rule_runs_only_on_text_it_may_change(self, text, expected, monkeypatch):
+        from anvil_schema import capture_policy as policy
+        ran = []
+
+        def recording(name, rule):
+            def run(value):
+                ran.append(name)
+                return rule(value)
+            return run
+
+        assert len(policy._FIRST_STAGE_TEXT) == len(self.RULES)
+        monkeypatch.setattr(policy, "_FIRST_STAGE_TEXT", tuple(
+            recording(name, rule) for name, rule in zip(self.RULES, policy._FIRST_STAGE_TEXT)))
+        assert policy._redact_values(text) == text
+        assert ran == expected
+
+    @pytest.mark.parametrize("text", ["a: b, c=d", "see https://example.com/a?x=1", "MAX = 3"],
+                             ids=["innocent-names", "url", "upper-case"])
+    def test_the_last_first_stage_rule_runs_only_on_text_with_a_credential_name(
+            self, text, monkeypatch):
+        from anvil_schema import capture_policy as policy
+
+        def unreachable(value, heads=None):
+            raise AssertionError("a rule that cannot change the text ran")
+
+        monkeypatch.setattr(policy, "_hidden_assignment_edits", unreachable)
+        assert policy._redact_values(text) == text
+
+    def test_names_are_not_searched_for_one_at_a_time(self, monkeypatch):
+        from anvil_schema import capture_policy as policy
+        heads = policy._ASSIGNMENT_HEAD
+
+        class NoSearch:
+            def search(self, *args):
+                raise AssertionError("every name was searched for")
+
+            def __getattr__(self, name):
+                return getattr(heads, name)
+
+        monkeypatch.setattr(policy, "_ASSIGNMENT_HEAD", NoSearch())
+        text = "a: b, api_key: k='xyzxyzxyz' x, note=it's here, \\npassword=hunter22 'token': \"abc\\\"defghij\""
+        assert policy._redact_values(text) == (
+            f"a: b, api_key: {MARKER} x, note=it's here, \\npassword={MARKER} "
+            f"'token': \"{MARKER}\"")
+
+    @staticmethod
+    def _heads_holding_a_part(text):
+        from anvil_schema import capture_policy as policy
+        return [head.start() for head in policy._ASSIGNMENT_HEAD.finditer(text)
+                if any(part in head["name"].lower() for part in policy._CREDENTIAL_NAME_PARTS)]
+
+    @pytest.mark.parametrize("text", [
+        "a: b token: c max_tokens=1 monkey: x sort_key=y",
+        "secretoken: x passkey: y cookieauth= z",
+        "Set-Cookie: a; X-Api-Key: b; MYSQL_PWD=c; AUTH: d",
+        "k" * 125 + "key: x",
+        "key" + "a" * 125 + ": x",
+        "a" * 126 + "key: x token: y",
+        "x " + "a" * 126 + "key: y",
+        "a" * 400 + "key: x, token=y",
+        "\\napi_key=x [32mtoken: y \\u000apassword: z",
+        "key key: token tokenx=1 auth\n:2",
+        "",
+    ], ids=["names", "overlapping-parts", "header-names", "name-of-128", "part-first-128",
+            "name-of-129", "name-of-129-after-blank", "long-run", "encoded-names", "repeated-parts",
+            "empty"])
+    def test_credential_heads_are_the_heads_whose_name_holds_a_part(self, text):
+        from anvil_schema import capture_policy as policy
+        assert [head.start() for head in policy._credential_heads(text)] == \
+            self._heads_holding_a_part(text)
+
+    @pytest.mark.parametrize("text", [
+        "\u212aey: x token: y",
+        "\u0130 token: y a: b",
+        "pas\u017f: x passkey: y",
+    ], ids=["kelvin-sign", "dotted-capital-i", "long-s"])
+    def test_credential_heads_hold_every_head_whose_name_holds_a_part(self, text):
+        from anvil_schema import capture_policy as policy
+        found = [head.start() for head in policy._credential_heads(text)]
+        every = [head.start() for head in policy._ASSIGNMENT_HEAD.finditer(text)]
+        assert set(self._heads_holding_a_part(text)) <= set(found) <= set(every)
+        assert found == sorted(found)
+
+    @pytest.mark.parametrize("key, expected", [
+        ("", False), ("note", False), ("AUTH", True), ("x-api-key", True), ("monkey", False),
+        ("mysql_pwd", True), ("PWD", False),
+    ], ids=["empty", "note", "auth", "api-key", "monkey", "mysql-pwd", "pwd"])
+    def test_a_key_without_a_part_is_no_credential(self, key, expected):
+        assert is_credential_key(key) is expected

@@ -165,7 +165,13 @@ in-process server against PostgreSQL (issue #492), batches with bodies of
 at least 3,500,000 bytes (mean body 4.05 to 4.15 MB per workload) of realistic
 events (10 KB messages, JSON tool arguments, model responses) took 1.4 to
 1.7 s at p50 and up to 1.83 s at p95, about 0.46 s per MiB; the mandatory
-redaction pass is 70 to 83% of that. Smaller batches were not measured. A
+redaction pass is 70 to 83% of that. Smaller batches were not measured.
+Since #500 that pass takes about 55% less time with the same output:
+`benchmarks/redaction.py` times `enforce` alone, in process, on 4 MB
+batches of 10 KB messages, JSON tool arguments, model responses, log lines
+and shell commands, and in one 4 vCPU container its batch p50/p95 went from
+1144/1158 ms to 516/527 ms. The server's ingest was not measured again, so
+the timeout below still allows for the slower policy. A
 flat one-second timeout therefore expired before a full batch could be
 answered, and the retries resent the whole batch until it was dropped. For
 those full batches, two seconds per MiB gives more than four times the
