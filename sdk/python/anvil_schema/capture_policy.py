@@ -407,12 +407,50 @@ def _next_curl(value: str, start: int) -> re.Match[str] | None:
 # with `"curl"` as one of its strings, or a YAML block list with `curl` as
 # one of its items. Its flags and their arguments are on later lines, so the
 # command runs on past the line the `curl` word is on: a JSON array to the
-# end of the line its first `]` is on, a YAML list over the item lines that
-# follow. In a YAML list, a flag's argument is the next item.
+# end of the line of the `]` that closes it (`_json_argv_close`), a YAML list
+# over the item lines that follow. In a YAML list, a flag's argument is the
+# next item.
 _JSON_ARGV_BEFORE = re.compile(r"[\[,][ \t\r\n]{0,64}\"$")
 _YAML_ARGV_LINE = re.compile(r"(?m)^[ \t]{0,64}-[ \t]{1,16}[\"']?$")
 _YAML_ARGV_REST = re.compile(r"[\"']?[ \t]{0,64}\r?$", re.MULTILINE)
 _YAML_ITEM = re.compile(r"\r?\n[ \t]{0,64}-[ \t]{1,16}")
+
+
+# Between the strings of a JSON argv list: anything but a quote or a bracket
+# (`,`, blanks, and bare items such as numbers). Inside a string: anything but
+# a quote or a backslash, which escapes the character after it.
+_JSON_ARGV_BETWEEN = re.compile(r'[^"\[\]{]*')
+_JSON_ARGV_IN_STRING = re.compile(r'[^"\\]*')
+
+
+def _json_argv_close(value: str, index: int) -> tuple[int, int]:
+    """The `]` that closes the JSON argv list whose strings run on from
+    `index`, and where the scan stopped.
+
+    Strings are skipped whole, reading `\\"` as an escaped quote, so a `]` in
+    an earlier argument (`"[1,2]"`) or in a `[REDACTED]` marker does not end
+    the list. The first is -1 when the list is not closed: a string is left
+    open, or a `[` or `{` outside a string means the list is not a flat argv
+    list. Each character is read once.
+    """
+    length = len(value)
+    while True:
+        index = _JSON_ARGV_BETWEEN.match(value, index).end()
+        if index >= length:
+            return -1, length
+        if value[index] == "]":
+            return index, index
+        if value[index] != '"':
+            return -1, index
+        index += 1
+        while True:
+            index = _JSON_ARGV_IN_STRING.match(value, index).end()
+            if index >= length:
+                return -1, length
+            if value[index] == '"':
+                index += 1
+                break
+            index += 2
 
 
 # What may follow a `curl` word in an argv list: its closing quote, or the end
@@ -424,15 +462,19 @@ class _ArgvEnds:
     """Where a curl command written as an argv list ends (`_JSON_ARGV_BEFORE`,
     `_YAML_ARGV_LINE`), or None when the `curl` word is not in such a list.
 
-    `curl` words are asked about in increasing order. A JSON array's `]` is
-    searched for once and remembered, and when there is none the search is
-    not repeated. A YAML list's lines are walked once, and the caller resumes
-    after them. So the whole string is read a bounded number of times.
+    `curl` words are asked about in increasing order. A JSON array's closing
+    `]` (`_json_argv_close`) is searched for once and remembered, and when
+    there is none the search is not repeated. When the list is not closed,
+    the first `]` after the `curl` word ends it, as before #497, and a later
+    `curl` word the failed scan read past goes straight to that fallback. A
+    YAML list's lines are walked once, and the caller resumes after them. So
+    the whole string is read a bounded number of times.
     """
 
     def __init__(self, value: str) -> None:
         self.value = value
         self.bracket = -1
+        self.scanned = -1
 
     def __call__(self, curl: re.Match[str], line_end: int) -> tuple[int, bool] | None:
         value, start, end = self.value, curl.start(), curl.end()
@@ -441,7 +483,11 @@ class _ArgvEnds:
         if (value[end:end + 1] == '"' and _JSON_ARGV_BEFORE.search(
                 value, max(0, start - 70), start) is not None):
             if self.bracket < end and self.bracket != len(value):
-                found = value.find("]", end)
+                found = -1
+                if end >= self.scanned:
+                    found, self.scanned = _json_argv_close(value, end + 1)
+                if found < 0:
+                    found = value.find("]", end)
                 self.bracket = len(value) if found < 0 else found
             if self.bracket == len(value):
                 return None

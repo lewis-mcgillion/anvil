@@ -257,14 +257,22 @@ output are redacted.
 
 A command written as an argv list over several lines is read in stage 3 as
 one command: a JSON array with `"curl"` as one of its strings runs to the
-end of the line its first `]` is on, and a YAML block list with `curl` as an
-item (`- curl`, `- 'curl'`) runs over the list items that follow it. In a
-YAML list a flag's argument is the next item, so `- curl` / `- -u` /
-`- admin:…` becomes `- admin:[REDACTED]`. In a JSON array the argument is
-read as a shell word from the quote after the flag, as for the same array on
-one line, so `["curl",` / `"-u",` / `"admin:…"]` loses everything after
+end of the line of the `]` that closes it, and a YAML block list with `curl`
+as an item (`- curl`, `- 'curl'`) runs over the list items that follow it.
+The closing `]` is found by skipping the array's strings whole, reading `\"`
+as an escaped quote, so a `]` inside an earlier argument (`"-d", "[1,2]"`)
+or in the `[REDACTED]` marker an earlier rule wrote (after
+`"Authorization: Bearer …"`) does not end the command (#497). In a YAML list
+a flag's argument is the next item, so `- curl` / `- -u` / `- admin:…`
+becomes `- admin:[REDACTED]`. In a JSON array the argument is read as a
+shell word from the quote after the flag, as for the same array on one
+line, so `["curl",` / `"-u",` / `"admin:…"]` loses everything after
 `admin:` to the end of the line the `]` is on. A JSON array with no `]` is
-not read this way.
+not read this way. When the array is not a flat list of strings and bare
+items (a string left open, or a nested `[` or `{` outside a string before
+the closing `]`), the first `]` after `curl` ends the command instead, as
+before #497, so a `-u` after a `]` inside an earlier argument of such an
+array keeps its password.
 
 The flag counts only on a curl line, and the line rule fails closed:
 
@@ -349,7 +357,8 @@ and a value beyond a bound is not fully removed:
   a separate string value (a JSON array `["curl", "-u", "admin:…"]` sent as
   an array, not as text), since each value is read on its own. The same list
   written as text is redacted, on one line or, since #496, as a
-  pretty-printed JSON array or a YAML block list. A YAML flow list
+  pretty-printed JSON array of strings (with the limit on nested arrays and
+  objects above) or a YAML block list. A YAML flow list
   (`[curl, -u, admin:…]`) keeps the password, because the `,` after `-u` is
   read as its argument.
   A curl command inside a JSON-encoded string reads `\"` as an escaped

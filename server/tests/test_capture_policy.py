@@ -1662,3 +1662,59 @@ class TestEscapedQuotesEncodedBreaksAndArgvLists:
         one, two = best_of_two(1_000_000), best_of_two(2_000_000)
         # Twice the input; quadratic work would take about 4 times as long.
         assert one < 2.0 and two < one * 3 + 0.05
+
+
+ARGV_LIST_CLOSING_CASES = [
+    ('["curl",\n "-H",\n "Authorization: Bearer abcdefghijklmnop",\n "-u",\n'
+     ' "admin:hunter2secretXYZ"]',
+     f'["curl",\n "-H",\n "Authorization: {MARKER}",\n "-u",\n "admin:{MARKER}'),
+    ('["curl",\n "-d",\n "token=YWJjZGVmZ2g=",\n "-u",\n "admin:hunter2secretXYZ"]',
+     f'["curl",\n "-d",\n "token={MARKER}",\n "-u",\n "admin:{MARKER}'),
+    ('["curl",\n "-d",\n "[1,2]",\n "-u",\n "admin:hunter2secretXYZ"]\nnext line',
+     f'["curl",\n "-d",\n "[1,2]",\n "-u",\n "admin:{MARKER}\nnext line'),
+    ('["curl",\n "-d",\n "a\\"]b",\n "-u",\n "admin:hunter2secretXYZ"]\nnext: "-u a:b"',
+     f'["curl",\n "-d",\n "a\\"]b",\n "-u",\n "admin:{MARKER}\nnext: "-u a:b"'),
+]
+
+
+class TestAJsonArgvListRunsToTheBracketThatClosesIt:
+    """#497: a `]` inside an earlier argument, or in the `[REDACTED]` marker an
+    earlier stage wrote, does not end a pretty-printed JSON argv list, so a
+    later `-u` password is replaced too."""
+
+    @pytest.mark.parametrize("text, expected", ARGV_LIST_CLOSING_CASES,
+                             ids=["bearer-header", "base64-data", "bracket-data",
+                                  "escaped-quote-bracket"])
+    def test_a_later_curl_password_is_replaced(self, text, expected):
+        result, redacted = enforce("tool.requested", {"command": text})
+        assert result["command"] == expected and redacted == ["/command"]
+
+    def test_a_list_closed_before_the_flag_keeps_it(self):
+        text = '["curl",\n "-d",\n "[1,2]"]\n"-u", "admin:hunter2secretXYZ"'
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    @pytest.mark.parametrize("prefix, unit, suffix", [
+        ('["curl",\n', '"]",\n', ""),
+        ('["curl",\n', '"a",', ""),
+        ('["curl",\n', '"a",', "]"),
+        ('["curl",\n', "]", ""),
+        ("", '["curl",\n"]",\n', "{"),
+        ("", '["curl",\n"a\\"]",\n', ""),
+    ], ids=["bracket-strings", "short-args-open", "short-args-closed", "bare-brackets",
+            "failed-scans", "escaped-brackets"])
+    def test_the_closing_bracket_is_found_in_linear_time(self, prefix, unit, suffix):
+        import time
+
+        def best_of_two(length):
+            text = prefix + unit * (length // len(unit)) + suffix
+            timings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
+        # Twice the input; quadratic work would take about 4 times as long.
+        assert one < 2.0 and two < one * 3 + 0.05

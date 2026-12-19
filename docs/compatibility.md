@@ -614,8 +614,8 @@ Each is now replaced:
 - A name glued to an encoded line break, tab or form feed, or an ANSI
   colour code, is judged without the letters the encoding left on it.
 - A `curl` word glued to such an encoding or ANSI code is a curl command.
-  A JSON array with `"curl"` runs to the end of the line its first `]` is
-  on, and a YAML list with a `curl` item runs over the items after it, where
+  A JSON array with `"curl"` runs to the end of the line of the `]` that
+  closes it, skipping `]` inside its strings (#497), and a YAML list with a `curl` item runs over the items after it, where
   a flag's argument is the next item.
 
 One change keeps text the policy used to replace. A base64 value's `=`

@@ -2086,3 +2086,113 @@ class TestTheThirdStageHelpersPinned:
 
         monkeypatch.setattr(policy, "_late_curl_edits", unreachable)
         assert policy._third_stage("\\fcurl -u abc", False, None) == "\\fcurl -u abc"
+
+
+ISSUE_497_CASES = [
+    ('["curl",\n "-H",\n "Authorization: Bearer abcdefghijklmnop",\n "-u",\n'
+     ' "admin:hunter2secretXYZ"]',
+     f'["curl",\n "-H",\n "Authorization: {MARKER}",\n "-u",\n "admin:{MARKER}'),
+    ('["curl",\n "-d",\n "token=YWJjZGVmZ2g=",\n "-u",\n "admin:hunter2secretXYZ"]',
+     f'["curl",\n "-d",\n "token={MARKER}",\n "-u",\n "admin:{MARKER}'),
+    ('["curl",\n "-d",\n "[1,2]",\n "-u",\n "admin:hunter2secretXYZ"]',
+     f'["curl",\n "-d",\n "[1,2]",\n "-u",\n "admin:{MARKER}'),
+    ('["curl",\n "-d",\n "[3]",\n "-u",\n "admin:hunter2secretXYZ"]\nnext line',
+     f'["curl",\n "-d",\n "[3]",\n "-u",\n "admin:{MARKER}\nnext line'),
+    ('["curl",\n "-d",\n "a\\"]b",\n "-u",\n "admin:hunter2secretXYZ"]\nnext: "-u a:b"',
+     f'["curl",\n "-d",\n "a\\"]b",\n "-u",\n "admin:{MARKER}\nnext: "-u a:b"'),
+]
+
+ISSUE_497_KEPT = [
+    '["curl",\n "-d",\n "[1,2]"]\n"-u", "admin:hunter2secretXYZ"',
+    '["docker",\n "-d",\n "[1,2]",\n "-u",\n "1000:1000"]',
+]
+
+
+class TestAJsonArgvListRunsToTheBracketThatClosesIt:
+    """#497: a `]` inside an earlier argument, or in the `[REDACTED]` marker an
+    earlier stage wrote, does not end a pretty-printed JSON argv list."""
+
+    @pytest.mark.parametrize("text, expected", ISSUE_497_CASES,
+                             ids=[_selectable_id(text[:48]) for text, _ in ISSUE_497_CASES])
+    def test_a_later_curl_password_is_replaced(self, text, expected):
+        result, redacted = enforce("tool.requested", {"v": text, "replay_safe": True})
+        assert result["v"] == expected
+        assert redacted == ["/v"] and result["replay_safe"] is False
+
+    @pytest.mark.parametrize("text", ISSUE_497_KEPT,
+                             ids=[_selectable_id(text[:48]) for text in ISSUE_497_KEPT])
+    def test_ordinary_text_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    @pytest.mark.parametrize("text", [text for text, _ in ISSUE_497_CASES] + ISSUE_497_KEPT,
+                             ids=[_selectable_id(text[:48]) for text, _ in ISSUE_497_CASES]
+                             + [_selectable_id(text[:48]) for text in ISSUE_497_KEPT])
+    def test_the_result_is_the_same_as_running_every_reading(self, text):
+        from anvil_schema import capture_policy as policy
+        assert policy._redact_values(text) == _redact_values_without_shortcuts(text)
+
+    @pytest.mark.parametrize("text, index, expected", [
+        (', "-u", "a:b"]\nx', 0, (13, 13)),
+        (', "[1,2]", "-u"]', 0, (15, 15)),
+        (', "a\\"]b"]', 0, (9, 9)),
+        (', "a\\\\"]', 0, (7, 7)),
+        (', 1, null, "-u"]', 0, (15, 15)),
+        (', "-u"', 0, (-1, 6)),
+        (', "-u', 0, (-1, 5)),
+        (', "a\\', 0, (-1, 5)),
+        (', ["a"]]', 0, (-1, 2)),
+        (', {"a": 1}]', 0, (-1, 2)),
+        ('x"]"]', 1, (4, 4)),
+    ], ids=_param_id)
+    def test_the_closing_bracket_skips_strings(self, text, index, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._json_argv_close(text, index) == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ('["curl",\n "[1,2]",\n "-u"]\nnext', (25, False)),
+        ('["curl",\n "[REDACTED]",\n "-u",\n "a:b"]', (38, False)),
+        ('["curl",\n ["a"],\n "-u"]', (16, False)),
+        ('["curl",\n "]",\n "-u"', (14, False)),
+    ], ids=_param_id)
+    def test_an_argv_list_runs_to_its_closing_bracket(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        curl = policy._next_curl(text, 0)
+        assert policy._ArgvEnds(text)(curl, policy._line_end(text, curl.end())) == expected
+
+    def test_a_failed_scan_is_not_repeated(self):
+        from anvil_schema import capture_policy as policy
+        text = '["curl",\n"]",\n"curl",\n"]",\n{'
+        ends = policy._ArgvEnds(text)
+        first = policy._next_curl(text, 0)
+        assert ends(first, policy._line_end(text, first.end())) == (13, False)
+        assert ends.scanned == len(text) - 1 and ends.bracket == 10
+        second = policy._next_curl(text, 14)
+        assert ends(second, policy._line_end(text, second.end())) == (26, False)
+        assert ends.scanned == len(text) - 1 and ends.bracket == 23
+
+    @pytest.mark.parametrize("prefix, unit, suffix", [
+        ('["curl",\n', '"]",\n', ""),
+        ('["curl",\n', '"a",', ""),
+        ('["curl",\n', '"a",', "]"),
+        ('["curl",\n', "]", ""),
+        ("", '["curl",\n"]",\n', "{"),
+        ("", '["curl",\n"a\\"]",\n', ""),
+    ], ids=["bracket-strings", "short-args-open", "short-args-closed", "bare-brackets",
+            "failed-scans", "escaped-brackets"])
+    def test_the_closing_bracket_is_found_in_linear_time(self, prefix, unit, suffix):
+        import time
+
+        def best_of_two(length):
+            text = prefix + unit * (length // len(unit)) + suffix
+            timings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        # The server suite runs these at 1 MB and 2 MB. Eight times the
+        # input; quadratic work would take about 64 times as long.
+        small, large = best_of_two(64_000), best_of_two(512_000)
+        assert large < 1.0 and large < small * 12 + 0.05
