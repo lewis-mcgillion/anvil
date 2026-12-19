@@ -15,6 +15,7 @@ secret itself appearing somewhere, which is the failure that actually matters.
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -1294,9 +1295,14 @@ class TestTheSecondStageOnlyAddsRedactions:
                 timings.append(time.perf_counter() - started)
             return min(timings)
 
-        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
-        # Twice the input; quadratic work would take about 4 times as long.
-        assert one < 2.0 and two < one * 3 + 0.05
+        # The server suite runs this at 1 MB and 2 MB. Here the sizes are
+        # smaller, so mutation testing, which runs this test for every mutant
+        # of the second stage, stays within its time budget. Eight times the
+        # input; linear work takes about 8 times as long and quadratic work
+        # about 64 times. The bounds keep the server's: half a second per MB,
+        # and 1.5 times the linear ratio.
+        small, large = best_of_two(64_000), best_of_two(512_000)
+        assert large < 1.0 and large < small * 12 + 0.05
 
 
 class TestNestedValuesAreFollowedThroughTheOtherRules:
@@ -1389,6 +1395,13 @@ def _redact_values_without_shortcuts(value: str) -> str:
     return policy._redact_doubled_quotes(value)
 
 
+def _selectable_id(text):
+    """A test id pytest can select again by node id. mutmut runs each mutant's
+    tests by node id, and pytest cannot find an id that holds a backslash
+    escape such as `repr()` writes for a newline or a non-ASCII letter."""
+    return re.sub(r"[^A-Za-z0-9_=:'\" -]", "?", text)
+
+
 class TestOrdinaryTextSkipsTheReadingsThatCannotMatch:
     """The SDK gives the server one second to take a batch, and #484's
     readings made ordinary text, which they can never match, about 30% slower
@@ -1465,7 +1478,222 @@ class TestOrdinaryTextSkipsTheReadingsThatCannotMatch:
         "secret=\"abc\" 'x''y'",
         "https://h/p?access_token=abcdefghij&page=2", "Authorization: Basic dXNlcjpwYXNz",
         "token= [REDACTED]" + "q" * 4100, "\u212aEY=abcdefgh", "api\u212aey: 'it''s Xsecretvalue'",
-    ], ids=lambda text: repr(text[:40]))
+    ], ids=lambda text: _selectable_id(text[:40]))
     def test_the_result_is_the_same_as_running_every_reading(self, text):
         from anvil_schema import capture_policy as policy
         assert policy._redact_values(text) == _redact_values_without_shortcuts(text)
+
+
+class TestTheFirstStageHelpersPinned:
+    """The helpers `_redact_values` uses to follow nested values through the
+    first stage, each pinned to exact outputs on its edge cases: where an
+    edit is narrowed to, where a span moves and when spans merge, where a
+    line ends, and what a quoted value becomes."""
+
+    @pytest.mark.parametrize("start, text, replacement, expected", [
+        (10, "abcXYZdef", "abcMdef", (13, 16, "M")),
+        (10, "Xab", "Yab", (10, 11, "Y")),
+        (10, "abX", "abY", (12, 13, "Y")),
+        (10, "ab", "aXYb", (11, 11, "XY")),
+        (10, "aXYb", "ab", (11, 13, "")),
+        # The prefix and suffix do not overlap: `aXa` to `a` deletes `Xa`.
+        (10, "aXa", "a", (11, 13, "")),
+        (10, "aaa", "aa", (12, 13, "")),
+        (10, "ab", "ab", (12, 12, "")),
+        (10, "", "M", (10, 10, "M")),
+        (10, "abc", "", (10, 13, "")),
+        (0, "key=secret", "key=[REDACTED]", (4, 10, "[REDACTED]")),
+    ])
+    def test_an_edit_is_narrowed_to_what_it_changes(self, start, text, replacement, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._narrowed_edit(start, text, replacement) == expected
+
+    def test_narrowing_drops_only_the_edits_that_change_nothing(self):
+        from anvil_schema import capture_policy as policy
+        value = "a=[REDACTED] b=secret c=xyz d"
+        edits = [(0, 12, "a=[REDACTED]"), (13, 21, "b=[REDACTED]"), (22, 25, "c="),
+                 (26, 26, "!"), (28, 29, "d")]
+        assert policy._narrowed(value, edits) == [(15, 21, "[REDACTED]"), (24, 25, ""),
+                                                  (26, 26, "!")]
+        assert policy._narrowed(value, []) == []
+        assert policy._narrowed(value, [(0, 1, "a")]) == []
+
+    @pytest.mark.parametrize("value, starts, expected", [
+        ("ab\r\ncd\nef", [0, 1, 4, 7], [2, 2, 6, 9]),
+        ("\nab", [0, 1], [0, 3]),
+        ("\r\nx", [0, 1, 2], [0, 1, 3]),
+        ("\n\nab", [0, 1, 2], [0, 1, 4]),
+        ("ab\r", [0], [3]),
+        ("a\rb\nc", [0, 4], [3, 5]),
+        ("abc", [0, 3], [3, 3]),
+        ("", [0], [0]),
+        ("x\r\n\r\ny", [0, 3, 5], [1, 3, 6]),
+    ])
+    def test_a_line_ends_before_its_line_break(self, value, starts, expected):
+        from anvil_schema import capture_policy as policy
+        line_end = policy._LineEnds(value)
+        assert [line_end(start) for start in starts] == expected
+
+    @pytest.mark.parametrize("value, quote, expected", [
+        ("k='abcdef' tail", 2, 10),
+        ("k='abcdef'", 2, 10),
+        ("k='abcdef'\ttail", 2, 10),
+        ("k='abcdef'\r\ntail", 2, 10),
+        ("k='abcdef'\ntail", 2, 10),
+        ("k='abcdef',tail", 2, 10),
+        ("k='abcdef';tail", 2, 10),
+        ("k='it''s' x", 2, 9),
+        ('k="abcdef" x', 2, 10),
+        ('k="a\'b" x', 2, 7),
+        # Text glued after the closing quote, or no closing quote: to the line end.
+        ("k='abcdef'x tail\nnext", 2, 16),
+        ("k='abcdef'X tail\nnext", 2, 16),
+        ("k='abcdef'x tail\r\nnext", 2, 16),
+        ("k='abc\nmore", 2, 6),
+        ("k='abc", 2, 6),
+        ("k='\n", 2, 3),
+        ("k='", 2, 3),
+        ('k="abc\'', 2, 7),
+    ])
+    def test_a_nested_value_ends_at_its_quote_or_its_line(self, value, quote, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._nested_value_end(value, quote, policy._LineEnds(value)) == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("'abcdef' x", "'[REDACTED]'"),
+        ("'it''s ok' x", "'[REDACTED]'"),
+        ("'abcdefg", "'[REDACTED]"),
+        ("'abcdefg\r\nnext", "'[REDACTED]\r"),
+        ("'abc\rdefg", "'[REDACTED]"),
+    ])
+    def test_a_quoted_value_keeps_its_quotes(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._quoted_marker(policy._DOUBLED_QUOTE_VALUE.match(text)) == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ('"abcdefg"', '"[REDACTED]"'),
+        ("'abcdefg'", "'[REDACTED]'"),
+    ])
+    def test_a_double_quoted_value_keeps_its_double_quotes(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._quoted_marker(policy._QUOTED_VALUE.match(text)) == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("'password': 'it''s secret' tail", "'password': '[REDACTED]' tail"),
+        ("'password' :  'abcdefgh'", "'password' :  '[REDACTED]'"),
+        ("'password': 'abcdefgh\r\nnext", "'password': '[REDACTED]\r\nnext"),
+        ("'password': 'abcdefgh", "'password': '[REDACTED]"),
+        ("'username': 'it''s secret'", "'username': 'it''s secret'"),
+        ("'authorization': 'Basic [REDACTED]'", "'authorization': 'Basic [REDACTED]'"),
+        ("'authorization': 'basic\t[REDACTED]\r\nnext",
+         "'authorization': 'basic\t[REDACTED]\r\nnext"),
+        ("'authorization': 'Basic [REDACTED] x'", "'authorization': '[REDACTED]'"),
+        ("'authorization': 'Bearer [REDACTED]'", "'authorization': '[REDACTED]'"),
+        # Only a `\r` is taken off the end of the value before it is compared.
+        ("'authorization': 'Basic [REDACTED]  '", "'authorization': '[REDACTED]'"),
+        ("'authorization': 'Basic [REDACTED]X'", "'authorization': '[REDACTED]'"),
+    ])
+    def test_a_repr_value_read_with_doubled_quotes(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._DOUBLED_QUOTE_REPR_ASSIGNMENT.sub(
+            policy._redact_doubled_quote_repr_value, text) == expected
+
+    @pytest.mark.parametrize("spans, edits, expected", [
+        ([(10, 20)], [], [(10, 20)]),
+        ([], [(0, 2, "abcd")], []),
+        # Before the span: it moves by what the edit adds or removes.
+        ([(10, 20)], [(0, 2, "abcd")], [(12, 22)]),
+        ([(10, 20)], [(5, 10, "")], [(5, 15)]),
+        ([(10, 20)], [(3, 3, "xyz"), (5, 6, "")], [(12, 22)]),
+        # Starting before the span and ending inside it: the span grows to hold it.
+        ([(10, 20)], [(8, 12, "XY")], [(8, 18)]),
+        ([(10, 20)], [(10, 12, "")], [(10, 18)]),
+        ([(10, 20)], [(9, 10, "AB")], [(11, 21)]),
+        # Starting inside the span and ending after it: the span holds the replacement.
+        ([(10, 20)], [(15, 25, "ABC")], [(10, 18)]),
+        ([(10, 20)], [(19, 21, "")], [(10, 19)]),
+        ([(10, 20)], [(19, 21, "WXYZ")], [(10, 23)]),
+        ([(10, 20)], [(20, 25, "Q")], [(10, 20)]),
+        ([(10, 20)], [(0, 2, "abcd"), (15, 25, "ABC")], [(12, 20)]),
+        ([(10, 20)], [(0, 5, ""), (15, 25, "ABC")], [(5, 13)]),
+        # An insertion right at the end of the span goes into it.
+        ([(10, 20)], [(20, 20, "abc")], [(10, 23)]),
+        ([(10, 20), (30, 40)], [(20, 20, "abc")], [(10, 23), (33, 43)]),
+        ([(10, 20)], [(5, 25, "M")], [(5, 6)]),
+        ([(10, 20)], [(12, 14, "abcdef"), (16, 17, "")], [(10, 23)]),
+        # Several spans and edits, each list walked once.
+        ([(2, 4), (10, 12)], [(0, 1, "xx"), (5, 6, ""), (7, 7, "abc")], [(3, 5), (13, 15)]),
+        ([(2, 4), (10, 12), (30, 31)], [(3, 11, ""), (20, 21, "qqqq")], [(2, 4), (25, 26)]),
+        # Spans that come to touch or overlap are merged.
+        ([(0, 5), (5, 10)], [], [(0, 10)]),
+        ([(0, 5), (6, 10)], [], [(0, 5), (6, 10)]),
+        ([(0, 5), (6, 10)], [(4, 7, "")], [(0, 7)]),
+        ([(0, 5), (6, 10)], [(5, 6, "")], [(0, 9)]),
+        ([(0, 5), (6, 8)], [(3, 10, "LONGREPLACEMENT")], [(0, 18)]),
+        ([(0, 2), (4, 6), (8, 10)], [(1, 9, "")], [(0, 2)]),
+    ])
+    def test_spans_follow_the_edits(self, spans, edits, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._map_spans(spans, edits) == expected
+
+    @pytest.mark.parametrize("value, spans, expected", [
+        ("abc XYZ def", [(4, 7)], "abc [REDACTED] def"),
+        ("abc XYZ def", [], "abc XYZ def"),
+        ("XYZ", [(0, 3)], "[REDACTED]"),
+        ("aXbYc", [(1, 2), (3, 4)], "a[REDACTED]b[REDACTED]c"),
+        ("[REDACTED]XYZ tail", [(10, 13)], "[REDACTED] tail"),
+        ("x[REDACTED]XYZ", [(11, 14)], "x[REDACTED]"),
+        ("XYZ[REDACTED] tail", [(0, 3)], "[REDACTED] tail"),
+        ("XYZ[REDACTED]", [(0, 3)], "[REDACTED]"),
+        ("a [REDACTED] XYZ [REDACTED] b", [(13, 16)], "a [REDACTED] [REDACTED] [REDACTED] b"),
+        ("REDACTED]XYZ", [(9, 12)], "REDACTED][REDACTED]"),
+        ("XYZ[REDACTED", [(0, 3)], "[REDACTED][REDACTED"),
+        ("ab", [(1, 1)], "a[REDACTED]b"),
+    ])
+    def test_a_span_becomes_one_marker(self, value, spans, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._replace_spans(value, spans) == expected
+
+    TEXTS = [
+        "password=abcdefgh token: 'Xsecretvalue' AKIA" + "A" * 16,
+        "curl -u admin:s3cr3tpass https://h",
+        "data:\n  password: |\n    s3cr3tline\n",
+        "{'password': 'Xsecretvalue'} https://u:pppppp@h",
+        "nothing to see here",
+    ]
+
+    def test_a_regex_rule_runs_as_its_own_substitution(self):
+        from anvil_schema import capture_policy as policy
+        import functools
+        rules = [rule for rule in policy._FIRST_STAGE
+                 if isinstance(rule, functools.partial) and rule.func is policy._sub_edits]
+        assert len(rules) == len(policy._FIRST_STAGE) - 4
+        for rule in rules:
+            pattern, replace = rule.args
+            text_rule = policy._as_text_rule(rule)
+            assert isinstance(text_rule, functools.partial)
+            assert text_rule.func == pattern.sub and text_rule.args == (replace,)
+            assert text_rule.keywords == {}
+            for text in self.TEXTS:
+                assert text_rule(text) == policy._apply_edits(text, rule(text))
+
+    def test_an_edit_rule_runs_as_its_edits_applied(self):
+        from anvil_schema import capture_policy as policy
+        import functools
+        rules = [policy._private_key_edits, policy._curl_user_edits, policy._yaml_block_edits,
+                 policy._hidden_assignment_edits]
+        assert [rule for rule in policy._FIRST_STAGE
+                if not isinstance(rule, functools.partial)] == rules
+        expected = {
+            policy._curl_user_edits: "curl -u admin:[REDACTED] https://h",
+            policy._yaml_block_edits: "data:\n  password: |\n    [REDACTED]\n",
+        }
+        for rule in rules:
+            text_rule = policy._as_text_rule(rule)
+            assert not isinstance(text_rule, functools.partial)
+            for text in self.TEXTS:
+                assert text_rule(text) == policy._apply_edits(text, rule(text))
+        assert policy._as_text_rule(policy._curl_user_edits)(self.TEXTS[1]) == expected[
+            policy._curl_user_edits]
+        assert policy._as_text_rule(policy._yaml_block_edits)(self.TEXTS[2]) == expected[
+            policy._yaml_block_edits]
