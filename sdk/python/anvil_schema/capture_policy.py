@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import functools
 import re
+from collections.abc import Iterator
 from typing import Any
 
 MARKER = "[REDACTED]"
@@ -67,8 +68,19 @@ _WORD_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _WORDS = re.compile(r"[A-Za-z0-9]+")
 
 
+# Every credential name holds one of these, in any letter case: each
+# credential word and each word ending in a credential suffix holds one, and
+# so does the last word of each credential pair. A name without one is not a
+# credential, which one search tells (#500).
+_CREDENTIAL_NAME_PARTS = ("auth", "token", "secret", "pass", "credential", "cookie", "key",
+                          "bearer", "pwd")
+_CREDENTIAL_NAME_PART = re.compile("|".join(_CREDENTIAL_NAME_PARTS), re.IGNORECASE)
+
+
 def is_credential_key(key: str) -> bool:
     """Whether a payload key names a credential."""
+    if _CREDENTIAL_NAME_PART.search(key) is None:
+        return False
     words = [word.lower() for word in _WORDS.findall(_WORD_BREAK.sub(" ", key))]
     if any(word in CREDENTIAL_WORDS or word.endswith(CREDENTIAL_SUFFIXES) for word in words):
         return True
@@ -122,6 +134,49 @@ _BARE_ASSIGNMENT = re.compile(
 # replaces more text, so it never keeps what they removed.
 _ASSIGNMENT_HEAD = re.compile(
     rf"(?<![A-Za-z0-9_.-])(?P<name>{_NAME})(?P<sep>\s{{0,16}}[:=]\s{{0,16}})")
+# Where a name can be: a run of these characters. A head's name is the whole
+# run, so it starts where the run does, and no head starts inside another.
+_NAME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
+_NAME_RUN = re.compile(r"[A-Za-z0-9_.-]*")
+_LOWER_NAME_PART = re.compile("|".join(_CREDENTIAL_NAME_PARTS))
+
+
+def _credential_heads(value: str) -> Iterator[re.Match[str]]:
+    """In order, every head `_ASSIGNMENT_HEAD` finds in `value` whose name
+    holds a credential name part (`_CREDENTIAL_NAME_PARTS`), and perhaps some
+    others (#500).
+
+    Every credential name holds one, and so does every name that is one once
+    an encoding's letters are taken off its start (`_encoded_name`). A scan
+    that acts only on those names, resuming after each name it reads, finds
+    the same ones here as it would by searching for every head: a head's name
+    is the whole run of name characters it starts, so no head starts inside
+    another. The parts are found in the text in lower case, without stopping
+    at every name; each part is taken to the start of its run, and each run is
+    read once. Text whose lower case is not as long as it is (`İ`) is
+    searched for every head instead.
+    """
+    lowered = value.lower()
+    if len(lowered) != len(value):
+        yield from _ASSIGNMENT_HEAD.finditer(value)
+        return
+    run_end = 0
+    for part in _LOWER_NAME_PART.finditer(lowered):
+        # The part's last character: a part that overlaps this one and was
+        # not found on its own holds it too.
+        anchor = part.end() - 1
+        if anchor < run_end or value[anchor] not in _NAME_CHARS:
+            continue
+        run_end = _NAME_RUN.match(value, anchor).end()
+        start = anchor
+        while start > 0 and anchor - start < 128 and value[start - 1] in _NAME_CHARS:
+            start -= 1
+        if start > 0 and value[start - 1] in _NAME_CHARS:
+            continue  # A run of more than 128 characters is no name.
+        if (head := _ASSIGNMENT_HEAD.match(value, start)) is not None:
+            yield head
+
+
 _QUOTED_VALUE = re.compile(r"\"(?P<double>[^\"\n]{6,4096})\"|'(?P<single>[^'\n]{6,4096})'")
 _BARE_VALUE = re.compile(r"[^\s,;\"']{6,4096}")
 # A query parameter's value (its name follows `?`, `&` or `#`) ends at an `&`
@@ -271,7 +326,7 @@ def _sub_edits(pattern: re.Pattern[str], replace: Any, value: str) -> list[_Edit
 
 
 def _redact_named(match: re.Match[str]) -> str:
-    if not is_credential_key(match["name"]):
+    if not _is_credential_name(match["name"]):
         return match[0]
     quote = '"' if match[0].startswith('"') else ""
     value = f'"{MARKER}"' if quote else MARKER
@@ -281,13 +336,13 @@ def _redact_named(match: re.Match[str]) -> str:
 def _redact_repr_value(match: re.Match[str]) -> str:
     quote = '"' if match["double"] is not None else "'"
     held = match["double"] if quote == '"' else match["single"]
-    if not is_credential_key(match["name"]) or _REDACTED_BASIC.fullmatch(held):
+    if not _is_credential_name(match["name"]) or _REDACTED_BASIC.fullmatch(held):
         return match[0]
     return f"'{match['name']}'{match['sep']}{quote}{MARKER}{quote}"
 
 
 def _redact_escaped_value(match: re.Match[str]) -> str:
-    if not is_credential_key(match["name"]):
+    if not _is_credential_name(match["name"]):
         return match[0]
     return f'\\"{match["name"]}\\"{match["sep"]}\\"{MARKER}\\"'
 
@@ -697,7 +752,7 @@ def _flow_list_edits(value: str) -> list[_Edit]:
 
 
 def _redact_quoted_value(match: re.Match[str]) -> str:
-    if not is_credential_key(match["name"]):
+    if not _is_credential_name(match["name"]):
         return match[0]
     quote = '"' if match["double"] is not None else "'"
     return f'{match["name"]}{match["sep"]}{quote}{MARKER}{quote}'
@@ -734,9 +789,11 @@ def _hidden_assignment_edits(value: str, heads: list[int] | None = None) -> list
     """
     edits: list[_Edit] = []
     search_from = 0
-    while (head := _ASSIGNMENT_HEAD.search(value, search_from)) is not None:
+    for head in _credential_heads(value):
+        if head.start() < search_from:
+            continue
         search_from = head.end()
-        if not is_credential_key(head["name"]):
+        if not _is_credential_name(head["name"]):
             if (heads is not None and value[head.start() - 1:head.start()] in _ENCODED_NAME_AFTER
                     and _encoded_name(value, head)):
                 heads.append(head.start())
@@ -770,7 +827,7 @@ def _yaml_block_edits(value: str) -> list[_Edit]:
     search_from = 0
     while (header := _YAML_BLOCK_HEADER.search(value, search_from)) is not None:
         search_from = header.end()
-        if not header[0].endswith("\n") or not is_credential_key(header["name"]):
+        if not header[0].endswith("\n") or not _is_credential_name(header["name"]):
             continue
         cursor = end = header.end()
         content_indent = None
@@ -1033,7 +1090,9 @@ def _nested_value_spans(value: str) -> list[tuple[int, int]]:
     quote_counts = _QuoteCounts(value)
     run_end = -1
     search_from = 0
-    while (head := _ASSIGNMENT_HEAD.search(value, search_from)) is not None:
+    for head in _credential_heads(value):
+        if head.start() < search_from:
+            continue
         search_from = head.end()
         if not _is_credential_name(head["name"]):
             continue
@@ -1126,7 +1185,9 @@ def _redact_doubled_quote_hidden_assignments(value: str,
     """
     parts: list[str] = []
     position = search_from = written = 0
-    while (head := _ASSIGNMENT_HEAD.search(value, search_from)) is not None:
+    for head in _credential_heads(value):
+        if head.start() < search_from:
+            continue
         search_from = head.end()
         if not _is_credential_name(head["name"]):
             if (heads is not None and value[head.start() - 1:head.start()] in _ENCODED_NAME_AFTER
@@ -1275,9 +1336,7 @@ def _strict_heads(value: str, starts: list[int] | None) -> Any:
             if (head := _ASSIGNMENT_HEAD.match(value, start)) is not None:
                 yield head
         return
-    search_from = 0
-    while (head := _ASSIGNMENT_HEAD.search(value, search_from)) is not None:
-        search_from = head.end()
+    for head in _credential_heads(value):
         if _is_credential_name(head["name"]) or _encoded_name(value, head):
             yield head
 
@@ -1369,24 +1428,51 @@ def _redact_strict_quotes(value: str, starts: list[int] | None = None) -> str:
     return "".join(parts)
 
 
-# Every credential name (`is_credential_key`) holds one of these, in any
-# letter case: each credential word and each word ending in a credential
-# suffix holds one, and so does the last word of each credential pair. A
-# nested value and every reading of the second stage start at a credential
+# Every credential name (`is_credential_key`) holds one of
+# `_CREDENTIAL_NAME_PARTS`. A nested value, every reading of the second stage
+# and every rule of the first stage that reads a name start at a credential
 # name followed by `:` or `=`, so text without both cannot match them, and
 # skips them. Most text an agent records is like that.
-_CREDENTIAL_NAME_PARTS = ("auth", "token", "secret", "pass", "credential", "cookie", "key",
-                          "bearer", "pwd")
-
-
-def _may_hold_credential_assignment(value: str) -> bool:
+def _may_hold_credential_assignment(value: str, lowered: str | None = None) -> bool:
     if ":" not in value and "=" not in value:
         return False
-    lowered = value.lower()
+    if lowered is None:
+        lowered = value.lower()
     for part in _CREDENTIAL_NAME_PARTS:
         if part in lowered:
             return True
     return False
+
+
+# For each rule of `_FIRST_STAGE`, something every text it changes holds,
+# checked on the text and on it in lower case (#500). A text without it
+# skips the rule, which would leave it as it is. The letters these look for
+# in lower case are ones only their ASCII capitals match without regard to
+# case. (`i` is not: `İ` and `ı` match it too, so `authorization` is looked
+# for as `author` and `zat`.)
+_GH_TOKEN_PREFIX = re.compile(r"gh[pousr]_")
+_FIRST_STAGE_GATES = (
+    lambda value, lowered: "bearer" in lowered,
+    lambda value, lowered: "sk-" in value,
+    lambda value, lowered: "AKIA" in value or "ASIA" in value,
+    lambda value, lowered: _GH_TOKEN_PREFIX.search(value) is not None,
+    lambda value, lowered: "xox" in value,
+    lambda value, lowered: "eyJ" in value,
+    lambda value, lowered: "PRIVATE KEY-----" in value,
+    lambda value, lowered: "author" in lowered and "zat" in lowered,
+    lambda value, lowered: "curl" in lowered,
+    # The rules that read a name change a text only at a credential name
+    # with `:` or `=` after it.
+    _may_hold_credential_assignment,
+    _may_hold_credential_assignment,
+    lambda value, lowered: (("|" in value or ">" in value)
+                            and _may_hold_credential_assignment(value, lowered)),
+    _may_hold_credential_assignment,
+    _may_hold_credential_assignment,
+    _may_hold_credential_assignment,
+    lambda value, lowered: "://" in value,
+    _may_hold_credential_assignment,
+)
 
 
 # What a `curl` word `_late_curl_edits` reads may be glued to: a letter,
@@ -1478,7 +1564,10 @@ def _redact_values(value: str) -> str:
     commands written as a YAML flow list and dict-repr values, and only
     replaces more text too.
 
-    Stages 0 and 2 are skipped where they cannot match
+    Each rule of stage 1 is skipped on text that lacks what every text it
+    changes holds (`_FIRST_STAGE_GATES`, #500), and the scans for credential
+    names read only names that hold a credential name part
+    (`_credential_heads`). Stages 0 and 2 are skipped where they cannot match
     (`_may_hold_credential_assignment`). Without a `'`, stage 2 reads a
     credential's value as the last rule of stage 1 does, or not at all
     (`_redact_doubled_quote_hidden_assignments`), so when that rule made no
@@ -1495,18 +1584,26 @@ def _redact_values(value: str) -> str:
              else [])
     second_stage = True
     heads: list[int] | None = None
+    lowered = value.lower()
     if spans:
-        for rule in _FIRST_STAGE:
+        for gate, rule in zip(_FIRST_STAGE_GATES, _FIRST_STAGE):
+            if not gate(value, lowered):
+                continue
             edits = rule(value)
             if edits:
                 spans = _map_spans(spans, _narrowed(value, edits))
                 value = _apply_edits(value, edits)
+                lowered = value.lower()
         value = _replace_spans(value, spans)
     else:
-        for text_rule in _FIRST_STAGE_TEXT:
-            value = text_rule(value)
+        for gate, text_rule in zip(_FIRST_STAGE_GATES, _FIRST_STAGE_TEXT):
+            if gate(value, lowered):
+                changed = text_rule(value)
+                if changed != value:
+                    value, lowered = changed, changed.lower()
         heads = [] if may_match else None
-        edits = _hidden_assignment_edits(value, heads)
+        edits = (_hidden_assignment_edits(value, heads)
+                 if _FIRST_STAGE_GATES[-1](value, lowered) else [])
         second_stage = bool(edits) or "'" in value
         if edits:
             heads = None
