@@ -1807,3 +1807,29 @@ class TestFlowListsAndEscapedQuotesInReprs:
         one, two = best_of_two(1_000_000), best_of_two(2_000_000)
         # Twice the input; quadratic work would take about 4 times as long.
         assert one < 2.0 and two < one * 3 + 0.05
+
+
+class TestAMarkerDoesNotMoveWhereAJsonArgvListEnds:
+    """#498 review: a marker an earlier stage wrote in a JSON argv list does
+    not change where #497's reading ends that list, so a second curl list on
+    the same line is still read, and a flow list may have blanks before the
+    `,` after its `curl` item."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ('["curl",\n  password=hunter2,\n  "x"], ["curl",\n  "-u",\n  "admin:SECRETPW"]',
+         f'["curl",\n  password={MARKER},\n  "x"], ["curl",\n  "-u",\n  "admin:{MARKER}'),
+        ('["curl",\n  token=abc123456,\n  "x"], ["curl",\n  "--user",\n  "admin:SECRETPW"]',
+         f'["curl",\n  token={MARKER},\n  "x"], ["curl",\n  "--user",\n  "admin:{MARKER}'),
+        ('["curl",\n  password=hunter2,\n  "x"], ["curl",\n  "-u",\n  "admin:SECRETPW"]\nnext',
+         f'["curl",\n  password={MARKER},\n  "x"], ["curl",\n  "-u",\n  "admin:{MARKER}\nnext'),
+        ("args: [curl , -u, admin:hunter2secret]", f"args: [curl , -u, admin:{MARKER}]"),
+        ("args: [curl\t, --user, admin:hunter2secret]",
+         f"args: [curl\t, --user, admin:{MARKER}]"),
+        ("args: ['curl' , -u, admin:hunter2secret]",
+         f"args: ['curl' , -u, admin:{MARKER}]"),
+    ], ids=["second-list-u", "second-list-user", "second-list-next-line",
+            "flow-blank-before-comma", "flow-tab-before-comma", "flow-quoted-blank-comma"])
+    def test_the_credential_is_replaced_and_the_rest_kept(self, text, expected):
+        result, redacted = enforce("tool.requested", {"command": text, "replay_safe": True})
+        assert result["command"] == expected
+        assert redacted == ["/command"] and result["replay_safe"] is False

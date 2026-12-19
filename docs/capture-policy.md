@@ -288,11 +288,13 @@ array keeps its password.
 
 A command written as a YAML flow list (#498), on one line or several, is
 read in stage 3 too: a bare or single-quoted `curl` item followed by a `,`,
-right after the list's `[` or after earlier items of it
+perhaps after blanks (`[curl , -u, admin:…]`), right after the list's `[` or after earlier items of it
 (`[curl, -u, admin:…]`, `args: [sudo, 'curl', --user, "admin:…"]`). The
 list ends at the `]` that closes it, found as for a JSON array: strings in
 double quotes are skipped whole, reading `\"` as an escaped quote, and so is
-a `[REDACTED]` marker an earlier rule wrote between items. When a nested `[`
+a `[REDACTED]` marker an earlier rule wrote between items. Only this
+reading skips such a marker: a JSON array (above) still ends where it did
+before #498. When a nested `[`
 or `{`, or a string left open, makes the list ambiguous, the first `]` after
 `curl` ends it, as for a JSON array. A flag's argument is the next item,
 after the `,`, or the rest of the flag's own item (`-uadmin:…`,

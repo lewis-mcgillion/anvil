@@ -424,16 +424,19 @@ _JSON_ARGV_BETWEEN = re.compile(r'[^"\[\]{]*')
 _JSON_ARGV_IN_STRING = re.compile(r'[^"\\]*')
 
 
-def _json_argv_close(value: str, index: int) -> tuple[int, int]:
+def _json_argv_close(value: str, index: int, markers: bool = False) -> tuple[int, int]:
     """The `]` that closes the JSON argv list whose strings run on from
     `index`, and where the scan stopped.
 
     Strings are skipped whole, reading `\\"` as an escaped quote, so a `]` in
     an earlier argument (`"[1,2]"`) or in a `[REDACTED]` marker does not end
-    the list. A marker between strings, where an earlier stage replaced a
-    bare item (#498), is skipped whole too. The first is -1 when the list is
-    not closed: a string is left open, or another `[` or `{` outside a string
-    means the list is not a flat argv list. Each character is read once.
+    the list. With `markers`, a marker between strings, where an earlier
+    stage replaced a bare item, is skipped whole too: only the flow-list pass
+    (#498) asks for that, so where #497's JSON reading in `_late_curl_edits`
+    ends a list, and resumes its scan, is as before #498. The first is -1 when
+    the list is not closed: a string is left open, or another `[` or `{`
+    outside a string means the list is not a flat argv list. Each character
+    is read once.
     """
     length = len(value)
     while True:
@@ -442,7 +445,7 @@ def _json_argv_close(value: str, index: int) -> tuple[int, int]:
             return -1, length
         if value[index] == "]":
             return index, index
-        if value.startswith(MARKER, index):
+        if markers and value.startswith(MARKER, index):
             index += len(MARKER)
             continue
         if value[index] != '"':
@@ -466,12 +469,12 @@ _ARGV_AFTER_CURL = frozenset("\"' \t\r\n") | {""}
 # A curl command written as a YAML flow list on one line or several,
 # `[curl, -u, admin:pw]` or `args: ['sudo', 'curl', --user, "admin:pw"]`
 # (#498): a bare or single-quoted `curl` item after the list's `[`, and
-# perhaps some earlier items, with a `,` after it. A double-quoted `"curl"`
+# perhaps some earlier items, with a `,` after it, perhaps after blanks. A double-quoted `"curl"`
 # is a JSON argv list (`_JSON_ARGV_BEFORE`). The list ends at the `]` that
 # closes it, found as for a JSON list (`_json_argv_close`), and a flag's
 # argument is the next item (`_flow_flag_edits`).
 _FLOW_ARGV_BEFORE = re.compile(r"\[(?:[^\[\]{}\n]{0,64},)?[ \t\r\n]{0,64}'?$")
-_FLOW_ARGV_AFTER = re.compile(r"'?,")
+_FLOW_ARGV_AFTER = re.compile(r"'?[ \t]{0,64},")
 
 
 class _ArgvEnds:
@@ -488,8 +491,9 @@ class _ArgvEnds:
     them. So the whole string is read a bounded number of times.
     """
 
-    def __init__(self, value: str) -> None:
+    def __init__(self, value: str, markers: bool = False) -> None:
         self.value = value
+        self.markers = markers
         self.bracket = -1
         self.scanned = -1
 
@@ -500,7 +504,7 @@ class _ArgvEnds:
         if self.bracket < end and self.bracket != len(value):
             found = -1
             if end >= self.scanned:
-                found, self.scanned = _json_argv_close(value, scan_from)
+                found, self.scanned = _json_argv_close(value, scan_from, self.markers)
             if found < 0:
                 found = value.find("]", end)
             self.bracket = len(value) if found < 0 else found
@@ -675,14 +679,15 @@ def _late_curl_edits(value: str) -> list[_Edit]:
 def _flow_list_edits(value: str) -> list[_Edit]:
     """The curl commands written as a YAML flow list (#498,
     `_ArgvEnds.flow`), for the third stage of `_redact_values`. It runs over
-    the output of `_late_curl_edits`, with its own `_ArgvEnds`, so the
-    commands that scan reads are read as before. The scan resumes after each
+    the output of `_late_curl_edits`, with its own `_ArgvEnds`, which skips
+    the markers that scan wrote (`_json_argv_close`), so the commands that
+    scan reads are read as before. The scan resumes after each
     list, and each list's `]` is found as `_ArgvEnds` describes, so it stays
     linear.
     """
     edits: list[_Edit] = []
     search_from = 0
-    argv_ends = _ArgvEnds(value)
+    argv_ends = _ArgvEnds(value, markers=True)
     while (curl := _CURL.search(value, search_from)) is not None:
         search_from = curl.end()
         if (bracket := argv_ends.flow(curl)) is not None:
@@ -1410,15 +1415,16 @@ def _may_hold_late_curl(value: str) -> bool:
 
 
 # A `curl` item with a `,` after it, as `_FLOW_ARGV_AFTER` reads it, and the
-# ends of it in any letter case, which a substring search finds faster than
+# ends of it, with a `,` or a blank, in any letter case, which a substring search finds faster than
 # the regex.
-_FLOW_CURL = re.compile(r"(?<![\w-])curl'?,", re.IGNORECASE)
-_FLOW_CURL_TAILS = tuple(f"{r}{l}{quote}," for r in "rR" for l in "lL" for quote in ("", "'"))
+_FLOW_CURL = re.compile(r"(?<![\w-])curl'?[ \t]{0,64},", re.IGNORECASE)
+_FLOW_CURL_TAILS = tuple(f"{r}{l}{quote}{after}" for r in "rR" for l in "lL"
+                         for quote in ("", "'") for after in ", \t")
 
 
 def _may_hold_flow_list(value: str) -> bool:
     """Whether `value` may hold a curl command written as a flow list: a `[`,
-    and a `curl` item with a `,` after it."""
+    and a `curl` item with a `,` after it, perhaps after blanks."""
     return ("[" in value and any(tail in value for tail in _FLOW_CURL_TAILS)
             and _FLOW_CURL.search(value) is not None)
 

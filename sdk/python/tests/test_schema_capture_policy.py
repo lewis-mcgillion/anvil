@@ -2316,6 +2316,15 @@ class TestTheFlowListAndReprHelpersPinned:
     ], ids=_param_id)
     def test_the_closing_bracket_skips_a_marker(self, text, index, expected):
         from anvil_schema import capture_policy as policy
+        assert policy._json_argv_close(text, index, markers=True) == expected
+
+    @pytest.mark.parametrize("text, index, expected", [
+        (", -u, [REDACTED], x]", 0, (-1, 6)),
+        ('", [REDACTED]"]', 1, (-1, 3)),
+        ('"a", "[REDACTED]"]', 0, (17, 17)),
+    ], ids=_param_id)
+    def test_the_json_reading_does_not_skip_a_marker(self, text, index, expected):
+        from anvil_schema import capture_policy as policy
         assert policy._json_argv_close(text, index) == expected
 
     @pytest.mark.parametrize("text, expected", [
@@ -2327,6 +2336,9 @@ class TestTheFlowListAndReprHelpersPinned:
         ("[curl, \"-u, a:b]", 15),
         ("[curl, -u, a:b", None),
         ("[curl -u, a:b]", None),
+        ("[curl , -u, a:b]", 15),
+        ("[curl\t , -u, a:b]", 16),
+        ("[curl\n, -u, a:b]", None),
         ("wget, curl, -u, a:b]", None),
         ("[x]curl, -u, a:b]", None),
         ("[x], curl, -u, a:b]", None),
@@ -2445,7 +2457,9 @@ class TestTheFlowListAndReprHelpersPinned:
         ("[x] curl, y: z", True),
         ("x curl, y: z", False),
         ("[x] curl. y: z", False),
-        ("[x] curl ,y: z", False),
+        ("[x] curl ,y: z", True),
+        ("[x] curl \t,y: z", True),
+        ("[x] curl \n,y: z", False),
         ("[x] xcurl, y: z", False),
         ("[x] -curl, y: z", False),
     ], ids=_param_id)
@@ -2474,3 +2488,29 @@ class TestTheFlowListAndReprHelpersPinned:
     def test_each_flow_list_is_read_once(self, text, expected):
         from anvil_schema import capture_policy as policy
         assert policy._flow_list_edits(text) == expected
+
+
+class TestAMarkerDoesNotMoveWhereAJsonArgvListEnds:
+    """#498 review: a marker an earlier stage wrote in a JSON argv list does
+    not change where #497's reading ends that list, so a second curl list on
+    the same line is still read, and a flow list may have blanks before the
+    `,` after its `curl` item."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ('["curl",\n  password=hunter2,\n  "x"], ["curl",\n  "-u",\n  "admin:SECRETPW"]',
+         f'["curl",\n  password={MARKER},\n  "x"], ["curl",\n  "-u",\n  "admin:{MARKER}'),
+        ('["curl",\n  token=abc123456,\n  "x"], ["curl",\n  "--user",\n  "admin:SECRETPW"]',
+         f'["curl",\n  token={MARKER},\n  "x"], ["curl",\n  "--user",\n  "admin:{MARKER}'),
+        ('["curl",\n  password=hunter2,\n  "x"], ["curl",\n  "-u",\n  "admin:SECRETPW"]\nnext',
+         f'["curl",\n  password={MARKER},\n  "x"], ["curl",\n  "-u",\n  "admin:{MARKER}\nnext'),
+        ("args: [curl , -u, admin:hunter2secret]", f"args: [curl , -u, admin:{MARKER}]"),
+        ("args: [curl\t, --user, admin:hunter2secret]",
+         f"args: [curl\t, --user, admin:{MARKER}]"),
+        ("args: ['curl' , -u, admin:hunter2secret]",
+         f"args: ['curl' , -u, admin:{MARKER}]"),
+    ], ids=["second-list-u", "second-list-user", "second-list-next-line",
+            "flow-blank-before-comma", "flow-tab-before-comma", "flow-quoted-blank-comma"])
+    def test_the_credential_is_replaced_and_the_rest_kept(self, text, expected):
+        result, redacted = enforce("tool.requested", {"command": text, "replay_safe": True})
+        assert result["command"] == expected
+        assert redacted == ["/command"] and result["replay_safe"] is False
