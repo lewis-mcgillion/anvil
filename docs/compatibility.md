@@ -727,6 +727,25 @@ valid; and `timeout_per_mib=0` restores the flat timeout. The drain still
 stops at the first failure, so a server that cannot answer delays it by at
 most one bounded request. No wire format, schema or server behavior changes.
 
+## Bounded database statement time
+
+The API now sets PostgreSQL `statement_timeout` (10 seconds) and
+`idle_in_transaction_session_timeout` (30 seconds) on its connections,
+configurable with `ANVIL_DB_STATEMENT_TIMEOUT_SECONDS` and
+`ANVIL_DB_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS`; the worker uses 300 seconds
+for both, configurable with `ANVIL_WORKER_DB_STATEMENT_TIMEOUT_SECONDS` and
+`ANVIL_WORKER_DB_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS` (#502). This changes
+API behaviour in one way: a request whose statement runs past the limit, for
+example one waiting on a row lock or a stalled database, used to wait with no
+bound and now answers `503 not_ready` (detail `Database did not answer in
+time`) with nothing committed. The status and code are the ones an
+unreachable database already produced, so no new status or error code is
+added, and the OpenAPI document is unchanged. A request that finished within
+the limit behaves as before. Readiness keeps its 4-second budget and now
+answers at it even while the probe's connection is still closing. A
+deployment that needs the old unbounded behaviour sets the API settings to
+`0`. No wire format, schema or migration changes.
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one
