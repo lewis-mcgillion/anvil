@@ -191,8 +191,9 @@ _ENCODED_BREAK_WINDOW = 48
 # starts wherever no word character or dash comes right before it, so a
 # quote, bracket, comma or markup does not hide it: `["curl", "-u", ...]`,
 # `'-u admin:pw'`, `(-u admin:pw)` and `curl "-u" admin:pw` all count.
+_SHORT_USER_FLAG = r"-[#:0-6aBfgGIijJklLMnNOpqRsSvVZ]*u"
 _CURL_USER_FLAG = re.compile(
-    _WORD_START + r"(?:-[#:0-6aBfgGIijJklLMnNOpqRsSvVZ]*u|--user(?=[=\s\\\"']|$))")
+    _WORD_START + r"(?:" + _SHORT_USER_FLAG + r"|--user(?=[=\s\\\"']|$))")
 _CURL_PASSWORD_LIMIT = 4096
 # An encoded blank or continuation between a flag and its argument: `\n`,
 # `\r` or `\t` after any run of backslashes. Each encoding doubles the
@@ -423,15 +424,19 @@ _JSON_ARGV_BETWEEN = re.compile(r'[^"\[\]{]*')
 _JSON_ARGV_IN_STRING = re.compile(r'[^"\\]*')
 
 
-def _json_argv_close(value: str, index: int) -> tuple[int, int]:
+def _json_argv_close(value: str, index: int, markers: bool = False) -> tuple[int, int]:
     """The `]` that closes the JSON argv list whose strings run on from
     `index`, and where the scan stopped.
 
     Strings are skipped whole, reading `\\"` as an escaped quote, so a `]` in
     an earlier argument (`"[1,2]"`) or in a `[REDACTED]` marker does not end
-    the list. The first is -1 when the list is not closed: a string is left
-    open, or a `[` or `{` outside a string means the list is not a flat argv
-    list. Each character is read once.
+    the list. With `markers`, a marker between strings, where an earlier
+    stage replaced a bare item, is skipped whole too: only the flow-list pass
+    (#498) asks for that, so where #497's JSON reading in `_late_curl_edits`
+    ends a list, and resumes its scan, is as before #498. The first is -1 when
+    the list is not closed: a string is left open, or another `[` or `{`
+    outside a string means the list is not a flat argv list. Each character
+    is read once.
     """
     length = len(value)
     while True:
@@ -440,6 +445,9 @@ def _json_argv_close(value: str, index: int) -> tuple[int, int]:
             return -1, length
         if value[index] == "]":
             return index, index
+        if markers and value.startswith(MARKER, index):
+            index += len(MARKER)
+            continue
         if value[index] != '"':
             return -1, index
         index += 1
@@ -458,23 +466,59 @@ def _json_argv_close(value: str, index: int) -> tuple[int, int]:
 _ARGV_AFTER_CURL = frozenset("\"' \t\r\n") | {""}
 
 
+# A curl command written as a YAML flow list on one line or several,
+# `[curl, -u, admin:pw]` or `args: ['sudo', 'curl', --user, "admin:pw"]`
+# (#498): a bare or single-quoted `curl` item after the list's `[`, and
+# perhaps some earlier items, with a `,` after it, perhaps after blanks. A double-quoted `"curl"`
+# is a JSON argv list (`_JSON_ARGV_BEFORE`). The list ends at the `]` that
+# closes it, found as for a JSON list (`_json_argv_close`), and a flag's
+# argument is the next item (`_flow_flag_edits`).
+_FLOW_ARGV_BEFORE = re.compile(r"\[(?:[^\[\]{}\n]{0,64},)?[ \t\r\n]{0,64}'?$")
+_FLOW_ARGV_AFTER = re.compile(r"'?[ \t]{0,64},")
+
+
 class _ArgvEnds:
     """Where a curl command written as an argv list ends (`_JSON_ARGV_BEFORE`,
-    `_YAML_ARGV_LINE`), or None when the `curl` word is not in such a list.
+    `_YAML_ARGV_LINE`, `_FLOW_ARGV_BEFORE`), or None when the `curl` word is
+    not in such a list.
 
-    `curl` words are asked about in increasing order. A JSON array's closing
-    `]` (`_json_argv_close`) is searched for once and remembered, and when
-    there is none the search is not repeated. When the list is not closed,
-    the first `]` after the `curl` word ends it, as before #497, and a later
+    `curl` words are asked about in increasing order. A list's closing `]`
+    (`_json_argv_close`) is searched for once and remembered, and when there
+    is none the search is not repeated. When the list is not closed, the
+    first `]` after the `curl` word ends it, as before #497, and a later
     `curl` word the failed scan read past goes straight to that fallback. A
-    YAML list's lines are walked once, and the caller resumes after them. So
-    the whole string is read a bounded number of times.
+    YAML block list's lines are walked once, and the caller resumes after
+    them. So the whole string is read a bounded number of times.
     """
 
-    def __init__(self, value: str) -> None:
+    def __init__(self, value: str, markers: bool = False) -> None:
         self.value = value
+        self.markers = markers
         self.bracket = -1
         self.scanned = -1
+
+    def _bracket(self, end: int, scan_from: int) -> int:
+        """The `]` that ends the list whose `curl` word ends at `end`, or the
+        string's length when there is none."""
+        value = self.value
+        if self.bracket < end and self.bracket != len(value):
+            found = -1
+            if end >= self.scanned:
+                found, self.scanned = _json_argv_close(value, scan_from, self.markers)
+            if found < 0:
+                found = value.find("]", end)
+            self.bracket = len(value) if found < 0 else found
+        return self.bracket
+
+    def flow(self, curl: re.Match[str]) -> int | None:
+        """The `]` that ends the YAML flow list the `curl` word is an item of,
+        or None when it is not one (`_FLOW_ARGV_BEFORE`)."""
+        value, start, end = self.value, curl.start(), curl.end()
+        if (_FLOW_ARGV_AFTER.match(value, end) is None
+                or _FLOW_ARGV_BEFORE.search(value, max(0, start - 140), start) is None):
+            return None
+        bracket = self._bracket(end, end)
+        return None if bracket == len(value) else bracket
 
     def __call__(self, curl: re.Match[str], line_end: int) -> tuple[int, bool] | None:
         value, start, end = self.value, curl.start(), curl.end()
@@ -482,14 +526,7 @@ class _ArgvEnds:
             return None
         if (value[end:end + 1] == '"' and _JSON_ARGV_BEFORE.search(
                 value, max(0, start - 70), start) is not None):
-            if self.bracket < end and self.bracket != len(value):
-                found = -1
-                if end >= self.scanned:
-                    found, self.scanned = _json_argv_close(value, end + 1)
-                if found < 0:
-                    found = value.find("]", end)
-                self.bracket = len(value) if found < 0 else found
-            if self.bracket == len(value):
+            if self._bracket(end, end + 1) == len(value):
                 return None
             return max(line_end, _line_end(value, self.bracket)), False
         line_start = value.rfind("\n", max(0, start - 82), start) + 1
@@ -540,6 +577,82 @@ def _user_flag_edits(value: str, index: int, line_end: int, yaml_list: bool) -> 
     return edits
 
 
+# Between a flag and its argument in a flow list: the quote that closes the
+# flag's item, and a `,` with blanks or line breaks around it.
+_FLOW_ITEM_GAP = re.compile(r"[\"']?[ \t\r\n]{0,64},[ \t\r\n]{0,64}")
+_FLOW_BARE_ITEM = re.compile(r"[^,]*")
+# A user flag in a flow list, where a `,` may also end the `--user` item.
+_FLOW_USER_FLAG = re.compile(
+    _WORD_START + r"(?:" + _SHORT_USER_FLAG + r"|--user(?=[=\s\\\"',]|$))")
+_FLOW_BLANKS = " \t\r\n"
+
+
+def _flow_item_end(value: str, start: int, end: int, quote: str) -> int:
+    """Where the flow list item whose text starts at `start` ends, no further
+    than `end`, the list's closing `]`.
+
+    A double-quoted item (`quote`) ends at its closing quote, reading `\\`
+    escapes as #497's JSON lists do, and a single-quoted one at a `'` that is
+    not part of a `''` pair. A quoted item that is not closed runs to `end`.
+    A bare item ends at the next `,`, without the blanks before it. Each
+    character is read once.
+    """
+    if quote == '"':
+        index = start
+        while True:
+            index = _JSON_ARGV_IN_STRING.match(value, index, end).end()
+            if index >= end or value[index] == '"':
+                return min(index, end)
+            index += 2
+    if quote == "'":
+        index = start
+        while (closing := value.find("'", index, end)) >= 0:
+            if closing + 1 < end and value[closing + 1] == "'":
+                index = closing + 2
+                continue
+            return closing
+        return end
+    stop = _FLOW_BARE_ITEM.match(value, start, end).end()
+    while stop > start and value[stop - 1] in _FLOW_BLANKS:
+        stop -= 1
+    return stop
+
+
+def _flow_flag_edits(value: str, index: int, end: int) -> list[_Edit]:
+    """The edits for every user flag from `index` to `end`, the `]` that ends
+    a curl command written as a flow list (#498).
+
+    A flag's argument is the next item, after a `,`, or the rest of the
+    flag's own item (`-uadmin:pw`, `--user=admin:pw`, `"-u admin:pw"`). The
+    password runs from the item's first `:` to its end (`_flow_item_end`),
+    and its quotes and the items after it are kept. A password an earlier
+    stage replaced already is skipped. The scan resumes after each item, so
+    each character is read a bounded number of times.
+    """
+    edits: list[_Edit] = []
+    while (flag := _FLOW_USER_FLAG.search(value, index, end)) is not None:
+        before = value[flag.start() - 1:flag.start()]
+        quote = before if before and before in _QUOTES else ""
+        if value[flag.end():flag.end() + 1] == "=":
+            start = flag.end() + 1
+        elif (gap := _FLOW_ITEM_GAP.match(value, flag.end(), end)) is not None:
+            start, quote = gap.end(), ""
+        else:
+            start = _skip_blanks(value, flag.end(), end)
+        if not quote and value[start:start + 1] in _QUOTES_AT and start < end:
+            quote, start = value[start], start + 1
+        item_end = _flow_item_end(value, start, end, quote)
+        index = max(item_end, flag.end())
+        colon = value.find(":", start, item_end)
+        if colon < 0 or not value[colon + 1:item_end].strip(_FLOW_BLANKS):
+            continue
+        if value.startswith(MARKER, colon + 1):
+            index = colon + 1 + len(MARKER)
+            continue
+        edits.append((colon + 1, item_end, MARKER))
+    return edits
+
+
 def _late_curl_edits(value: str) -> list[_Edit]:
     """The curl commands `_curl_user_edits` does not read (#496), for the
     third stage of `_redact_values`: a `curl` word glued to an encoded blank
@@ -560,6 +673,26 @@ def _late_curl_edits(value: str) -> list[_Edit]:
         elif _CURL.match(value, curl.start()) is None:
             edits.extend(_user_flag_edits(value, curl.end(), line_end, False))
         search_from = line_end
+    return edits
+
+
+def _flow_list_edits(value: str) -> list[_Edit]:
+    """The curl commands written as a YAML flow list (#498,
+    `_ArgvEnds.flow`), for the third stage of `_redact_values`. It runs over
+    the output of `_late_curl_edits`, with its own `_ArgvEnds`, which skips
+    the markers that scan wrote (`_json_argv_close`), so the commands that
+    scan reads are read as before. The scan resumes after each
+    list, and each list's `]` is found as `_ArgvEnds` describes, so it stays
+    linear.
+    """
+    edits: list[_Edit] = []
+    search_from = 0
+    argv_ends = _ArgvEnds(value, markers=True)
+    while (curl := _CURL.search(value, search_from)) is not None:
+        search_from = curl.end()
+        if (bracket := argv_ends.flow(curl)) is not None:
+            edits.extend(_flow_flag_edits(value, curl.end(), bracket))
+            search_from = bracket
     return edits
 
 
@@ -1149,6 +1282,55 @@ def _strict_heads(value: str, starts: list[int] | None) -> Any:
             yield head
 
 
+def _strict_quoted_edit(value: str, start: int) -> tuple[str | None, int] | None:
+    """The strict reading (`_STRICT_QUOTED_VALUE`) of the quoted value at
+    `start`: its replacement and where it ends, or None when there is no such
+    value. The replacement is None when the value is to be left as it is: a
+    `Basic [REDACTED]` an earlier stage wrote, or the marker it would become."""
+    if (quoted := _STRICT_QUOTED_VALUE.match(value, start)) is None:
+        return None
+    if (quoted[0][1:2] in ("b", "B")
+            and _REDACTED_BASIC.fullmatch(quoted[0][1:].rstrip("\r'\"")) is not None):
+        return None, quoted.end()
+    replacement, end = _strict_marker(quoted), quoted.end()
+    if value.startswith(replacement, start) and end == start + len(replacement):
+        return None, end
+    return replacement, end
+
+
+# `'name': "`, a credential in a dict repr whose value is double-quoted, as
+# Python writes a string that holds a `'` (#498). The name is not one
+# `_ASSIGNMENT_HEAD` finds, as a quote comes before its separator, so the
+# strict reading is applied to it by a scan of its own.
+_REPR_HEAD = re.compile(rf"'(?P<name>{_NAME})'\s{{0,16}}:\s{{0,16}}(?=\")")
+
+
+def _redact_strict_repr_values(value: str) -> str:
+    """The strict reading of every credential's double-quoted value in a dict
+    repr (`_REPR_HEAD`), so `{'password': "abc\\"defghij"}` loses its whole
+    value. Each name is tried once, and a value that is read is consumed with
+    it, so the scan stays linear."""
+    parts: list[str] = []
+    position = search_from = 0
+    while (head := _REPR_HEAD.search(value, search_from)) is not None:
+        search_from = head.end()
+        if not _is_credential_name(head["name"]):
+            continue
+        if (strict := _strict_quoted_edit(value, head.end())) is None:
+            continue
+        replacement, end = strict
+        search_from = end
+        if replacement is None:
+            continue
+        parts.append(value[position:head.end()])
+        parts.append(replacement)
+        position = end
+    if not parts:
+        return value
+    parts.append(value[position:])
+    return "".join(parts)
+
+
 def _redact_strict_quotes(value: str, starts: list[int] | None = None) -> str:
     """The third stage's reading of credential values, over the second
     stage's output. `starts` are where the second stage found the names
@@ -1167,14 +1349,10 @@ def _redact_strict_quotes(value: str, starts: list[int] | None = None) -> str:
             continue
         search_from = head.end()
         if value[head.end():head.end() + 1] in _QUOTES_AT:
-            if (quoted := _STRICT_QUOTED_VALUE.match(value, head.end())) is None:
+            if (strict := _strict_quoted_edit(value, head.end())) is None:
                 continue
-            if (quoted[0][1:2] in ("b", "B")
-                    and _REDACTED_BASIC.fullmatch(quoted[0][1:].rstrip("\r'\"")) is not None):
-                search_from = quoted.end()
-                continue
-            replacement, end = _strict_marker(quoted), quoted.end()
-            if value.startswith(replacement, head.end()) and end == head.end() + len(replacement):
+            replacement, end = strict
+            if replacement is None:
                 search_from = end
                 continue
         elif not _is_credential_name(head["name"]) and (bare_end := _value_end(
@@ -1236,25 +1414,49 @@ def _may_hold_late_curl(value: str) -> bool:
     return False
 
 
+# A `curl` item with a `,` after it, as `_FLOW_ARGV_AFTER` reads it, and the
+# ends of it, with a `,` or a blank, in any letter case, which a substring search finds faster than
+# the regex.
+_FLOW_CURL = re.compile(r"(?<![\w-])curl'?[ \t]{0,64},", re.IGNORECASE)
+_FLOW_CURL_TAILS = tuple(f"{r}{l}{quote}{after}" for r in "rR" for l in "lL"
+                         for quote in ("", "'") for after in ", \t")
+
+
+def _may_hold_flow_list(value: str) -> bool:
+    """Whether `value` may hold a curl command written as a flow list: a `[`,
+    and a `curl` item with a `,` after it, perhaps after blanks."""
+    return ("[" in value and any(tail in value for tail in _FLOW_CURL_TAILS)
+            and _FLOW_CURL.search(value) is not None)
+
+
 def _third_stage(value: str, may_match: bool, heads: list[int] | None = None) -> str:
     """The third stage of `_redact_values` (#496), over the second stage's
     output: the strict reading of credential values (`_redact_strict_quotes`),
     at the names the second stage found (`heads`) when it ran, then the curl
-    commands the first stage does not read (`_late_curl_edits`). Both only
-    replace more text.
+    commands the first stage does not read (`_late_curl_edits`), then those
+    written as a YAML flow list (`_flow_list_edits`, #498), then the strict
+    reading of dict-repr values (`_redact_strict_repr_values`, #498). Each
+    only replaces more text. The two #498 parts run last, so the parts
+    before them read what they read before #498.
 
-    A curl password needs a `curl` word and a `:`. The strict reading can
-    only find what the second stage did not in a quoted value, which needs a
-    quote, or after a name glued to an encoded break or ANSI code, which
-    needs a backslash or ESC; without them it reads values as
-    `_redact_doubled_quote_hidden_assignments` does. Text without them skips
-    each part.
+    A curl password needs a `curl` word and a `:`, and a flow list a `[` and
+    a `curl` item with a `,` after it. The strict reading can only find what
+    the second stage did not in a quoted value, which needs a quote, or
+    after a name glued to an encoded break or ANSI code, which needs a
+    backslash or ESC; without them it reads values as
+    `_redact_doubled_quote_hidden_assignments` does. A dict-repr value needs
+    a `'` around its name and a `"` before its value. Text without them
+    skips each part.
     """
     if (may_match and (heads is None or heads)
             and ("'" in value or '"' in value or "\\" in value or "\x1b" in value)):
         value = _redact_strict_quotes(value, heads)
     if ":" in value and _may_hold_late_curl(value):
         value = _apply_edits(value, _late_curl_edits(value))
+    if ":" in value and _may_hold_flow_list(value):
+        value = _apply_edits(value, _flow_list_edits(value))
+    if may_match and "'" in value and '"' in value:
+        value = _redact_strict_repr_values(value)
     return value
 
 
@@ -1272,7 +1474,8 @@ def _redact_values(value: str) -> str:
     (`_redact_doubled_quotes`) then reads single-quoted values with `''` as an
     escape, and only replaces more text. Stage 3 (`_third_stage`, #496)
     reads credential values more strictly, names glued to an encoded break,
-    and curl commands glued to one or written as an argv list, and only
+    curl commands glued to one or written as an argv list, and (#498) curl
+    commands written as a YAML flow list and dict-repr values, and only
     replaces more text too.
 
     Stages 0 and 2 are skipped where they cannot match

@@ -198,6 +198,12 @@ The rules run in stages:
    3. The curl commands stage 1 does not read: a `curl` word glued to one
       of those encodings, and an argv list over several lines, described
       under curl's user flag below.
+   4. The curl commands written as a YAML flow list (#498), read after
+      those, also described under curl's user flag below.
+   5. A dict repr's double-quoted value (#498): after a credential name in
+      single quotes (`'password': "…"`), the value is read strictly as in
+      reading 1, so `{'password': "abc\"defghij"}` becomes
+      `{'password': "[REDACTED]"}`.
 
 - YAML block scalars: under `password: |` (or `>`, `|-`, `>+` and other
   indicators, optionally followed by a `#` comment), every following line
@@ -216,7 +222,13 @@ The rules run in stages:
   `{'password': '[REDACTED]'}`. The value ends at the next quote of its kind
   on the same line, and then, in stage 2, a single-quoted one is
   read again as described above (`''` is an escape, and a value with no
-  clear end runs to the end of the line). A value the `Basic` rule already
+  clear end runs to the end of the line). In stage 3 (#498) a double-quoted
+  one is read again strictly: backslash escapes are honoured, so
+  `{'password': "abc\"defghij"}` becomes `{'password': "[REDACTED]"}`, and
+  one of 6 or more characters with no closing quote, or with text glued
+  after it, runs to the end of the line: `{'api_key': "abcdefgh\"ij"}`,
+  which stage 1 makes `{'api_key': "[REDACTED]"ij"}`, becomes
+  `{'api_key': "[REDACTED]`. A value the `Basic` rule already
   reduced (`{'Authorization': 'Basic [REDACTED]'}`) keeps its scheme.
 - The password in URL userinfo: `https://admin:…@db.internal/x` becomes
   `https://admin:[REDACTED]@db.internal/x`. A URL with no password is kept.
@@ -273,6 +285,33 @@ items (a string left open, or a nested `[` or `{` outside a string before
 the closing `]`), the first `]` after `curl` ends the command instead, as
 before #497, so a `-u` after a `]` inside an earlier argument of such an
 array keeps its password.
+
+A command written as a YAML flow list (#498), on one line or several, is
+read in stage 3 too: a bare or single-quoted `curl` item followed by a `,`,
+perhaps after blanks (`[curl , -u, admin:…]`), right after the list's `[` or after earlier items of it
+(`[curl, -u, admin:…]`, `args: [sudo, 'curl', --user, "admin:…"]`). The
+list ends at the `]` that closes it, found as for a JSON array: strings in
+double quotes are skipped whole, reading `\"` as an escaped quote, and so is
+a `[REDACTED]` marker an earlier rule wrote between items. Only this
+reading skips such a marker: a JSON array (above) still ends where it did
+before #498. When a nested `[`
+or `{`, or a string left open, makes the list ambiguous, the first `]` after
+`curl` ends it, as for a JSON array. A flag's argument is the next item,
+after the `,`, or the rest of the flag's own item (`-uadmin:…`,
+`--user=admin:…`, `"-u admin:…"`). The password runs from the item's first
+`:` to the end of the item: a double-quoted item ends at its closing quote,
+reading `\"` as an escaped quote, a single-quoted one at a `'` that is not
+part of a `''` pair, and a bare one at the next `,`, without the blanks
+before it. A quoted item with no closing quote runs to the list's end. The
+item's quotes and the items after it are kept:
+`[curl, -u, admin:…, https://x]` becomes
+`[curl, -u, admin:[REDACTED], https://x]` and
+`args: [curl, -u, "admin:…"]` becomes `args: [curl, -u, "admin:[REDACTED]"]`.
+A list stage 1 already read on the `curl` word's line keeps stage 1's
+result, so `[curl, -uadmin:…]`, where stage 1 reads the word to its end,
+becomes `[curl, -uadmin:[REDACTED]`. A `curl` item preceded by prose rather
+than a `[` (`use wget, curl, then -u, admin:…`) is not a list, and a `-u`
+after the list's `]` is not in it.
 
 The flag counts only on a curl line, and the line rule fails closed:
 
@@ -358,9 +397,10 @@ and a value beyond a bound is not fully removed:
   an array, not as text), since each value is read on its own. The same list
   written as text is redacted, on one line or, since #496, as a
   pretty-printed JSON array of strings (with the limit on nested arrays and
-  objects above) or a YAML block list. A YAML flow list
-  (`[curl, -u, admin:…]`) keeps the password, because the `,` after `-u` is
-  read as its argument.
+  objects above) or a YAML block list, and since #498 as a YAML flow list
+  (`[curl, -u, admin:…]`). A flow list nested in another list or holding a
+  map (`[curl, [x], -u, admin:…]`) ends at its first `]`, so a flag after
+  that keeps its password.
   A curl command inside a JSON-encoded string reads `\"` as an escaped
   quote, so a quoted password holding a space (`-u \"admin:s3cr3t pass\"`)
   keeps the part after the space.
@@ -381,7 +421,10 @@ rule does, so when that rule replaced nothing and stage 0 found nothing, stage
 
 Stage 3 is skipped the same way. Its curl part runs only on text that holds
 a `:` and a `curl` word glued to what comes before it or quoted or alone at
-the end of its line, as an argv item is. Its scan for credential names runs
+the end of its line, as an argv item is. Its flow-list part runs only on
+text that holds a `:`, a `[` and a `curl` word with a `,` after it, and its
+dict-repr reading only on text that may hold a credential assignment and
+holds both kinds of quote. Its scan for credential names runs
 only on text that may hold a credential assignment and holds a quote, a
 backslash or an ESC character, and it does not look for the names again:
 the last scan of stage 2 (or of stage 1, when stage 2 is skipped and stage 1
@@ -389,7 +432,9 @@ changed nothing) notes each name stage 3 may read differently, a credential
 name with a quote after it whose value stage 2 did not already read the same
 way, or a name glued to an encoding, and stage 3 reads only those. On the
 benchmark texts of #491 (a large event, JSON tool arguments, a log line and
-a model response) the policy costs within 5% of what it did before #496.
+a model response) the policy costs within 5% of what it did before #496,
+and within 7% of what it did before #498 on those texts and a Python repr
+of tool arguments.
 
 Every pattern is bounded, so scanning stays linear in the length of the string
 however it is crafted. YAML blocks are walked line by line rather than with a
@@ -412,7 +457,10 @@ stage 1 replaces, and with nested heads of 4096 characters, and, for
 stage 3 (#496), 1 MB and 2 MB runs of escaped double quotes, apostrophes,
 contractions, quoted values with glued text, ANSI codes, encoded line breaks
 before `curl` and before names, JSON and YAML argv lists, and base64 values
-before a closing quote. Stage 0 is one
+before a closing quote, and (#498) 1 MB and 2 MB runs of YAML flow lists,
+open and closed, of flags and items in one list, of single-quoted and
+escaped-quote items, of `curl` items after other items, and of dict-repr
+values with escaped quotes, glued text and innocent names. Stage 0 is one
 pass over the input: it reads each run of bare characters once however many
 names start in it, consumes each nested value it finds, and finds the line
 end it needs once per line. Following the nested values through stage 1 walks
