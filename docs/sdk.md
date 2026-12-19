@@ -282,6 +282,14 @@ crash leaves either a complete record or a `.partial` file that recovery
 deletes. `Spool.drain(transport, project_id=...)` re-sends recovered records
 in per-run batches of at most `max_batch` events (default 100). Each serialized
 request body is at most 4 MiB, including the JSON envelope and separators.
+Each batch request gets the exporter's scaled timeout,
+`max(timeout, timeout_per_mib * MiB)` of its body: `timeout` (default five
+seconds) is the floor and `timeout_per_mib` defaults to two seconds per MiB,
+so a batch up to 2.5 MiB keeps five seconds and a full 4 MiB batch gets eight.
+Recovery usually follows an outage, when the server is busiest, and a flat
+five seconds could expire before a full batch was answered, leaving it
+spooled. Pass `timeout_per_mib=0` for a flat `timeout`; a negative or
+non-finite rate raises `ValueError` before any request.
 The drain deletes each record only after the server acknowledges it, so a crash mid-drain
 re-sends rather than loses — the idempotency key makes that safe.
 

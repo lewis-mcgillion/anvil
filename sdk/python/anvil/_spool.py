@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import stat
 import tempfile
@@ -55,7 +56,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from ._transport import CaptureError, CaptureRejected, Transport, acknowledged, batch_path
+from ._transport import (REQUEST_TIMEOUT_PER_MIB, CaptureError, CaptureRejected, Transport,
+                         acknowledged, batch_path, scaled_timeout)
 from ._types import check_uuid7, uuid7
 
 __all__ = ["SPOOL_VERSION", "SpoolConfig", "SpoolStatus", "SpoolError", "Spool"]
@@ -336,13 +338,20 @@ class Spool:
     # -- draining ----------------------------------------------------------
 
     def drain(self, transport: Transport, *, timeout: float = 5.0,
-              max_batch: int = 100, project_id: str | None = None) -> int:
+              max_batch: int = 100, project_id: str | None = None,
+              timeout_per_mib: float = REQUEST_TIMEOUT_PER_MIB) -> int:
         """Re-send recovered records and return how many were accepted.
 
         ``project_id`` scopes the upload; the Anvil server rejects event
         batches without it. It must be a canonical UUIDv7, checked before any
         request (``ValueError`` otherwise), because the server answers 400 to
         a malformed one whatever the batch holds.
+
+        Each batch request waits ``max(timeout, timeout_per_mib * body MiB)``,
+        the exporter's rule (:meth:`ExporterConfig.timeout_for`): the server
+        takes longer to ingest a larger batch, and ``timeout`` stays the floor.
+        ``timeout_per_mib=0`` gives every request a flat ``timeout``; a
+        negative or non-finite rate raises ``ValueError`` before any request.
 
         Records are grouped per run, sent with an idempotency key and deleted
         only after the server acknowledges them, so a crash mid-drain
@@ -356,6 +365,8 @@ class Spool:
         """
         if max_batch < 1:
             raise ValueError("max_batch must be positive")
+        if not math.isfinite(timeout_per_mib) or timeout_per_mib < 0:
+            raise ValueError("timeout_per_mib must be finite and nonnegative")
         if project_id is not None:
             check_uuid7(project_id)
         batch: list[tuple[Path, bytes]] = []
@@ -372,8 +383,8 @@ class Spool:
             body = prefix + b",".join(wire for _, wire in batch) + suffix
             rejected = False
             try:
-                response = transport.post(batch_path(run_id, project_id), body,
-                                          uuid7(), timeout)
+                response = transport.post(batch_path(run_id, project_id), body, uuid7(),
+                                          scaled_timeout(timeout, timeout_per_mib, len(body)))
                 acknowledged(response, len(batch))
             except CaptureRejected:
                 if project_id is None:
