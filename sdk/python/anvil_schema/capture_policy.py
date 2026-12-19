@@ -176,6 +176,16 @@ _ESCAPED_QUOTED_ASSIGNMENT = re.compile(
 # so a word also starts right after one of them.
 _WORD_START = r"(?:(?<![\w-])|(?<=\\[nrt]))"
 _CURL = re.compile(_WORD_START + r"curl(?![\w-])", re.IGNORECASE)
+# A `curl` word glued to what comes before it. It still starts a word when
+# what comes before it ends in a blank or line break written another way
+# (`_ENCODED_BREAK_BEFORE`): `\f`, `\v`, `\u000a`, `\x0c` and the like, or an
+# ANSI colour code such as ESC `[32m`, raw or encoded. The window it is
+# looked for in is bounded, so each `curl` word costs a bounded number of steps.
+_ANY_CURL = re.compile(r"curl(?![\w-])", re.IGNORECASE)
+_ENCODED_BREAK_BEFORE = re.compile(
+    r"(?:\\(?:[nrtfv]|u00(?:0[9a-dA-D]|20)|x(?:0[9a-dA-D]|20))"
+    r"|(?:\x1b|\\(?:u001[bB]|x1[bB]|033|e))\[[0-9;]{0,32}m)$")
+_ENCODED_BREAK_WINDOW = 48
 # A short-flag word whose last flag is `u`. Only curl's flags that take no
 # argument may come before it: in `-ou`, `u` is `-o`'s file name. A flag
 # starts wherever no word character or dash comes right before it, so a
@@ -381,6 +391,118 @@ def _password_replacement(password: str, quote: str) -> str:
     return MARKER
 
 
+def _next_curl(value: str, start: int) -> re.Match[str] | None:
+    """The next `curl` word from `start`: one `_CURL` matches, or one glued
+    to an encoded blank or ANSI code (`_ENCODED_BREAK_BEFORE`)."""
+    while (curl := _ANY_CURL.search(value, start)) is not None:
+        if (_CURL.match(value, curl.start()) is not None
+                or _ENCODED_BREAK_BEFORE.search(
+                    value, max(0, curl.start() - _ENCODED_BREAK_WINDOW), curl.start())):
+            return curl
+        start = curl.end()
+    return None
+
+
+# A curl command written as an argv list over several lines: a JSON array
+# with `"curl"` as one of its strings, or a YAML block list with `curl` as
+# one of its items. Its flags and their arguments are on later lines, so the
+# command runs on past the line the `curl` word is on: a JSON array to the
+# end of the line of the `]` that closes it (`_json_argv_close`), a YAML list
+# over the item lines that follow. In a YAML list, a flag's argument is the
+# next item.
+_JSON_ARGV_BEFORE = re.compile(r"[\[,][ \t\r\n]{0,64}\"$")
+_YAML_ARGV_LINE = re.compile(r"(?m)^[ \t]{0,64}-[ \t]{1,16}[\"']?$")
+_YAML_ARGV_REST = re.compile(r"[\"']?[ \t]{0,64}\r?$", re.MULTILINE)
+_YAML_ITEM = re.compile(r"\r?\n[ \t]{0,64}-[ \t]{1,16}")
+
+
+# Between the strings of a JSON argv list: anything but a quote or a bracket
+# (`,`, blanks, and bare items such as numbers). Inside a string: anything but
+# a quote or a backslash, which escapes the character after it.
+_JSON_ARGV_BETWEEN = re.compile(r'[^"\[\]{]*')
+_JSON_ARGV_IN_STRING = re.compile(r'[^"\\]*')
+
+
+def _json_argv_close(value: str, index: int) -> tuple[int, int]:
+    """The `]` that closes the JSON argv list whose strings run on from
+    `index`, and where the scan stopped.
+
+    Strings are skipped whole, reading `\\"` as an escaped quote, so a `]` in
+    an earlier argument (`"[1,2]"`) or in a `[REDACTED]` marker does not end
+    the list. The first is -1 when the list is not closed: a string is left
+    open, or a `[` or `{` outside a string means the list is not a flat argv
+    list. Each character is read once.
+    """
+    length = len(value)
+    while True:
+        index = _JSON_ARGV_BETWEEN.match(value, index).end()
+        if index >= length:
+            return -1, length
+        if value[index] == "]":
+            return index, index
+        if value[index] != '"':
+            return -1, index
+        index += 1
+        while True:
+            index = _JSON_ARGV_IN_STRING.match(value, index).end()
+            if index >= length:
+                return -1, length
+            if value[index] == '"':
+                index += 1
+                break
+            index += 2
+
+
+# What may follow a `curl` word in an argv list: its closing quote, or the end
+# of its line.
+_ARGV_AFTER_CURL = frozenset("\"' \t\r\n") | {""}
+
+
+class _ArgvEnds:
+    """Where a curl command written as an argv list ends (`_JSON_ARGV_BEFORE`,
+    `_YAML_ARGV_LINE`), or None when the `curl` word is not in such a list.
+
+    `curl` words are asked about in increasing order. A JSON array's closing
+    `]` (`_json_argv_close`) is searched for once and remembered, and when
+    there is none the search is not repeated. When the list is not closed,
+    the first `]` after the `curl` word ends it, as before #497, and a later
+    `curl` word the failed scan read past goes straight to that fallback. A
+    YAML list's lines are walked once, and the caller resumes after them. So
+    the whole string is read a bounded number of times.
+    """
+
+    def __init__(self, value: str) -> None:
+        self.value = value
+        self.bracket = -1
+        self.scanned = -1
+
+    def __call__(self, curl: re.Match[str], line_end: int) -> tuple[int, bool] | None:
+        value, start, end = self.value, curl.start(), curl.end()
+        if value[end:end + 1] not in _ARGV_AFTER_CURL:
+            return None
+        if (value[end:end + 1] == '"' and _JSON_ARGV_BEFORE.search(
+                value, max(0, start - 70), start) is not None):
+            if self.bracket < end and self.bracket != len(value):
+                found = -1
+                if end >= self.scanned:
+                    found, self.scanned = _json_argv_close(value, end + 1)
+                if found < 0:
+                    found = value.find("]", end)
+                self.bracket = len(value) if found < 0 else found
+            if self.bracket == len(value):
+                return None
+            return max(line_end, _line_end(value, self.bracket)), False
+        line_start = value.rfind("\n", max(0, start - 82), start) + 1
+        if ((line_start or start <= 82)
+                and _YAML_ARGV_LINE.fullmatch(value, line_start, start) is not None
+                and _YAML_ARGV_REST.match(value, end) is not None):
+            item_end = line_end
+            while (item := _YAML_ITEM.match(value, item_end)) is not None:
+                item_end = _line_end(value, item.end())
+            return item_end, True
+        return None
+
+
 def _curl_user_edits(value: str) -> list[_Edit]:
     """Replace the password in every curl `-u user:password` argument.
 
@@ -392,18 +514,51 @@ def _curl_user_edits(value: str) -> list[_Edit]:
     search_from = 0
     while (curl := _CURL.search(value, search_from)) is not None:
         line_end = _line_end(value, curl.end())
-        index = curl.end()
-        while (flag := _CURL_USER_FLAG.search(value, index, line_end)) is not None:
-            if value[flag.end():flag.end() + 1] == "=":
-                value_start = flag.end() + 1
-            else:
-                value_start = _skip_blanks(value, flag.end(), line_end)
-            word_end, colon, colon_quote, cut = _shell_word(value, value_start, line_end)
-            index = max(word_end, flag.end())
-            if colon < 0 or not value[colon + 1:word_end].strip(_QUOTES):
-                continue
-            edits.append((colon + 1, word_end, MARKER if cut else
-                          _password_replacement(value[colon + 1:word_end], colon_quote)))
+        edits.extend(_user_flag_edits(value, curl.end(), line_end, False))
+        search_from = line_end
+    return edits
+
+
+def _user_flag_edits(value: str, index: int, line_end: int, yaml_list: bool) -> list[_Edit]:
+    """The edits for every user flag from `index` to `line_end`, the end of a
+    curl command. In a YAML list (`yaml_list`) a flag's argument is the next
+    item."""
+    edits: list[_Edit] = []
+    while (flag := _CURL_USER_FLAG.search(value, index, line_end)) is not None:
+        if value[flag.end():flag.end() + 1] == "=":
+            value_start = flag.end() + 1
+        else:
+            value_start = _skip_blanks(value, flag.end(), line_end)
+            if yaml_list and (item := _YAML_ITEM.match(value, value_start, line_end)):
+                value_start = item.end()
+        word_end, colon, colon_quote, cut = _shell_word(value, value_start, line_end)
+        index = max(word_end, flag.end())
+        if colon < 0 or not value[colon + 1:word_end].strip(_QUOTES):
+            continue
+        edits.append((colon + 1, word_end, MARKER if cut else
+                      _password_replacement(value[colon + 1:word_end], colon_quote)))
+    return edits
+
+
+def _late_curl_edits(value: str) -> list[_Edit]:
+    """The curl commands `_curl_user_edits` does not read (#496), for the
+    third stage of `_redact_values`: a `curl` word glued to an encoded blank
+    or an ANSI code (`_next_curl`), and a command written as an argv list over
+    several lines (`_ArgvEnds`). Other curl commands are skipped, as the first
+    stage read them already. The scan resumes after each command, so it
+    stays linear.
+    """
+    edits: list[_Edit] = []
+    search_from = 0
+    argv_ends = _ArgvEnds(value)
+    while (curl := _next_curl(value, search_from)) is not None:
+        line_end = _line_end(value, curl.end())
+        argv = argv_ends(curl, line_end)
+        if argv is not None:
+            edits.extend(_user_flag_edits(value, curl.end(), *argv))
+            line_end = argv[0]
+        elif _CURL.match(value, curl.start()) is None:
+            edits.extend(_user_flag_edits(value, curl.end(), line_end, False))
         search_from = line_end
     return edits
 
@@ -429,7 +584,7 @@ def _value_end(value: str, start: int, before: str) -> int | None:
     return None if bare is None else bare.end()
 
 
-def _hidden_assignment_edits(value: str) -> list[_Edit]:
+def _hidden_assignment_edits(value: str, heads: list[int] | None = None) -> list[_Edit]:
     """Replace the value after every credential name, including names that
     sit inside an innocent assignment's value.
 
@@ -438,13 +593,23 @@ def _hidden_assignment_edits(value: str) -> list[_Edit]:
     name inside that value goes with it. A name, a separator and a value are
     each bounded and a value is read at most twice, so every position costs a
     bounded number of steps and the scan stays linear.
+
+    When `heads` is given, the start of every name the third stage may read
+    differently is added to it: a credential name with a quote after it, or a
+    name glued to an encoded break (`_encoded_name`). `_redact_values` uses
+    them when this rule makes no edit, and so leaves the string as it is.
     """
     edits: list[_Edit] = []
     search_from = 0
     while (head := _ASSIGNMENT_HEAD.search(value, search_from)) is not None:
         search_from = head.end()
         if not is_credential_key(head["name"]):
+            if (heads is not None and value[head.start() - 1:head.start()] in _ENCODED_NAME_AFTER
+                    and _encoded_name(value, head)):
+                heads.append(head.start())
             continue
+        if heads is not None and value[head.end():head.end() + 1] in _QUOTES_AT:
+            heads.append(head.start())
         if (quoted := _QUOTED_VALUE.match(value, head.end())) is not None:
             quote = '"' if quoted["double"] is not None else "'"
             replacement, end = f"{quote}{MARKER}{quote}", quoted.end()
@@ -664,6 +829,55 @@ def _nested_value_end(value: str, quote: int, line_end: _LineEnds) -> int:
     return max(line_end(quote), quote + 1)
 
 
+# What follows a quote that closes a field of a JSON document or a repr: the
+# `,` before the next field, a closing bracket, or the end of the string.
+_CLOSING_QUOTE_FOLLOWERS = frozenset(",)]}") | {""}
+
+
+class _QuoteCounts:
+    """How many of a quote character a line holds before a position.
+
+    Positions are asked for in increasing order, and each character is
+    counted once, so the whole string is read once.
+    """
+
+    def __init__(self, value: str) -> None:
+        self.value = value
+        self.position = 0
+        self.counts = {"'": 0, '"': 0}
+
+    def __call__(self, position: int, quote: str) -> int:
+        value = self.value
+        start = self.position
+        newline = value.rfind("\n", start, position)
+        if newline >= 0:
+            start = newline + 1
+            self.counts = {"'": 0, '"': 0}
+        for char in self.counts:
+            self.counts[char] += value.count(char, start, position)
+        self.position = position
+        return self.counts[quote]
+
+
+def _closes_an_outer_value(value: str, head: re.Match[str], run_end: int, quote: int,
+                           quote_counts: _QuoteCounts) -> bool:
+    """Whether the quote after a nested head closes the value the credential
+    name sits in, rather than opening a nested value (#496).
+
+    A base64 value ends in `=` padding, so in `{"auth": "token=YWJj=", "note":
+    "…"}` the bare run `YWJj=` reads as a nested head and the `"` after it as
+    the nested value's opening quote. It is the closing quote of the outer
+    value when the run has more than `=` in it, the quote comes straight after
+    the `=`, a `,`, a closing bracket or the end of the string follows it
+    (`_CLOSING_QUOTE_FOLLOWERS`), and the line holds an odd number of that
+    quote before the credential name.
+    """
+    return (quote == run_end and value[run_end - 1] == "="
+            and value[quote + 1:quote + 2] in _CLOSING_QUOTE_FOLLOWERS
+            and value[head.end():run_end].rstrip("=") != ""
+            and quote_counts(head.start(), value[quote]) % 2 == 1)
+
+
 def _nested_value_spans(value: str) -> list[tuple[int, int]]:
     """Where the input holds a quoted value nested in a credential's value.
 
@@ -683,6 +897,7 @@ def _nested_value_spans(value: str) -> list[tuple[int, int]]:
     """
     spans: list[tuple[int, int]] = []
     line_end = _LineEnds(value)
+    quote_counts = _QuoteCounts(value)
     run_end = -1
     search_from = 0
     while (head := _ASSIGNMENT_HEAD.search(value, search_from)) is not None:
@@ -695,6 +910,13 @@ def _nested_value_spans(value: str) -> list[tuple[int, int]]:
             continue
         quote = _BLANKS.match(value, run_end).end()
         if value[quote:quote + 1] not in ("'", '"'):
+            continue
+        if _closes_an_outer_value(value, head, run_end, quote, quote_counts):
+            # The credential's value is the run, `=` padding and all. It is
+            # still followed as a nested value, so it goes whatever the
+            # first stage rewrites around it.
+            spans.append((head.end(), run_end))
+            search_from = run_end
             continue
         end = _nested_value_end(value, quote, line_end)
         if end - head.end() < 6:
@@ -751,7 +973,8 @@ def _replace_spans(value: str, spans: list[tuple[int, int]]) -> str:
     return "".join(parts)
 
 
-def _redact_doubled_quote_hidden_assignments(value: str) -> str:
+def _redact_doubled_quote_hidden_assignments(value: str,
+                                             heads: list[int] | None = None) -> str:
     """`_hidden_assignment_edits` with the second stage's reading: a
     single-quoted value read with `''` as an escape (`_SINGLE_QUOTED`).
 
@@ -761,17 +984,201 @@ def _redact_doubled_quote_hidden_assignments(value: str) -> str:
     bounded number of times: once as a quoted value and once as a bare value.
     A value that runs to the end of its line is consumed with it. So the scan
     stays linear.
+
+    When `heads` is given, the position in the result of every name the
+    third stage may read differently is added to it, so the third stage need
+    not look for names again: a name glued to an encoded break
+    (`_encoded_name`), and a credential name with a quote after it, unless
+    the third stage reads its value the same way (`_read_the_same_strictly`).
     """
     parts: list[str] = []
-    position = search_from = 0
+    position = search_from = written = 0
     while (head := _ASSIGNMENT_HEAD.search(value, search_from)) is not None:
         search_from = head.end()
         if not _is_credential_name(head["name"]):
+            if (heads is not None and value[head.start() - 1:head.start()] in _ENCODED_NAME_AFTER
+                    and _encoded_name(value, head)):
+                heads.append(written + head.start() - position)
             continue
-        if (quoted := _DOUBLED_QUOTE_VALUE.match(value, head.end())) is not None:
+        quoted = _DOUBLED_QUOTE_VALUE.match(value, head.end())
+        if (heads is not None and value[head.end():head.end() + 1] in _QUOTES_AT
+                and not _read_the_same_strictly(value, head.end(), quoted)):
+            heads.append(written + head.start() - position)
+        if quoted is not None:
             replacement, end = _quoted_marker(quoted), quoted.end()
         elif (bare_end := _value_end(value, head.end(),
                                      value[max(0, head.start() - 3):head.start()])) is not None:
+            replacement, end = MARKER, bare_end
+        else:
+            continue
+        parts.append(value[position:head.end()])
+        parts.append(replacement)
+        written += head.end() - position + len(replacement)
+        position = search_from = end
+    if not parts:
+        return value
+    parts.append(value[position:])
+    return "".join(parts)
+
+
+def _redact_doubled_quotes(value: str, heads: list[int] | None = None) -> str:
+    """The second stage of `_redact_values`, over the first stage's output.
+
+    Both assignment readings start their value with a `'`, so text without
+    one skips them. `heads` is passed to the last scan.
+    """
+    if "'" in value:
+        value = _DOUBLED_QUOTE_REPR_ASSIGNMENT.sub(_redact_doubled_quote_repr_value, value)
+        value = _DOUBLED_QUOTE_ASSIGNMENT.sub(_redact_doubled_quote_value, value)
+    return _redact_doubled_quote_hidden_assignments(value, heads)
+
+
+# The third stage of `_redact_values` (#496). Like the second, it runs over
+# the previous stage's output and only replaces more text with the marker, so
+# it never keeps what an earlier stage removed. Its first part is a scan for
+# credential names, as `_hidden_assignment_edits` does, that reads a
+# credential's quoted value more strictly than the earlier stages
+# (`_STRICT_QUOTED_VALUE`):
+#
+# * A value ends at a quote that a blank, the end of the string, a character
+#   that ends a field, word or sentence, the other quote or a marker follows
+#   (`_quote_end`). Text glued after the quote (`password='abcdef'ghi`)
+#   leaves where the value ends unclear, so the value runs to the end of its
+#   line, as an unclosed one does.
+# * A double-quoted value honours backslash escapes, so `\"` does not end it,
+#   and one of 6 or more characters with no clear end runs to the end of its
+#   line.
+# * A single-quoted value honours `''`, and an apostrophe between a letter or
+#   digit and a letter (`it's`) does not end it either. A value read through
+#   such an apostrophe has a floor of 12 characters, not 6, so a short phrase
+#   such as `token: 'it's here'` is kept.
+#
+# It also reads a name glued to an encoded line break or tab (`\napi_key=…`
+# in a JSON-encoded string) or to an ANSI colour code: the letters the
+# encoding leaves in front of the name do not hide it (`_encoded_name`).
+# Its second part reads the curl commands the first stage does not
+# (`_late_curl_edits`).
+#
+# Every value it reads is bounded (4096 units), a value that fails has read
+# fewer than 12 units, and a value it replaces is consumed with it, so the
+# scan stays linear.
+def _quote_end(other: str) -> str:
+    return r"(?=[\s,;:.!?)\]}>|&<\\`" + other + r"]|$|" + re.escape(MARKER) + ")"
+
+
+_SQ_UNIT = r"(?:[^'\n]|'')"
+_SQ_WORD_UNIT = r"(?:[^'\n]|''|(?<=[A-Za-z0-9])'(?=[A-Za-z]))"
+_DQ_UNIT = r'(?:[^"\\\n]|\\[^\n])'
+_OPENS_A_VALUE = r"(?![\s,;)\]}])"
+_STRICT_QUOTED_VALUE = re.compile(
+    r"'(?:(?P<single>" + _SQ_UNIT + r"{6,4096}+)'" + _quote_end('"')
+    + r"|(?P<contracted>" + _SQ_WORD_UNIT + r"{12,4096}+)'" + _quote_end('"')
+    + r"|(?P<unclosed>(?:" + _SQ_UNIT + r"{6,4096}+|" + _OPENS_A_VALUE + _SQ_WORD_UNIT
+    + r"{12,4096}+)[^\n]*))"
+    + r'|"(?:(?P<double>' + _DQ_UNIT + r'{6,4096}+)"' + _quote_end("'")
+    + r"|(?P<double_unclosed>" + _DQ_UNIT + r"{6,4096}+[^\n]*))")
+# The letters an encoded line break, tab or form feed (`\n`, `\u000a`,
+# `\x0c`) or an ANSI colour code (`[32m`) leaves at the start of a name.
+_ENCODED_NAME_PREFIX = re.compile(
+    r"(?:[nrtfv]|u00(?:0[9a-dA-D]|20)|x(?:0[9a-dA-D]|20))(?=[A-Za-z0-9_.-])")
+_ANSI_NAME_PREFIX = re.compile(r"[0-9]{0,8}m(?=[A-Za-z0-9_.-])")
+_ANSI_BEFORE_NAME = re.compile(r"(?:\x1b|\\(?:u001[bB]|x1[bB]|033|e))\[[0-9;]{0,32}$")
+
+
+# The last character of an encoding that can be glued to a name: the `\` of
+# `\n`, or the `[` or `;` of an ANSI code.
+_ENCODED_NAME_AFTER = frozenset("\\[;")
+
+
+def _encoded_name(value: str, head: re.Match[str]) -> bool:
+    """Whether a name that is not a credential is one once the letters an
+    encoded break or an ANSI code left at its start are taken off it."""
+    start = head.start()
+    before = value[start - 1:start]
+    if before == "\\":
+        prefix = _ENCODED_NAME_PREFIX.match(value, start, head.end("name"))
+    elif before in ("[", ";") and _ANSI_BEFORE_NAME.search(
+            value, max(0, start - _ENCODED_BREAK_WINDOW), start) is not None:
+        prefix = _ANSI_NAME_PREFIX.match(value, start, head.end("name"))
+    else:
+        return False
+    return prefix is not None and _is_credential_name(value[prefix.end():head.end("name")])
+
+
+def _strict_marker(match: re.Match[str]) -> str:
+    """The marker in place of a value `_STRICT_QUOTED_VALUE` read, keeping its
+    opening quote, and its closing one when it has a clear end."""
+    quote = match[0][0]
+    if match.lastgroup in ("unclosed", "double_unclosed"):
+        return quote + MARKER + ("\r" if match[0].endswith("\r") else "")
+    return quote + MARKER + quote
+
+
+_QUOTES_AT = frozenset(_QUOTES)
+# Some of the characters after a closing quote that `_quote_end` accepts.
+_CLEAR_QUOTE_END = frozenset(" \t\r\n\f\v,;:.!?)]}>|&<\\`") | {""}
+_QUOTED_MARKER = f'"{MARKER}"'
+
+
+def _read_the_same_strictly(value: str, start: int, quoted: re.Match[str] | None) -> bool:
+    """Whether `_redact_strict_quotes` reads the value the second stage read
+    at `start` (`quoted`) the same way, so it can leave it: a closed
+    single-quoted value, or a double-quoted marker, followed by a character
+    `_quote_end` accepts."""
+    if quoted is not None and quoted["single"] is not None:
+        after = value[quoted.end():quoted.end() + 1]
+        return after in _CLEAR_QUOTE_END or after == '"'
+    if value.startswith(_QUOTED_MARKER, start):
+        after = value[start + len(_QUOTED_MARKER):start + len(_QUOTED_MARKER) + 1]
+        return after in _CLEAR_QUOTE_END or after == "'"
+    return False
+
+
+def _strict_heads(value: str, starts: list[int] | None) -> Any:
+    """The names `_redact_strict_quotes` reads, in order: at `starts`, the
+    positions the second stage found them at, or else found by a scan."""
+    if starts is not None:
+        for start in starts:
+            if (head := _ASSIGNMENT_HEAD.match(value, start)) is not None:
+                yield head
+        return
+    search_from = 0
+    while (head := _ASSIGNMENT_HEAD.search(value, search_from)) is not None:
+        search_from = head.end()
+        if _is_credential_name(head["name"]) or _encoded_name(value, head):
+            yield head
+
+
+def _redact_strict_quotes(value: str, starts: list[int] | None = None) -> str:
+    """The third stage's reading of credential values, over the second
+    stage's output. `starts` are where the second stage found the names
+    (`_redact_doubled_quote_hidden_assignments`); without them they are
+    found again.
+
+    Each name is tried once, and a credential's value that is replaced is
+    consumed with it: a name inside it is skipped. A bare value is read only
+    after a name glued to an encoded break: the second stage read the bare
+    value after every other credential name the same way already.
+    """
+    parts: list[str] = []
+    position = search_from = 0
+    for head in _strict_heads(value, starts):
+        if head.start() < search_from:
+            continue
+        search_from = head.end()
+        if value[head.end():head.end() + 1] in _QUOTES_AT:
+            if (quoted := _STRICT_QUOTED_VALUE.match(value, head.end())) is None:
+                continue
+            if (quoted[0][1:2] in ("b", "B")
+                    and _REDACTED_BASIC.fullmatch(quoted[0][1:].rstrip("\r'\"")) is not None):
+                search_from = quoted.end()
+                continue
+            replacement, end = _strict_marker(quoted), quoted.end()
+            if value.startswith(replacement, head.end()) and end == head.end() + len(replacement):
+                search_from = end
+                continue
+        elif not _is_credential_name(head["name"]) and (bare_end := _value_end(
+                value, head.end(), value[max(0, head.start() - 3):head.start()])) is not None:
             replacement, end = MARKER, bare_end
         else:
             continue
@@ -782,18 +1189,6 @@ def _redact_doubled_quote_hidden_assignments(value: str) -> str:
         return value
     parts.append(value[position:])
     return "".join(parts)
-
-
-def _redact_doubled_quotes(value: str) -> str:
-    """The second stage of `_redact_values`, over the first stage's output.
-
-    Both assignment readings start their value with a `'`, so text without
-    one skips them.
-    """
-    if "'" in value:
-        value = _DOUBLED_QUOTE_REPR_ASSIGNMENT.sub(_redact_doubled_quote_repr_value, value)
-        value = _DOUBLED_QUOTE_ASSIGNMENT.sub(_redact_doubled_quote_value, value)
-    return _redact_doubled_quote_hidden_assignments(value)
 
 
 # Every credential name (`is_credential_key`) holds one of these, in any
@@ -816,6 +1211,53 @@ def _may_hold_credential_assignment(value: str) -> bool:
     return False
 
 
+# What a `curl` word `_late_curl_edits` reads may be glued to: a letter,
+# digit, `_` or `-` before it (the end of an encoded blank or ANSI code), or a
+# quote around it (an argv list item).
+_LATE_CURL_BEFORE = frozenset("_-\"'")
+_LATE_CURL_AFTER = frozenset("\"'\r\n") | {""}
+_BLANKS_TO_LINE_END = re.compile(r"[ \t]*(?:\r?\n|$)")
+
+
+def _may_hold_late_curl(value: str) -> bool:
+    """Whether a `curl` word in `value` is one `_late_curl_edits` reads: glued
+    to what comes before it, or quoted or alone at the end of its line, as an
+    argv list item is. Each `curl` word is checked in a bounded number of
+    steps."""
+    if not ("rl" in value or "RL" in value or "rL" in value or "Rl" in value):
+        return False
+    for curl in _ANY_CURL.finditer(value):
+        start, end = curl.start(), curl.end()
+        before, after = value[start - 1:start], value[end:end + 1]
+        if (before.isalnum() or before in _LATE_CURL_BEFORE and before
+                or after in _LATE_CURL_AFTER
+                or after in (" ", "\t") and _BLANKS_TO_LINE_END.match(value, end) is not None):
+            return True
+    return False
+
+
+def _third_stage(value: str, may_match: bool, heads: list[int] | None = None) -> str:
+    """The third stage of `_redact_values` (#496), over the second stage's
+    output: the strict reading of credential values (`_redact_strict_quotes`),
+    at the names the second stage found (`heads`) when it ran, then the curl
+    commands the first stage does not read (`_late_curl_edits`). Both only
+    replace more text.
+
+    A curl password needs a `curl` word and a `:`. The strict reading can
+    only find what the second stage did not in a quoted value, which needs a
+    quote, or after a name glued to an encoded break or ANSI code, which
+    needs a backslash or ESC; without them it reads values as
+    `_redact_doubled_quote_hidden_assignments` does. Text without them skips
+    each part.
+    """
+    if (may_match and (heads is None or heads)
+            and ("'" in value or '"' in value or "\\" in value or "\x1b" in value)):
+        value = _redact_strict_quotes(value, heads)
+    if ":" in value and _may_hold_late_curl(value):
+        value = _apply_edits(value, _late_curl_edits(value))
+    return value
+
+
 def _redact_values(value: str) -> str:
     """Replace every credential the policy finds in a string.
 
@@ -828,7 +1270,10 @@ def _redact_values(value: str) -> str:
     nested value, or later on its line, cannot keep it, and replacing it
     cannot hide anything those rules read inside it. Stage 2
     (`_redact_doubled_quotes`) then reads single-quoted values with `''` as an
-    escape, and only replaces more text.
+    escape, and only replaces more text. Stage 3 (`_third_stage`, #496)
+    reads credential values more strictly, names glued to an encoded break,
+    and curl commands glued to one or written as an argv list, and only
+    replaces more text too.
 
     Stages 0 and 2 are skipped where they cannot match
     (`_may_hold_credential_assignment`). Without a `'`, stage 2 reads a
@@ -837,11 +1282,16 @@ def _redact_values(value: str) -> str:
     edit and stage 0 found nothing, stage 2 has nothing to do either. With no
     nested value to follow, stage 1 needs no edits: its rules run as text
     functions (`_FIRST_STAGE_TEXT`), and only the last reports its edits.
+    The last scan of stage 1, or of stage 2 when it runs, also notes where
+    stage 3 may read a value differently (`heads`), and stage 3 reads only
+    there.
     """
     original = value
     may_match = _may_hold_credential_assignment(value)
     spans = (_nested_value_spans(value) if may_match and ("'" in value or '"' in value)
              else [])
+    second_stage = True
+    heads: list[int] | None = None
     if spans:
         for rule in _FIRST_STAGE:
             edits = rule(value)
@@ -852,13 +1302,18 @@ def _redact_values(value: str) -> str:
     else:
         for text_rule in _FIRST_STAGE_TEXT:
             value = text_rule(value)
-        edits = _FIRST_STAGE[-1](value)
-        if not edits and "'" not in value:
-            return value
-        value = _apply_edits(value, edits)
+        heads = [] if may_match else None
+        edits = _hidden_assignment_edits(value, heads)
+        second_stage = bool(edits) or "'" in value
+        if edits:
+            heads = None
+            value = _apply_edits(value, edits)
     if value != original:
         may_match = _may_hold_credential_assignment(value)
-    return _redact_doubled_quotes(value) if may_match else value
+    if may_match and second_stage:
+        heads = []
+        value = _redact_doubled_quotes(value, heads)
+    return _third_stage(value, may_match, heads)
 
 
 def _is_credential_header(value: dict) -> bool:

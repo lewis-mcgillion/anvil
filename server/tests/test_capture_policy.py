@@ -1277,7 +1277,8 @@ class TestDoubledQuotesKeepEverythingMainRedacted:
         text except 12, where a credential's own quoted value (`' password:
         '`) takes in the next name. The policy before #484 (af90609) kept
         exactly those 12 too, which was checked against it when the corpus
-        was written; this test does not run that policy.
+        was written; this test does not run that policy. Since #496 the
+        policy removes those 12 as well.
         """
         secret = "Xsecretvalue"
         innocent_values = [
@@ -1308,7 +1309,11 @@ class TestDoubledQuotesKeepEverythingMainRedacted:
                        for name in names
                        for separator, tail in ((": ", ""), ("=", ""), (": ", "'x'"))}
         assert len(templates) * len(innocent_values) * len(credential_forms) * 2 == 6664
-        assert set(kept) == kept_before and len(kept) == 12
+        # #496: the closing quote of `' password: '` has the secret glued
+        # after it, so where that value ends cannot be told and the rest of
+        # the line is replaced. Those 12 are removed now too, and nothing
+        # else is kept.
+        assert set(kept) <= kept_before and kept == []
 
 
 class TestTheSecondStageOnlyAddsRedactions:
@@ -1510,6 +1515,199 @@ class TestNestedValuesAreFollowedThroughTheOtherRules:
 
         def best_of_two(length):
             text = unit * (length // len(unit))
+            timings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
+        # Twice the input; quadratic work would take about 4 times as long.
+        assert one < 2.0 and two < one * 3 + 0.05
+
+
+class TestEscapedQuotesEncodedBreaksAndArgvLists:
+    """#496: credential values that survived #483 and #491, and a base64 value
+    whose `=` padding cut the rest of its line."""
+
+    @pytest.mark.parametrize("text, expected", [
+        # An escaped double quote inside the value.
+        ('password: "abc\\"defghij"', f'password: "{MARKER}"'),
+        # A double quote that never closes: the rest of the line goes.
+        ('password: "abcdefgh', f'password: "{MARKER}'),
+        ('password: "abcdefgh\nnext: line', f'password: "{MARKER}\nnext: line'),
+        # A bare apostrophe inside a single-quoted value.
+        ("password: 'it's a long secret phrase'", f"password: '{MARKER}'"),
+        ("password: 'it's a long secret phrase' tail", f"password: '{MARKER}' tail"),
+        # Text glued after the closing quote: where the value ends cannot be
+        # told, so the rest of the line goes.
+        ("password='abcdef'ghi", f"password='{MARKER}"),
+        ("password='abcdef'ghi\nnext: line", f"password='{MARKER}\nnext: line"),
+        ('password="abcdef"ghi', f'password="{MARKER}'),
+        ('PASSWORD="abcdefgh\\"ijkl"', f'PASSWORD="{MARKER}'),
+        # A JSON-encoded line break glued to the next name.
+        ('"line\\napi_key=abcdefghijkl"', f'"line\\napi_key={MARKER}"'),
+        ('"line\\r\\ntoken: abcdefghijkl"', f'"line\\r\\ntoken: {MARKER}"'),
+        ('"a\\u000apassword=abcdefghijkl"', f'"a\\u000apassword={MARKER}"'),
+        ("\x1b[32mpassword=abcdefghijkl\x1b[0m", f"\x1b[32mpassword={MARKER}"),
+    ])
+    def test_a_quoted_or_encoded_credential_value_is_replaced(self, text, expected):
+        result, redacted = enforce("message.created",
+                                   {"role": "user", "content": text, "replay_safe": True})
+        assert result["content"] == expected
+        assert redacted == ["/content"] and result["replay_safe"] is False
+
+    @pytest.mark.parametrize("text, expected", [
+        # An ANSI colour code right before `curl`.
+        ("\x1b[32mcurl -u admin:hunter2secret https://x",
+         f"\x1b[32mcurl -u admin:{MARKER} https://x"),
+        ("\x1b[1;32mCURL -u admin:hunter2secret https://x",
+         f"\x1b[1;32mCURL -u admin:{MARKER} https://x"),
+        ("\\u001b[32mcurl -u admin:hunter2secret https://x",
+         f"\\u001b[32mcurl -u admin:{MARKER} https://x"),
+        # An encoded blank right before `curl`.
+        ("echo\\u000acurl -u admin:hunter2secret https://x",
+         f"echo\\u000acurl -u admin:{MARKER} https://x"),
+        ("echo\\fcurl -u admin:hunter2secret https://x",
+         f"echo\\fcurl -u admin:{MARKER} https://x"),
+        ("echo\\x0ccurl -u admin:hunter2secret https://x",
+         f"echo\\x0ccurl -u admin:{MARKER} https://x"),
+        # argv as a pretty-printed JSON array.
+        ('["curl",\n  "-u",\n  "admin:hunter2secret"]', f'["curl",\n  "-u",\n  "admin:{MARKER}'),
+        ('["sudo",\n "curl",\n "-u",\n "admin:hunter2secret",\n "https://x"\n]\nnext: line',
+         f'["sudo",\n "curl",\n "-u",\n "admin:{MARKER}\nnext: line'),
+        # argv as a YAML block list.
+        ("- curl\n- -u\n- admin:hunter2secret", f"- curl\n- -u\n- admin:{MARKER}"),
+        ("cmd:\n  - curl\n  - -u\n  - 'admin:hunter2secret'\n  - https://x\nnext: line",
+         f"cmd:\n  - curl\n  - -u\n  - 'admin:{MARKER}'\n  - https://x\nnext: line"),
+        ("- curl\n- --user\n- admin:hunter2secret\n", f"- curl\n- --user\n- admin:{MARKER}\n"),
+    ])
+    def test_a_curl_password_after_an_encoded_break_or_in_an_argv_list(self, text, expected):
+        result, redacted = enforce("tool.requested", {"command": text})
+        assert result["command"] == expected and redacted == ["/command"]
+
+    @pytest.mark.parametrize("text, expected", [
+        ('{"auth": "token=YWJjZGVmZ2g=", "note": "keep this text"}',
+         f'{{"auth": "{MARKER}", "note": "keep this text"}}'),
+        ('{"note": "token=YWJjZGVmZ2g=", "keep": "keep this text"}',
+         f'{{"note": "token={MARKER}", "keep": "keep this text"}}'),
+        ("{'auth': 'token=YWJjZGVmZ2g==', 'note': 'keep this text'}",
+         f"{{'auth': '{MARKER}', 'note': 'keep this text'}}"),
+    ])
+    def test_base64_padding_before_a_closing_quote_keeps_the_next_field(self, text, expected):
+        result, redacted = enforce("tool.requested", {"arguments": text})
+        assert result["arguments"] == expected and redacted == ["/arguments"]
+
+    @pytest.mark.parametrize("text", [
+        '{"data": "aGVsbG8gd29ybGQ=", "note": "keep this text"}',
+        '{"note": "token=", "x": "keep this text"}',
+        "{'note': 'token=', 'x': 'keep this text'}",
+        "token: 'it's here'",
+        "password: 'it's'",
+        'password: "ab"',
+        "password='ab'cd",
+        "\x1b[32mnote: hello world\x1b[0m",
+        '"line\\nmonkey=abcdefghijkl"',
+        "echo\\u000aps -u root:abcdefgh",
+        "- echo\n- -u\n- admin:hunter2secret",
+        '["docker",\n "run",\n "-u",\n "1000:1000"]',
+    ])
+    def test_ordinary_text_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    @pytest.mark.parametrize("value", [
+        'password: "' + '\\"' * 500_000,
+        'password: "' + '\\"' * 500_000 + '"',
+        "password: '" + "a'" * 500_000,
+        "password: 'it's " + "x'" * 500_000,
+        "password: 'ab'" * 100_000,
+        "\x1b[32mcurl " * 140_000,
+        "\x1b[32m" * 200_000 + "curl -u a:bcdefgh",
+        "\\u000acurl -u " * 80_000,
+        "\\u000a" * 170_000 + "password=abcdefgh",
+        '["curl",\n' * 120_000,
+        '["curl",\n "-u",\n "' * 60_000,
+        "- curl\n" * 120_000,
+        "- curl\n- -u\n- " * 80_000,
+        '{"a": "token=x=", ' * 60_000,
+        "\\napi_key=" * 100_000,
+        "\\ntokenizer: x " * 70_000,
+    ])
+    def test_the_new_readings_are_scanned_in_linear_time(self, value):
+        import time
+
+        started = time.perf_counter()
+        enforce("tool.requested", {"text": value})
+        assert time.perf_counter() - started < 2.0
+
+    @pytest.mark.parametrize("unit", [
+        '\\"', "password: \"a\\\"b", "'", "password: 'it's ", "password='ab'c ",
+        "\x1b[32mcurl ", "\x1b[32m", "\\u000acurl -u a", '["curl",\n', '"-u",\n "',
+        "- curl\n- -u\n", '{"a": "token=x=", ', "\\napi_key=",
+    ])
+    def test_scan_time_scales_linearly_with_input_length(self, unit):
+        import time
+
+        def best_of_two(length):
+            text = "password: " + unit * (length // len(unit))
+            timings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
+        # Twice the input; quadratic work would take about 4 times as long.
+        assert one < 2.0 and two < one * 3 + 0.05
+
+
+ARGV_LIST_CLOSING_CASES = [
+    ('["curl",\n "-H",\n "Authorization: Bearer abcdefghijklmnop",\n "-u",\n'
+     ' "admin:hunter2secretXYZ"]',
+     f'["curl",\n "-H",\n "Authorization: {MARKER}",\n "-u",\n "admin:{MARKER}'),
+    ('["curl",\n "-d",\n "token=YWJjZGVmZ2g=",\n "-u",\n "admin:hunter2secretXYZ"]',
+     f'["curl",\n "-d",\n "token={MARKER}",\n "-u",\n "admin:{MARKER}'),
+    ('["curl",\n "-d",\n "[1,2]",\n "-u",\n "admin:hunter2secretXYZ"]\nnext line',
+     f'["curl",\n "-d",\n "[1,2]",\n "-u",\n "admin:{MARKER}\nnext line'),
+    ('["curl",\n "-d",\n "a\\"]b",\n "-u",\n "admin:hunter2secretXYZ"]\nnext: "-u a:b"',
+     f'["curl",\n "-d",\n "a\\"]b",\n "-u",\n "admin:{MARKER}\nnext: "-u a:b"'),
+]
+
+
+class TestAJsonArgvListRunsToTheBracketThatClosesIt:
+    """#497: a `]` inside an earlier argument, or in the `[REDACTED]` marker an
+    earlier stage wrote, does not end a pretty-printed JSON argv list, so a
+    later `-u` password is replaced too."""
+
+    @pytest.mark.parametrize("text, expected", ARGV_LIST_CLOSING_CASES,
+                             ids=["bearer-header", "base64-data", "bracket-data",
+                                  "escaped-quote-bracket"])
+    def test_a_later_curl_password_is_replaced(self, text, expected):
+        result, redacted = enforce("tool.requested", {"command": text})
+        assert result["command"] == expected and redacted == ["/command"]
+
+    def test_a_list_closed_before_the_flag_keeps_it(self):
+        text = '["curl",\n "-d",\n "[1,2]"]\n"-u", "admin:hunter2secretXYZ"'
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    @pytest.mark.parametrize("prefix, unit, suffix", [
+        ('["curl",\n', '"]",\n', ""),
+        ('["curl",\n', '"a",', ""),
+        ('["curl",\n', '"a",', "]"),
+        ('["curl",\n', "]", ""),
+        ("", '["curl",\n"]",\n', "{"),
+        ("", '["curl",\n"a\\"]",\n', ""),
+    ], ids=["bracket-strings", "short-args-open", "short-args-closed", "bare-brackets",
+            "failed-scans", "escaped-brackets"])
+    def test_the_closing_bracket_is_found_in_linear_time(self, prefix, unit, suffix):
+        import time
+
+        def best_of_two(length):
+            text = prefix + unit * (length // len(unit)) + suffix
             timings = []
             for _ in range(2):
                 started = time.perf_counter()

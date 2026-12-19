@@ -587,6 +587,66 @@ exported before this change that holds one of these forms can therefore no
 longer be imported. No published fixture or canonical hash changes. See
 [capture-policy.md](capture-policy.md#what-it-removes).
 
+## Server redaction of escaped, unclosed and glued quotes, encoded breaks and argv lists
+
+The server's mandatory capture policy used to store these credentials in
+cleartext (#496): a double-quoted value holding an escaped quote
+(`password: "abc\"defghij"`) or with no closing quote
+(`password: "abcdefgh`), a single-quoted value holding an apostrophe
+(`password: 'it's a long secret phrase'`), the text glued after a value's
+closing quote (`password='abcdef'ghi` kept `ghi`), a credential name glued
+to a JSON-encoded line break (`"line\napi_key=…"`), a `curl` word glued to
+an ANSI colour code or an encoded blank (`\u000a`, `\f`, `\x0c`), and a
+curl command written as a pretty-printed JSON array or a YAML block list.
+Each is now replaced:
+
+- A double-quoted value after a credential name honours backslash escapes.
+  One of 6 or more characters with no closing quote on its line runs to the
+  end of the line, so `PASSWORD="abcdefgh\"ijkl"`, which was stored as
+  `PASSWORD="[REDACTED]"ijkl"`, is now `PASSWORD="[REDACTED]`.
+- A quoted value after a credential name with text glued after its closing
+  quote is replaced to the end of the line. A quote followed by a blank,
+  the end of the string, the other quote, `[REDACTED]` or one of
+  `` , ; : . ! ? ) ] } > | & < \ ` `` still closes the value as before.
+- A single-quoted value read through an apostrophe between a letter or
+  digit and a letter is replaced when it holds 12 or more characters. Short
+  phrases such as `token: 'it's here'` are kept as before.
+- A name glued to an encoded line break, tab or form feed, or an ANSI
+  colour code, is judged without the letters the encoding left on it.
+- A `curl` word glued to such an encoding or ANSI code is a curl command.
+  A JSON array with `"curl"` runs to the end of the line of the `]` that
+  closes it, skipping `]` inside its strings (#497), and a YAML list with a `curl` item runs over the items after it, where
+  a flag's argument is the next item.
+
+One change keeps text the policy used to replace. A base64 value's `=`
+padding right before the quote that closes its field read as a nested
+assignment, so everything after it on the line was replaced:
+`{"auth": "token=YWJjZGVmZ2g=", "note": "keep this text"}` was stored as
+`{"auth": "[REDACTED]`. Now, when such a quote is followed by `,`, a closing
+bracket or the end of the string and the line holds an odd number of that
+quote before the credential name, the quote closes the field: only the
+base64 value is replaced and the next fields are kept. A differential check
+against the previous policy over the corpus and test inputs and 640,000
+generated inputs found no other text it replaced that is now kept; every
+such input had the kept text after a quote of this kind.
+
+These readings run in a new stage 3, over stage 2's output, and only replace
+more text, so nothing else the policy removed before is kept now. Of the 12
+texts in the #484 corpus whose secret the previous policy kept, all 12 are
+now redacted. This changes default redaction behavior, which this policy
+lists as breaking, and is made deliberately because a stored credential is a
+defect, not a contract. Events captured from now on that hold these forms
+are stored with `[REDACTED]` and lose replay eligibility; events with a
+base64 value as above may now keep the fields after it, and lose replay
+eligibility as before. Stored events are not rewritten. Local recorder mode
+applies the same policy, so its recordings change the same way.
+
+Verified import applies the same policy and refuses with `400 invalid_request`
+any archive that it would redact (`import_verified_recording`). An archive
+exported before this change that holds one of these forms can therefore no
+longer be imported. No published fixture or canonical hash changes. See
+[capture-policy.md](capture-policy.md#what-it-removes).
+
 ## Python SDK batch timeout scales with batch size
 
 `ExporterConfig` has a new field, `request_timeout_per_mib` (default 2.0
