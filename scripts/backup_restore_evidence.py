@@ -1,4 +1,8 @@
-"""Exercise a populated PostgreSQL logical backup and restore."""
+"""Exercise a populated PostgreSQL logical backup and restore.
+
+Run it only against a disposable database: it refuses, before migrating or
+seeding, a source that holds any organization or project but its own.
+"""
 
 from __future__ import annotations
 
@@ -66,6 +70,64 @@ def database_name(url: str) -> str:
     if not name:
         raise ValueError("Database URL must include a database name")
     return name
+
+
+# The ids the evidence owns, by the column that names an organization or project.
+OWN_IDS = {"organization_id": ORG_ID, "project_id": PROJECT_ID}
+# Every column that says whose row it is, in whichever tables exist. The
+# organizations and projects tables name themselves by id.
+OWNER_COLUMNS = """SELECT c.table_name::text, c.column_name::text
+FROM information_schema.columns c
+JOIN information_schema.tables t
+  ON t.table_schema = c.table_schema AND t.table_name = c.table_name
+WHERE c.table_schema = 'public' AND t.table_type = 'BASE TABLE'
+  AND (c.column_name IN ('organization_id', 'project_id')
+       OR (c.table_name IN ('organizations', 'projects') AND c.column_name = 'id'))
+ORDER BY 1, 2"""
+
+
+def own_id(table: str, column: str) -> str:
+    if column == "id":
+        return ORG_ID if table == "organizations" else PROJECT_ID
+    return OWN_IDS[column]
+
+
+def disposable_refusal(foreign: dict[str, list[str]], hidden: list[str]) -> str | None:
+    """Why the source database must not be migrated or seeded, or None if it may.
+
+    ``foreign`` maps each checked table to the columns holding an id that is not
+    the evidence's own; ``hidden`` lists tables whose rows row-level security
+    hides from the current role, so they cannot be checked.
+    """
+    found = [f"{table}.{column}" for table, columns in sorted(foreign.items())
+             for column in columns]
+    if found:
+        return (f"source database is not disposable: {', '.join(found)} hold rows that are not "
+                f"the evidence's own (organization {ORG_ID}, project {PROJECT_ID}); "
+                "point ANVIL_SOURCE_DATABASE_URL at an empty database")
+    if hidden:
+        return (f"cannot prove the source database is disposable: row-level security hides rows "
+                f"of {', '.join(sorted(hidden))} from this role; connect as a role that "
+                "bypasses row-level security")
+    return None
+
+
+async def require_disposable(connection) -> None:
+    """Refuse a database holding any organization or project but the evidence's own."""
+    foreign: dict[str, list[str]] = {}
+    hidden = []
+    for table, column in await connection.fetch(OWNER_COLUMNS):
+        name = f'"{table}"'
+        if await connection.fetchval("SELECT row_security_active($1::regclass)", f"public.{name}"):
+            hidden.append(table)
+        columns = foreign.setdefault(table, [])
+        if await connection.fetchval(
+                f'SELECT EXISTS (SELECT 1 FROM public.{name} WHERE "{column}" IS DISTINCT FROM $1)',
+                own_id(table, column)):
+            columns.append(column)
+    refusal = disposable_refusal(foreign, hidden)
+    if refusal:
+        raise RuntimeError(refusal)
 
 
 def run(command: list[str]) -> float:
@@ -368,6 +430,13 @@ async def main() -> None:
     ))
     events = fixture_events()
     manifest = recording_manifest(events)
+    import asyncpg
+
+    connection = await asyncpg.connect(source)
+    try:
+        await require_disposable(connection)
+    finally:
+        await connection.close()
     await migrate(source)
     await in_scope(source, lambda connection: populate(connection, events, manifest))
     baseline = await in_scope(source, evidence)

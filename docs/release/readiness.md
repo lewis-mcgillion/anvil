@@ -21,7 +21,12 @@ failure drill outcomes and outstanding issue references. A missing record or
 inconclusive test counts as **not ready**, never as a pass. Re-evaluate only
 after blockers are resolved; do not silently waive a safety gate.
 
-The `backup-restore-evidence` CI job applies the migrations, populates
+The `backup-restore-evidence` CI job runs `scripts/backup_restore_evidence.py`
+against a disposable database. The script refuses, before it applies any
+migration or writes any row, a source database that holds an organization or
+project other than its own fixed evidence ids, and one where row-level security
+hides rows from its role, so it never migrates or seeds an operator's real
+database. On the empty database CI provides, it applies the migrations, populates
 PostgreSQL with a sealed recording and a suite whose version, finished run and
 evaluated case results point at it, takes a custom-format logical backup using
 the operator procedure, restores it into a fresh database, and compares three
