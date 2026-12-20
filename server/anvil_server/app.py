@@ -89,6 +89,7 @@ REQUIRED_MIGRATIONS = (
     "0017_open_capture_index",
     "0018_retention_index",
     "0019_spool_delivery",
+    "0020_hot_capture_bytes",
 )
 
 

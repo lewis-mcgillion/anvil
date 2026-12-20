@@ -259,7 +259,8 @@ Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
 `0008_privacy_deletion`, `0008_attempt_evidence`, `0009_fault_reports`,
 `0010_background_jobs`, `0011_capture_quota`, `0012_scrub_key_secrets`,
 `0013_reexecutions`, `0014_suites`, `0015_artifact_run_scope`, `0016_project_rls`,
-`0017_open_capture_index`, `0018_retention_index`, then `0019_spool_delivery`.
+`0017_open_capture_index`, `0018_retention_index`, `0019_spool_delivery`, then
+`0020_hot_capture_bytes`.
 
 ## Project row-level security
 
@@ -278,6 +279,16 @@ Migration `0017_open_capture_index` replaces the partial index
 (open and sealing runs), which serves the per-project open-bytes quota check.
 It builds the index inside the migration's transaction, which blocks writes to
 `runs` while it builds.
+
+Migration `0020_hot_capture_bytes` rebuilds `runs_unsealed_capture_bytes`
+without `INCLUDE (capture_bytes)`; its name, key and predicate are unchanged.
+While the index covered `capture_bytes`, no quota charge could be a HOT update,
+so every charge added an entry to every `runs` index and the quota index
+bloated until the planner preferred a full scan of `runs_id_project_id_key`
+(#529). Charges are now HOT updates. The open-bytes check reads the open runs'
+rows instead of an index-only scan. The migration drops and rebuilds the index
+inside its transaction, which blocks writes to `runs` while it builds. No API,
+wire format or query changes.
 
 ## Retention index
 

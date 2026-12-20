@@ -209,3 +209,23 @@ class SpoolDeliveryMigrationContractTests(unittest.TestCase):
             "ALTER TABLE events ADD COLUMN delivered_from_spool boolean NOT NULL DEFAULT false;",
             "INSERT INTO schema_migrations (version) VALUES ('0019_spool_delivery');",
             "COMMIT;"])
+
+
+class HotCaptureBytesMigrationContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.sql = (Path(__file__).parents[1] / "migrations" / "0020_hot_capture_bytes.sql").read_text(
+            encoding="utf-8")
+
+    def test_it_rebuilds_the_quota_index_without_covering_capture_bytes(self):
+        self.assertTrue(self.sql.startswith("-- Copyright"))
+        statements = [" ".join(statement.split()) + ";" for statement in "\n".join(
+            line for line in self.sql.splitlines() if not line.startswith("--")).split(";")
+            if statement.strip()]
+        self.assertEqual(statements, [
+            "BEGIN;",
+            "DROP INDEX runs_unsealed_capture_bytes;",
+            "CREATE INDEX runs_unsealed_capture_bytes ON runs (project_id) "
+            "WHERE capture_status IN ('open', 'sealing');",
+            "INSERT INTO schema_migrations (version) VALUES ('0020_hot_capture_bytes');",
+            "COMMIT;"])

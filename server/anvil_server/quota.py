@@ -56,7 +56,9 @@ async def claim_in_flight_slot(connection: AsyncConnection, project_id: UUID,
 
 
 # Served by the partial index runs_unsealed_capture_bytes (0017_open_capture_index),
-# so the check under the project's lock does not grow with the sealed runs.
+# so the check under the project's lock does not grow with the sealed runs. The
+# index must not cover capture_bytes (0020_hot_capture_bytes): the charge below
+# is then a HOT update and does not bloat it (#529).
 OPEN_BYTES_SQL = """
     SELECT COALESCE(sum(capture_bytes), 0) FROM runs
     WHERE project_id = :project AND capture_status IN ('open', 'sealing')
