@@ -3,7 +3,8 @@ import tempfile
 import unittest
 
 from scripts.backup_verify import recording_hashes, verify_restore
-from scripts.backup_restore_evidence import (compare_evidence, database_name, postgres_url,
+from scripts.backup_restore_evidence import (ORG_ID, PROJECT_ID, compare_evidence,
+                                             database_name, disposable_refusal, postgres_url,
                                              suite_hash)
 
 
@@ -41,6 +42,23 @@ class BackupVerifyTests(unittest.TestCase):
         compare_evidence(baseline, dict(baseline))
         with self.assertRaisesRegex(AssertionError, "suite_hash"):
             compare_evidence(baseline, {**baseline, "suite_hash": "d" * 64})
+
+    def test_only_a_database_without_foreign_rows_is_disposable(self):
+        self.assertIsNone(disposable_refusal({}, []))
+        self.assertIsNone(disposable_refusal({"runs": [], "organizations": []}, []))
+        refusal = disposable_refusal({"runs": ["project_id"], "organizations": ["id"],
+                                      "suites": []}, [])
+        self.assertIn("not disposable", refusal)
+        self.assertIn("organizations.id", refusal)
+        self.assertIn("runs.project_id", refusal)
+        self.assertNotIn("suites", refusal)
+        self.assertIn(PROJECT_ID, refusal)
+        self.assertIn(ORG_ID, refusal)
+
+    def test_rows_hidden_by_row_level_security_make_the_database_unverifiable(self):
+        refusal = disposable_refusal({"runs": []}, ["runs"])
+        self.assertIn("row-level security", refusal)
+        self.assertIn("runs", refusal)
 
     def test_restored_archive_hashes_match_byte_for_byte(self):
         with tempfile.TemporaryDirectory() as directory:
