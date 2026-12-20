@@ -257,7 +257,9 @@ fails, the worker spools the marker it records for it, after that stream's
 other records, so a drain still records the loss (#518). `close()` takes its
 records under the exporter lock but writes them outside it, so `status`,
 `emit` and fork never wait for spool I/O; the worker's late marker waits until
-`close()` has written them, so it always follows the batch (#520). Markers
+every `close()` has written them, so it always follows the batch (#520). The
+worker takes the marker as it records it, so an overlapping second `close()`
+cannot spool it early; while it waits it still counts as pending. Markers
 hold no payload from the dropped event, only the stream's identifiers, reason
 and count, so they are as redacted as any other record. Spooled markers still
 count as `pending_gaps`. `close()` stays bounded by the work it has: spooling

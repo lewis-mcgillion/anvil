@@ -207,7 +207,8 @@ class Exporter:
         self._in_flight: list[_Entry] = []
         self._closed = False
         # close() calls writing the records they took to the spool, outside
-        # the lock; the worker's late marker waits for them, so it follows.
+        # the lock; the worker's late marker, taken from _gaps before it
+        # waits, waits for them, so it follows.
         self._spooling = 0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._work, name="anvil-exporter", daemon=True)
@@ -508,14 +509,17 @@ class Exporter:
                             # then pending, before its request failed; nothing
                             # else will spool the marker just recorded for it
                             # (#518). It follows the stream's spooled events:
-                            # close() may still be writing them (#520).
-                            self._condition.wait_for(lambda: not self._spooling)
+                            # close() may still be writing them (#520). It is
+                            # taken in this same locked block that recorded it,
+                            # so no other close() can spool it while this one
+                            # waits; until written it counts as spooled, so
+                            # status still reports it pending.
                             late = self._gaps.pop((entries[0].event["run_id"],
                                                    entries[0].event["stream_id"]), None)
-                            # None only if another close() spooled it meanwhile.
                             if late is not None:
-                                self._persist(_numbered(late.entry()))
                                 self._spooled_gaps += 1
+                                self._condition.wait_for(lambda: not self._spooling)
+                                self._persist(_numbered(late.entry()))
                     if not backoff:
                         self._failed += 1
             finally:
