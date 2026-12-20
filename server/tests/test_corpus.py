@@ -1170,6 +1170,8 @@ SPLIT_BY_WHITESPACE_AND_INVISIBLE = [
     "Acme\u200b\x0bCorp",
     "Acme\u200b\x0cCorp",
     "Acme\u2060\u2028Corp",
+    # A combining mark too: only the spaced form with marks removed reads "acme corp".
+    "Acme\u0301\u200b\nCorp",
 ]
 
 
