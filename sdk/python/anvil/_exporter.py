@@ -14,7 +14,8 @@ from dataclasses import dataclass
 
 from ._spool import Spool, SpoolError
 from ._transport import (REQUEST_TIMEOUT_PER_MIB, SERVER_EVENT_OVERHEAD, CaptureError,
-                         CaptureIncomplete, Transport, acknowledged, batch_path, retry_after, scaled_timeout)
+                         CaptureIncomplete, Transport, acknowledged, batch_path, retry_after,
+                         scaled_timeout)
 from ._types import Event, Sequence, timestamp, uuid7
 
 
