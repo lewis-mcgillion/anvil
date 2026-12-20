@@ -114,3 +114,45 @@ class TestEventResource:
     def test_occurred_at_is_utc_milliseconds(self):
         local = datetime(2026, 1, 2, 5, 4, 5, 9999, tzinfo=timezone(timedelta(hours=2)))
         assert event_resource(event_row(occurred_at=local))["occurred_at"] == "2026-01-02T03:04:05.009Z"
+
+
+class TestRunMetadataContract:
+    """A run whose metadata was never captured still matches the published `Run`.
+
+    Rows written before migration 0003, runs imported from an archive with no
+    `run.started` metadata and rows inserted directly hold NULL `agent_name`,
+    `adapter` and `adapter_version`. The server reports them as `null`, and the
+    contract must allow it.
+    """
+
+    def test_a_run_without_metadata_renders_null_fields(self):
+        resource = run_resource(run_row(agent_name=None, adapter=None, adapter_version=None))
+        assert resource["agent_name"] is None
+        assert resource["adapter"] is None
+        assert resource["adapter_version"] is None
+
+    def test_a_run_without_metadata_validates_against_the_published_schema(self):
+        from openapi_schema import published_validator
+
+        validator = published_validator("Run")
+        for row in (run_row(agent_name=None, adapter=None, adapter_version=None),
+                    run_row(agent_name=None), run_row(adapter=None), run_row(adapter_version=None),
+                    run_row(agent_name=None, adapter=None, adapter_version=None, recording_id=None)):
+            assert list(validator.iter_errors(run_resource(row))) == []
+
+    def test_the_metadata_fields_stay_required(self):
+        from openapi_schema import published_validator
+
+        validator = published_validator("Run")
+        resource = run_resource(run_row(agent_name=None, adapter=None, adapter_version=None))
+        for field in ("agent_name", "adapter", "adapter_version"):
+            assert not validator.is_valid({key: value for key, value in resource.items() if key != field})
+
+    def test_present_metadata_must_still_be_a_bounded_string(self):
+        from openapi_schema import published_validator
+
+        validator = published_validator("Run")
+        assert not validator.is_valid(run_resource(run_row(agent_name=1)))
+        assert not validator.is_valid(run_resource(run_row(adapter="a" * 65)))
+        assert not validator.is_valid(run_resource(run_row(agent_name="a" * 257)))
+        assert not validator.is_valid(run_resource(run_row(adapter_version="a" * 65)))

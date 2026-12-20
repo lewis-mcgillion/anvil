@@ -138,6 +138,16 @@ the old key; secrets are only returned when created.
 - `409` means a real conflict (payload mismatch, conflicting event, state
   transition). Do not retry unchanged.
 
+## Run metadata
+
+`Run.agent_name`, `Run.adapter` and `Run.adapter_version` are always present
+and are either a string or `null`. `null` means the run carries no such
+metadata: it was written before migration `0003_run_metadata`, imported from
+an archive whose events name no agent, or inserted without them. The server
+never substitutes a placeholder, so a client must not read `null` as an agent
+or adapter name. `createRun` still requires all three, so runs captured
+through the API always have them.
+
 ## Pagination and event notifications
 
 List endpoints use keyset pagination. A cursor is opaque, versioned and

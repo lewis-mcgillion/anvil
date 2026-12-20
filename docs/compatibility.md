@@ -831,3 +831,25 @@ When a `/v2` line is introduced, `/v1` remains available for at least one
 milestone with identical semantics for immutable artifacts (recordings,
 manifests). Migrations of stored data are explicit, tested forwards and
 documented per release; immutable recordings are never rewritten in place
+
+## Nullable run metadata
+
+`Run.agent_name`, `Run.adapter` and `Run.adapter_version` are now declared
+`nullable: true`. They stay in `required`, so the keys are always present. The
+server has always returned `null` for them when the run row has none:
+migration `0003_run_metadata` added the columns as nullable without a
+backfill, verified import stores `null` when the archive's `run.started` event
+does not name them, and rows inserted directly (such as
+`tests/tenant-isolation.sql`) have none. No server behavior changed; the
+contract now records what the run list and run detail already returned.
+
+This was chosen over the alternatives as the least disruptive honest fix. A
+placeholder string such as `unknown` would change the meaning of the field,
+because it cannot be told apart from an agent really named that, and it would
+change responses clients already receive. Rejecting new rows with nulls would
+leave existing and imported rows violating the contract, and the server cannot
+invent metadata an archive never recorded. A client generated from the older
+contract typed these fields as non-null strings and could already receive
+`null`; regenerated clients must handle it. The dashboard shows such a run as
+"Unknown agent" instead of rejecting the whole run page. `RunCreate` is
+unchanged: creating a run still requires all three.

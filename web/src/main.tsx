@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { HashRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
-import { ApiError, dashboardClient, downloadExportArchive, listProjectRuns, readExportJob, startRecordingExport, listProjects, listRunEvents, readComparison, readDeletion, readDivergences, readRecording, watchRunEvents, type CaptureEvent, type CaptureState, type Comparison, type Deletion, type Divergence, type Project, type Run } from "./client";
+import { ApiError, dashboardClient, downloadExportArchive, listProjectRuns, readExportJob, startRecordingExport, listProjects, listRunEvents, readComparison, readDeletion, readDivergences, readRecording, runAgentLabel, watchRunEvents, type CaptureEvent, type CaptureState, type Comparison, type Deletion, type Divergence, type Project, type Run } from "./client";
 import { captureQualityLabel } from "./capture-quality";
 import { confirmProjectDeletion, type DeleteTarget } from "./destructive-confirm";
 import { EXPORT_POLL_MS, ExportRetryLimitError, pause, withRetry, type RetryDecision } from "./export-retry";
@@ -463,7 +463,7 @@ function ProjectOverviewContent({ projectId, projects, client, token, onSignOut 
   // The capture status is filtered by the server; the text filter only
   // searches the pages loaded so far, and says so when it finds nothing.
   const visibleRuns = runs.filter((run) =>
-    `${run.agent_name} ${run.id}`.toLowerCase().includes(runQuery.toLowerCase()));
+    `${runAgentLabel(run)} ${run.id}`.toLowerCase().includes(runQuery.toLowerCase()));
   useEffect(() => {
     if (!project) return;
     const controller = new AbortController();
@@ -532,7 +532,7 @@ function ProjectOverviewContent({ projectId, projects, client, token, onSignOut 
       : "No runs match these filters."}</p>}
     {watchError && <p role="alert">Live updates stopped: {watchError}</p>}
     {watchStatus && <p role="status">{watchStatus}</p>}
-    <ul>{visibleRuns.map((run) => <li key={run.id}><strong>{run.agent_name}</strong> <code>{run.id}</code>
+    <ul>{visibleRuns.map((run) => <li key={run.id}><strong>{runAgentLabel(run)}</strong> <code>{run.id}</code>
       <span> — {run.capture_state}; {run.execution_state}; {captureQualityLabel({
         capture_status: run.capture_state, execution_outcome: run.execution_state,
       })}</span> {run.recording_id && <span>Recording: <code>{run.recording_id}</code>
@@ -545,10 +545,10 @@ function ProjectOverviewContent({ projectId, projects, client, token, onSignOut 
         }} />
       </span>}
       <button onClick={() => setSelectedRun(selectedRun === run.id ? "" : run.id)}>
-        {selectedRun === run.id ? "Close event inspector" : `Inspect ${run.agent_name} events`}
+        {selectedRun === run.id ? "Close event inspector" : `Inspect ${runAgentLabel(run)} events`}
       </button>
       <button onClick={() => setWatchedRun(watchedRun === run.id ? undefined : run.id)}>
-        {watchedRun === run.id ? "Stop live updates" : `Watch ${run.agent_name}`}
+        {watchedRun === run.id ? "Stop live updates" : `Watch ${runAgentLabel(run)}`}
       </button></li>)}</ul>
     {nextCursor && <button disabled={loadingRuns} onClick={() => {
       setCursor(nextCursor); setRunAttempt((value) => value + 1);

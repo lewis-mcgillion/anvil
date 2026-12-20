@@ -1840,13 +1840,19 @@ components:
         execution_state:
           $ref: '#/components/schemas/ExecutionState'
         agent_name:
+          description: Agent named when the run was created. `null` when the run carries no agent metadata (rows written before migration 0003, imports whose archive has no `run.started` metadata).
           type: string
+          nullable: true
           maxLength: 256
         adapter:
+          description: Capture adapter that created the run, or `null` when unknown, as for `agent_name`.
           type: string
+          nullable: true
           maxLength: 64
         adapter_version:
+          description: Version of the capture adapter, or `null` when unknown, as for `agent_name`.
           type: string
+          nullable: true
           maxLength: 64
         trace_id:
           type: string
