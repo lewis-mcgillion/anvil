@@ -960,8 +960,10 @@ const archiveBody = "PK\u0003\u0004mocked-anvil-archive";
 
 type SeenRequest = { method: string; path: string; search: URLSearchParams;
   headers: Record<string, string>; body: string | null };
-// A job entry with `httpStatus` answers that poll with an error response instead
-// of a job. The jobs array is used as given, so a test can append to it.
+// A job entry with `httpStatus` answers that poll with an error response (with
+// `retryAfter` as its Retry-After header) instead of a job, and one with
+// `networkError` aborts the request. The jobs array is used as given, so a test
+// can append to it.
 type ExportMock = { post?: { status: number; json: unknown }; jobs?: object[] };
 
 async function exportDashboard(page: Page, mock: ExportMock = {}) {
@@ -987,9 +989,10 @@ async function exportDashboard(page: Page, mock: ExportMock = {}) {
     }
     if (url.pathname === `/v1/projects/${first.id}/jobs/${exportJobId}`) {
       const job = jobs.length > 1 ? jobs.shift() : jobs[0];
+      if (job && "networkError" in job) return route.abort("failed");
       if (job && "httpStatus" in job) {
-        const status = (job as { httpStatus: number }).httpStatus;
-        return route.fulfill({ status, json: { type: "https://anvil.dev/problems/error", title: "Error",
+        const { httpStatus: status, retryAfter } = job as { httpStatus: number; retryAfter?: string };
+        return route.fulfill({ status, headers: retryAfter ? { "Retry-After": retryAfter } : {}, json: { type: "https://anvil.dev/problems/error", title: "Error",
           status, code: "error", request_id: `request-${status}` } });
       }
       return route.fulfill({ json: job });
@@ -1143,6 +1146,92 @@ test("a 429 while polling an export is retried and the export still downloads", 
   expect(jobPolls(seen)).toBe(4);
   await expect(recordedRun(page).getByRole("alert")).toHaveCount(0);
   await expect(recordedRun(page).getByRole("button", { name: "Export recording" })).toBeEnabled();
+});
+
+// Pauses the page clock, so retry waits pass only when a test advances it.
+async function pauseExportClock(page: Page) {
+  await page.clock.install();
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+}
+
+// Advances the paused page clock in steps until the job has been polled `polls`
+// times, and returns how far it advanced. Each step leaves real time for the
+// request to reach the route, and the end leaves time for the page to handle it.
+async function advanceUntilPolls(page: Page, seen: SeenRequest[], polls: number, limitMs = 120_000) {
+  let advanced = 0;
+  while (jobPolls(seen) < polls) {
+    if (advanced >= limitMs) throw new Error(`job polled ${jobPolls(seen)} times after ${advanced} ms`);
+    await page.clock.runFor(100);
+    advanced += 100;
+    await page.waitForTimeout(50);
+  }
+  await page.waitForTimeout(250);
+  return advanced;
+}
+
+test("a 429 with Retry-After: 60 while polling an export waits at least 60 s", async ({ page }) => {
+  const seen = await exportDashboard(page, { jobs: [
+    { status: "running" },
+    { httpStatus: 429, retryAfter: "60" },
+    { status: "succeeded", outcome: "succeeded", kind: "export" },
+  ] });
+  await pauseExportClock(page);
+  const download = page.waitForEvent("download");
+  await recordedRun(page).getByRole("button", { name: "Export recording" }).click();
+  await advanceUntilPolls(page, seen, 2);
+  await page.clock.runFor(59_000);
+  await page.waitForTimeout(250);
+  expect(jobPolls(seen)).toBe(2);
+  await expect(recordedRun(page).getByRole("alert")).toHaveCount(0);
+  await advanceUntilPolls(page, seen, 3, 2_000);
+  expect((await download).suggestedFilename()).toBe(`${exportRecordingId}.anvil`);
+});
+
+test("a Retry-After beyond the export retry limit ends the export instead of retrying early", async ({ page }) => {
+  const seen = await exportDashboard(page, { jobs: [{ status: "running" }, { httpStatus: 429, retryAfter: "3600" }] });
+  await recordedRun(page).getByRole("button", { name: "Export recording" }).click();
+  const alert = recordedRun(page).getByRole("alert");
+  await expect(alert).toContainText("3600 s");
+  await expect(alert).toContainText("longer than the dashboard waits (300 s)");
+  await expect(alert).toContainText("Request ID: request-429");
+  await expect(recordedRun(page).getByRole("button", { name: "Export recording" })).toBeEnabled();
+  expect(jobPolls(seen)).toBe(2);
+});
+
+test("a network error while polling an export is retried and the export still downloads", async ({ page }) => {
+  const seen = await exportDashboard(page, { jobs: [
+    { status: "running" },
+    { networkError: true },
+    { status: "succeeded", outcome: "succeeded", kind: "export" },
+  ] });
+  const download = page.waitForEvent("download");
+  await recordedRun(page).getByRole("button", { name: "Export recording" }).click();
+  expect((await download).suggestedFilename()).toBe(`${exportRecordingId}.anvil`);
+  expect(jobPolls(seen)).toBe(3);
+  await expect(recordedRun(page).getByRole("alert")).toHaveCount(0);
+});
+
+test("export retry waits without Retry-After include jitter", async ({ page }) => {
+  // With the jitter source fixed at 0.5, attempt n waits 1.5 * 2^n s, where
+  // backoff without jitter would wait exactly 2^n s.
+  await page.addInitScript(() => { Math.random = () => 0.5; });
+  const seen = await exportDashboard(page, { jobs: [
+    { status: "running" },
+    { httpStatus: 503 },
+    { httpStatus: 503 },
+    { status: "succeeded", outcome: "succeeded", kind: "export" },
+  ] });
+  await pauseExportClock(page);
+  const download = page.waitForEvent("download");
+  await recordedRun(page).getByRole("button", { name: "Export recording" }).click();
+  await advanceUntilPolls(page, seen, 2);
+  const firstWait = await advanceUntilPolls(page, seen, 3);
+  const secondWait = await advanceUntilPolls(page, seen, 4);
+  expect(firstWait).toBeGreaterThanOrEqual(1_400);
+  expect(firstWait).toBeLessThan(2_000);
+  expect(secondWait).toBeGreaterThanOrEqual(2_900);
+  expect(secondWait).toBeLessThan(4_000);
+  expect((await download).suggestedFilename()).toBe(`${exportRecordingId}.anvil`);
 });
 
 test("export polling gives up after repeated 429s and reports it", async ({ page }) => {
