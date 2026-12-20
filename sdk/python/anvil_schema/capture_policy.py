@@ -1515,15 +1515,98 @@ def _may_hold_flow_list(value: str) -> bool:
             and _FLOW_CURL.search(value) is not None)
 
 
+# A credential written as a Python string literal with a prefix (#524), as
+# Python prints bytes headers and settings objects: `{'token': b'…'}`,
+# `{b'password': rb'…'}`, `password=b'…'`, `{"api_key": u"…"}`. The prefix
+# (`b`, `r`, `u`, `f`, `rb`, `br`, `fr`, `rf`, in any letter case) is part of
+# the quoting. A `:` or `=`, at most 16 blanks and a prefix with a quote after
+# it is where such a value starts (`_PREFIXED_LITERAL`); the name is read
+# backwards from the separator (`_prefixed_literal_name`).
+_STRING_PREFIX = r"(?:[bBfF][rR]?|[rR][bBfF]?|[uU])"
+_PREFIXED_LITERAL = re.compile(r"[:=]\s{0,16}" + _STRING_PREFIX + r"(?=['\"])")
+# `Authorization: b'Basic …'`, the `Basic` rule (`_BASIC_AUTHORIZATION`) with
+# a prefix before the value's quote. The scheme is kept.
+_PREFIXED_BASIC_AUTHORIZATION = re.compile(
+    r"(?i)(?P<prefix>\bauthorization[\"']?\]?\s{0,16}[:=]\s{0,16}"
+    r"(?:[bf]r?|r[bf]?|u)[\"']basic[ \t]{1,16})"
+    r"[A-Za-z0-9+/]{4,4096}={0,2}")
+
+
+def _prefixed_literal_name(value: str, separator: int) -> str | None:
+    """The name before the separator at `separator`, or None when there is
+    none: a name in quotes before a `:`, as a dict repr or JSON writes it
+    (the bytes key `b'password'` included), or a bare name before a `:` or
+    `=`. At most 16 blanks may come between. A name is 1 to 128 name
+    characters, and a bare one the whole run of them, as `_ASSIGNMENT_HEAD`
+    reads it. Each call reads at most 146 characters."""
+    end = separator
+    while end > 0 and separator - end < 16 and value[end - 1].isspace():
+        end -= 1
+    if end > 0 and value[end - 1].isspace():
+        return None
+    quote = value[end - 1:end]
+    if quote in _QUOTES_AT:
+        if value[separator] != ":":
+            return None
+        end -= 1
+    start = end
+    while start > 0 and end - start <= 128 and value[start - 1] in _NAME_CHARS:
+        start -= 1
+    if start == end or end - start > 128:
+        return None
+    if quote in _QUOTES_AT and value[start - 1:start] != quote:
+        return None
+    return value[start:end]
+
+
+def _redact_prefixed_literals(value: str) -> str:
+    """The reading of prefixed string literals (#524), for the last part of
+    the third stage. A `Basic` credential after an Authorization name loses
+    its base64 and keeps its scheme. Then each credential's prefixed value is
+    read as the strict reading reads a quoted value (`_strict_quoted_edit`),
+    and the prefix and quotes are kept.
+
+    Each separator is tried once, its name is read in a bounded number of
+    steps, and a value that is read is consumed with it, so the scan stays
+    linear.
+    """
+    lowered = value.lower()
+    if "author" in lowered and "zat" in lowered:
+        value = _PREFIXED_BASIC_AUTHORIZATION.sub(
+            lambda match: f"{match['prefix']}{MARKER}", value)
+    parts: list[str] = []
+    position = search_from = 0
+    for head in _PREFIXED_LITERAL.finditer(value):
+        if head.start() < search_from:
+            continue
+        name = _prefixed_literal_name(value, head.start())
+        if name is None or not _is_credential_name(name):
+            continue
+        if (strict := _strict_quoted_edit(value, head.end())) is None:
+            continue
+        replacement, end = strict
+        search_from = end
+        if replacement is None:
+            continue
+        parts.append(value[position:head.end()])
+        parts.append(replacement)
+        position = end
+    if not parts:
+        return value
+    parts.append(value[position:])
+    return "".join(parts)
+
+
 def _third_stage(value: str, may_match: bool, heads: list[int] | None = None) -> str:
     """The third stage of `_redact_values` (#496), over the second stage's
     output: the strict reading of credential values (`_redact_strict_quotes`),
     at the names the second stage found (`heads`) when it ran, then the curl
     commands the first stage does not read (`_late_curl_edits`), then those
     written as a YAML flow list (`_flow_list_edits`, #498), then the strict
-    reading of dict-repr values (`_redact_strict_repr_values`, #498). Each
-    only replaces more text. The two #498 parts run last, so the parts
-    before them read what they read before #498.
+    reading of dict-repr values (`_redact_strict_repr_values`, #498), then
+    prefixed string literals (`_redact_prefixed_literals`, #524). Each only
+    replaces more text. The two #498 parts run after the parts before them,
+    and the #524 part last, so each part reads what it read before.
 
     A curl password needs a `curl` word and a `:`, and a flow list a `[` and
     a `curl` item with a `,` after it. The strict reading can only find what
@@ -1531,8 +1614,9 @@ def _third_stage(value: str, may_match: bool, heads: list[int] | None = None) ->
     after a name glued to an encoded break or ANSI code, which needs a
     backslash or ESC; without them it reads values as
     `_redact_doubled_quote_hidden_assignments` does. A dict-repr value needs
-    a `'` around its name and a `"` before its value. Text without them
-    skips each part.
+    a `'` around its name and a `"` before its value, and a prefixed
+    literal a quote, with a `:` or `=` before its prefix
+    (`_PREFIXED_LITERAL`). Text without them skips each part.
     """
     if (may_match and (heads is None or heads)
             and ("'" in value or '"' in value or "\\" in value or "\x1b" in value)):
@@ -1543,6 +1627,9 @@ def _third_stage(value: str, may_match: bool, heads: list[int] | None = None) ->
         value = _apply_edits(value, _flow_list_edits(value))
     if may_match and "'" in value and '"' in value:
         value = _redact_strict_repr_values(value)
+    if (may_match and ("'" in value or '"' in value)
+            and _PREFIXED_LITERAL.search(value) is not None):
+        value = _redact_prefixed_literals(value)
     return value
 
 
@@ -1561,7 +1648,8 @@ def _redact_values(value: str) -> str:
     escape, and only replaces more text. Stage 3 (`_third_stage`, #496)
     reads credential values more strictly, names glued to an encoded break,
     curl commands glued to one or written as an argv list, and (#498) curl
-    commands written as a YAML flow list and dict-repr values, and only
+    commands written as a YAML flow list and dict-repr values, and (#524)
+    credentials written as prefixed string literals (`b'…'`), and only
     replaces more text too.
 
     Each rule of stage 1 is skipped on text that lacks what every text it

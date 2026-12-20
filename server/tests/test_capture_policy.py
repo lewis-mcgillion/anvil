@@ -1833,3 +1833,79 @@ class TestAMarkerDoesNotMoveWhereAJsonArgvListEnds:
         result, redacted = enforce("tool.requested", {"command": text, "replay_safe": True})
         assert result["command"] == expected
         assert redacted == ["/command"] and result["replay_safe"] is False
+
+
+class TestPrefixedStringLiterals:
+    """#524: a credential written as a Python string literal with a prefix
+    (`b'…'`, `rb'…'`, `u'…'`, `r'…'`, `f'…'`), as Python prints bytes headers
+    and settings objects, loses its value like the same text without the
+    prefix. The prefix and quotes are kept."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("{'token': 'hunter2secret'}", f"{{'token': '{MARKER}'}}"),
+        ("{'token': b'hunter2secret'}", f"{{'token': b'{MARKER}'}}"),
+        ("{'password': b'hunter2secret'}", f"{{'password': b'{MARKER}'}}"),
+        ("{b'password': b'hunter2secret'}", f"{{b'password': b'{MARKER}'}}"),
+        ("password=b'hunter2secret'", f"password=b'{MARKER}'"),
+        ("settings(password=b'fakepass123')", f"settings(password=b'{MARKER}')"),
+        ("{'api_key': u'hunter2secret'}", f"{{'api_key': u'{MARKER}'}}"),
+        ("{'api_key': f'hunter2secret'}", f"{{'api_key': f'{MARKER}'}}"),
+        ("{'password': r'hunter2secret'}", f"{{'password': r'{MARKER}'}}"),
+        ("{'password': rb'fakepass123', 'token': u'faketoken123'}",
+         f"{{'password': rb'{MARKER}', 'token': u'{MARKER}'}}"),
+        ('{"password": b"hunter2secret"}', f'{{"password": b"{MARKER}"}}'),
+        ("{b'authorization': b'Basic ZmFrZTpmYWtlcGFzcw==', "
+         "b'x-api-key': b'FAKE-not-a-real-key-123'}",
+         f"{{b'authorization': b'Basic {MARKER}', b'x-api-key': b'{MARKER}'}}"),
+        ("{'Authorization': b'Bearer hunter2secret'}", f"{{'Authorization': b'{MARKER}'}}"),
+    ], ids=["control", "token-bytes", "password-bytes", "bytes-key", "named-bytes",
+            "call-keyword", "unicode-prefix", "f-prefix", "raw-prefix", "two-values",
+            "double-quoted", "bytes-headers", "bearer-bytes"])
+    def test_the_value_is_replaced_and_the_prefix_kept(self, text, expected):
+        result, redacted = enforce("tool.result", {"output": text, "replay_safe": True})
+        assert result["output"] == expected
+        assert redacted == ["/output"] and result["replay_safe"] is False
+
+    @pytest.mark.parametrize("text", [
+        "{'token': b'abc'}",
+        "{'tokenizer': b'hunter2secret'}",
+        "data=b'hunter2secret' and {'note': b'hunter2secret'}",
+        "print(b'hunter2secret', r'C:/x/y', u'plain text here')",
+        "{'token': x'hunter2secret'}",
+    ], ids=["short", "tokenizer", "innocent-names", "no-names", "not-a-prefix"])
+    def test_other_text_is_kept(self, text):
+        result, redacted = enforce("tool.result", {"output": text})
+        assert result == {"output": text} and redacted == []
+
+    @pytest.mark.parametrize("unit", [
+        "password=b'",
+        "{'password': b'x', ",
+        "{b'token': rb'abcdefgh'x",
+        "token: b'abc' ",
+        "a=b'",
+        "=b'",
+        "{'note': b'hunter2secret', ",
+        "Authorization: b'Basic ",
+        "headers[b\"Authorization\"] = b\"Basic abcd ",
+        "'" + "k" * 120 + "': b'",
+        "password=b'x'\n",
+        "{'token': b'it's ",
+        'token= b"abc\\"de" ',
+    ], ids=["named-open", "repr-short", "glued-text", "short-values", "innocent-open",
+            "separators", "innocent-repr", "basic-open", "basic-subscript", "long-keys",
+            "short-lines", "contractions", "escaped-double-quotes"])
+    def test_scan_time_scales_linearly_with_input_length(self, unit):
+        import time
+
+        def best_of_two(length):
+            text = unit * (length // len(unit))
+            timings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                enforce("tool.result", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        one, two = best_of_two(512_000), best_of_two(1_024_000)
+        # Twice the input; quadratic work would take about 4 times as long.
+        assert one < 2.0 and two < one * 3 + 0.05

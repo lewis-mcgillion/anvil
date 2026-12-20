@@ -204,6 +204,7 @@ The rules run in stages:
       single quotes (`'password': "…"`), the value is read strictly as in
       reading 1, so `{'password': "abc\"defghij"}` becomes
       `{'password': "[REDACTED]"}`.
+   6. Prefixed string literals (#524), described below.
 
 - YAML block scalars: under `password: |` (or `>`, `|-`, `>+` and other
   indicators, optionally followed by a `#` comment), every following line
@@ -230,6 +231,30 @@ The rules run in stages:
   which stage 1 makes `{'api_key': "[REDACTED]"ij"}`, becomes
   `{'api_key': "[REDACTED]`. A value the `Basic` rule already
   reduced (`{'Authorization': 'Basic [REDACTED]'}`) keeps its scheme.
+- Python string literals with a prefix (#524), as Python prints bytes
+  headers and settings objects: `b'…'`, `rb'…'`, `u'…'`, `r'…'`, `f'…'`.
+  A prefix (`b`, `r`, `u`, `f`, `rb`, `br`, `fr`, `rf`, in any letter case)
+  right before the quote that opens a credential's value is part of the
+  quoting: the prefix and quotes are kept and the value is replaced, so
+  `{'token': b'…'}` becomes `{'token': b'[REDACTED]'}`,
+  `settings(password=b'…')` becomes `settings(password=b'[REDACTED]')` and
+  `{"password": u"…"}` becomes `{"password": u"[REDACTED]"}`. The name may be
+  bare before a `:` or `=` (`password=b'…'`), or in quotes before a `:`, as
+  a dict repr or JSON writes it, the bytes key `b'password'` included. At
+  most 16 blanks may come on either side of the separator. The value is read
+  as stage 3's first reading reads a quoted value: backslash escapes in a
+  double-quoted value, `''` and apostrophes inside words in a single-quoted
+  one, the 6-character floor, and a value with no clear end runs to the end
+  of its line. After an Authorization name, a `Basic` credential loses its
+  base64 and keeps its scheme, as without a prefix:
+  `{b'authorization': b'Basic …'}` becomes
+  `{b'authorization': b'Basic [REDACTED]'}`, and so does
+  `headers[b"Authorization"] = b"Basic …"`. A byte string with no credential
+  name before it (`data=b'…'`, `print(b'…')`), a name that is not a
+  credential (`{'tokenizer': b'…'}`) and letters that are not a prefix
+  (`x'…'`, `bb'…'`, `ub'…'`) are kept. This reading runs last in stage 3
+  and only replaces more text, so text without such a literal is redacted
+  exactly as before.
 - The password in URL userinfo: `https://admin:…@db.internal/x` becomes
   `https://admin:[REDACTED]@db.internal/x`. A URL with no password is kept.
 
@@ -424,7 +449,9 @@ a `:` and a `curl` word glued to what comes before it or quoted or alone at
 the end of its line, as an argv item is. Its flow-list part runs only on
 text that holds a `:`, a `[` and a `curl` word with a `,` after it, and its
 dict-repr reading only on text that may hold a credential assignment and
-holds both kinds of quote. Its scan for credential names runs
+holds both kinds of quote. Its prefixed-literal reading (#524) runs only
+on text that may hold a credential assignment and holds a `:` or `=`, at
+most 16 blanks and a prefix with a quote after it. Its scan for credential names runs
 only on text that may hold a credential assignment and holds a quote, a
 backslash or an ESC character, and it does not look for the names again:
 the last scan of stage 2 (or of stage 1, when stage 2 is skipped and stage 1
@@ -434,7 +461,10 @@ way, or a name glued to an encoding, and stage 3 reads only those. On the
 benchmark texts of #491 (a large event, JSON tool arguments, a log line and
 a model response) the policy costs within 5% of what it did before #496,
 and within 7% of what it did before #498 on those texts and a Python repr
-of tool arguments.
+of tool arguments. With the prefixed-literal reading (#524) that benchmark's
+realistic mix costs within 2% of what it did before; a workload made only of
+Python dict reprs with bytes values costs about 16% more, about 6
+microseconds an event.
 
 Stage 1 skips its rules the same way (#500). A rule that reads a name runs
 only on text that may hold a credential assignment, the YAML block rule
@@ -484,7 +514,10 @@ before `curl` and before names, JSON and YAML argv lists, and base64 values
 before a closing quote, and (#498) 1 MB and 2 MB runs of YAML flow lists,
 open and closed, of flags and items in one list, of single-quoted and
 escaped-quote items, of `curl` items after other items, and of dict-repr
-values with escaped quotes, glued text and innocent names. Stage 0 is one
+values with escaped quotes, glued text and innocent names, and (#524)
+512 KB and 1 MB runs of prefixed literals: open, short, glued to more
+text, with innocent names, long quoted names, contractions, escaped quotes
+and `Basic` credentials. Stage 0 is one
 pass over the input: it reads each run of bare characters once however many
 names start in it, consumes each nested value it finds, and finds the line
 end it needs once per line. Following the nested values through stage 1 walks
@@ -502,7 +535,9 @@ at most 4096 characters of its value possessively, and consumes a value it
 replaces. Its curl part looks for a JSON array's `]` once and remembers
 it, or that there is none, walks a YAML list's lines once, resumes after
 each command, and looks for an encoding before a glued `curl` word or name
-in a window of 48 characters.
+in a window of 48 characters. The prefixed-literal reading tries each
+separator once, reads the name before it in at most 146 characters, and
+consumes a value it replaces.
 
 Nesting is walked to a bounded depth. A payload too deep to inspect is
 rejected rather than stored unexamined — the policy never stores what it could

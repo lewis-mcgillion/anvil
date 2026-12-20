@@ -2665,3 +2665,167 @@ class TestRedactionIsUnchangedByItsShortcuts:
     ], ids=["empty", "note", "auth", "api-key", "monkey", "mysql-pwd", "pwd"])
     def test_a_key_without_a_part_is_no_credential(self, key, expected):
         assert is_credential_key(key) is expected
+
+
+ISSUE_524_CASES = [
+    ("{'token': 'hunter2secret'}", f"{{'token': '{MARKER}'}}"),
+    ("{'token': b'hunter2secret'}", f"{{'token': b'{MARKER}'}}"),
+    ("{'password': b'hunter2secret'}", f"{{'password': b'{MARKER}'}}"),
+    ("{b'password': b'hunter2secret'}", f"{{b'password': b'{MARKER}'}}"),
+    ("password=b'hunter2secret'", f"password=b'{MARKER}'"),
+    ("settings(password=b'fakepass123')", f"settings(password=b'{MARKER}')"),
+    ("{'api_key': u'hunter2secret'}", f"{{'api_key': u'{MARKER}'}}"),
+    ("{'api_key': f'hunter2secret'}", f"{{'api_key': f'{MARKER}'}}"),
+    ("{'password': r'hunter2secret'}", f"{{'password': r'{MARKER}'}}"),
+    ("{'password': rb'fakepass123', 'token': u'faketoken123'}",
+     f"{{'password': rb'{MARKER}', 'token': u'{MARKER}'}}"),
+    ('{"password": b"hunter2secret"}', f'{{"password": b"{MARKER}"}}'),
+    ("{b'authorization': b'Basic ZmFrZTpmYWtlcGFzcw==', b'x-api-key': b'FAKE-not-a-real-key-123'}",
+     f"{{b'authorization': b'Basic {MARKER}', b'x-api-key': b'{MARKER}'}}"),
+]
+ISSUE_524_IDS = ["control", "token-bytes", "password-bytes", "bytes-key", "named-bytes",
+                 "call-keyword", "unicode-prefix", "f-prefix", "raw-prefix", "two-values",
+                 "double-quoted", "bytes-headers"]
+
+
+class TestPrefixedStringLiterals:
+    """#524: a string prefix (`b`, `r`, `u`, `f`, `rb`, `br`, `fr`, `rf`, any
+    letter case) right before the quote that opens a credential's value is
+    part of the quoting. The prefix and quotes are kept and the value goes."""
+
+    @pytest.mark.parametrize("text, expected", ISSUE_524_CASES, ids=ISSUE_524_IDS)
+    def test_the_value_is_replaced_and_the_prefix_kept(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._redact_values(text) == expected
+        result, redacted = enforce("tool.result", {"output": text, "replay_safe": True})
+        assert result["output"] == expected
+        assert redacted == ["/output"] and result["replay_safe"] is False
+
+    @pytest.mark.parametrize("text, expected", [
+        ("{'token': B'hunter2secret'}", f"{{'token': B'{MARKER}'}}"),
+        ("{'token': BR'hunter2secret'}", f"{{'token': BR'{MARKER}'}}"),
+        ("{'token': Rb'hunter2secret'}", f"{{'token': Rb'{MARKER}'}}"),
+        ("{'token': fR'hunter2secret'}", f"{{'token': fR'{MARKER}'}}"),
+        ("{'token': rF'hunter2secret'}", f"{{'token': rF'{MARKER}'}}"),
+        ("{'token': U\"hunter2secret\"}", f"{{'token': U\"{MARKER}\"}}"),
+        ("password = b'hunter2secret'", f"password = b'{MARKER}'"),
+        ("PGPASSWORD: br'hunter2secret'", f"PGPASSWORD: br'{MARKER}'"),
+        ("{'secret':b'hunter2secret'}", f"{{'secret':b'{MARKER}'}}"),
+        ("Authorization: b'Basic ZmFrZTpmYWtlcGFzcw=='", f"Authorization: b'Basic {MARKER}'"),
+        ('headers[b"Authorization"] = b"Basic ZmFrZTpmYWtlcGFzcw=="',
+         f'headers[b"Authorization"] = b"Basic {MARKER}"'),
+        ("{'Proxy-Authorization': rb'Basic ZmFrZTpmYWtlcGFzcw=='}",
+         f"{{'Proxy-Authorization': rb'Basic {MARKER}'}}"),
+        ("{b'authorization': b'Basic abcd efgh'}", f"{{b'authorization': b'{MARKER}'}}"),
+        ("{'password': b'Basic ZmFrZTpmYWtlcGFzcw=='}", f"{{'password': b'{MARKER}'}}"),
+        ("{'password': b'hunter2secret\nnext line'}", f"{{'password': b'{MARKER}\nnext line'}}"),
+        ("{'password': b'hunter2secret'x, 'a': 1}", f"{{'password': b'{MARKER}"),
+        ("{'password': b\"abc\\\"defghij\"}", f"{{'password': b\"{MARKER}\"}}"),
+    ], ids=["upper-b", "upper-br", "mixed-rb", "mixed-fr", "mixed-rf", "upper-u-double",
+            "spaced-equals", "glued-name", "no-blank", "basic-bare-name", "basic-subscript",
+            "basic-proxy", "basic-with-more", "basic-under-password", "unclosed-line",
+            "glued-after-quote", "escaped-double-quote"])
+    def test_every_prefix_and_reading_is_covered(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._redact_values(text) == expected
+
+    @pytest.mark.parametrize("text", [
+        "{'token': b'abc'}",
+        "password=b'abcde'",
+        "{'tokenizer': b'hunter2secret'}",
+        "{'note': b'hunter2secret'}",
+        "data=b'hunter2secret'",
+        "print(b'hunter2secret', r'C:/x/y', f'{name}x')",
+        "{'token': x'hunter2secret'}",
+        "{'token': bb'hunter2secret'}",
+        "{'token': ub'hunter2secret'}",
+        "{'token': ab'hunter2secret'}",
+        "{'token' b'hunter2secret'}",
+        "{'token\": b'hunter2secret'}",
+        "{'" + "a" * 125 + "key': b'hunter2secret'}",
+        "a" * 125 + "key=b'hunter2secret'",
+        "{'token':" + " " * 17 + "b'hunter2secret'}",
+        "{'Authorization': b'Basic [REDACTED]'}",
+        f"{{'token': b'{MARKER}'}}",
+    ], ids=["short", "short-named", "tokenizer", "innocent-name", "innocent-bytes",
+            "no-names", "not-a-prefix", "doubled-prefix", "u-before-b", "word-before-b",
+            "no-separator", "mismatched-key-quotes", "key-of-129", "name-of-129",
+            "seventeen-blanks", "basic-marker", "marker"])
+    def test_other_text_is_kept(self, text):
+        from anvil_schema import capture_policy as policy
+        assert policy._redact_values(text) == text
+        result, redacted = enforce("tool.result", {"output": text})
+        assert result == {"output": text} and redacted == []
+
+    def test_a_bearer_value_an_earlier_rule_replaced_is_not_changed_again(self):
+        from anvil_schema import capture_policy as policy
+        assert policy._redact_values("{'Authorization': b'Bearer hunter2secret'}") == (
+            f"{{'Authorization': b'{MARKER}'}}")
+
+    @pytest.mark.parametrize("text, expected", [
+        ("{'token': b'x'}", "token"),
+        ("{b'token': b'x'}", "token"),
+        ('{"token": b"x"}', "token"),
+        ("token = b'x'", "token"),
+        ("a.b-c_d=b'x'", "a.b-c_d"),
+        ("{'token'=b'x'}", None),
+        ("{token': b'x'}", None),
+        ("'': b'x'", None),
+        ("{'" + "k" * 128 + "': b'x'}", "k" * 128),
+        ("{'" + "k" * 129 + "': b'x'}", None),
+        ("k" * 128 + "=b'x'", "k" * 128),
+        ("k" * 129 + "=b'x'", None),
+        ("token" + " " * 16 + "=b'x'", "token"),
+        ("token" + " " * 17 + "=b'x'", None),
+        (" =b'x'", None),
+    ], ids=["repr", "bytes-key", "json", "spaced", "name-chars", "quoted-name-equals",
+            "unopened-quote", "empty-quoted", "quoted-128", "quoted-129", "bare-128", "bare-129",
+            "sixteen-blanks", "seventeen-blanks", "no-name"])
+    def test_the_name_before_a_prefixed_literal(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        head = policy._PREFIXED_LITERAL.search(text)
+        assert head is not None
+        assert policy._prefixed_literal_name(text, head.start()) == expected
+
+    def test_text_without_a_prefixed_literal_skips_the_reading(self, monkeypatch):
+        from anvil_schema import capture_policy as policy
+
+        def unreachable(value):
+            raise AssertionError("the prefixed literal reading ran")
+
+        monkeypatch.setattr(policy, "_redact_prefixed_literals", unreachable)
+        assert policy._third_stage("{'password': 'abcdefgh'}", True, None) == (
+            "{'password': 'abcdefgh'}")
+        assert policy._third_stage("password: x'abcdefgh'", True, None) == (
+            "password: x'abcdefgh'")
+        assert policy._third_stage("{'password': b'abcdefgh'}", False, None) == (
+            "{'password': b'abcdefgh'}")
+
+    @pytest.mark.parametrize("text, expected", [
+        ("a: b'x' token=b'hunter2secret' c: b'y'", f"a: b'x' token=b'{MARKER}' c: b'y'"),
+        ("token=b'note=b'hunter2secret'", f"token=b'{MARKER}'"),
+        ("token=b'abc' password=b'hunter2secret'",
+         f"token=b'abc' password=b'{MARKER}'"),
+        (f"{{'token': b'{MARKER}', 'password': b'hunter2secret'}}",
+         f"{{'token': b'{MARKER}', 'password': b'{MARKER}'}}"),
+        ("token=b'password':b'hunter2secret'", f"token=b'{MARKER}':b'{MARKER}'"),
+    ], ids=["innocent-around", "name-inside-value", "short-then-long", "marker-then-value",
+            "head-at-value-end"])
+    def test_each_literal_is_read_once(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._redact_prefixed_literals(text) == expected
+
+    def test_text_without_an_authorization_name_skips_the_basic_reading(self, monkeypatch):
+        from anvil_schema import capture_policy as policy
+
+        class NoSub:
+            def sub(self, *args):
+                raise AssertionError("the Basic reading ran")
+
+        monkeypatch.setattr(policy, "_PREFIXED_BASIC_AUTHORIZATION", NoSub())
+        assert policy._redact_prefixed_literals("auth: b'Basic abcdefgh'") == (
+            f"auth: b'{MARKER}'")
+        assert policy._redact_prefixed_literals("authoriSation: b'Basic abcdefgh'") == (
+            "authoriSation: b'Basic abcdefgh'")
+        assert policy._redact_prefixed_literals("zat: b'Basic abcdefgh'") == (
+            "zat: b'Basic abcdefgh'")
