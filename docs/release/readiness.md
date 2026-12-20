@@ -10,7 +10,7 @@ documented self-hosted environments and three synthetic agent workloads.
 | Self-hosted installs | Fresh startup in two environments with recorded artifacts | No install recorded on main. `scripts/fresh_install_evidence.py` follows the Compose README from nothing and records each step; it needs Docker and has not been run on main (#193) |
 | CI regression path | Baseline passes and deliberate regression fails without secrets | Suite execution, CLI and the Actions example are on main (#69, #70, #71, #190). No `ci_regression` entry is recorded in the matrix (#193) |
 | Isolation | Production network/tool side effects denied under adversarial probes | Runner isolation and fail-closed policies are on main (#45, #83). No `isolation` entry is recorded in the matrix (#193) |
-| Security/operability | TLS/OIDC, backup/restore, budgets and incident tests pass | OIDC, the deployment example and failure drills are on main (#82, #88, #92). Backup/restore evidence runs in CI and asserts recording and projection hashes; suite re-run hashes are not asserted yet |
+| Security/operability | TLS/OIDC, backup/restore, budgets and incident tests pass | OIDC, the deployment example and failure drills are on main (#82, #88, #92). Backup/restore evidence runs in CI and asserts that recording, projection and stored suite-result hashes survive restore; re-running a suite after restore needs the runner |
 | Artifact provenance | Signed artifacts, SBOM and verification | `scripts/release_manifest.py` rejects a manifest without verified signatures and SBOMs (#85, #99). No signed artifact or SBOM is recorded; signing needs the owner's release keys (#193) |
 | Failure drills | All six drills pass with recorded evidence; `scripts/verify_failure_drills.py` accepts the inventory | Executed once at `5be8094` in one container (4 vCPU, 16 GiB, kernel 6.18.44, Ubuntu 24.04.5, Python 3.13.18) on PostgreSQL 16, not 18, with a synthetic runner in place of Docker for cancellation: all six pass and the verifier accepts the inventory. A second environment and PostgreSQL 18 runs remain (#193); see [failure-drills.md](../failure-drills.md) |
 | Benchmarks | Each target in `docs/architecture.md` measured with raw results and hardware | Ingest batch p95, sustained 1000 events/s, SDK hot path, cold seek and comparison each have a harness and a run that meets its target, with raw samples and hardware, in `benchmarks/results/`. All ran in one container, the server-side ones on PostgreSQL 16; a second environment and PostgreSQL 18 runs remain (#193) |
@@ -21,11 +21,17 @@ failure drill outcomes and outstanding issue references. A missing record or
 inconclusive test counts as **not ready**, never as a pass. Re-evaluate only
 after blockers are resolved; do not silently waive a safety gate.
 
-The `backup-restore-evidence` CI job populates PostgreSQL, takes a custom-format
-logical backup using the operator procedure, restores it into a fresh database,
-and compares the recording archive and projection SHA-256 hashes before and
-after restore. Suite re-run hashes are not asserted yet. The job publishes its pass/fail outcome and dump/restore
-timings as the `backup-restore-evidence` artifact.
+The `backup-restore-evidence` CI job applies the migrations, populates
+PostgreSQL with a sealed recording and a suite whose version, finished run and
+evaluated case results point at it, takes a custom-format logical backup using
+the operator procedure, restores it into a fresh database, and compares three
+SHA-256 hashes before and after restore: the recording archive, its projection
+and `suite_hash`. `suite_hash` covers every column of the stored `suites`,
+`suite_versions`, `suite_runs`, suite-run `jobs` and `case_results` rows,
+timestamps included, as ordered rows with sorted keys. It proves stored suite
+results survive restore. It does not re-execute the suite after restore, which
+needs Docker and the runner image. The job publishes its pass/fail outcome,
+the hashes and dump/restore timings as the `backup-restore-evidence` artifact.
 
 After genuine results exist, record six entries (three agent identifiers in
 each of two environment identifiers) with booleans for `capture`, `seal`,
