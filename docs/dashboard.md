@@ -65,8 +65,8 @@ metadata, not untrusted HTML response bodies. A 403 or 404 names the resource
 that failed (run list, run events, comparison, deletion status, recording, live
 updates) and, for 403, the scope its route needs; deletion status needs `admin`.
 A 401 from any request, including the live-update stream, discards the session
-and returns to sign-in. Other failures allow manual retry; there is no automatic
-retry loop. Network and malformed-response errors remain explicit. Project
+and returns to sign-in. Other failures allow manual retry; apart from the recording
+export's reads (below), there is no automatic retry loop. Network and malformed-response errors remain explicit. Project
 responses receive shape checks before entering state.
 
 Each project-page fetch owns an `AbortController`. Effect cleanup aborts requests
@@ -102,10 +102,19 @@ the run row. Changing either filter, or a refresh of the run list, does not stop
 an export: its button stays disabled until the job finishes, and the archive
 downloads or the error is shown. While a filter hides the run, its export status
 or error is listed under "Exports of runs not shown". Leaving the project
-overview stops polling. A 429 or 5xx while polling the job or fetching the
-archive is retried up to five times in a row, honouring `Retry-After` or backing
-off exponentially from one second (each wait capped at 30 seconds); a 401 ends
-the session like any other dashboard request.
+overview stops polling, and an abort clears any pending retry wait. A 429, 5xx
+or network drop while polling the job or fetching the archive is retried up to
+five times in a row (`web/src/export-retry.ts`), following the client rules in
+[the API contract](api-contract.md#retries-and-throttling). Each wait is
+exponential backoff with jitter, between one and two times 1, 2, 4, 8 and 16
+seconds, and never shorter than the server's `Retry-After` (delay-seconds or
+HTTP date). An HTTP-date `Retry-After` is measured against the browser's
+clock, not the server's, so a client clock that is fast shortens that wait (down
+to the jittered backoff) and one that is slow lengthens it; delay-seconds is not
+affected. The consecutive waits of one read add up to at most 300 seconds: a
+`Retry-After` that would pass that bound ends the export with an error that
+says so, instead of retrying early. A 401 ends the session like any other
+dashboard request.
 
 Watching a run refreshes the first page of the run list at most once a second,
 however many frames arrive, and merges it into the runs already loaded. When the

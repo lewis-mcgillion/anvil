@@ -776,6 +776,20 @@ change to any status the server already sends. Clients generated from the
 contract, including the dashboard's types, now see the 503 as a declared
 `Problem` instead of an undeclared response.
 
+## Dashboard export retries follow the client retry rules
+
+The dashboard's recording export now retries its job and archive reads as
+[the API contract](api-contract.md#retries-and-throttling) asks (#508). A
+`Retry-After` is a minimum: it used to be cut to 30 seconds, so a client could
+retry before the server allowed it. Backoff without `Retry-After` is
+exponential with jitter, between one and two times 1, 2, 4, 8 and 16 seconds,
+instead of exactly those values. A network drop is retried like a `429` or
+`5xx`, where it used to fail the export at once. The consecutive waits of one
+read are bounded at 300 seconds in all; a `Retry-After` that would pass that
+bound ends the export with an error saying so, rather than retrying early.
+Only the dashboard changes. The API, wire formats, schemas and stored data are
+unchanged.
+
 ## Run list items omit a missing trace id
 
 `GET /runs` and `GET /projects/{project_id}/runs` (`listRuns`) now omit

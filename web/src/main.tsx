@@ -4,6 +4,7 @@ import { HashRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, us
 import { ApiError, dashboardClient, downloadExportArchive, listProjectRuns, readExportJob, startRecordingExport, listProjects, listRunEvents, readComparison, readDeletion, readDivergences, readRecording, watchRunEvents, type CaptureEvent, type CaptureState, type Comparison, type Deletion, type Divergence, type Project, type Run } from "./client";
 import { captureQualityLabel } from "./capture-quality";
 import { confirmProjectDeletion, type DeleteTarget } from "./destructive-confirm";
+import { EXPORT_POLL_MS, ExportRetryLimitError, pause, withRetry, type RetryDecision } from "./export-retry";
 import { timelineWindow } from "./timeline-window";
 import { timelineBranches } from "./timeline-branches";
 import { validateReplayConfig, type ReplayConfig } from "./reexecution-config";
@@ -246,46 +247,25 @@ function ComparisonInspector({ client, projectId, comparisonId }: {
   </section>;
 }
 
-// Export jobs are polled every EXPORT_POLL_MS. A 429 or 5xx while reading the
-// job or its archive is retried with exponential backoff (or the server's
-// Retry-After), up to EXPORT_RETRIES times in a row, before the export fails.
-const EXPORT_POLL_MS = 500;
-const EXPORT_RETRIES = 5;
-const EXPORT_RETRY_MAX_MS = 30_000;
-
-function pause(milliseconds: number, signal: AbortSignal) {
-  return new Promise<void>((resolve, reject) => {
-    if (signal.aborted) {
-      reject(signal.reason);
-      return;
+// Export jobs are polled every EXPORT_POLL_MS. Reading the job or its archive
+// is retried by withRetry (web/src/export-retry.ts): a 429, 5xx or network drop
+// is retried with jittered exponential backoff, never sooner than Retry-After,
+// up to EXPORT_RETRIES times in a row and within EXPORT_RETRY_BUDGET_MS.
+function exportRetryDecision(signal: AbortSignal) {
+  return (failure: unknown): RetryDecision => {
+    if (failure instanceof ApiError) {
+      return failure.status === 429 || failure.status >= 500 ? { retryAfter: failure.retryAfter } : null;
     }
-    // The listener is removed when the timer fires, so polling does not
-    // accumulate one abort listener per pause.
-    const onAbort = () => { clearTimeout(timer); reject(signal.reason); };
-    const timer = setTimeout(() => { signal.removeEventListener("abort", onAbort); resolve(); }, milliseconds);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-function retryable(failure: unknown): failure is ApiError {
-  return failure instanceof ApiError && (failure.status === 429 || failure.status >= 500);
-}
-
-async function withRetry<T>(signal: AbortSignal, read: () => Promise<T>): Promise<T> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await read();
-    } catch (failure: unknown) {
-      if (!retryable(failure) || attempt >= EXPORT_RETRIES) throw failure;
-      const seconds = Number(failure.retryAfter);
-      const delay = failure.retryAfter && Number.isFinite(seconds) && seconds >= 0
-        ? seconds * 1000 : EXPORT_POLL_MS * 2 ** (attempt + 1);
-      await pause(Math.min(delay, EXPORT_RETRY_MAX_MS), signal);
-    }
-  }
+    // fetch rejects with a TypeError when the network drops; an abort is not one.
+    return failure instanceof TypeError && !signal.aborted ? { retryAfter: null } : null;
+  };
 }
 
 function exportFailure(error: unknown) {
+  if (error instanceof ExportRetryLimitError) {
+    const requestId = error.cause instanceof ApiError ? error.cause.requestId : null;
+    return `Export failed: ${error.message}${requestId ? ` Request ID: ${requestId}` : ""}`;
+  }
   if (error instanceof ApiError) {
     return `Export failed (HTTP ${error.status}).${error.requestId ? ` Request ID: ${error.requestId}` : ""}`;
   }
@@ -325,13 +305,15 @@ function useRecordingExports(client: ReturnType<typeof dashboardClient>, project
       update(runId, { recordingId, status: job.status });
       while (!["succeeded", "failed", "cancelled"].includes(job.status)) {
         await pause(EXPORT_POLL_MS, signal);
-        job = await withRetry(signal, () => readExportJob(client, signal, projectId, accepted.job_id));
+        job = await withRetry(signal, () => readExportJob(client, signal, projectId, accepted.job_id),
+          exportRetryDecision(signal));
         update(runId, { recordingId, status: job.status });
       }
       if (job.status !== "succeeded") {
         throw new Error(job.error || `the export job was ${job.status}.`);
       }
-      const archive = await withRetry(signal, () => downloadExportArchive(client, signal, projectId, accepted.job_id));
+      const archive = await withRetry(signal, () => downloadExportArchive(client, signal, projectId, accepted.job_id),
+        exportRetryDecision(signal));
       const url = URL.createObjectURL(archive);
       const link = document.createElement("a");
       link.href = url;
