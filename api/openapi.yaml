@@ -303,6 +303,22 @@ paths:
         - $ref: '#/components/parameters/RunId'
         - $ref: '#/components/parameters/ProjectIdQuery'
         - $ref: '#/components/parameters/IgnoredIdempotencyKey'
+        - name: delivery
+          in: query
+          required: false
+          description: |
+            Optional report of how the batch reached the server. `spool`
+            means the uploader is draining a crash-recovery spool; the server
+            stores that beside each new event as recovery evidence for
+            `listRunCaptureGaps`. Absent, or any other value, means a live
+            delivery; other values are ignored rather than refused, so a
+            newer client is never rejected for one. It is reporting only and
+            any `capture:write` key can set it: it never changes the stored
+            events, their hashes, how the run seals, its gaps or its replay
+            eligibility. A duplicate keeps the delivery it was first stored
+            with.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -356,6 +372,40 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/EventPage'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
+
+  /runs/{run_id}/capture-gaps:
+    get:
+      tags: [capture]
+      operationId: listRunCaptureGaps
+      summary: |
+        List a run's stored `capture.gap` events with recovery evidence.
+        Read-only reporting: no gap is resolved, hidden or changed, and the
+        run's capture state, seal and replay eligibility do not depend on
+        this. A run with a gap still seals `sealed_incomplete`.
+      security:
+        - bearerAuth: [runs:read]
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - name: project_id
+          in: query
+          required: true
+          schema:
+            $ref: '#/components/schemas/Uuid'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PageLimit'
+      responses:
+        '200':
+          description: Page of capture gaps in stream and sequence order.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaptureGapPage'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1989,6 +2039,58 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Event'
+        next_cursor:
+          type: string
+          nullable: true
+    CaptureGapEvidence:
+      type: object
+      additionalProperties: false
+      required: [event_id, stream_id, sequence, reason, after_sequence, expected_count,
+                 recovery_evidence_events]
+      properties:
+        event_id: { $ref: '#/components/schemas/Uuid' }
+        stream_id: { $ref: '#/components/schemas/Uuid' }
+        sequence:
+          type: integer
+          minimum: 0
+        reason:
+          type: string
+          nullable: true
+          description: The gap's `reason`, or null if the stored payload has none.
+        after_sequence:
+          type: integer
+          nullable: true
+        expected_count:
+          type: integer
+          nullable: true
+          description: Events the uploader believed lost, or null if unknown.
+        recovery_evidence_events:
+          type: integer
+          minimum: 0
+          description: |
+            Evidence of recovery, not proof. The number of events of this
+            gap's stream, other than `capture.gap` markers, that the server
+            stored from batches their uploader reported as a spool drain
+            (`delivery=spool`). A drain renumbers events, so the server cannot
+            tell which events were the lost ones; the count can include
+            events spooled for other reasons, so it can reach
+            `expected_count` while an event is still missing. Uploaders that
+            do not report delivery, and events stored before the server
+            recorded it, count zero. Only `exporter_failure` losses are ever
+            spooled. The count is per stream, not per gap: every gap of the
+            stream reports the same total, including events stored before
+            the gap, so weigh it against the losses of all the stream's
+            gaps, not one. The gap stays, and the run stays
+            `sealed_incomplete`.
+    CaptureGapPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CaptureGapEvidence'
         next_cursor:
           type: string
           nullable: true

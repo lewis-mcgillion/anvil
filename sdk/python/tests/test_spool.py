@@ -311,14 +311,15 @@ class TestRecoveryAndDrain:
         assert spool.status.records == 0
         assert spool.status.drained == 3
         assert len(transport.calls) == 1
-        assert transport.calls[0][0] == f"/runs/{run}/events:batch"
+        assert transport.calls[0][0] == f"/runs/{run}/events:batch?delivery=spool"
 
     def test_a_drain_scopes_batches_to_the_project(self, spool) -> None:
         run, project = uuid7(), uuid7()
         spool.store(event(run))
         transport = _Accepting()
         assert spool.drain(transport, project_id=project) == 1
-        assert transport.calls[0][0] == f"/runs/{run}/events:batch?project_id={project}"
+        assert transport.calls[0][0] == \
+            f"/runs/{run}/events:batch?project_id={project}&delivery=spool"
 
     def test_a_drain_groups_by_run(self, spool) -> None:
         first, second = uuid7(), uuid7()
@@ -344,7 +345,8 @@ class TestRecoveryAndDrain:
             [stored[4]["event_id"]]]
         assert [{e["stream_id"] for e in batch} for batch in batches] == [
             {first}, {second}, {first}]
-        assert {path for path, _, _, _ in transport.calls} == {f"/runs/{run}/events:batch"}
+        assert {path for path, _, _, _ in transport.calls} == {
+            f"/runs/{run}/events:batch?delivery=spool"}
         assert spool.status.records == 0
         assert spool.status.drained == 5
 
@@ -355,7 +357,8 @@ class TestRecoveryAndDrain:
         transport = _Accepting()
         assert spool.drain(transport) == 3
         assert [(path, len(json.loads(body)["events"])) for path, body, _, _ in transport.calls] == [
-            (f"/runs/{one}/events:batch", 2), (f"/runs/{two}/events:batch", 1)]
+            (f"/runs/{one}/events:batch?delivery=spool", 2),
+            (f"/runs/{two}/events:batch?delivery=spool", 1)]
 
     def test_a_stream_batch_is_still_bounded_by_max_batch(self, spool) -> None:
         run, first, second = uuid7(), uuid7(), uuid7()
@@ -1732,3 +1735,47 @@ class TestDrainRenumbersGapMarkers:
         sent = _received(accepting)
         assert [e["sequence"] for e in sent] == [5, 6]
         assert sent[1]["payload"]["after_sequence"] == 2
+
+
+class TestDrainReportsSpoolDelivery:
+    """Issue #514: the server counts drained events as evidence of recovery, never as proof."""
+
+    def test_every_drain_batch_says_it_came_from_the_spool(self, spool) -> None:
+        project, first, second = uuid7(), uuid7(), uuid7()
+        spool.store(event(first))
+        time.sleep(0.002)
+        spool.store(event(second))
+        transport = _Accepting()
+        assert spool.drain(transport, project_id=project) == 2
+        assert [path for path, *_ in transport.calls] == [
+            f"/runs/{first}/events:batch?project_id={project}&delivery=spool",
+            f"/runs/{second}/events:batch?project_id={project}&delivery=spool"]
+
+    def test_the_drain_leaves_the_events_themselves_unchanged(self, spool) -> None:
+        stored = event(uuid7())
+        spool.store(stored)
+        transport = _Accepting()
+        assert spool.drain(transport, project_id=uuid7()) == 1
+        # Delivery is reported beside the events, never inside them, so their
+        # content hashes and the run's seal cannot depend on it.
+        assert _received(transport) == [stored]
+
+    def test_the_exporter_never_reports_a_live_batch_as_spooled(self, tmp_path: Path) -> None:
+        transport = _Accepting()
+        client = AnvilClient(project_id=uuid7(), transport=transport,
+                             spool=SpoolConfig(directory=tmp_path / "spool"))
+        with client.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
+            run.message("user", "hello")
+        client.close()
+        paths = [path for path, *_ in transport.calls]
+        assert paths and all("events:batch" in path for path in paths)
+        assert not any("delivery" in path for path in paths)
+
+    def test_batch_path_adds_the_delivery_only_when_asked(self) -> None:
+        from anvil._transport import batch_path
+        run, project = uuid7(), uuid7()
+        assert batch_path(run, project) == f"/runs/{run}/events:batch?project_id={project}"
+        assert batch_path(run, None) == f"/runs/{run}/events:batch"
+        assert batch_path(run, project, spooled=True) == \
+            f"/runs/{run}/events:batch?project_id={project}&delivery=spool"
+        assert batch_path(run, None, spooled=True) == f"/runs/{run}/events:batch?delivery=spool"

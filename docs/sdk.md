@@ -376,6 +376,19 @@ accepted it, and may never be given it. A gap marker that never reached the
 server is spooled too, so a drained run reports the loss even when the drain
 delivers the events.
 
+A gap is never resolved, not even when a drain delivers every lost event: the
+run keeps its `capture.gap` and seals `sealed_incomplete`. Instead, every drain
+batch reports itself with `delivery=spool`, and the server's
+`GET /runs/{run_id}/capture-gaps` shows, next to each gap's `expected_count`,
+`recovery_evidence_events`: how many events of the gap's stream a spool drain
+stored. That is evidence of recovery, not proof. The drain renumbers, so the
+server cannot tell which events were the lost ones, and the count includes
+events spooled for other reasons, such as ones still queued at `close()`. The
+count is per stream, not per gap: every gap of a stream reports the same total,
+so two outages on one stream share it and it must be weighed against both
+losses together. An
+SDK that predates this reports nothing, so its drains count zero (#514).
+
 ## Compatibility, packaging and verification
 
 The distribution name (`anvil-schema`, at 1.1.0 since it gained the recording modules) and SDK

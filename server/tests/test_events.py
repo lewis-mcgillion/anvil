@@ -150,3 +150,32 @@ def test_server_redaction_is_recorded_in_payload_and_column():
     assert event.payload["redactions"] == ["/api_key"]
     assert event.payload["replay_safe"] is False
     assert event.replay_safe is False
+
+
+def _gap_row(payload, spooled=3):
+    return {"event_id": UUID("0199b167-0000-7000-8000-000000000041"), "stream_id": STREAM,
+            "sequence": 7, "payload": payload, "recovery_evidence_events": spooled}
+
+
+def test_a_capture_gap_resource_reports_spool_delivery_next_to_the_loss():
+    from anvil_server.events import capture_gap_resource
+
+    resource = capture_gap_resource(_gap_row(
+        {"after_sequence": 6, "reason": "exporter_failure", "expected_count": 2,
+         "redactions": [], "replay_safe": False}))
+    assert resource == {
+        "event_id": "0199b167-0000-7000-8000-000000000041", "stream_id": str(STREAM), "sequence": 7,
+        "reason": "exporter_failure", "after_sequence": 6, "expected_count": 2,
+        "recovery_evidence_events": 3}
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"after_sequence": True, "reason": 5, "expected_count": "2"},
+    {"after_sequence": 1.5, "reason": None, "expected_count": [2]},
+], ids=["missing", "wrong-types", "other-types"])
+def test_a_capture_gap_resource_never_guesses_malformed_fields(payload):
+    from anvil_server.events import capture_gap_resource
+
+    resource = capture_gap_resource(_gap_row(payload, spooled=None))
+    assert (resource["reason"], resource["after_sequence"], resource["expected_count"]) == (None, None, None)
+    assert resource["recovery_evidence_events"] == 0

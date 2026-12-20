@@ -189,3 +189,23 @@ class RetentionIndexMigrationContractTests(unittest.TestCase):
         self.assertIn(f"CREATE INDEX runs_retention_unfinished ON runs (project_id, created_at)\n    WHERE {sealed}\n"
                       "      AND finished_at IS NULL;", self.sql)
         self.assertIn("INSERT INTO schema_migrations (version) VALUES ('0018_retention_index')", self.sql)
+
+
+class SpoolDeliveryMigrationContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.sql = (Path(__file__).parents[1] / "migrations" / "0019_spool_delivery.sql").read_text(
+            encoding="utf-8")
+
+    def test_it_only_adds_a_defaulted_column_so_existing_events_read_as_live(self):
+        self.assertTrue(self.sql.startswith("-- Copyright"))
+        self.assertIn("BEGIN;", self.sql)
+        self.assertIn("COMMIT;", self.sql)
+        self.assertIn("ALTER TABLE events ADD COLUMN delivered_from_spool boolean NOT NULL DEFAULT false;",
+                      self.sql)
+        statements = [line for line in self.sql.splitlines() if line and not line.startswith("--")]
+        self.assertEqual(statements, [
+            "BEGIN;",
+            "ALTER TABLE events ADD COLUMN delivered_from_spool boolean NOT NULL DEFAULT false;",
+            "INSERT INTO schema_migrations (version) VALUES ('0019_spool_delivery');",
+            "COMMIT;"])

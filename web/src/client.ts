@@ -64,6 +64,32 @@ export async function listRunEvents(client: ReturnType<typeof dashboardClient>, 
   return data;
 }
 
+export type CaptureGap = components["schemas"]["CaptureGapEvidence"];
+
+function validGap(value: unknown): value is CaptureGap {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const gap = value as Record<string, unknown>;
+  const count = (field: unknown, nullable: boolean) =>
+    (nullable && field === null) || (Number.isSafeInteger(field) && (field as number) >= 0);
+  return typeof gap.event_id === "string" && uuid.test(gap.event_id) &&
+    typeof gap.stream_id === "string" && uuid.test(gap.stream_id) && count(gap.sequence, false) &&
+    (gap.reason === null || typeof gap.reason === "string") &&
+    (gap.after_sequence === null || Number.isSafeInteger(gap.after_sequence)) &&
+    count(gap.expected_count, true) && count(gap.recovery_evidence_events, false);
+}
+
+export async function listRunCaptureGaps(client: ReturnType<typeof dashboardClient>, signal: AbortSignal,
+                                         projectId: string, runId: string) {
+  const { data } = await client.GET("/runs/{run_id}/capture-gaps", {
+    params: { path: { run_id: runId }, query: { project_id: projectId, limit: 500 } }, signal,
+  });
+  if (!data || !Array.isArray(data.items) || !data.items.every(validGap) ||
+      !(data.next_cursor === null || (typeof data.next_cursor === "string" && data.next_cursor.length > 0))) {
+    throw new Error("The API returned an invalid capture gap page.");
+  }
+  return data;
+}
+
 export async function readRecording(client: ReturnType<typeof dashboardClient>, signal: AbortSignal,
                                     projectId: string, recordingId: string): Promise<Recording> {
   const { data } = await client.GET("/recordings/{recording_id}", {

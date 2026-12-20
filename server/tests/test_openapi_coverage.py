@@ -373,3 +373,38 @@ def test_the_served_database_timeout_body_matches_the_published_problem(monkeypa
     body = response.json()
     assert (body["code"], body["detail"]) == ("not_ready", "Database did not answer in time")
     assert schema_errors("Problem", body) == []
+
+
+def test_event_ingest_publishes_its_required_event_batch_body():
+    """The ingest operation keeps the body every SDK sends (review of #528)."""
+    operation = contract()["paths"]["/runs/{run_id}/events:batch"]["post"]
+    assert operation["operationId"] == "ingestEventBatch"
+    body = operation.get("requestBody")
+    assert body is not None, "ingestEventBatch lost its requestBody"
+    assert body["required"] is True
+    assert body["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/EventBatch"}
+
+
+def test_every_component_schema_is_referenced():
+    """An orphaned schema means an edit dropped the reference that used it."""
+    published = contract()
+    text = (Path(__file__).parents[2] / "api/openapi.yaml").read_text()
+    referenced = set(re.findall(r"#/components/schemas/([A-Za-z0-9_]+)", text))
+    orphans = sorted(set(published["components"]["schemas"]) - referenced)
+    assert orphans == [], "Component schemas nothing references: " + repr(orphans)
+
+
+def test_every_served_request_body_is_published():
+    """An operation the service reads a body for must publish that body."""
+    published = contract()["paths"]
+    runtime = app.openapi()["paths"]
+    missing = []
+    for path, operations in published.items():
+        for method, operation in operations.items():
+            if method.lower() not in {"get", "post", "patch", "delete", "put"}:
+                continue
+            served = runtime.get("/v1" + path, {}).get(method.lower(), {})
+            if "requestBody" in served and "requestBody" not in operation:
+                missing.append(f"{method.upper()} {path}")
+    assert missing == [], "Served bodies missing from the contract: " + repr(missing)

@@ -359,6 +359,9 @@ class Spool:
         in the order they were spooled. Each batch is sent with an
         idempotency key and its records deleted only after the server
         acknowledges them, so a crash mid-drain re-sends rather than loses.
+        Every batch reports itself as a spool drain (``delivery=spool``), so
+        the server can show evidence of recovery next to a run's gaps; it
+        changes nothing the server stores about the events or the run.
         When ``project_id`` is given, a batch the server rejects for its
         content (400, 409 or 422) is deleted, counted in ``status.rejected``
         and skipped, so one bad run or stream cannot block the others. Any
@@ -388,8 +391,8 @@ class Spool:
             body = prefix + b",".join(wire for _, wire in batch) + suffix
             rejected = False
             try:
-                response = transport.post(batch_path(run_id, project_id), body, uuid7(),
-                                          scaled_timeout(timeout, timeout_per_mib, len(body)))
+                response = transport.post(batch_path(run_id, project_id, spooled=True), body,
+                                          uuid7(), scaled_timeout(timeout, timeout_per_mib, len(body)))
                 acknowledged(response, len(batch))
             except CaptureRejected:
                 if project_id is None:
