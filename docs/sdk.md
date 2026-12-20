@@ -141,10 +141,11 @@ the SDK's encoding, so the exporter budgets `SERVER_EVENT_OVERHEAD` (64) extra
 bytes per event against both limits. Events within that allowance of 256 KiB
 are dropped with a `size_limit` signal. The event path never waits
 for queue space. Overflow emits a static `CaptureWarning`, increments sticky
-loss counters and reserves out-of-band `capture.gap` evidence. At most
-128 pending stream summaries (or `max_events`, whichever is smaller) are
-retained separately from the data budget. Further losses remain explicit
-in local status even if that bounded control budget is exhausted.
+loss counters and reserves out-of-band `capture.gap` evidence, retained
+separately from the data budget. Each stream that loses an event gets a
+pending marker, however many other streams hold one, and later losses merge
+into it, so the table holds at most one marker per stream. A stream whose
+loss had no marker would reach the server contiguous and seal complete (#518).
 
 The worker sends immutable JSON with an `Idempotency-Key`. Timeouts,
 transport errors, 429 and 5xx retry identical bytes and keys, at most three
@@ -243,10 +244,12 @@ that merged several drops sits at the first. Each record carries the wire
 sequence the exporter would have sent it at, and a marker's `after_sequence`
 names the event just before it. A gap marker whose request fails without a
 refusal is spooled by the worker rather than dropped; one `close()` already
-spooled is not spooled again. Markers hold no payload from the dropped event,
+spooled is not spooled again. If an event batch `close()` already spooled then
+fails, the worker spools the marker it records for it, after that stream's
+other records, so a drain still records the loss (#518). Markers hold no payload from the dropped event,
 only the stream's identifiers, reason and count, so they are as redacted as
 any other record. Spooled markers still count as `pending_gaps`. `close()`
-stays bounded: spooling is local, and at most 128 markers are pending.
+stays bounded: spooling is local, and at most one marker per stream is pending.
 
 ```python
 from pathlib import Path
