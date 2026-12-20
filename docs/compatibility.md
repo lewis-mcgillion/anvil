@@ -839,8 +839,8 @@ credential's value is now part of the quoting: the value is replaced with
 The same holds after a name glued to an encoded line break or ANSI colour
 code (`\napi_key=b'…'`) and in a dict repr encoded inside a JSON string
 (`{\"password\": b\"…\"}`), as it does for those forms without a prefix.
-The reading runs after every other rule (the encoded form right after the
-rule for escaped JSON pairs) and only adds redactions, so text without such a
+The reading runs after every other rule, the JSON-encoded form last of all,
+and only adds redactions, so text without such a
 literal is redacted exactly as before, and nothing the policy
 removed before is kept now. A byte string with no credential name before it,
 such as `data=b'…'`, is kept, and values under 6 characters are still kept.

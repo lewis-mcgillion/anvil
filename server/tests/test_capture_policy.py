@@ -1913,10 +1913,13 @@ class TestPrefixedStringLiterals:
         "\\napi_key=b'",
         "\\u001b[32mapi_key=b'x' ",
         "\\n\\napiKey: rb'hunter2secret",
+        "{\\\"token\\\": b\\\"abc password='x\\\"y' ",
+        "\\\"token\\\": b\\\"" + "a" * 300 + " ",
     ], ids=["named-open", "repr-short", "glued-text", "short-values", "innocent-open",
             "separators", "innocent-repr", "basic-open", "basic-subscript", "long-keys",
             "short-lines", "contractions", "escaped-double-quotes", "json-escaped-open",
-            "json-escaped-pairs", "encoded-break", "ansi-code", "encoded-open"])
+            "json-escaped-pairs", "encoded-break", "ansi-code", "encoded-open",
+            "escaped-value-holds-a-credential", "escaped-long-open"])
     def test_scan_time_scales_linearly_with_input_length(self, unit):
         import time
 

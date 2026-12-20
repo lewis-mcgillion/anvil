@@ -1673,7 +1673,7 @@ class TestTheFirstStageHelpersPinned:
         import functools
         rules = [rule for rule in policy._FIRST_STAGE
                  if isinstance(rule, functools.partial) and rule.func is policy._sub_edits]
-        assert len(rules) == len(policy._FIRST_STAGE) - 5
+        assert len(rules) == len(policy._FIRST_STAGE) - 4
         for rule in rules:
             pattern, replace = rule.args
             text_rule = policy._as_text_rule(rule)
@@ -1686,8 +1686,7 @@ class TestTheFirstStageHelpersPinned:
     def test_an_edit_rule_runs_as_its_edits_applied(self):
         from anvil_schema import capture_policy as policy
         import functools
-        rules = [policy._private_key_edits, policy._curl_user_edits,
-                 policy._escaped_prefixed_edits, policy._yaml_block_edits,
+        rules = [policy._private_key_edits, policy._curl_user_edits, policy._yaml_block_edits,
                  policy._hidden_assignment_edits]
         assert [rule for rule in policy._FIRST_STAGE
                 if not isinstance(rule, functools.partial)] == rules
@@ -2547,8 +2546,7 @@ class TestRedactionIsUnchangedByItsShortcuts:
         assert pointers == case["pointers"]
 
     RULES = ["bearer", "openai", "aws", "github", "slack", "jwt", "private_key", "basic", "curl",
-             "repr", "escaped", "escaped_prefixed", "yaml", "json_pair", "quoted", "bare",
-             "url_password"]
+             "repr", "escaped", "yaml", "json_pair", "quoted", "bare", "url_password"]
     NAMED = ["repr", "escaped", "json_pair", "quoted", "bare"]
 
     @pytest.mark.parametrize("text, expected", [
@@ -2574,13 +2572,10 @@ class TestRedactionIsUnchangedByItsShortcuts:
         ("AUTHORIZATION", ["basic"]),
         ("authoriSation", []),
         ("CURL", ["curl"]),
-        ('{\\"token\\": 1}', ["repr", "escaped", "escaped_prefixed", "json_pair", "quoted",
-                             "bare"]),
-        ('{\\"note\\": 1}', []),
     ], ids=["prose", "curl", "innocent-names", "credential-name", "upper-case-name", "pwd-name",
             "yaml-literal", "yaml-folded", "yaml-without-name", "url", "bearer", "openai", "aws-asia",
             "aws-akia", "github", "not-github", "slack", "jwt", "private-key", "basic",
-            "not-authorization", "upper-case-curl", "escaped-name", "escaped-innocent-name"])
+            "not-authorization", "upper-case-curl"])
     def test_a_first_stage_rule_runs_only_on_text_it_may_change(self, text, expected, monkeypatch):
         from anvil_schema import capture_policy as policy
         ran = []
@@ -2984,3 +2979,80 @@ class TestPrefixedLiteralBounds:
     def test_the_basic_reading_bounds(self, text, expected):
         from anvil_schema import capture_policy as policy
         assert policy._redact_prefixed_literals(text) == expected
+
+
+class TestTheEscapedPrefixedReadingOnlyAdds:
+    """#524 re-review: the JSON-escaped prefixed reading runs last, on the
+    output of every other rule, so it only replaces more text. A credential's
+    value that ends at a `\\"` inside a later credential's value never hides
+    that credential's name from the rules that read it."""
+
+    @pytest.mark.parametrize("inner, expected", [
+        ("{\"token\": b\"abc password='hunter2\"secret99'}",
+         f"{{\"token\": b\"abc password='{MARKER}'}}"),
+        ("{\"token\": b\"abc password: 'hunter2\"secret99'\", \"x\": 1}",
+         f"{{\"token\": b\"{MARKER}\", \"x\": 1}}"),
+        ("{\"note\": b\"abc\", \"token\": b\"x secret='hunter2\"secret99'\"}",
+         f"{{\"note\": b\"abc\", \"token\": b\"{MARKER}\"}}"),
+        ("{\"token\": b\"abc\", \"password\": 'hunter2\"secret99'}",
+         f"{{\"token\": b\"{MARKER}\", \"password\": 'hunter2\"secret99'}}"),
+        ("{\"api_key\": rb\"faketoken123\", \"password\": b\"hunter2secret\", "
+         "\"token\": U\"faketoken456\"}",
+         f"{{\"api_key\": rb\"{MARKER}\", \"password\": b\"{MARKER}\", \"token\": U\"{MARKER}\"}}"),
+        ("{\"token\": b\"faketoken123\", \"note\": b\"x password='a\"bcdefgh99'\"}",
+         f"{{\"token\": b\"{MARKER}\", \"note\": b\"x password='{MARKER}'\"}}"),
+        ("{\"note\": b\"hello\", \"password\": b\"hunter2secret\"}",
+         f"{{\"note\": b\"hello\", \"password\": b\"{MARKER}\"}}"),
+        ("{\"note\": b\"abc password='hunter2\"secret99'\"}",
+         f"{{\"note\": b\"abc password='{MARKER}'\"}}"),
+    ], ids=["review-case", "later-name-in-value", "later-name-after-innocent",
+            "later-value-holds-quote", "three-on-one-line", "credential-then-innocent",
+            "innocent-then-credential", "innocent-holds-credential"])
+    def test_a_later_credential_keeps_its_redaction(self, inner, expected):
+        from anvil_schema import capture_policy as policy
+        text = json.dumps({"output": inner})
+        want = json.dumps({"output": expected})
+        assert policy._redact_values(text) == want
+        result, redacted = enforce("tool.result", {"output": text})
+        assert result["output"] == want and redacted == ["/output"]
+
+    def test_the_review_case_keeps_no_part_of_the_secret(self):
+        text = json.dumps({"output": "{\"token\": b\"abc password='hunter2\"secret99'}"})
+        result, _ = enforce("tool.result", {"output": text})
+        assert "secret99" not in result["output"] and "hunter2" not in result["output"]
+
+    def test_a_settings_call_after_an_escaped_authorization_is_read(self):
+        from anvil_schema import capture_policy as policy
+        text = '\\"Authorization\\":U\\"zz, settings(auth=\'hunter2\\\\\\"secret99\')'
+        assert policy._redact_values(text) == (
+            '\\"Authorization\\":U\\"zz, settings(auth=\'' + MARKER + '\')')
+
+    def test_the_reading_is_not_a_first_stage_rule(self):
+        from anvil_schema import capture_policy as policy
+        assert policy._escaped_prefixed_edits not in policy._FIRST_STAGE
+
+    def test_a_read_value_is_not_read_again_as_a_name(self):
+        from anvil_schema import capture_policy as policy
+        text = '\\"token\\": b\\"password\\": b\\"hunter2secret\\"'
+        assert policy._redact_values(text) == (
+            '\\"token\\": b\\"' + MARKER + '\\": b\\"hunter2secret\\"')
+
+    @pytest.mark.parametrize("length, read", [(200, True), (4096, True), (4097, False)],
+                             ids=["200", "4096", "4097"])
+    def test_a_value_is_read_up_to_4096_characters(self, length, read):
+        from anvil_schema import capture_policy as policy
+        text = '\\"token\\": b\\"' + "a" * length + '\\"'
+        expected = '\\"token\\": b\\"' + MARKER + '\\"' if read else text
+        assert policy._redact_values(text) == expected
+
+    def test_text_without_an_escaped_quote_skips_the_reading(self, monkeypatch):
+        from anvil_schema import capture_policy as policy
+
+        def unreachable(value):
+            raise AssertionError("the escaped prefixed reading ran")
+
+        monkeypatch.setattr(policy, "_escaped_prefixed_edits", unreachable)
+        assert policy._third_stage("{'password': 'abcdefgh'}", True, None) == (
+            "{'password': 'abcdefgh'}")
+        assert policy._third_stage('\\"password\\": b\\"abcdefgh\\"', False, None) == (
+            '\\"password\\": b\\"abcdefgh\\"')

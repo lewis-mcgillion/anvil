@@ -221,7 +221,11 @@ _ESCAPED_QUOTED_ASSIGNMENT = re.compile(
 # an encoded dict repr (`\"password\": b\"…\"`, #524): `b`, `r`, `u`, `f`,
 # `rb`, `br`, `fr`, `rf`, in any letter case. The prefix is kept with the
 # quotes. Only a credential's head is read on (`_escaped_prefixed_edits`), so
-# a value after an innocent name never hides a credential's head.
+# a value after an innocent name never hides a credential's head. The reading
+# runs last in the third stage, on the output of every other rule: a value
+# ends at the first `\"`, which may sit inside a later credential's value, so
+# run earlier its marker could cover that credential's name and hide it from
+# the rules after it.
 _STRING_PREFIX = r"(?:[bBfF][rR]?|[rR][bBfF]?|[uU])"
 _ESCAPED_PREFIXED_HEAD = re.compile(
     rf'\\"(?P<name>{_NAME})\\"\s{{0,16}}:\s{{0,16}}{_STRING_PREFIX}\\"')
@@ -924,7 +928,6 @@ _FIRST_STAGE = (
     _curl_user_edits,
     functools.partial(_sub_edits, _REPR_ASSIGNMENT, _redact_repr_value),
     functools.partial(_sub_edits, _ESCAPED_QUOTED_ASSIGNMENT, _redact_escaped_value),
-    _escaped_prefixed_edits,
     _yaml_block_edits,
     functools.partial(_sub_edits, _QUOTED_ASSIGNMENT, _redact_named),
     functools.partial(_sub_edits, _QUOTED_VALUE_ASSIGNMENT, _redact_quoted_value),
@@ -1499,8 +1502,6 @@ _FIRST_STAGE_GATES = (
     # with `:` or `=` after it.
     _may_hold_credential_assignment,
     _may_hold_credential_assignment,
-    lambda value, lowered: ('\\"' in value
-                            and _may_hold_credential_assignment(value, lowered)),
     lambda value, lowered: (("|" in value or ">" in value)
                             and _may_hold_credential_assignment(value, lowered)),
     _may_hold_credential_assignment,
@@ -1652,9 +1653,11 @@ def _third_stage(value: str, may_match: bool, heads: list[int] | None = None) ->
     commands the first stage does not read (`_late_curl_edits`), then those
     written as a YAML flow list (`_flow_list_edits`, #498), then the strict
     reading of dict-repr values (`_redact_strict_repr_values`, #498), then
-    prefixed string literals (`_redact_prefixed_literals`, #524). Each only
-    replaces more text. The two #498 parts run after the parts before them,
-    and the #524 part last, so each part reads what it read before.
+    prefixed string literals (`_redact_prefixed_literals`, #524), then
+    JSON-escaped pairs with a prefixed value (`_escaped_prefixed_edits`,
+    #524). Each only replaces more text. The two #498 parts run after the
+    parts before them, and the #524 parts last, so each part reads what it
+    read before, and no #524 marker hides text from another rule.
 
     A curl password needs a `curl` word and a `:`, and a flow list a `[` and
     a `curl` item with a `,` after it. The strict reading can only find what
@@ -1664,7 +1667,8 @@ def _third_stage(value: str, may_match: bool, heads: list[int] | None = None) ->
     `_redact_doubled_quote_hidden_assignments` does. A dict-repr value needs
     a `'` around its name and a `"` before its value, and a prefixed
     literal a quote, with a `:` or `=` before its prefix
-    (`_PREFIXED_LITERAL`). Text without them skips each part.
+    (`_PREFIXED_LITERAL`), and an escaped pair a `\\"`. Text without them
+    skips each part.
     """
     if (may_match and (heads is None or heads)
             and ("'" in value or '"' in value or "\\" in value or "\x1b" in value)):
@@ -1678,6 +1682,8 @@ def _third_stage(value: str, may_match: bool, heads: list[int] | None = None) ->
     if (may_match and ("'" in value or '"' in value)
             and _PREFIXED_LITERAL.search(value) is not None):
         value = _redact_prefixed_literals(value)
+    if may_match and '\\"' in value:
+        value = _apply_edits(value, _escaped_prefixed_edits(value))
     return value
 
 

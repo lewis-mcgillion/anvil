@@ -258,13 +258,16 @@ The rules run in stages:
   `\u001b[32mapi_key=b'…'` lose the value too. This reading runs last in
   stage 3 and only replaces more text, so text without such a literal is
   redacted exactly as before. In a dict repr or JSON document encoded inside
-  a JSON string and carried in another string, a rule of stage 1 right after
-  the escaped pair rule (`\"name\": \"…\"`) reads the same pair with a
-  prefix before the value's quote, so `{\"password\": b\"…\"}` becomes
+  a JSON string and carried in another string, the very last reading of
+  stage 3 reads the escaped pair (`\"name\": \"…\"`) with a prefix before
+  the value's quote, so `{\"password\": b\"…\"}` becomes
   `{\"password\": b\"[REDACTED]\"}` and, as without a prefix, any non-empty
-  value is replaced, an Authorization value whole. It reads on only at a
-  credential's name, so a value after an innocent name never hides one. Text
-  without a `\"` skips it. A doubly escaped form
+  value is replaced, an Authorization value whole. Its value ends at the
+  next `\"`, which may sit inside a later credential's value, so it runs
+  after every other rule, on their output, and can only replace more text:
+  it never hides a later credential's name from the rule that reads it. It
+  reads on only at a credential's name, so a value after an innocent name
+  never hides one. Text without a `\"` skips it. A doubly escaped form
   (`\\\"password\\\": b\\\"…\\\"`) is kept, as it is without a prefix.
 
   Limits shared with the same text without a prefix, kept by both: a
@@ -491,9 +494,7 @@ only on such text with a `|` or `>`, and each token pattern only on text
 that holds its fixed start (`sk-`, `AKIA` or `ASIA`, `gh` and its letter
 and `_`, `xox`, `eyJ`, `bearer` in any case). The private-key rule needs
 `PRIVATE KEY-----`, the Basic rule `author` and `zat` in any case, the curl
-rule `curl` in any case, the URL rule `://`, and the rule for escaped
-pairs with a prefixed value (#524) a `\"` in text that may hold a
-credential assignment. A scan for credential
+rule `curl` in any case and the URL rule `://`. A scan for credential
 names, as stage 1's last rule, stage 0, stage 2's last scan and stage 3
 make, no longer stops at every name followed by `:` or `=`: it finds the
 credential name parts in the text in lower case and reads only the names
@@ -559,7 +560,8 @@ it, or that there is none, walks a YAML list's lines once, resumes after
 each command, and looks for an encoding before a glued `curl` word or name
 in a window of 48 characters. The prefixed-literal reading tries each
 separator once, reads the name before it in at most 146 characters, and
-consumes a value it replaces. The escaped prefixed pair rule resumes after
+consumes a value it replaces. The escaped prefixed pair reading, which
+needs a `\"` in text that may hold a credential assignment, resumes after
 an innocent name at its value's quote, and a value holds no `\"`, so it
 reads each value at most twice and consumes one it replaces.
 
