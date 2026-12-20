@@ -63,7 +63,7 @@ engine; a cancelled or failed request does not skip that lifecycle cleanup.
 | 409 | `resume_unavailable` | `Last-Event-ID` is a UUIDv7 that is not a stored event of the watched run. |
 | 413 | `payload_too_large` | A documented size bound was exceeded. |
 | 429 | `throttled` | Quota or rate limit; honor `Retry-After`. |
-| 503 | `not_ready` | Readiness check failed because persistence is unavailable. |
+| 503 | `not_ready` | Readiness check failed because persistence is unavailable; or, on any operation, the database could not be reached or a statement ran past its time limit (`ANVIL_DB_STATEMENT_TIMEOUT_SECONDS`, see [architecture](architecture.md#storage-and-versioning)). A statement cancelled at its limit is rolled back; retry with the original idempotency key. |
 | 500 | `internal` | Unexpected server fault; safe to retry idempotent requests. |
 
 Failures are explicit: any unmatched or ambiguous replay fixture, missing

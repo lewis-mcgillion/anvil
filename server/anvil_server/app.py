@@ -213,24 +213,43 @@ _FILE_ERRORS = (FileNotFoundError, FileExistsError, PermissionError,
                 IsADirectoryError, NotADirectoryError)
 
 
+#: SQLSTATE query_canceled: PostgreSQL ended a statement at its
+#: ``statement_timeout`` (see database.DatabaseLimits).
+_QUERY_CANCELED = "57014"
+
+
+def _causes(error: BaseException):
+    """The error, SQLAlchemy's wrapped driver error and explicit ``raise ... from`` causes.
+
+    Implicit context is not followed: it may be an unrelated earlier error.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        orig = getattr(current, "orig", None)
+        current = orig if isinstance(orig, BaseException) else current.__cause__
+
+
+def database_timed_out(error: BaseException) -> bool:
+    """Whether PostgreSQL cancelled a statement that ran past its time limit."""
+    return any(getattr(cause, "sqlstate", None) == _QUERY_CANCELED for cause in _causes(error))
+
+
 def database_unreachable(error: BaseException) -> bool:
     """Whether a fault means the database could not be reached at all.
 
     Follows SQLAlchemy's wrapped driver error and explicit ``raise ... from``
     causes, but not implicit context, which may be an unrelated earlier error.
     """
-    seen: set[int] = set()
-    current: BaseException | None = error
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
+    for current in _causes(error):
         if isinstance(current, OSError) and not isinstance(current, _FILE_ERRORS):
             return True
         if isinstance(current, DBAPIError) and current.connection_invalidated:
             return True
         if isinstance(current, SQLAlchemyTimeoutError):
             return True
-        orig = getattr(current, "orig", None)
-        current = orig if isinstance(orig, BaseException) else current.__cause__
     return False
 
 
@@ -246,7 +265,10 @@ async def request_context(request: Request, call_next):
     except Exception as error:
         # The detail never names the exception, its SQL or a table: the
         # request id is the client's handle on the logged traceback.
-        if database_unreachable(error):
+        if database_timed_out(error):
+            logger.error("Database statement timed out request_id=%s", request_id, exc_info=error)
+            response = problem(request, 503, "not_ready", "Database did not answer in time")
+        elif database_unreachable(error):
             logger.error("Database unreachable request_id=%s", request_id, exc_info=error)
             response = problem(request, 503, "not_ready", "Database unavailable")
         else:
@@ -300,6 +322,33 @@ async def live():
 # answering; new connections are bounded separately by engine_for.
 READY_TIMEOUT_SECONDS = 4.0
 
+#: Probes past their budget, still releasing their connection. SQLAlchemy gives
+#: a cancelled asyncpg connection up to two seconds to close gracefully, which
+#: the probe's answer must not wait for. Held here so the task is not collected.
+_abandoned_probes: set[asyncio.Task] = set()
+
+
+async def _applied_migrations(engine) -> set[str]:
+    async with engine.connect() as connection:
+        return set((await connection.execute(text("SELECT version FROM schema_migrations"))).scalars())
+
+
+async def _probe(engine) -> set[str]:
+    """Read schema_migrations, answering within READY_TIMEOUT_SECONDS."""
+    probe = asyncio.ensure_future(_applied_migrations(engine))
+    try:
+        done, _ = await asyncio.wait({probe}, timeout=READY_TIMEOUT_SECONDS)
+    except asyncio.CancelledError:
+        probe.cancel()
+        raise
+    if not done:
+        probe.cancel()
+        _abandoned_probes.add(probe)
+        probe.add_done_callback(_abandoned_probes.discard)
+        probe.add_done_callback(lambda task: task.cancelled() or task.exception())
+        raise TimeoutError(f"schema_migrations not read within {READY_TIMEOUT_SECONDS}s")
+    return probe.result()
+
 
 @app.get("/health/ready")
 @app.get("/v1/health/ready")
@@ -311,9 +360,7 @@ async def ready(request: Request):
         logger.error("Readiness: ANVIL_CURSOR_SECRET is unset or shorter than 16 characters")
         return problem(request, 503, "not_ready", "Cursor secret is not configured")
     try:
-        async with asyncio.timeout(READY_TIMEOUT_SECONDS):
-            async with engine.connect() as connection:
-                applied = set((await connection.execute(text("SELECT version FROM schema_migrations"))).scalars())
+        applied = await _probe(engine)
     except Exception as error:
         logger.error("Readiness: cannot read schema_migrations", exc_info=error)
         return problem(request, 503, "not_ready", "Database unavailable")

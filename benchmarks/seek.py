@@ -134,12 +134,13 @@ async def restarter(client: httpx.AsyncClient, command: str) -> Callable[[], Awa
 async def run(api: str, seed: dict, database_url: str, events: int, seeks: int, cold_seeks: int,
               restart_command: str, random_seed: int) -> dict:
     from anvil import AnvilClient
-    from anvil_server.database import engine_for
+    from anvil_server.database import engine_for, worker_database_limits
 
     from benchmarks.workload import CAPTURE_POLICY, record_agent_run, seal
 
     recordings = []
-    engine = engine_for(database_url)
+    # The engine works the seal jobs the way the worker process does, so it uses the worker's limits.
+    engine = engine_for(database_url, worker_database_limits())
     try:
         async with httpx.AsyncClient(base_url=api, timeout=60, headers={
                 "Authorization": f"Bearer {seed['capture_key']}"}) as client:
