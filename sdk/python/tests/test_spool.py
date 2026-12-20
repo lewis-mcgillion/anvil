@@ -1432,6 +1432,272 @@ class TestABatchThatFailsAfterCloseSpooledIt:
         assert Spool(SpoolConfig(directory=tmp_path / "spool")).drain(accepting) == 4
         assert [(e["sequence"], e["type"]) for e in _received(accepting)][-1] == (3, "capture.gap")
 
+    def test_its_late_gap_marker_is_never_spooled_ahead_of_the_batch(self, tmp_path: Path) -> None:
+        # Issue #520: close() spooled the batch with nothing ordering it
+        # against the worker, so the worker's late marker could be written
+        # first; a drain then stored the gap at sequence 0, before run.started.
+        import threading
+
+        from anvil import CaptureIncomplete
+
+        transport = _HoldsEventBatches()
+        client = AnvilClient(project_id=uuid7(), transport=transport,
+                             exporter=ExporterConfig(request_timeout=60.0, max_attempts=1),
+                             spool=SpoolConfig(directory=tmp_path / "spool"),
+                             redaction=RedactionPolicy(allow=("/content",)))
+        exporter, spool = client._exporter, client._exporter._spool
+        store, forced = spool.store, []
+
+        def store_after_the_request_fails(event: dict) -> bool:
+            if not forced:
+                # close() is about to spool the batch. Fail its request now,
+                # and give the worker every chance to spool its late marker
+                # first: wait until it has recorded the loss and let go of
+                # the exporter lock, or found the lock held.
+                forced.append(event["type"])
+                dropped = exporter._dropped
+                transport.never.set()
+
+                def probe() -> None:
+                    if exporter._condition.acquire(blocking=False):
+                        try:
+                            exporter._condition.wait_for(lambda: exporter._dropped > dropped, 5)
+                        finally:
+                            exporter._condition.release()
+
+                prober = threading.Thread(target=probe)
+                prober.start()
+                prober.join()
+            return store(event)
+
+        spool.store = store_after_the_request_fails
+        with client.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
+            assert transport.entered.wait(5)
+            run.message("user", "queued")
+        with pytest.raises(CaptureIncomplete):
+            client.close(0)
+        exporter._thread.join(5)
+        assert not exporter._thread.is_alive()
+        assert forced == ["run.started"]
+        assert _spooled_stream(client.spool) == [
+            (0, "run.started"), (1, "message.created"), (2, "run.completed"), (3, "capture.gap")]
+        accepting = _Accepting()
+        assert Spool(SpoolConfig(directory=tmp_path / "spool")).drain(accepting) == 4
+        assert [(e["sequence"], e["type"]) for e in _received(accepting)] == [
+            (0, "run.started"), (1, "message.created"), (2, "run.completed"), (3, "capture.gap")]
+
+    def test_close_spools_without_holding_the_exporter_lock(self, tmp_path: Path) -> None:
+        # Issue #520 review: close() held the exporter lock for every spool
+        # write, so a concurrent status call waited for all of the disk I/O.
+        import threading
+
+        from anvil import CaptureIncomplete
+
+        transport = _HoldsEventBatches()
+        client = AnvilClient(project_id=uuid7(), transport=transport,
+                             exporter=ExporterConfig(request_timeout=60.0, max_attempts=1),
+                             spool=SpoolConfig(directory=tmp_path / "spool"),
+                             redaction=RedactionPolicy(allow=("/content",)))
+        spool = client._exporter._spool
+        store, seen = spool.store, []
+
+        def store_while_status_is_read(event: dict) -> bool:
+            # Another thread reads status during every write close() makes.
+            reader = threading.Thread(target=lambda: seen.append(client.status.closed))
+            reader.start()
+            reader.join(5)
+            assert not reader.is_alive(), "status waited for close()'s spool write"
+            return store(event)
+
+        spool.store = store_while_status_is_read
+        with client.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
+            assert transport.entered.wait(5)
+            run.message("user", "queued")
+        with pytest.raises(CaptureIncomplete):
+            client.close(0)
+        spool.store = store
+        transport.never.set()
+        client._exporter._thread.join(5)
+        assert not client._exporter._thread.is_alive()
+        assert seen == [True, True, True]
+        assert _spooled_stream(client.spool) == [
+            (0, "run.started"), (1, "message.created"), (2, "run.completed"), (3, "capture.gap")]
+
+    def test_a_second_close_never_spools_the_late_gap_marker_ahead_of_the_batch(
+            self, tmp_path: Path) -> None:
+        # Issue #520 re-review: the worker waited for close()'s writes with
+        # its late marker still pending, so a second, overlapping close()
+        # took the marker and wrote it while the first was writing the batch.
+        import threading
+
+        from anvil import CaptureIncomplete
+
+        transport = _HoldsEventBatches()
+        client = AnvilClient(project_id=uuid7(), transport=transport,
+                             exporter=ExporterConfig(request_timeout=60.0, max_attempts=1),
+                             spool=SpoolConfig(directory=tmp_path / "spool"),
+                             redaction=RedactionPolicy(allow=("/content",)))
+        exporter, spool = client._exporter, client._exporter._spool
+        store, forced, seen, errors = spool.store, [], [], []
+
+        def store_while_a_second_close_runs(event: dict) -> bool:
+            if not forced:
+                # The first close() is about to write the batch. Fail its
+                # request, wait until the worker has recorded the loss and
+                # let go of the lock to wait, then close again meanwhile.
+                forced.append(event["type"])
+                dropped = exporter._dropped
+                transport.never.set()
+                with exporter._condition:
+                    assert exporter._condition.wait_for(lambda: exporter._dropped > dropped, 5)
+
+                def close_again() -> None:
+                    try:
+                        client.close(0)
+                    except CaptureIncomplete as error:
+                        errors.append(error)
+
+                second = threading.Thread(target=close_again)
+                second.start()
+                second.join(5)
+                assert not second.is_alive()
+                # The loss is still counted, pending or spooled, never lost.
+                seen.append(client.status.pending_gaps)
+            return store(event)
+
+        spool.store = store_while_a_second_close_runs
+        with client.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
+            assert transport.entered.wait(5)
+            run.message("user", "queued")
+        with pytest.raises(CaptureIncomplete):
+            client.close(0)
+        exporter._thread.join(5)
+        assert not exporter._thread.is_alive()
+        assert forced == ["run.started"] and len(errors) == 1 and seen == [1]
+        assert _spooled_stream(client.spool) == [
+            (0, "run.started"), (1, "message.created"), (2, "run.completed"), (3, "capture.gap")]
+        assert client.status.pending_gaps == 1
+        assert not exporter._gaps
+        accepting = _Accepting()
+        assert Spool(SpoolConfig(directory=tmp_path / "spool")).drain(accepting) == 4
+        assert [(e["sequence"], e["type"]) for e in _received(accepting)] == [
+            (0, "run.started"), (1, "message.created"), (2, "run.completed"), (3, "capture.gap")]
+
+    def test_close_counts_its_spool_writes_before_it_lets_go_of_the_lock(
+            self, tmp_path: Path) -> None:
+        # Issue #520 review note: if close() let go of the exporter lock
+        # before counting the writes it is about to make, the worker could
+        # find no write under way in that window and spool its late marker
+        # ahead of the batch. Fail the request in exactly that window.
+        import threading
+
+        from anvil import CaptureIncomplete
+
+        transport = _HoldsEventBatches()
+        client = AnvilClient(project_id=uuid7(), transport=transport,
+                             exporter=ExporterConfig(request_timeout=60.0, max_attempts=1),
+                             spool=SpoolConfig(directory=tmp_path / "spool"),
+                             redaction=RedactionPolicy(allow=("/content",)))
+        exporter = client._exporter
+        real, closer, forced = exporter._condition, threading.current_thread(), []
+
+        class _FailsTheRequestWhenCloseLetsGo:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def __enter__(self):
+                return real.__enter__()
+
+            def __exit__(self, *exc):
+                result = real.__exit__(*exc)
+                # close() has just taken the in-flight batch and let go.
+                if (threading.current_thread() is closer and not forced
+                        and exporter._closed and exporter._active and not exporter._in_flight):
+                    forced.append(exporter._spooling)
+                    dropped = exporter._dropped
+                    transport.never.set()
+                    # The worker has recorded the loss, and either waits for
+                    # close()'s writes or has already spooled its marker.
+                    with real:
+                        assert real.wait_for(lambda: exporter._dropped > dropped, 5)
+                return result
+
+        exporter._condition = _FailsTheRequestWhenCloseLetsGo()
+        try:
+            with client.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
+                assert transport.entered.wait(5)
+                run.message("user", "queued")
+            with pytest.raises(CaptureIncomplete):
+                client.close(0)
+            exporter._thread.join(5)
+            assert not exporter._thread.is_alive()
+        finally:
+            exporter._condition = real
+        assert _spooled_stream(client.spool) == [
+            (0, "run.started"), (1, "message.created"), (2, "run.completed"), (3, "capture.gap")]
+        assert forced == [1]
+
+
+class _RefusesTheFirstGapWhileHeld:
+    """Accepts event batches; holds the first ``capture.gap`` batch until released, then refuses it."""
+
+    def __init__(self) -> None:
+        import threading
+
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.received: list[dict] = []
+        self.refused = False
+
+    def post(self, path, body, key, timeout):
+        if path.endswith("/runs"):
+            return Response(201, {}, json.dumps({"id": uuid7()}).encode())
+        events = json.loads(body)["events"]
+        if events[0]["type"] == "capture.gap" and not self.refused:
+            self.refused = True
+            self.entered.set()
+            assert self.release.wait(5)
+            return Response(429, {"Retry-After": "0"}, b"")
+        self.received += events
+        return Response(200, {}, json.dumps({"accepted": len(events), "duplicates": 0}).encode())
+
+
+class TestARefusedGapMarker:
+    @pytest.fixture(autouse=True)
+    def _restore_run_context(self):
+        from anvil._client import _CURRENT, _SCOPE
+
+        current, scope = _CURRENT.set(None), _SCOPE.set(None)
+        yield
+        _SCOPE.reset(scope)
+        _CURRENT.reset(current)
+
+    def test_is_merged_with_the_newer_marker_of_its_stream_and_keeps_its_count(self) -> None:
+        # Review note on #521: a refused marker put back while its stream
+        # dropped more must carry both counts, or the retried marker
+        # understates the loss.
+        from anvil import CaptureIncomplete
+
+        transport = _RefusesTheFirstGapWhileHeld()
+        client = AnvilClient(project_id=uuid7(), transport=transport,
+                             exporter=ExporterConfig(max_attempts=1, max_retry_delay=0.001),
+                             redaction=RedactionPolicy(allow=("/content",)))
+        with client.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
+            client.flush(5)
+            for _ in range(2):
+                run.message("user", "x" * 300_000)
+            # The marker for those two drops is in flight; one more drop now.
+            assert transport.entered.wait(5)
+            run.message("user", "x" * 300_000)
+            transport.release.set()
+            with pytest.raises(CaptureIncomplete):
+                client.flush(5)
+        with pytest.raises(CaptureIncomplete):
+            client.close(5)
+        gaps = [e for e in transport.received if e["type"] == "capture.gap"]
+        assert [gap["payload"]["expected_count"] for gap in gaps] == [3]
+        assert client.status.dropped_events == 3 and client.status.pending_gaps == 0
+
 
 class TestDrainRenumbersGapMarkers:
     def test_a_gap_marker_moved_by_renumbering_keeps_pointing_at_the_event_before_it(

@@ -96,6 +96,41 @@ class _Entry:
     numbered: bool = False
 
 
+class _PendingGap:
+    """A stream's pending ``capture.gap`` marker, kept as its fields alone.
+
+    One is held per stream that has lost an event, so pending-gap memory
+    grows with those streams (#520). The marker event and its wire bytes are
+    built only when the marker is sent or spooled.
+    """
+
+    __slots__ = ("run_id", "stream_id", "event_id", "occurred_at", "trace_id", "span_id",
+                 "invocation_id", "local", "after", "reason", "count", "sequence")
+
+    def __init__(self, event: Event, reason: str, sequence: Sequence) -> None:
+        self.run_id, self.stream_id = event["run_id"], event["stream_id"]
+        self.event_id, self.occurred_at = uuid7(), timestamp()
+        self.trace_id, self.span_id = event["trace_id"], event["span_id"]
+        self.invocation_id = event["invocation_id"]
+        # The marker's local sequence, and the local one of the event before the loss.
+        self.local, self.after = sequence.next(), event["sequence"] - 1
+        self.reason, self.count, self.sequence = reason, 1, sequence
+
+    def entry(self) -> _Entry:
+        """The marker at its local sequence, as the exporter sends or spools it."""
+        event: Event = {
+            "schema_version": "1", "event_id": self.event_id, "run_id": self.run_id,
+            "stream_id": self.stream_id, "sequence": self.local, "type": "capture.gap",
+            "occurred_at": self.occurred_at, "trace_id": self.trace_id, "span_id": self.span_id,
+            "parent_event_ids": [], "invocation_id": self.invocation_id,
+            "payload": {
+                "after_sequence": self.after, "reason": self.reason,
+                "expected_count": self.count, "redactions": [], "replay_safe": False,
+            },
+        }
+        return _Entry(event, encode(event), self.sequence)
+
+
 def _numbered(entry: _Entry) -> Event:
     """``entry``'s event at the next wire sequence of its stream.
 
@@ -162,7 +197,7 @@ class Exporter:
         self._project_id = project_id
         self._condition = threading.Condition()
         self._queue: deque[_Entry] = deque()
-        self._gaps: dict[tuple[str, str], _Entry] = {}
+        self._gaps: dict[tuple[str, str], _PendingGap] = {}
         self._events = self._bytes = self._dropped = self._failed = 0
         # Gap markers close() handed to the spool: still not on the server.
         self._spooled_gaps = 0
@@ -171,6 +206,10 @@ class Exporter:
         # hands it to the spool.
         self._in_flight: list[_Entry] = []
         self._closed = False
+        # close() calls writing the records they took to the spool, outside
+        # the lock; the worker's late marker, taken from _gaps before it
+        # waits, waits for them, so it follows.
+        self._spooling = 0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._work, name="anvil-exporter", daemon=True)
         self._thread.start()
@@ -191,6 +230,7 @@ class Exporter:
         self._in_flight = []
         self._events = self._bytes = self._dropped = self._failed = self._spooled_gaps = 0
         self._active = False
+        self._spooling = 0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._work, name="anvil-exporter", daemon=True)
         if not self._closed:
@@ -205,40 +245,26 @@ class Exporter:
     def _gap(self, event: Event, reason: str, sequence: Sequence) -> None:
         self._dropped += 1
         key = (event["run_id"], event["stream_id"])
-        if key in self._gaps:
-            previous = self._gaps[key].event
-            count = previous["payload"]["expected_count"]
-            if not isinstance(count, int):
-                raise AssertionError("invalid internal gap count")
-            previous["payload"]["expected_count"] = count + 1
-            self._gaps[key] = _Entry(previous, encode(previous), sequence)
+        pending = self._gaps.get(key)
+        if pending is not None:
+            pending.count += 1
         else:
-            # Every stream that loses an event gets a marker, however many
-            # others are pending: without one, its surviving events reach
-            # the server contiguous, and the run seals complete (#518). The
-            # table holds at most one marker per stream.
-            gap: Event = {
-                **event, "event_id": uuid7(), "occurred_at": timestamp(), "sequence": sequence.next(),
-                "type": "capture.gap", "parent_event_ids": [],
-                "payload": {
-                    "after_sequence": event["sequence"] - 1, "reason": reason,
-                    "expected_count": 1, "redactions": [], "replay_safe": False,
-                },
-            }
-            self._gaps[key] = _Entry(gap, encode(gap), sequence)
+            # Every stream that loses an event gets a marker of its own,
+            # however many others are pending: without one, its surviving
+            # events reach the server contiguous, and the run seals complete
+            # (#518). Folding it into another stream's marker would tie its
+            # loss record to that stream's, which the server may reject (#520).
+            self._gaps[key] = _PendingGap(event, reason, sequence)
         self._condition.notify_all()
 
-    def _requeue_gap(self, entry: _Entry) -> None:
+    def _requeue_gap(self, gap: _PendingGap) -> None:
         """Put back a gap marker the server refused, merged into any newer one for its stream."""
-        key = (entry.event["run_id"], entry.event["stream_id"])
+        key = (gap.run_id, gap.stream_id)
         newer = self._gaps.get(key)
         if newer is not None:
-            count, extra = newer.event["payload"]["expected_count"], entry.event["payload"]["expected_count"]
-            if not isinstance(count, int) or not isinstance(extra, int):
-                raise AssertionError("invalid internal gap count")
-            newer.event["payload"]["expected_count"] = count + extra
-            entry = newer
-        self._gaps[key] = entry
+            newer.count += gap.count
+            gap = newer
+        self._gaps[key] = gap
         self._condition.notify_all()
 
     def submit(self, event: Event, sequence: Sequence) -> bool:
@@ -307,11 +333,15 @@ class Exporter:
         ahead of the first queued event of its stream captured after it, or
         after the stream's last event if none was. Without it, a drain would
         deliver the survivors as a complete stream (issue #507).
+
+        The records are taken and numbered under the exporter lock but written
+        outside it, so status, emit and fork never wait for spool I/O. The
+        worker's late marker waits until they are written (#520).
         """
         if self._spool is None:
             return
         with self._condition:
-            gaps = list(self._gaps.values())
+            gaps = [gap.entry() for gap in self._gaps.values()]
             entries = self._in_flight + _in_stream_order(list(self._queue), gaps)
             self._spooled_gaps += len(gaps) + sum(
                 entry.event["type"] == "capture.gap" for entry in self._in_flight)
@@ -325,8 +355,14 @@ class Exporter:
             # either wholly numbered here or not at all. One it numbers after
             # this is never sent: _stop is already set.
             events = [entry.event if entry.numbered else _numbered(entry) for entry in entries]
-        for event in events:
-            self._persist(event)
+            self._spooling += 1
+        try:
+            for event in events:
+                self._persist(event)
+        finally:
+            with self._condition:
+                self._spooling -= 1
+                self._condition.notify_all()
 
     def _persist(self, event: Event) -> None:
         """Best-effort hand-off to the optional crash-recovery spool.
@@ -383,9 +419,10 @@ class Exporter:
                 if self._stop.is_set():
                     return
                 control = not self._queue
+                gap: _PendingGap | None = None
                 if control:
-                    key = next(iter(self._gaps))
-                    entries = [self._gaps.pop(key)]
+                    gap = self._gaps.pop(next(iter(self._gaps)))
+                    entries = [gap.entry()]
                 else:
                     entries = [self._queue.popleft()]
                     size = len(entries[0].wire) + 13 + SERVER_EVENT_OVERHEAD
@@ -438,8 +475,8 @@ class Exporter:
                         # stored with nothing recording the loss (ADR 0003).
                         # Nothing is lost yet, so it is not a failed batch.
                         # One close() already spooled is not queued again.
-                        if unspooled:
-                            self._requeue_gap(entries[0])
+                        if unspooled and gap is not None:
+                            self._requeue_gap(gap)
                         backoff = True
                     elif control:
                         # The server may never have stored the marker, so it
@@ -471,11 +508,18 @@ class Exporter:
                             # close() spooled this batch, and every marker
                             # then pending, before its request failed; nothing
                             # else will spool the marker just recorded for it
-                            # (#518). It follows the stream's spooled events.
+                            # (#518). It follows the stream's spooled events:
+                            # close() may still be writing them (#520). It is
+                            # taken in this same locked block that recorded it,
+                            # so no other close() can spool it while this one
+                            # waits; until written it counts as spooled, so
+                            # status still reports it pending.
                             late = self._gaps.pop((entries[0].event["run_id"],
-                                                   entries[0].event["stream_id"]))
-                            self._persist(_numbered(late))
-                            self._spooled_gaps += 1
+                                                   entries[0].event["stream_id"]), None)
+                            if late is not None:
+                                self._spooled_gaps += 1
+                                self._condition.wait_for(lambda: not self._spooling)
+                                self._persist(_numbered(late.entry()))
                     if not backoff:
                         self._failed += 1
             finally:

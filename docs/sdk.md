@@ -143,9 +143,17 @@ are dropped with a `size_limit` signal. The event path never waits
 for queue space. Overflow emits a static `CaptureWarning`, increments sticky
 loss counters and reserves out-of-band `capture.gap` evidence, retained
 separately from the data budget. Each stream that loses an event gets a
-pending marker, however many other streams hold one, and later losses merge
-into it, so the table holds at most one marker per stream. A stream whose
-loss had no marker would reach the server contiguous and seal complete (#518).
+pending marker of its own, however many other streams hold one, and later
+losses merge into it. A stream whose loss had no marker would reach the server
+contiguous and seal complete (#518). A stream's loss is never folded into
+another stream's marker: the server may reject that stream, and the loss
+would go unrecorded (#520). Pending-gap memory is therefore not capped: it
+grows with the number of streams that have lost events and whose markers are
+not yet sent or spooled, one marker per stream. A pending marker keeps only
+the dropped event's identifiers, its position, reason and count, and is built
+into an event only when it is sent or spooled: about 0.7 KiB per stream
+(measured on CPython 3.13; 2.6 KiB before #520), so about 14 MiB for 20,000
+lossy streams. The table empties as the worker delivers markers.
 
 The worker sends immutable JSON with an `Idempotency-Key`. Timeouts,
 transport errors, 429 and 5xx retry identical bytes and keys, at most three
@@ -246,10 +254,17 @@ names the event just before it. A gap marker whose request fails without a
 refusal is spooled by the worker rather than dropped; one `close()` already
 spooled is not spooled again. If an event batch `close()` already spooled then
 fails, the worker spools the marker it records for it, after that stream's
-other records, so a drain still records the loss (#518). Markers hold no payload from the dropped event,
-only the stream's identifiers, reason and count, so they are as redacted as
-any other record. Spooled markers still count as `pending_gaps`. `close()`
-stays bounded: spooling is local, and at most one marker per stream is pending.
+other records, so a drain still records the loss (#518). `close()` takes its
+records under the exporter lock but writes them outside it, so `status`,
+`emit` and fork never wait for spool I/O; the worker's late marker waits until
+every `close()` has written them, so it always follows the batch (#520). The
+worker takes the marker as it records it, so an overlapping second `close()`
+cannot spool it early; while it waits it still counts as pending. Markers
+hold no payload from the dropped event, only the stream's identifiers, reason
+and count, so they are as redacted as any other record. Spooled markers still
+count as `pending_gaps`. `close()` stays bounded by the work it has: spooling
+is local, at most one marker per stream is pending, and `close(timeout)` does
+not bound the spool writes themselves.
 
 ```python
 from pathlib import Path

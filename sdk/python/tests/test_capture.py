@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -301,8 +302,10 @@ def test_overflow_is_nonblocking_bounded_and_emits_gap() -> None:
 @pytest.mark.parametrize(("config", "streams"), [
     (ExporterConfig(max_events=1, max_bytes=1, request_timeout=10), 3),
     (ExporterConfig(max_bytes=1, request_timeout=10), 130),
-], ids=["max-events-1", "130-streams"])
-def test_every_stream_that_drops_an_event_gets_a_gap_marker(config, streams) -> None:
+    # Past the 1024 streams the reverted fold allowed their own marker (#520).
+    (ExporterConfig(max_bytes=1, request_timeout=10), 1100),
+], ids=["max-events-1", "130-streams", "1100-streams"])
+def test_every_stream_that_drops_an_event_gets_a_gap_marker(config, streams, restore_run_context) -> None:
     """Issue #518: once other streams hold pending markers, a further stream's drop still gets one.
 
     Without its marker the stream's surviving events are contiguous on the
@@ -329,6 +332,79 @@ def test_every_stream_that_drops_an_event_gets_a_gap_marker(config, streams) -> 
     assert {e["payload"]["reason"] for e in gaps} == {"buffer_overflow"}
     assert sum(e["payload"]["expected_count"] for e in gaps) == sdk.status.dropped_events == 2 * streams
     assert sdk.status.pending_gaps == 0
+
+
+@pytest.fixture
+def restore_run_context():
+    """Leave the anvil_run and anvil_scope contextvars as the test found them."""
+    from anvil._client import _CURRENT, _SCOPE
+
+    current, scope = _CURRENT.set(None), _SCOPE.set(None)
+    yield
+    _SCOPE.reset(scope)
+    _CURRENT.reset(current)
+
+
+class _HoldsEveryBatch:
+    """Holds every request, so the first event stays in flight and later ones overflow."""
+
+    def __init__(self) -> None:
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def post(self, path: str, body: bytes, idempotency_key: str, timeout: float) -> Response:
+        self.entered.set()
+        self.release.wait(timeout)
+        raise CaptureError("test transport timeout")
+
+
+def _dropped_event(run_id: str, stream_id: str) -> dict:
+    return {
+        "schema_version": "1", "event_id": uuid7(), "run_id": run_id, "stream_id": stream_id,
+        "sequence": 0, "type": "run.started", "occurred_at": "2026-01-01T00:00:00.000Z",
+        "trace_id": uuid.uuid4().hex, "span_id": uuid.uuid4().hex[:16], "parent_event_ids": [],
+        "invocation_id": uuid7(), "payload": {"agent_name": "agent", "adapter": None, "adapter_version": None},
+    }
+
+
+def test_a_pending_gap_marker_holds_only_its_own_fields(restore_run_context) -> None:
+    """Issue #520: pending-gap memory grows with lossy streams, so each marker is small.
+
+    A pending marker keeps the dropped event's identifiers, its position, its
+    reason and its count, and is built into an event only when it is sent or
+    spooled: it holds no event dict and no wire bytes.
+    """
+    import gc
+    import tracemalloc
+
+    from anvil._exporter import Exporter, _PendingGap
+    from anvil._types import Sequence
+
+    transport = _HoldsEveryBatch()
+    exporter = Exporter(transport, ExporterConfig(max_events=1, request_timeout=10, max_attempts=1))
+    try:
+        assert exporter.submit(_dropped_event(uuid7(), uuid7()), Sequence())
+        assert transport.entered.wait(5)
+        streams = [(uuid7(), uuid7(), Sequence()) for _ in range(2000)]
+        gc.collect()
+        tracemalloc.start()
+        try:
+            before = tracemalloc.get_traced_memory()[0]
+            for run_id, stream_id, sequence in streams:
+                assert not exporter.submit(_dropped_event(run_id, stream_id), sequence)
+            gc.collect()
+            per_stream = (tracemalloc.get_traced_memory()[0] - before) / len(streams)
+        finally:
+            tracemalloc.stop()
+        assert len(exporter._gaps) == len(streams)
+        for marker in exporter._gaps.values():
+            assert type(marker) is _PendingGap and not hasattr(marker, "__dict__")
+            assert {type(getattr(marker, name)) for name in _PendingGap.__slots__} <= {str, int, Sequence}
+        # About 2.6 KiB each when a marker held a built event and its wire bytes.
+        assert per_stream < 1024, per_stream
+    finally:
+        transport.release.set()
+        with contextlib.suppress(CaptureIncomplete):
+            exporter.close(5)
 
 
 def test_size_limit_gap_and_byte_limit() -> None:

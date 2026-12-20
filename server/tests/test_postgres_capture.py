@@ -419,6 +419,10 @@ async def test_spool_drain_sends_each_stream_of_a_run_in_its_own_batch(
             two.message("user", f"second {index}")
     with pytest.raises(CaptureIncomplete):
         sdk.close(timeout=1)
+    # A batch close() spooled may fail after it returns; the worker then
+    # spools its marker, after close()'s records (#518, #520).
+    sdk._exporter._thread.join(10)
+    assert not sdk._exporter._thread.is_alive()
     # Eight events, and each stream's capture.gap markers, which failed to
     # send too and are spooled rather than dropped (#507).
     spooled = sdk.spool.status.records
@@ -623,6 +627,62 @@ async def test_a_drop_while_another_runs_marker_is_pending_never_seals_complete(
         "second after"]
     assert [(row["event_type"], row["payload"].get("reason")) for row in rows
             if row["event_type"] == "capture.gap"] == [("capture.gap", "buffer_overflow")]
+
+
+@pytest.mark.asyncio
+async def test_a_stream_keeps_its_own_gap_when_the_server_rejects_another_streams(
+        engine, monkeypatch):
+    # Issue #520 review: a stream's drop folded into another stream's pending
+    # marker was lost when the server rejected that marker, and the run
+    # sealed complete. Every stream that drops an event keeps its own marker.
+    capture = await _key(engine, ["capture:write"])
+    monkeypatch.setenv("ANVIL_DATABASE_URL", os.environ["ANVIL_TEST_DATABASE_URL"])
+    monkeypatch.setenv("ANVIL_CURSOR_SECRET", CURSOR_SECRET.decode())
+    run_id, first = await create_run(engine, PROJECT, agent_name="gap-agent", adapter="x",
+                                     adapter_version="1", trace_id="0" * 32)
+    # The server knows no such stream, so it rejects every event of it.
+    unknown = new_uuid7()
+
+    def capture_both(endpoint):
+        transport = _HoldsContent(HTTPTransport(endpoint, capture), "held")
+        sdk = AnvilClient(project_id=str(PROJECT), transport=transport,
+                          redaction=RedactionPolicy(allow=("/content",)),
+                          exporter=ExporterConfig(max_events=1, request_timeout=10.0, max_attempts=1))
+        with sdk.run("gap-agent", run_id=str(run_id), stream_id=str(first)) as one:
+            sdk.flush(timeout=10)
+            with sdk.run("gap-agent", run_id=str(run_id), stream_id=str(unknown)) as two:
+                with pytest.raises(CaptureIncomplete):
+                    sdk.flush(timeout=10)
+                one.message("user", "held")
+                assert transport.entered.wait(10)
+                # The queue is full. The unknown stream drops an event first,
+                # then the known one: each keeps a marker of its own.
+                two.message("user", "unknown lost")
+                one.message("user", "first lost")
+                assert sorted(sdk._exporter._gaps) == sorted(
+                    [(str(run_id), str(first)), (str(run_id), str(unknown))])
+                transport.release.set()
+                with pytest.raises(CaptureIncomplete):
+                    sdk.flush(timeout=10)
+            with pytest.raises(CaptureIncomplete):
+                sdk.flush(timeout=10)
+        with pytest.raises(CaptureIncomplete):
+            sdk.close(timeout=10)
+
+    with LiveServer(app) as endpoint:
+        await asyncio.to_thread(capture_both, endpoint)
+    async with project_connection(engine, PROJECT) as connection:
+        rows = (await connection.execute(text("""
+            SELECT stream_id, sequence, event_type, payload FROM events
+            WHERE run_id = :run AND project_id = :project ORDER BY stream_id, sequence
+        """), {"run": run_id, "project": PROJECT})).mappings().all()
+    assert {row["stream_id"] for row in rows} == {first}
+    assert [(row["sequence"], row["event_type"], row["payload"].get("content"),
+             row["payload"].get("reason")) for row in rows] == [
+        (0, "run.started", None, None), (1, "message.created", "held", None),
+        (2, "capture.gap", None, "buffer_overflow"), (3, "run.completed", None, None)]
+    sealed = await seal_run(engine, PROJECT, run_id, acknowledge_incomplete=True)
+    assert sealed["manifest"]["capture_completeness"] == "sealed_incomplete"
 
 
 async def _project(engine, scopes=("capture:write",)):
