@@ -37,7 +37,7 @@ remain absent. This proves these hook boundaries for this pinned version,
 
 ## Passive capture
 
-Install the SDK beside the adapter (the `sdk` extra pins `anvil-schema`), then
+Install the SDK beside the adapter (the `sdk` extra requires `anvil-schema>=1.1.0,<2`), then
 send the plugin's events through an active SDK run with `SDKSink`:
 
 ```python

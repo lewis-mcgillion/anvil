@@ -63,7 +63,7 @@ engine; a cancelled or failed request does not skip that lifecycle cleanup.
 | 409 | `resume_unavailable` | `Last-Event-ID` is a UUIDv7 that is not a stored event of the watched run. |
 | 413 | `payload_too_large` | A documented size bound was exceeded. |
 | 429 | `throttled` | Quota or rate limit; honor `Retry-After`. |
-| 503 | `not_ready` | Readiness check failed because persistence is unavailable. |
+| 503 | `not_ready` | Readiness check failed because persistence is unavailable; or, on any operation, the database could not be reached or a statement ran past its time limit (`ANVIL_DB_STATEMENT_TIMEOUT_SECONDS`, see [architecture](architecture.md#storage-and-versioning)). A statement cancelled at its limit is rolled back; retry with the original idempotency key. `api/openapi.yaml` declares this as the shared `DatabaseUnavailable` response on every operation except `liveness` and `createProject`, which never open a database connection. |
 | 500 | `internal` | Unexpected server fault; safe to retry idempotent requests. |
 
 Failures are explicit: any unmatched or ambiguous replay fixture, missing
@@ -137,6 +137,16 @@ the old key; secrets are only returned when created.
   replayed key returns the original result without repeating side effects.
 - `409` means a real conflict (payload mismatch, conflicting event, state
   transition). Do not retry unchanged.
+
+## Run metadata
+
+`Run.agent_name`, `Run.adapter` and `Run.adapter_version` are always present
+and are either a string or `null`. `null` means the run carries no such
+metadata: it was written before migration `0003_run_metadata`, imported from
+an archive whose events name no agent, or inserted without them. The server
+never substitutes a placeholder, so a client must not read `null` as an agent
+or adapter name. `createRun` still requires all three, so runs captured
+through the API always have them.
 
 ## Pagination and event notifications
 

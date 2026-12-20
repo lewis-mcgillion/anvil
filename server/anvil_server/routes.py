@@ -28,7 +28,7 @@ from .bundles import (MAX_ARTIFACT, MAX_BUNDLE, export_bundle, validate_artifact
 from .identifiers import new_uuid7
 from .database import project_connection
 from .events import (Conflict, is_unique_violation, EVENT_TYPES, Event, MAX_RUN_BYTES, PayloadTooLarge, RunNotFound,
-                     require_storable, stored_event, event_resource)
+                     require_storable, stored_event, event_resource, capture_gap_resource)
 from .repositories import RunRepository, run_resource
 from .jobs import JobQueue, LeaseLost, cancellation_resource, job_resource
 from .metric_labels import resource_gauge
@@ -263,14 +263,7 @@ async def list_project_runs(request: Request, project_id: UUID, limit: int = 100
         """), {"project": project_id, "after": str(after) if after else None,
                "execution": execution_state, "capture": capture_state, "label": checkpoint_label,
                "limit": limit + 1})).mappings().all()
-    items = [{"id": str(row["id"]), "project_id": str(row["project_id"]),
-              "capture_state": row["capture_status"], "execution_state": row["execution_outcome"],
-              "agent_name": row["agent_name"], "adapter": row["adapter"],
-              "adapter_version": row["adapter_version"], "trace_id": row["trace_id"],
-              "started_at": (row["started_at"] or row["created_at"]).isoformat(),
-              "ended_at": row["finished_at"].isoformat() if row["finished_at"] else None,
-              "recording_id": str(row["recording_id"]) if row["recording_id"] else None}
-             for row in rows[:limit]]
+    items = [run_resource(row) for row in rows[:limit]]
     next_cursor = codec.encode("runs", str(project_id), str(rows[limit - 1]["id"]), filters) if len(rows) > limit else None
     return {"items": items, "next_cursor": next_cursor}
 
@@ -420,7 +413,8 @@ async def open_run(request: Request, project_id: UUID, payload: RunCreate):
 
 
 @router.post("/projects/{project_id}/runs/{run_id}/events:batch")
-async def ingest_events(request: Request, project_id: UUID, run_id: UUID, payload: EventBatch):
+async def ingest_events(request: Request, project_id: UUID, run_id: UUID, payload: EventBatch,
+                        delivery: str | None = None):
     engine, error = await scoped(request, project_id, "capture:write")
     if error is not None:
         return error
@@ -428,8 +422,10 @@ async def ingest_events(request: Request, project_id: UUID, run_id: UUID, payloa
     if len(streams) != 1:
         return failure(request, 400, "invalid_request")
     try:
+        # Only "spool" means anything; other values are ignored rather than
+        # refused, so a drain from a newer SDK is never rejected for them.
         return await ingest(engine, project_id, run_id, next(iter(streams)), payload.events,
-                            capture_limits_for(request))
+                            capture_limits_for(request), from_spool=delivery == "spool")
     except Throttled as throttle:
         return throttled(request, throttle)
     except RunNotFound:
@@ -444,10 +440,10 @@ async def ingest_events(request: Request, project_id: UUID, run_id: UUID, payloa
 
 @router.post("/runs/{run_id}/events:batch")
 async def ingest_run_events(request: Request, run_id: UUID, payload: EventBatch,
-                            project_id: UUID | None = None):
+                            project_id: UUID | None = None, delivery: str | None = None):
     if project_id is None:
         return failure(request, 400, "invalid_request")
-    return await ingest_events(request, project_id, run_id, payload)
+    return await ingest_events(request, project_id, run_id, payload, delivery)
 
 
 @router.post("/projects/{project_id}/runs/{run_id}:seal", status_code=202)
@@ -956,6 +952,69 @@ async def list_run_events(request: Request, run_id: UUID, project_id: UUID | Non
     if project_id is None:
         return failure(request, 400, "invalid_request")
     return await list_events(request, project_id, run_id, limit, cursor, stream_id, type)
+
+
+@router.get("/projects/{project_id}/runs/{run_id}/capture-gaps")
+async def list_capture_gaps(request: Request, project_id: UUID, run_id: UUID, limit: int = 100,
+                            cursor: str | None = None):
+    """A run's capture gaps, each with the spool delivery evidence of its stream (#514).
+
+    Read-only reporting: no gap is resolved, hidden or changed, and the run's
+    capture status, seal and replay eligibility do not depend on it.
+    """
+    engine, error = await scoped(request, project_id, "runs:read")
+    if error is not None:
+        return error
+    if limit < 1 or limit > 500:
+        return failure(request, 400, "invalid_request")
+    secret = getattr(request.app.state, "cursor_secret", None)
+    if secret is None:
+        return failure(request, 503, "not_ready")
+    codec, filters = CursorCodec(secret), {"run": str(run_id)}
+    try:
+        if cursor == "":
+            return failure(request, 400, "invalid_request")
+        after = (json.loads(codec.decode(cursor, "capture-gaps", str(project_id), filters))
+                 if cursor is not None else None)
+        position = event_cursor_position(after) if after is not None else None
+    except (ValueError, TypeError):
+        return failure(request, 400, "invalid_cursor")
+    async with project_connection(engine, project_id) as connection:
+        run_exists = (await connection.execute(text("""
+            SELECT 1 FROM runs WHERE project_id = :project AND id = :run
+        """), {"project": project_id, "run": run_id})).scalar_one_or_none()
+        if run_exists is None:
+            return failure(request, 404, "not_found")
+        rows = (await connection.execute(text("""
+            WITH spooled AS (
+                SELECT stream_id, count(*) AS delivered FROM events
+                WHERE project_id = :project AND run_id = :run AND delivered_from_spool
+                  AND event_type <> 'capture.gap'
+                GROUP BY stream_id)
+            SELECT gap.event_id, gap.stream_id, gap.sequence, gap.payload,
+                   COALESCE(spooled.delivered, 0) AS recovery_evidence_events
+            FROM events gap LEFT JOIN spooled ON spooled.stream_id = gap.stream_id
+            WHERE gap.project_id = :project AND gap.run_id = :run AND gap.event_type = 'capture.gap'
+              AND (:first OR (gap.stream_id, gap.sequence, gap.event_id) >
+                   (CAST(:stream AS uuid), :sequence, CAST(:event AS uuid)))
+            ORDER BY gap.stream_id, gap.sequence, gap.event_id LIMIT :limit
+        """), {"project": project_id, "run": run_id, "first": position is None,
+               "stream": position[0] if position else None,
+               "sequence": position[1] if position else -1,
+               "event": position[2] if position else None, "limit": limit + 1})).mappings().all()
+    last = rows[limit - 1] if len(rows) > limit else None
+    return {"items": [capture_gap_resource(row) for row in rows[:limit]],
+            "next_cursor": codec.encode("capture-gaps", str(project_id), json.dumps(
+                [str(last["stream_id"]), last["sequence"], str(last["event_id"])]), filters)
+            if last is not None else None}
+
+
+@router.get("/runs/{run_id}/capture-gaps")
+async def list_run_capture_gaps(request: Request, run_id: UUID, project_id: UUID | None = None,
+                                limit: int = 100, cursor: str | None = None):
+    if project_id is None:
+        return failure(request, 400, "invalid_request")
+    return await list_capture_gaps(request, project_id, run_id, limit, cursor)
 
 
 @router.get("/projects/{project_id}/runs/{run_id}/watch")

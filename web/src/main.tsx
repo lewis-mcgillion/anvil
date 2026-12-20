@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { HashRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
-import { ApiError, dashboardClient, downloadExportArchive, listProjectRuns, readExportJob, startRecordingExport, listProjects, listRunEvents, readComparison, readDeletion, readDivergences, readRecording, watchRunEvents, type CaptureEvent, type CaptureState, type Comparison, type Deletion, type Divergence, type Project, type Run } from "./client";
+import { ApiError, dashboardClient, downloadExportArchive, listProjectRuns, readExportJob, startRecordingExport, listProjects, listRunCaptureGaps, listRunEvents, readComparison, readDeletion, readDivergences, readRecording, runAgentLabel, watchRunEvents, type CaptureEvent, type CaptureGap, type CaptureState, type Comparison, type Deletion, type Divergence, type Project, type Run } from "./client";
 import { captureQualityLabel } from "./capture-quality";
+import { gapRecovery, gapRecoveryLabel } from "./capture-gaps";
 import { confirmProjectDeletion, type DeleteTarget } from "./destructive-confirm";
+import { EXPORT_POLL_MS, ExportRetryLimitError, pause, withRetry, type RetryDecision } from "./export-retry";
 import { timelineWindow } from "./timeline-window";
 import { timelineBranches } from "./timeline-branches";
 import { validateReplayConfig, type ReplayConfig } from "./reexecution-config";
@@ -51,6 +53,38 @@ function Page({ title, children }: React.PropsWithChildren<{ title: string }>) {
     heading.current?.focus();
   }, [title, location.pathname]);
   return <><h1 ref={heading} tabIndex={-1}>{title}</h1>{children}</>;
+}
+
+// Read-only: a recovered outage is told apart from real loss, and every gap
+// still marks the capture incomplete (issue #514).
+function CaptureGaps({ client, projectId, runId }: { client: ReturnType<typeof dashboardClient>; projectId: string; runId: string }) {
+  const [gaps, setGaps] = useState<CaptureGap[]>();
+  const [more, setMore] = useState(false);
+  const [error, setError] = useState<string>();
+  useEffect(() => {
+    const controller = new AbortController();
+    listRunCaptureGaps(client, controller.signal, projectId, runId).then((page) => {
+      if (controller.signal.aborted) return;
+      setGaps(page.items);
+      setMore(page.next_cursor !== null);
+    }).catch((failure: unknown) => {
+      if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Capture gaps unavailable");
+    });
+    return () => controller.abort();
+  }, [client, projectId, runId]);
+  return <section aria-label="Capture gaps">
+    <h3>Capture gaps</h3>
+    <p role="note">Spool deliveries are evidence of recovery, not proof: a drain renumbers events, so the
+      server cannot tell which were the lost ones. The count is per stream, shared by every gap of the
+      stream, so it is weighed against all of the stream's outages shown here. A run with any gap stays incomplete.</p>
+    {error && <p>Capture gaps unavailable: {error}</p>}
+    {gaps && gaps.length === 0 && <p>No capture gaps are stored for this run.</p>}
+    {gaps && gaps.length > 0 && <ul>{gaps.map((gap) => <li key={gap.event_id} data-recovery={gapRecovery(gap, gaps)}
+      className={`capture-gap capture-gap-${gapRecovery(gap, gaps)}`}>
+      Stream {gap.stream_id}, sequence {gap.sequence}, {gap.reason ?? "unknown reason"}: {gapRecoveryLabel(gap, gaps)}
+    </li>)}</ul>}
+    {more && <p>More capture gaps exist than are shown.</p>}
+  </section>;
 }
 
 function EventInspector({ client, projectId, runId }: { client: ReturnType<typeof dashboardClient>; projectId: string; runId: string }) {
@@ -137,6 +171,7 @@ function EventInspector({ client, projectId, runId }: { client: ReturnType<typeo
   const activePosition = filtered.findIndex((event) => event.event_id === selected);
   return <section ref={inspector} tabIndex={-1} aria-label="Read-only event inspector">
     <p>Events are read-only. Playback and seeking never execute agents, models or tools.</p>
+    <CaptureGaps client={client} projectId={projectId} runId={runId} />
     <h3>Observed causal branches</h3>
     <p role="note">Only loaded events are analyzed. Missing parent references may be on unloaded pages;
       this view does not establish capture completeness or replay eligibility.</p>
@@ -246,46 +281,25 @@ function ComparisonInspector({ client, projectId, comparisonId }: {
   </section>;
 }
 
-// Export jobs are polled every EXPORT_POLL_MS. A 429 or 5xx while reading the
-// job or its archive is retried with exponential backoff (or the server's
-// Retry-After), up to EXPORT_RETRIES times in a row, before the export fails.
-const EXPORT_POLL_MS = 500;
-const EXPORT_RETRIES = 5;
-const EXPORT_RETRY_MAX_MS = 30_000;
-
-function pause(milliseconds: number, signal: AbortSignal) {
-  return new Promise<void>((resolve, reject) => {
-    if (signal.aborted) {
-      reject(signal.reason);
-      return;
+// Export jobs are polled every EXPORT_POLL_MS. Reading the job or its archive
+// is retried by withRetry (web/src/export-retry.ts): a 429, 5xx or network drop
+// is retried with jittered exponential backoff, never sooner than Retry-After,
+// up to EXPORT_RETRIES times in a row and within EXPORT_RETRY_BUDGET_MS.
+function exportRetryDecision(signal: AbortSignal) {
+  return (failure: unknown): RetryDecision => {
+    if (failure instanceof ApiError) {
+      return failure.status === 429 || failure.status >= 500 ? { retryAfter: failure.retryAfter } : null;
     }
-    // The listener is removed when the timer fires, so polling does not
-    // accumulate one abort listener per pause.
-    const onAbort = () => { clearTimeout(timer); reject(signal.reason); };
-    const timer = setTimeout(() => { signal.removeEventListener("abort", onAbort); resolve(); }, milliseconds);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-function retryable(failure: unknown): failure is ApiError {
-  return failure instanceof ApiError && (failure.status === 429 || failure.status >= 500);
-}
-
-async function withRetry<T>(signal: AbortSignal, read: () => Promise<T>): Promise<T> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await read();
-    } catch (failure: unknown) {
-      if (!retryable(failure) || attempt >= EXPORT_RETRIES) throw failure;
-      const seconds = Number(failure.retryAfter);
-      const delay = failure.retryAfter && Number.isFinite(seconds) && seconds >= 0
-        ? seconds * 1000 : EXPORT_POLL_MS * 2 ** (attempt + 1);
-      await pause(Math.min(delay, EXPORT_RETRY_MAX_MS), signal);
-    }
-  }
+    // fetch rejects with a TypeError when the network drops; an abort is not one.
+    return failure instanceof TypeError && !signal.aborted ? { retryAfter: null } : null;
+  };
 }
 
 function exportFailure(error: unknown) {
+  if (error instanceof ExportRetryLimitError) {
+    const requestId = error.cause instanceof ApiError ? error.cause.requestId : null;
+    return `Export failed: ${error.message}${requestId ? ` Request ID: ${requestId}` : ""}`;
+  }
   if (error instanceof ApiError) {
     return `Export failed (HTTP ${error.status}).${error.requestId ? ` Request ID: ${error.requestId}` : ""}`;
   }
@@ -325,13 +339,15 @@ function useRecordingExports(client: ReturnType<typeof dashboardClient>, project
       update(runId, { recordingId, status: job.status });
       while (!["succeeded", "failed", "cancelled"].includes(job.status)) {
         await pause(EXPORT_POLL_MS, signal);
-        job = await withRetry(signal, () => readExportJob(client, signal, projectId, accepted.job_id));
+        job = await withRetry(signal, () => readExportJob(client, signal, projectId, accepted.job_id),
+          exportRetryDecision(signal));
         update(runId, { recordingId, status: job.status });
       }
       if (job.status !== "succeeded") {
         throw new Error(job.error || `the export job was ${job.status}.`);
       }
-      const archive = await withRetry(signal, () => downloadExportArchive(client, signal, projectId, accepted.job_id));
+      const archive = await withRetry(signal, () => downloadExportArchive(client, signal, projectId, accepted.job_id),
+        exportRetryDecision(signal));
       const url = URL.createObjectURL(archive);
       const link = document.createElement("a");
       link.href = url;
@@ -481,7 +497,7 @@ function ProjectOverviewContent({ projectId, projects, client, token, onSignOut 
   // The capture status is filtered by the server; the text filter only
   // searches the pages loaded so far, and says so when it finds nothing.
   const visibleRuns = runs.filter((run) =>
-    `${run.agent_name} ${run.id}`.toLowerCase().includes(runQuery.toLowerCase()));
+    `${runAgentLabel(run)} ${run.id}`.toLowerCase().includes(runQuery.toLowerCase()));
   useEffect(() => {
     if (!project) return;
     const controller = new AbortController();
@@ -550,7 +566,7 @@ function ProjectOverviewContent({ projectId, projects, client, token, onSignOut 
       : "No runs match these filters."}</p>}
     {watchError && <p role="alert">Live updates stopped: {watchError}</p>}
     {watchStatus && <p role="status">{watchStatus}</p>}
-    <ul>{visibleRuns.map((run) => <li key={run.id}><strong>{run.agent_name}</strong> <code>{run.id}</code>
+    <ul>{visibleRuns.map((run) => <li key={run.id}><strong>{runAgentLabel(run)}</strong> <code>{run.id}</code>
       <span> — {run.capture_state}; {run.execution_state}; {captureQualityLabel({
         capture_status: run.capture_state, execution_outcome: run.execution_state,
       })}</span> {run.recording_id && <span>Recording: <code>{run.recording_id}</code>
@@ -563,10 +579,10 @@ function ProjectOverviewContent({ projectId, projects, client, token, onSignOut 
         }} />
       </span>}
       <button onClick={() => setSelectedRun(selectedRun === run.id ? "" : run.id)}>
-        {selectedRun === run.id ? "Close event inspector" : `Inspect ${run.agent_name} events`}
+        {selectedRun === run.id ? "Close event inspector" : `Inspect ${runAgentLabel(run)} events`}
       </button>
       <button onClick={() => setWatchedRun(watchedRun === run.id ? undefined : run.id)}>
-        {watchedRun === run.id ? "Stop live updates" : `Watch ${run.agent_name}`}
+        {watchedRun === run.id ? "Stop live updates" : `Watch ${runAgentLabel(run)}`}
       </button></li>)}</ul>
     {nextCursor && <button disabled={loadingRuns} onClick={() => {
       setCursor(nextCursor); setRunAttempt((value) => value + 1);

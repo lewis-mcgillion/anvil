@@ -12,9 +12,14 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import text
 
-from anvil_server.database import engine_for
+from anvil_server.database import DatabaseLimits, engine_for
 
 from test_postgres_integration import new_uuid7
+
+#: An offline audit after the whole suite: it reads every row of every table, so
+#: neither the API's 10-second statement limit nor any idle limit applies. Zero
+#: sends no setting, leaving the scan role's own (unbounded by default) in force.
+SCAN_DATABASE_LIMITS = DatabaseLimits(statement_timeout_seconds=0, idle_in_transaction_timeout_seconds=0)
 
 SCANNED_TYPES = ("text", "character varying", "character", "json", "jsonb", "ARRAY", "bytea")
 
@@ -45,12 +50,27 @@ async def leaks(connection, canaries):
     return found
 
 
+def scan_engine_for(url):
+    return engine_for(url, SCAN_DATABASE_LIMITS)
+
+
+def test_the_scan_is_not_cut_off_by_the_api_statement_limit(monkeypatch):
+    # The scan reads every row of every table after the whole suite, far longer than one request.
+    monkeypatch.setenv("ANVIL_DB_STATEMENT_TIMEOUT_SECONDS", "1")
+    engine = scan_engine_for("postgresql+asyncpg://anvil:anvil@127.0.0.1:1/anvil")
+    captured = {}
+    engine.sync_engine.dialect.connect = lambda *args, **kwargs: captured.update(kwargs)
+    engine.sync_engine.pool._creator()
+    assert captured["server_settings"] == {}
+    assert captured["command_timeout"] is None
+
+
 @pytest_asyncio.fixture
 async def scan_engine():
     url = os.environ.get("ANVIL_CANARY_SCAN_DATABASE_URL")
     if not url:
         pytest.skip("ANVIL_CANARY_SCAN_DATABASE_URL not configured")
-    engine = engine_for(url)
+    engine = scan_engine_for(url)
     async with engine.connect() as connection:
         sees_all = (await connection.execute(text("""
             SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user

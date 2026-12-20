@@ -31,7 +31,12 @@ treats the session by `anvil_claude_code.version_support`:
 | On the verified list | Recorded and uploaded as described below |
 | A plain `major.minor.patch` newer than `2.1.348` (`MINIMUM_CLAUDE_CODE`) but not on the list, including one between two verified versions | Recorded and uploaded the same way, with one more `capture.gap` (the unverified-version gap, below). The run is sealed incomplete |
 | Older than `2.1.348` | Not uploaded. A local capture gap says `unsupported Claude Code version` |
-| Missing, or not a plain `major.minor.patch` of ASCII digits without leading zeros (`v2.1.351`, `2.1.351-beta.1`, `2.1`) | Not uploaded, with the same local gap |
+| Missing, not a string, or not a plain `major.minor.patch` of ASCII digits without leading zeros and at most nine digits a part (`v2.1.351`, `2.1.351-beta.1`, `2.1`, ` 2.1.351`, `2.1.1000000000`) | Not uploaded, with the same local gap |
+
+A pre-release or build version is not a plain `major.minor.patch`, so it is
+`unsupported` whatever it is a pre-release of: `2.1.351-beta.1` of a verified
+version and `2.2.0-beta.1` of a newer one alike are not uploaded.
+`version_support` never raises: any value it cannot classify is `unsupported`.
 
 The unverified-version gap is the run's first event after `run.started`:
 
@@ -718,6 +723,18 @@ with JSON escapes decoded (`Nestl\u00e9` inside a tool result that is itself
 JSON), percent-decoded, HTML-unescaped (up to three levels of these
 together), with invisible characters removed, and with combining marks
 removed (so `A\u0336cme` and `Nestle` match `Acme` and `Nestlé`).
+Invisible characters are removed in two ways, and a string matches if either
+form does (an entry matching both is still one match):
+
+- squashed: whitespace other than a plain space is removed too, so `acme`
+  matches `Ac` and `me` split by a newline, a no-break space (U+00A0), a thin
+  or hair space (U+2009, U+200A) or a line separator (U+2028), and words on
+  separate lines can be joined (`pineapple` matches `pine` and `apple` on two
+  lines);
+- spaced: whitespace such as a newline or a tab is kept, so `Acme\u200b`
+  followed by a newline and `Corp` still matches `Acme Corp`.
+
+Path globs are searched in both forms as well.
 
 - An entry holding `*`, `?` or `[` is a path glob. It is searched for
   anywhere in every string and key, unanchored, not matched against tokens
@@ -817,10 +834,13 @@ a tool call, several at the end, in a resumed session) and a redacted reason.
 
 Unit tests in `tests/test_recorder.py` cover `version_support` for every
 verified version, newer unverified versions, older versions and malformed
-strings (prefixes, suffixes, leading zeros, non-ASCII digits, non-strings), and
-upload a session with each: a verified version is sealed complete with no gap,
-a newer unverified one is sealed incomplete with the version gap first, and an
-older or malformed one sends nothing and leaves a local gap.
+strings (prefixes, suffixes, leading zeros, non-ASCII digits, non-strings,
+empty parts, signs, whitespace, pre-releases, parts over nine digits or past
+Python's int conversion limit), and upload a session with each: a verified
+version is sealed complete with no gap, a newer unverified one is sealed
+incomplete with the version gap first, and an older or malformed one sends
+nothing and leaves a local `unsupported Claude Code version` gap, never an
+`sdk_crash` one.
 
 `tests/test_plugin.py` drives real `claude` binaries. Every test runs once for
 each version in `VERIFIED_CLAUDE_CODE`, against an installed binary of that

@@ -98,10 +98,12 @@ as a usage count: it is kept when it is the first word or every word before it
 is a usage word such as `max`, `input`, `output`, `total`, `prompt`,
 `completion`, `reasoning` or `cached`, so `max_tokens`, `input_tokens` and
 `cache_read_input_tokens` are kept while `access_tokens` is scrubbed. Numbers
-before it are skipped. Three Anthropic usage keys are kept as well, each only in
-its exact shape: `budget_tokens`, `thinking_tokens` and cache usage by lifetime,
-`ephemeral_<digits><s|m|h|d>_input_tokens` (`ephemeral_5m_input_tokens`,
-`ephemeral_1h_input_tokens`). Ephemeral tokens are a credential, so
+before it are skipped. Three Anthropic usage keys are kept as well, each only with
+exactly these words before `tokens`: `budget_tokens`, `thinking_tokens` and cache
+usage by lifetime, `ephemeral_<digits><s|m|h|d>_input_tokens`
+(`ephemeral_5m_input_tokens`, `ephemeral_1h_input_tokens`). Words after `tokens`
+that name no credential are kept, as for every usage key, so
+`thinking_tokens_value` and `max_tokens_jwt` are kept. Ephemeral tokens are a credential, so
 `ephemeral_tokens` and `cached_ephemeral_tokens` are scrubbed, as are
 `max_thinking_tokens`, `1p_tokens` and `max_5m_tokens`. Words that
 merely contain a credential word are not credentials, so `tokenizer`,
@@ -139,20 +141,66 @@ the SDK's encoding, so the exporter budgets `SERVER_EVENT_OVERHEAD` (64) extra
 bytes per event against both limits. Events within that allowance of 256 KiB
 are dropped with a `size_limit` signal. The event path never waits
 for queue space. Overflow emits a static `CaptureWarning`, increments sticky
-loss counters and reserves out-of-band `capture.gap` evidence. At most
-128 pending stream summaries (or `max_events`, whichever is smaller) are
-retained separately from the data budget. Further losses remain explicit
-in local status even if that bounded control budget is exhausted.
+loss counters and reserves out-of-band `capture.gap` evidence, retained
+separately from the data budget. Each stream that loses an event gets a
+pending marker of its own, however many other streams hold one, and later
+losses merge into it. A stream whose loss had no marker would reach the server
+contiguous and seal complete (#518). A stream's loss is never folded into
+another stream's marker: the server may reject that stream, and the loss
+would go unrecorded (#520). Pending-gap memory is therefore not capped: it
+grows with the number of streams that have lost events and whose markers are
+not yet sent or spooled, one marker per stream. A pending marker keeps only
+the dropped event's identifiers, its position, reason and count, and is built
+into an event only when it is sent or spooled: about 0.7 KiB per stream
+(measured on CPython 3.13; 2.6 KiB before #520), so about 14 MiB for 20,000
+lossy streams. The table empties as the worker delivers markers.
 
 The worker sends immutable JSON with an `Idempotency-Key`. Timeouts,
 transport errors, 429 and 5xx retry identical bytes and keys, at most three
-attempts by default. HTTP attempts use a one-second socket timeout and a
-64 KiB response bound. Retry-After seconds and HTTP dates are honored,
-with exponential backoff and jitter; if the wait exceeds the five-second
+attempts by default. Each event batch attempt gets a socket timeout scaled
+to its body, `max(request_timeout, request_timeout_per_mib * MiB)`: one second
+for bodies up to 512 KiB and two seconds per MiB above that, so a full 4 MiB
+batch gets eight seconds. Run creation keeps the flat one-second
+`request_timeout`. Responses are bounded to 64 KiB. Retry-After seconds and
+HTTP dates are honored, with exponential backoff and jitter; if the wait exceeds the five-second
 default retry-delay budget, capture fails instead of retrying early or
 stalling the application. 4xx conflicts, redirects and malformed
 acknowledgements are explicit failures, not unchanged retries. Positive
 acknowledgements must account for every event as accepted or duplicate.
+
+The server answers a batch only after it has validated, redacted,
+hashed and stored all of it, so its time grows with the batch. Measured on the
+in-process server against PostgreSQL (issue #492), batches with bodies of
+at least 3,500,000 bytes (mean body 4.05 to 4.15 MB per workload) of realistic
+events (10 KB messages, JSON tool arguments, model responses) took 1.4 to
+1.7 s at p50 and up to 1.83 s at p95, about 0.46 s per MiB; the mandatory
+redaction pass is 70 to 83% of that. Smaller batches were not measured.
+Since #500 that pass takes about 55% less time with the same output:
+`benchmarks/redaction.py` times `enforce` alone, in process, on 4 MB
+batches of 10 KB messages, JSON tool arguments, model responses, log lines
+and shell commands, and in one 4 vCPU container its batch p50/p95 went from
+1144/1158 ms to 516/527 ms. The server's ingest was not measured again, so
+the timeout below still allows for the slower policy. A
+flat one-second timeout therefore expired before a full batch could be
+answered, and the retries resent the whole batch until it was dropped. For
+those full batches, two seconds per MiB gives more than four times the
+measured p95, for a loaded server or a slower but correct policy, while a
+small request to a server that does not answer still fails within
+`request_timeout`. A failure is not hidden: the longest a full batch can
+wait per attempt is eight seconds, and `max_attempts` still bounds the
+retries. Set `request_timeout_per_mib=0` for a flat `request_timeout`; a
+larger `request_timeout` raises the floor for every request. `flush` and
+`close` deadlines are unchanged and do not wait for a longer request: one
+still in progress at `close` finishes on its own timeout, and its batch is
+spooled if a spool is configured.
+
+The cost is that a server which never answers is detected later. A full
+batch now holds the single export worker for up to about 3 × 8 s, plus
+retry backoff, before it fails, where a flat one-second timeout gave up after
+about three seconds. Events captured meanwhile wait in the bounded queue; if
+it fills, the excess is recorded as `buffer_overflow` capture gaps. A
+`flush(5)` call raises `CaptureIncomplete` at its five-second deadline, long
+before that batch has failed.
 
 Gap summaries keep delivered sequences contiguous under queue pressure.
 Once a network attempt has an ambiguous result, the server may have accepted
@@ -193,6 +241,34 @@ run's events in sequence order and a drain can deliver them. If that request
 succeeds after all, the drain re-sends those events and the server
 acknowledges them as duplicates. Spooled events still count as
 `buffered_events` in `ExportStatus`, because the server has not received them.
+
+`close()` also spools every `capture.gap` marker the server has not
+acknowledged, so a drained run still records its loss instead of reading as
+complete (#507). In order, `close()` spools: the batch in flight, whether
+events or a gap marker; then the queued events, with each pending gap marker
+placed where its stream lost the event, ahead of the first queued event of
+that stream captured after it (or after the stream's last event); a marker
+that merged several drops sits at the first. Each record carries the wire
+sequence the exporter would have sent it at, and a marker's `after_sequence`
+names the event just before it. A gap marker whose request fails without a
+refusal is spooled by the worker rather than dropped; one `close()` already
+spooled is not spooled again. If an event batch `close()` already spooled then
+fails, the worker spools the marker it records for it, after that stream's
+other records, so a drain still records the failure (#518). The worker writes
+that marker only if the process lives until it does: if the process exits
+while the worker is still waiting, the marker is never written. No event is
+lost then, because `close()` had already spooled the whole batch, so a drain
+delivers every event and the run is complete. `close()` takes its
+records under the exporter lock but writes them outside it, so `status`,
+`emit` and fork never wait for spool I/O; the worker's late marker waits until
+every `close()` has written them, so it always follows the batch (#520). The
+worker takes the marker as it records it, so an overlapping second `close()`
+cannot spool it early; while it waits it still counts as pending. Markers
+hold no payload from the dropped event, only the stream's identifiers, reason
+and count, so they are as redacted as any other record. Spooled markers still
+count as `pending_gaps`. `close()` stays bounded by the work it has: spooling
+is local, at most one marker per stream is pending, and `close(timeout)` does
+not bound the spool writes themselves.
 
 ```python
 from pathlib import Path
@@ -247,16 +323,29 @@ intact ones around it.
 Writes go to a temporary file, are `fsync`-ed and renamed into place, so a
 crash leaves either a complete record or a `.partial` file that recovery
 deletes. `Spool.drain(transport, project_id=...)` re-sends recovered records
-in per-run batches of at most `max_batch` events (default 100). Each serialized
+in batches grouped per run and stream, of at most `max_batch` events (default
+100). The server refuses a batch whose events carry more than one `stream_id`,
+as the exporter's batches never do, so the drain starts a new batch whenever
+`(run_id, stream_id)` changes and sends records in the order they were
+spooled. Each serialized
 request body is at most 4 MiB, including the JSON envelope and separators.
+Each batch request gets the exporter's scaled timeout,
+`max(timeout, timeout_per_mib * MiB)` of its body: `timeout` (default five
+seconds) is the floor and `timeout_per_mib` defaults to two seconds per MiB,
+so a batch up to 2.5 MiB keeps five seconds and a full 4 MiB batch gets eight.
+Recovery usually follows an outage, when the server is busiest, and a flat
+five seconds could expire before a full batch was answered, leaving it
+spooled. Pass `timeout_per_mib=0` for a flat `timeout`; a negative or
+non-finite rate raises `ValueError` before any request.
 The drain deletes each record only after the server acknowledges it, so a crash mid-drain
 re-sends rather than loses — the idempotency key makes that safe.
 
 When the drain is given `project_id`, a batch the server rejects for its
 content (`400`, `409` or `422`) cannot succeed on any later attempt. The drain
 deletes it, counts its records in `SpoolStatus.rejected` (which makes
-`SpoolStatus.incomplete` true) and moves on, so one bad run cannot block the
-others. Any other failure, such as a network error, `401`, `403`, `404`, `413`,
+`SpoolStatus.incomplete` true) and moves on, so one bad run or stream cannot
+block the others: records of a stream the server does not know are rejected
+without taking another stream's records with them. Any other failure, such as a network error, `401`, `403`, `404`, `413`,
 `429` or a `5xx`, stops the drain and leaves everything it has not confirmed.
 `404` is not a rejection because a wrong base URL or proxy answers it for every
 batch. A drain without `project_id` never deletes a record on a rejection: the
@@ -271,7 +360,9 @@ several records can share one number. An event spooled by `close()` that was
 never sent carries the sequence the exporter would have sent it at next, so a
 stream's lowest spooled number is where the server's copy of it ends. Before sending, the drain numbers each
 stream's records on from the lowest one, in the order they were spooled, and
-writes the new numbers back to the records (keeping their age). A drain that
+writes the new numbers back to the records (keeping their age). A
+`capture.gap` record whose `after_sequence` named the event just before it
+is moved with it, so it still does. A drain that
 fails or crashes then re-sends identical events, which the server counts as
 duplicates. This fits the stream as the failed process left it; if that
 process later stored more events on the stream, the drain is refused and the
@@ -281,7 +372,22 @@ A spool failure never becomes a capture failure: the exporter's hand-off is
 best effort, because the event is already lost from the server's point of
 view and raising there would replace a recorded gap with an exception.
 Spooling an event does **not** remove its `capture.gap`: the server has not
-accepted it, and may never be given it.
+accepted it, and may never be given it. A gap marker that never reached the
+server is spooled too, so a drained run reports the loss even when the drain
+delivers the events.
+
+A gap is never resolved, not even when a drain delivers every lost event: the
+run keeps its `capture.gap` and seals `sealed_incomplete`. Instead, every drain
+batch reports itself with `delivery=spool`, and the server's
+`GET /runs/{run_id}/capture-gaps` shows, next to each gap's `expected_count`,
+`recovery_evidence_events`: how many events of the gap's stream a spool drain
+stored. That is evidence of recovery, not proof. The drain renumbers, so the
+server cannot tell which events were the lost ones, and the count includes
+events spooled for other reasons, such as ones still queued at `close()`. The
+count is per stream, not per gap: every gap of a stream reports the same total,
+so two outages on one stream share it and it must be weighed against both
+losses together. An
+SDK that predates this reports nothing, so its drains count zero (#514).
 
 ## Compatibility, packaging and verification
 

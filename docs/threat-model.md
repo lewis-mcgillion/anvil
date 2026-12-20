@@ -106,7 +106,9 @@ into the capture path.
 - Capture ingestion is bounded (event 256 KiB, batch 4 MiB/500 events,
   artifact 8 MiB, run 64 MiB) with `Retry-After` overload semantics, so a
   runaway app cannot exhaust the server; overflow yields `capture.gap`,
-  never a false "complete" (ADR-0003).
+  never a false "complete" (ADR-0003). A batch's `delivery=spool` report is
+  client-controlled, so it is stored only as recovery evidence beside gaps
+  and never read by sealing, gap records or replay eligibility (#514).
 - SDK redacts before buffering/transmission; the server applies a stricter
   second pass (ADR-0002).
 

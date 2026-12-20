@@ -103,6 +103,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /projects/{project_id}:
     patch:
@@ -131,6 +132,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /projects/{project_id}/keys:
     post:
@@ -165,6 +167,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /projects/{project_id}/keys/{key_id}:
     delete:
@@ -183,6 +186,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /projects/{project_id}/runs:
     post:
@@ -212,6 +216,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /runs:
     get:
@@ -254,6 +259,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /runs/{run_id}:
     get:
@@ -276,6 +282,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /runs/{run_id}/events:batch:
     post:
@@ -296,6 +303,22 @@ paths:
         - $ref: '#/components/parameters/RunId'
         - $ref: '#/components/parameters/ProjectIdQuery'
         - $ref: '#/components/parameters/IgnoredIdempotencyKey'
+        - name: delivery
+          in: query
+          required: false
+          description: |
+            Optional report of how the batch reached the server. `spool`
+            means the uploader is draining a crash-recovery spool; the server
+            stores that beside each new event as recovery evidence for
+            `listRunCaptureGaps`. Absent, or any other value, means a live
+            delivery; other values are ignored rather than refused, so a
+            newer client is never rejected for one. It is reporting only and
+            any `capture:write` key can set it: it never changes the stored
+            events, their hashes, how the run seals, its gaps or its replay
+            eligibility. A duplicate keeps the delivery it was first stored
+            with.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -316,6 +339,7 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '413': { $ref: '#/components/responses/TooLarge' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /runs/{run_id}/events:
     get:
@@ -353,6 +377,41 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
+
+  /runs/{run_id}/capture-gaps:
+    get:
+      tags: [capture]
+      operationId: listRunCaptureGaps
+      summary: |
+        List a run's stored `capture.gap` events with recovery evidence.
+        Read-only reporting: no gap is resolved, hidden or changed, and the
+        run's capture state, seal and replay eligibility do not depend on
+        this. A run with a gap still seals `sealed_incomplete`.
+      security:
+        - bearerAuth: [runs:read]
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - name: project_id
+          in: query
+          required: true
+          schema:
+            $ref: '#/components/schemas/Uuid'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PageLimit'
+      responses:
+        '200':
+          description: Page of capture gaps in stream and sequence order.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaptureGapPage'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /runs/{run_id}/artifacts:
     post:
@@ -391,6 +450,7 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '413': { $ref: '#/components/responses/TooLarge' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /runs/{run_id}:seal:
     post:
@@ -422,6 +482,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /runs/{run_id}/watch:
     get:
@@ -483,6 +544,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
   /recordings/{recording_id}:
     get:
       tags: [playback]
@@ -508,6 +570,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /recordings/{recording_id}/projection:
     get:
@@ -546,6 +609,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /recordings/{recording_id}/exports:
     post:
@@ -574,6 +638,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /projects/{project_id}/imports:verified:
     post:
@@ -617,6 +682,7 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '413': { $ref: '#/components/responses/TooLarge' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /projects/{project_id}/recordings/{recording_id}/archive:
     get:
@@ -649,6 +715,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '413': { $ref: '#/components/responses/TooLarge' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /projects/{project_id}/exports/{job_id}/archive:
     get:
@@ -677,6 +744,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /projects/{project_id}/agent-versions:
     post:
@@ -708,6 +776,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /reexecutions:
     post:
@@ -740,6 +809,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /reexecutions/{reexecution_id}:
     get:
@@ -762,6 +832,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /jobs/{job_id}:
     get:
@@ -795,6 +866,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /projects/{project_id}/jobs/{job_id}:
     get:
@@ -822,6 +894,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /jobs/{job_id}:cancel:
     post:
@@ -853,6 +926,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /comparisons:
     post:
@@ -879,6 +953,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /comparisons/{comparison_id}:
     get:
@@ -908,6 +983,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /comparisons/{comparison_id}/divergences:
     get:
@@ -941,6 +1017,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /projects/{project_id}/suites:
     post:
@@ -970,6 +1047,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /projects/{project_id}/policy-replays:
     post:
@@ -1009,6 +1087,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '413': { $ref: '#/components/responses/TooLarge' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /suites/{suite_id}/versions:
     post:
@@ -1050,6 +1129,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /suite-runs:
     post:
@@ -1082,6 +1162,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /suite-runs/{suite_run_id}:
     get:
@@ -1107,6 +1188,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /suite-runs/{suite_run_id}/report:
     get:
@@ -1145,6 +1227,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /projects/{project_id}/deletions:
     post:
@@ -1173,6 +1256,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /deletions/{deletion_id}:
     get:
@@ -1199,6 +1283,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /health/live:
     get:
@@ -1260,6 +1345,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '429': { $ref: '#/components/responses/Throttled' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
   /runs/{run_id}/fault-reports/{report_id}:
     get:
@@ -1287,6 +1373,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/DatabaseUnavailable' }
 
 components:
   securitySchemes:
@@ -1543,6 +1630,23 @@ components:
             detail: Ingestion quota exceeded; retry later.
             code: throttled
             request_id: 018f3c4a-9c6b-7c2e-9f5a-2d1f0b9a8c7d
+    DatabaseUnavailable:
+      description: |
+        The database could not be reached, or a statement ran past its time
+        limit (`ANVIL_DB_STATEMENT_TIMEOUT_SECONDS`) and was rolled back, so
+        nothing was committed. Returns `not_ready`. Retry later, with the
+        original idempotency key where the operation takes one.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: https://anvil.dev/problems/not-ready
+            title: Not ready
+            status: 503
+            detail: Database did not answer in time
+            code: not_ready
+            request_id: 018f3c4a-9c6b-7c2e-9f5a-2d1f0b9a8c7d
     AcceptedJob:
       description: |
         Accepted for asynchronous processing. Poll `job_url`
@@ -1786,13 +1890,19 @@ components:
         execution_state:
           $ref: '#/components/schemas/ExecutionState'
         agent_name:
+          description: Agent named when the run was created. `null` when the run carries no agent metadata (rows written before migration 0003, imports whose archive has no `run.started` metadata).
           type: string
+          nullable: true
           maxLength: 256
         adapter:
+          description: Capture adapter that created the run, or `null` when unknown, as for `agent_name`.
           type: string
+          nullable: true
           maxLength: 64
         adapter_version:
+          description: Version of the capture adapter, or `null` when unknown, as for `agent_name`.
           type: string
+          nullable: true
           maxLength: 64
         trace_id:
           type: string
@@ -1929,6 +2039,58 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Event'
+        next_cursor:
+          type: string
+          nullable: true
+    CaptureGapEvidence:
+      type: object
+      additionalProperties: false
+      required: [event_id, stream_id, sequence, reason, after_sequence, expected_count,
+                 recovery_evidence_events]
+      properties:
+        event_id: { $ref: '#/components/schemas/Uuid' }
+        stream_id: { $ref: '#/components/schemas/Uuid' }
+        sequence:
+          type: integer
+          minimum: 0
+        reason:
+          type: string
+          nullable: true
+          description: The gap's `reason`, or null if the stored payload has none.
+        after_sequence:
+          type: integer
+          nullable: true
+        expected_count:
+          type: integer
+          nullable: true
+          description: Events the uploader believed lost, or null if unknown.
+        recovery_evidence_events:
+          type: integer
+          minimum: 0
+          description: |
+            Evidence of recovery, not proof. The number of events of this
+            gap's stream, other than `capture.gap` markers, that the server
+            stored from batches their uploader reported as a spool drain
+            (`delivery=spool`). A drain renumbers events, so the server cannot
+            tell which events were the lost ones; the count can include
+            events spooled for other reasons, so it can reach
+            `expected_count` while an event is still missing. Uploaders that
+            do not report delivery, and events stored before the server
+            recorded it, count zero. Only `exporter_failure` losses are ever
+            spooled. The count is per stream, not per gap: every gap of the
+            stream reports the same total, including events stored before
+            the gap, so weigh it against the losses of all the stream's
+            gaps, not one. The gap stays, and the run stays
+            `sealed_incomplete`.
+    CaptureGapPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CaptureGapEvidence'
         next_cursor:
           type: string
           nullable: true

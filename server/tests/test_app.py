@@ -455,14 +455,14 @@ def test_ready_when_every_migration_is_applied_and_the_secret_is_set(monkeypatch
 def test_not_ready_when_a_migration_is_missing(monkeypatch, caplog):
     from anvil_server.app import REQUIRED_MIGRATIONS
 
-    assert REQUIRED_MIGRATIONS[-1] == "0018_retention_index"
+    assert REQUIRED_MIGRATIONS[-1] == "0020_hot_capture_bytes"
     response, _ = _ready_with(monkeypatch, REQUIRED_MIGRATIONS[:-1])
 
     assert response.status_code == 503
     assert response.headers["content-type"] == "application/problem+json"
     assert response.json()["code"] == "not_ready"
     assert response.json()["detail"] == "Database schema is not fully migrated"
-    assert "Readiness: migrations not applied: 0018_retention_index" in caplog.text
+    assert "Readiness: migrations not applied: 0020_hot_capture_bytes" in caplog.text
 
 
 def test_not_ready_names_every_missing_migration_in_order(monkeypatch, caplog):
@@ -603,6 +603,40 @@ class TestUnresponsiveDatabase:
         assert_hardened_problem(response, 503, "not_ready")
         assert response.json()["detail"] == "Database unavailable"
         assert elapsed < 2
+
+    def test_a_probe_answers_at_its_budget_while_its_connection_is_still_closing(self, monkeypatch):
+        """SQLAlchemy gives a cancelled asyncpg connection up to two seconds to close (#502)."""
+        import asyncio
+        import time
+        from contextlib import asynccontextmanager
+
+        import anvil_server.app as app_module
+
+        class Silent:
+            async def execute(self, _statement):
+                await asyncio.sleep(3600)
+
+        class Engine:
+            @asynccontextmanager
+            async def connect(self):
+                try:
+                    yield Silent()
+                finally:
+                    await asyncio.shield(asyncio.sleep(2))
+
+            async def dispose(self):
+                pass
+
+        monkeypatch.setattr(app_module, "READY_TIMEOUT_SECONDS", 0.2)
+        monkeypatch.delenv("ANVIL_DATABASE_URL", raising=False)
+        monkeypatch.setenv("ANVIL_CURSOR_SECRET", "0123456789abcdef0123456789abcdef")
+        with TestClient(app) as test_client:
+            monkeypatch.setattr(app.state, "engine", Engine())
+            started = time.monotonic()
+            response = test_client.get("/health/ready")
+            elapsed = time.monotonic() - started
+        assert_hardened_problem(response, 503, "not_ready")
+        assert elapsed < 1
 
     def test_the_probe_bound_is_under_five_seconds(self):
         from anvil_server.app import READY_TIMEOUT_SECONDS

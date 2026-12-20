@@ -98,6 +98,54 @@ async def test_run_responses_match_the_published_run_schema(engine):
 
 
 @pytest.mark.asyncio
+async def test_every_route_returning_runs_matches_the_published_run_schema(engine):
+    """createRun, getRun (both paths) and listRuns (both paths) for runs with and without a trace.
+
+    A fresh project holds only runs created through the API, so every list item is checked.
+    """
+    from httpx import ASGITransport, AsyncClient
+
+    from test_postgres_capture import CURSOR_SECRET, _project, _project_headers
+    from test_postgres_integration import new_uuid7
+
+    PROJECT, writer = await _project(engine)
+    reader = await _project_headers(engine, PROJECT, ("runs:read",))
+    app.state.engine = engine
+    app.state.cursor_secret = CURSOR_SECRET
+    bodies = {"untraced": {"agent_name": "a", "adapter": "manual", "adapter_version": "1"},
+              "traced": {"agent_name": "a", "adapter": "manual", "adapter_version": "1",
+                         "trace_id": "0123456789abcdef0123456789abcdef"}}
+    documents, run_ids = [], {}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for name, body in bodies.items():
+            created = await client.post(f"/v1/projects/{PROJECT}/runs",
+                                        headers={**writer, "Idempotency-Key": str(new_uuid7())}, json=body)
+            assert created.status_code == 201, created.text
+            run_ids[name] = created.json()["id"]
+            documents.append((f"createRun {name}", created.json()))
+            for path, params in ((f"/v1/runs/{run_ids[name]}", {"project_id": str(PROJECT)}),
+                                 (f"/v1/projects/{PROJECT}/runs/{run_ids[name]}", {})):
+                fetched = await client.get(path, params=params, headers=reader)
+                assert fetched.status_code == 200, fetched.text
+                documents.append((f"GET {path}", fetched.json()))
+        listed = {}
+        for path, params in (("/v1/runs", {"project_id": str(PROJECT), "limit": 500}),
+                             (f"/v1/projects/{PROJECT}/runs", {"limit": 500})):
+            page = await client.get(path, params=params, headers=reader)
+            assert page.status_code == 200, page.text
+            assert schema_errors("RunPage", page.json()) == [], path
+            assert len(page.json()["items"]) == len(bodies), path
+            listed[path] = {item["id"]: item for item in page.json()["items"]}
+            documents += [(f"GET {path} item {item['id']}", item) for item in page.json()["items"]]
+    failures = {label: errors for label, document in documents if (errors := schema_errors("Run", document))}
+    assert failures == {}
+    for path, items in listed.items():
+        assert "trace_id" not in items[run_ids["untraced"]], path
+        assert items[run_ids["traced"]]["trace_id"] == bodies["traced"]["trace_id"], path
+        assert items[run_ids["untraced"]]["recording_id"] is None, path
+
+
+@pytest.mark.asyncio
 async def test_captured_events_match_the_published_event_schema(engine, monkeypatch):
     import asyncio
     import os
@@ -239,3 +287,124 @@ def test_run_lists_take_the_published_checkpoint_label_filter():
     for path in ("/v1/runs", "/v1/projects/{project_id}/runs"):
         names = {p["name"] for p in runtime[path]["get"]["parameters"]}
         assert "checkpoint_label" in names, path
+
+
+#: Operations served without touching the database, so they never answer the
+#: database-timeout 503. ``liveness`` answers from the process alone;
+#: ``createProject`` only checks that a bearer credential is present, then
+#: answers 401 or 501 without opening a connection.
+SERVED_WITHOUT_DATABASE = frozenset({"liveness", "createProject"})
+
+#: Operations that already document their own, more specific 503: readiness
+#: answers ``not_ready`` for configuration and migration faults as well.
+OWN_NOT_READY = frozenset({"readiness"})
+
+
+def resolved_response(response):
+    if "$ref" in response:
+        return contract()["components"]["responses"][response["$ref"].rsplit("/", 1)[1]]
+    return response
+
+
+def test_the_database_timeout_response_is_one_shared_not_ready_problem():
+    shared = contract()["components"]["responses"]["DatabaseUnavailable"]
+    assert set(shared["content"]) == {"application/problem+json"}
+    problem = shared["content"]["application/problem+json"]
+    assert problem["schema"] == {"$ref": "#/components/schemas/Problem"}
+    assert problem["example"]["status"] == 503
+    assert problem["example"]["code"] == "not_ready"
+    assert problem["example"]["detail"] == "Database did not answer in time"
+    assert schema_errors("Problem", problem["example"]) == []
+
+
+def test_every_operation_that_reaches_the_database_declares_the_503():
+    names = {name for name, _, _, _ in operations()}
+    assert SERVED_WITHOUT_DATABASE | OWN_NOT_READY <= names  # the exemptions name real operations
+    undeclared = []
+    for name, _, method, operation in operations():
+        if name in SERVED_WITHOUT_DATABASE:
+            assert "503" not in operation["responses"], name
+            continue
+        declared = operation["responses"].get("503")
+        if name not in OWN_NOT_READY:
+            if declared != {"$ref": "#/components/responses/DatabaseUnavailable"}:
+                undeclared.append(name)
+            continue
+        content = resolved_response(declared)["content"]
+        assert content["application/problem+json"]["schema"] == {"$ref": "#/components/schemas/Problem"}
+    assert undeclared == []
+
+
+def test_the_served_database_timeout_body_matches_the_published_problem(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from fastapi.testclient import TestClient
+    from sqlalchemy.exc import OperationalError
+
+    class Canceled(Exception):
+        sqlstate = "57014"
+
+    def timed_out(*_args, **_kwargs):
+        raise OperationalError("SELECT", {}, Canceled("canceling statement due to statement timeout"))
+
+    class Engine:
+        @asynccontextmanager
+        async def connect(self):
+            timed_out()
+            yield
+
+        @asynccontextmanager
+        async def begin(self):
+            timed_out()
+            yield
+
+        async def dispose(self):
+            pass
+
+    monkeypatch.delenv("ANVIL_DATABASE_URL", raising=False)
+    project = "0199b167-0000-7000-8000-000000000011"
+    with TestClient(app, raise_server_exceptions=False) as client:
+        monkeypatch.setattr(app.state, "engine", Engine(), raising=False)
+        response = client.get("/v1/runs/0199b167-0000-7000-8000-000000000012",
+                              params={"project_id": project},
+                              headers={"Authorization": "Bearer anv_test_key"})
+    assert response.status_code == 503, response.text
+    assert response.headers["content-type"] == "application/problem+json"
+    body = response.json()
+    assert (body["code"], body["detail"]) == ("not_ready", "Database did not answer in time")
+    assert schema_errors("Problem", body) == []
+
+
+def test_event_ingest_publishes_its_required_event_batch_body():
+    """The ingest operation keeps the body every SDK sends (review of #528)."""
+    operation = contract()["paths"]["/runs/{run_id}/events:batch"]["post"]
+    assert operation["operationId"] == "ingestEventBatch"
+    body = operation.get("requestBody")
+    assert body is not None, "ingestEventBatch lost its requestBody"
+    assert body["required"] is True
+    assert body["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/EventBatch"}
+
+
+def test_every_component_schema_is_referenced():
+    """An orphaned schema means an edit dropped the reference that used it."""
+    published = contract()
+    text = (Path(__file__).parents[2] / "api/openapi.yaml").read_text()
+    referenced = set(re.findall(r"#/components/schemas/([A-Za-z0-9_]+)", text))
+    orphans = sorted(set(published["components"]["schemas"]) - referenced)
+    assert orphans == [], "Component schemas nothing references: " + repr(orphans)
+
+
+def test_every_served_request_body_is_published():
+    """An operation the service reads a body for must publish that body."""
+    published = contract()["paths"]
+    runtime = app.openapi()["paths"]
+    missing = []
+    for path, operations in published.items():
+        for method, operation in operations.items():
+            if method.lower() not in {"get", "post", "patch", "delete", "put"}:
+                continue
+            served = runtime.get("/v1" + path, {}).get(method.lower(), {})
+            if "requestBody" in served and "requestBody" not in operation:
+                missing.append(f"{method.upper()} {path}")
+    assert missing == [], "Served bodies missing from the contract: " + repr(missing)

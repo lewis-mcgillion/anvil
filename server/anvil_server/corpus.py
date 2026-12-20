@@ -245,8 +245,10 @@ def _cached(function):
 @_cached
 def _forms(text: str) -> tuple[str, ...]:
     """``text`` as scanned: also JSON-unescaped, percent-decoded and HTML-unescaped
-    (up to three levels deep), each also without invisible characters and without
-    combining marks, all folded."""
+    (up to three levels deep), each also without invisible characters in two ways
+    (squashed: whitespace but a plain space removed too; spaced: whitespace kept),
+    each of those also without combining marks, all folded. A string is a hit if
+    any form matches, so neither way of removing invisible characters hides it."""
     seen = {text}
     frontier = [text]
     for _ in range(3):
@@ -260,8 +262,14 @@ def _forms(text: str) -> tuple[str, ...]:
         frontier = decoded
     folded = set()
     for form in seen:
-        visible = "".join(character for character in form if not _hidden(character))
-        for variant in (form, visible, _without_marks(visible)):
+        # Squashed: every invisible character removed, whitespace such as a
+        # newline or a no-break space included, so "Ac\u2009me" reads "Acme".
+        squashed = "".join(character for character in form if not _hidden(character))
+        # Spaced: whitespace kept, so "Acme\u200b\nCorp" reads "Acme\nCorp" and
+        # squashes to "acme corp" rather than "acmecorp".
+        spaced = "".join(character for character in form
+                         if character.isspace() or not _hidden(character))
+        for variant in {form, squashed, spaced, _without_marks(squashed), _without_marks(spaced)}:
             folded.add(_fold(variant))
     return tuple(sorted(folded))
 
@@ -424,7 +432,9 @@ class DenyList:
 
     Entries and every scanned string are compared after NFKC normalisation and
     case folding, and strings are also scanned JSON-unescaped, percent-decoded,
-    HTML-unescaped, without invisible characters and without combining marks.
+    HTML-unescaped, without invisible characters (both with whitespace removed
+    too and with it kept, a hit in either counting once) and without combining
+    marks.
 
     An entry holding ``*``, ``?`` or ``[`` is a path glob, searched for
     anywhere in every string and key, also with ``\\`` read as ``/``: ``**/``

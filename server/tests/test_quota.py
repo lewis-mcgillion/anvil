@@ -32,7 +32,7 @@ def test_invalid_limits_fail_startup(monkeypatch, name, value):
 
 PROJECT = UUID("00000000-0000-0000-0000-0000000000a1")
 RUN = UUID("00000000-0000-0000-0000-0000000000b2")
-INDEX_MIGRATION = Path(__file__).resolve().parents[2] / "migrations" / "0017_open_capture_index.sql"
+INDEX_MIGRATION = Path(__file__).resolve().parents[2] / "migrations" / "0020_hot_capture_bytes.sql"
 
 
 def squash(sql):
@@ -124,9 +124,11 @@ def test_without_limits_the_charge_is_written_unchecked():
 
 def test_the_open_bytes_query_matches_the_partial_index_predicate():
     migration = squash(INDEX_MIGRATION.read_text())
-    index = re.search(r"CREATE INDEX runs_unsealed_capture_bytes ON runs \(project_id\) "
-                      r"INCLUDE \(capture_bytes\) WHERE (.+?);", migration)
-    assert index, "0017 must create the partial index the quota query relies on"
+    # 0020 builds the index under a temporary name, then renames it over the old one.
+    index = re.search(r"CREATE INDEX runs_unsealed_capture_bytes_new ON runs \(project_id\) "
+                      r"WHERE (.+?);", migration)
+    assert index, "0020 must create the partial index the quota query relies on"
+    assert "ALTER INDEX runs_unsealed_capture_bytes_new RENAME TO runs_unsealed_capture_bytes;" in migration
     predicate = index.group(1)
     assert predicate == "capture_status IN ('open', 'sealing')"
     query = SUM[0]

@@ -783,3 +783,1155 @@ class TestRedactionKeepsEverythingMainRedacted:
     def test_url_userinfo_keeps_its_host(self, text, expected):
         result, _ = enforce("tool.requested", {"log": text})
         assert result["log"] == expected
+
+
+class TestCommandAndReprCredentials:
+    """#479: credential shapes from shell commands, Python reprs, escaped
+    JSON and indexed headers that the policy used to store verbatim."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("curl -u admin:s3cr3tpass https://x", f"curl -u admin:{MARKER} https://x"),
+        ("curl --user admin:s3cr3tpass https://x", f"curl --user admin:{MARKER} https://x"),
+        ("curl --user=admin:s3cr3tpass https://x", f"curl --user=admin:{MARKER} https://x"),
+        ("curl -uadmin:s3cr3tpass https://x", f"curl -uadmin:{MARKER} https://x"),
+        ("curl -s -X POST https://x -u 'admin:s3cr3t pass' -d @f",
+         f"curl -s -X POST https://x -u 'admin:{MARKER}' -d @f"),
+        ('run: curl -u "admin:s3cr3tpass" https://x', f'run: curl -u "admin:{MARKER}" https://x'),
+        ("curl https://x \\\n  -u admin:s3cr3tpass \\\n  -d @f",
+         f"curl https://x \\\n  -u admin:{MARKER} \\\n  -d @f"),
+        ("/usr/bin/curl -u admin:pw https://x", f"/usr/bin/curl -u admin:{MARKER} https://x"),
+        ("MYSQL_PWD=hunter2secret", f"MYSQL_PWD={MARKER}"),
+        ("export MYSQL_PWD='hunter2 secret'", f"export MYSQL_PWD='{MARKER}'"),
+        ("{'password': 'hunter2 secret'}", f"{{'password': '{MARKER}'}}"),
+        ("{'user': 'bob', 'api_key': \"it's a secret\"}",
+         f"{{'user': 'bob', 'api_key': \"{MARKER}\"}}"),
+        ('{\\"password\\": \\"hunter2secret\\"}', f'{{\\"password\\": \\"{MARKER}\\"}}'),
+        ('"{\\"user\\":\\"bob\\",\\"client_secret\\":\\"abcdefgh\\"}"',
+         f'"{{\\"user\\":\\"bob\\",\\"client_secret\\":\\"{MARKER}\\"}}"'),
+        ('headers["Authorization"] = "Basic dXNlcjpwYXNzd29yZA=="',
+         f'headers["Authorization"] = "Basic {MARKER}"'),
+        ("headers['Proxy-Authorization']='Basic dXNlcjpwYXNz'",
+         f"headers['Proxy-Authorization']='Basic {MARKER}'"),
+    ])
+    def test_the_secret_is_replaced_and_the_text_around_it_kept(self, text, expected):
+        result, redacted = enforce("message.created",
+                                   {"role": "user", "content": text, "replay_safe": True})
+        assert result["content"] == expected
+        assert redacted == ["/content"] and result["redactions"] == ["/content"]
+        assert result["replay_safe"] is False
+
+    def test_a_mysql_pwd_key_is_redacted_too(self):
+        result, redacted = enforce("tool.requested", {"env": {"MYSQL_PWD": "hunter2secret"}})
+        assert result["env"]["MYSQL_PWD"] == MARKER and redacted == ["/env/MYSQL_PWD"]
+
+    @pytest.mark.parametrize("text", [
+        "curl -u admin https://x",
+        "curl -u user https://x",
+        "curl --user admin https://x",
+        "docker run -u 1000:1000 alpine",
+        "sort -u names.txt && ps -u postgres:admin",
+        "curl -s https://x\ndocker run -u 1000:1000 alpine",
+        "docker run -u 1000:1000 alpine && curl https://x",
+        "{'password': 'xxx'}",
+        "{'password': 'none', 'token': ''}",
+        "{'tokenizer': 'bpe-large-v2', 'sort_key': 'created_at'}",
+        '{\\"tokenizer\\": \\"bpe-large-v2\\"}',
+        'headers["Accept"] = "application/json"',
+        "headers['Accept'] = 'Basic dXNlcjpwYXNzd29yZA=='",
+        "PWD=/home/user/project OLDPWD=/home/user",
+        "mysql --host=db.internal --user=admin",
+    ])
+    def test_ordinary_text_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    @pytest.mark.parametrize("value", [
+        "curl -u " * 125_000,
+        "curl " * 200_000,
+        "curl -u a:" + "b" * 1_000_000,
+        "curl -u 'a:" + "b" * 1_000_000,
+        "curl " + "-u " * 330_000,
+        "curl \\\n" * 140_000,
+        "curl " + "x " * 500_000 + "-u a:bcdefgh",
+        "MYSQL_PWD=" * 100_000,
+        "'password': '" * 75_000,
+        "'a': '" * 170_000,
+        "'password': '" + "a" * 1_000_000,
+        '\\"password\\": \\"' * 55_000,
+        '\\"a\\": \\"' * 100_000,
+        '\\"password\\": \\"' + "\\x" * 500_000,
+        'headers["Authorization"] = "Basic ' * 28_000,
+        '["authorization"]' * 60_000,
+        '["Authorization"] = "Basic ' + "A" * 1_000_000,
+    ])
+    def test_new_rules_are_scanned_in_linear_time(self, value):
+        import time
+
+        started = time.perf_counter()
+        enforce("tool.requested", {"text": value})
+        assert time.perf_counter() - started < 2.0
+
+
+class TestCurlCommandScope:
+    """#483 review and the #479 amendment: a curl command spans from the
+    `curl` word to the next line break that does not follow a backslash. No
+    quoting, `;`, `|`, `&`, backtick, sentence end or connective ends it
+    sooner, so every user flag on the rest of the line is redacted."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("curl -H 'Content-Type: application/json; charset=utf-8' -u admin:s3cr3tpass https://x",
+         f"curl -H 'Content-Type: application/json; charset=utf-8' -u admin:{MARKER} https://x"),
+        ('curl -H "Accept: text/html; q=0.9" -u admin:s3cr3tpass https://x',
+         f'curl -H "Accept: text/html; q=0.9" -u admin:{MARKER} https://x'),
+        ('curl -u "admin:p@ss;w0rd!" https://x', f'curl -u "admin:{MARKER}" https://x'),
+        ("curl -u 'admin:p|ss&w0rd' https://x", f"curl -u 'admin:{MARKER}' https://x"),
+        ("curl -u admin:p\\;ss https://x", f"curl -u admin:{MARKER} https://x"),
+        ("curl -d 'a | b && c' -u admin:s3cr3tpass https://x",
+         f"curl -d 'a | b && c' -u admin:{MARKER} https://x"),
+        ("curl -u admin:'s3cr3t pass' https://x", f"curl -u admin:'{MARKER}' https://x"),
+        ('curl -u admin:"s3cr3t pass" https://x', f'curl -u admin:"{MARKER}" https://x'),
+        ("curl -u ad'min:s3cr3t pa'ss https://x", f"curl -u ad'min:{MARKER}' https://x"),
+        ("curl --user='admin:s3cr3t pass' https://x", f"curl --user='admin:{MARKER}' https://x"),
+        ("curl -su admin:s3cr3tpass https://x", f"curl -su admin:{MARKER} https://x"),
+        ("curl -sSu admin:s3cr3tpass https://x", f"curl -sSu admin:{MARKER} https://x"),
+        ("curl -sSuadmin:s3cr3tpass https://x", f"curl -sSuadmin:{MARKER} https://x"),
+        ("curl -u \\\n admin:s3cr3tpass https://x", f"curl -u \\\n admin:{MARKER} https://x"),
+        ("curl --user \\\n admin:s3cr3tpass https://x",
+         f"curl --user \\\n admin:{MARKER} https://x"),
+        ("curl -s x 2>&1 -u admin:s3cr3tpass", f"curl -s x 2>&1 -u admin:{MARKER}"),
+        ("$(curl -u admin:s3cr3tpass https://x)", f"$(curl -u admin:{MARKER} https://x)"),
+        # The `.` belongs to the shell word, so it goes with the password.
+        ("I ran curl -u admin:s3cr3tpass. Then it worked",
+         f"I ran curl -u admin:{MARKER} Then it worked"),
+        # An apostrophe or quote after a curl word no longer hides a later curl.
+        ("Using curl's -u flag: curl -u admin:s3cr3tpass https://x",
+         f"Using curl's -u flag: curl -u admin:{MARKER} https://x"),
+        ("## curl's basic auth\n\n```\ncurl -u admin:s3cr3tpass https://x\n```",
+         f"## curl's basic auth\n\n```\ncurl -u admin:{MARKER} https://x\n```"),
+        ("curl doesn't work when I run curl -u admin:s3cr3tpass https://api",
+         f"curl doesn't work when I run curl -u admin:{MARKER} https://api"),
+        ("echo 'testing curl'; curl -u admin:s3cr3tpass https://x",
+         f"echo 'testing curl'; curl -u admin:{MARKER} https://x"),
+        ('git commit -m "add curl" && curl -u admin:s3cr3tpass https://x',
+         f'git commit -m "add curl" && curl -u admin:{MARKER} https://x'),
+        # An `&` in an unquoted URL query does not end the command.
+        ("curl https://x/api?page=1&limit=10 -u admin:s3cr3tpass",
+         f"curl https://x/api?page=1&limit=10 -u admin:{MARKER}"),
+        ("curl https://x/api?a=1&b=2 --user admin:s3cr3tpass",
+         f"curl https://x/api?a=1&b=2 --user admin:{MARKER}"),
+        # Prose connectives, sentence ends and backticks end nothing.
+        ("Try curl https://api and add -u admin:s3cr3tpass",
+         f"Try curl https://api and add -u admin:{MARKER}"),
+        ("Run curl https://api. Use -u admin:s3cr3tpass for auth.",
+         f"Run curl https://api. Use -u admin:{MARKER} for auth."),
+        ("I called `curl` with -u admin:s3cr3tpass", f"I called `curl` with -u admin:{MARKER}"),
+        ("curl --data and -u admin:s3cr3tpass", f"curl --data and -u admin:{MARKER}"),
+        ("curl -H X-Mode: or -u admin:s3cr3tpass", f"curl -H X-Mode: or -u admin:{MARKER}"),
+        ("curl -d then -u admin:s3cr3tpass", f"curl -d then -u admin:{MARKER}"),
+        ("Run `curl https://x` with `-u admin:s3cr3tpass`",
+         f"Run `curl https://x` with `-u admin:{MARKER}"),
+        # A quote that does not close before the line ends is redacted to
+        # the end of the line, and no further.
+        ("Try curl -u 'admin:hunter2 and see.\n\nParagraph two ... It's fine here",
+         f"Try curl -u 'admin:{MARKER}\n\nParagraph two ... It's fine here"),
+        ('curl -u "admin:pw\nrest of the document\nmore',
+         f'curl -u "admin:{MARKER}\nrest of the document\nmore'),
+    ])
+    def test_the_password_is_replaced(self, text, expected):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected
+        assert redacted == ["/content"]
+
+    @pytest.mark.parametrize("text", [
+        'HEALTHCHECK CMD ["curl", "-f", "-u", "admin:s3cr3tpass", "http://localhost/health"]',
+        'command: ["curl", "-u", "admin:s3cr3tpass", "http://svc"]',
+        "I ran curl with '-u admin:s3cr3tpass' and it failed",
+        'I ran curl with "-u admin:s3cr3tpass" and it failed',
+        "Use curl (-u admin:s3cr3tpass) for auth",
+        "curl **-u admin:s3cr3tpass**",
+        "<code>curl</code> <code>-u admin:s3cr3tpass</code>",
+        '{"tool": "curl", "flags": "-u admin:s3cr3tpass https://x"}',
+        'curl "-u" admin:s3cr3tpass https://x',
+        "curl '-uadmin:s3cr3tpass' https://x",
+        'curl "--user=admin:s3cr3tpass" https://x',
+        'curl "--user" admin:s3cr3tpass https://x',
+        "curl --user'admin:s3cr3tpass' https://x",
+        "curl $'-u' admin:s3cr3tpass https://x",
+        "Curl -u admin:s3cr3tpass https://x",
+        "CURL -u admin:s3cr3tpass https://x",
+    ])
+    def test_a_user_flag_after_punctuation_is_redacted(self, text):
+        """#483 review 3: a flag counts wherever no word character or dash
+        comes right before it, so quotes, brackets and markup do not hide it."""
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert "s3cr3tpass" not in result["content"] and "admin:" in result["content"]
+        assert redacted == ["/content"]
+
+    @pytest.mark.parametrize("command", [
+        "cd /app\ncurl -u admin:s3cr3tpass https://x",
+        "set -e\n\tcurl -fsS -u admin:s3cr3tpass https://x",
+        "#!/bin/sh\ncurl --user admin:s3cr3tpass https://x",
+        "curl https://x \\\n-u admin:s3cr3tpass",
+        "curl https://x\t-u admin:s3cr3tpass",
+        "echo hi\r\ncurl -u admin:s3cr3tpass https://x",
+        "curl https://x \\\n  --user \\\n    admin:s3cr3tpass",
+        "curl https://x -u \\\n admin:s3cr3tpass",
+        "curl https://x -u \\\r\n admin:s3cr3tpass",
+        "curl https://x -u\t admin:s3cr3tpass",
+        "curl https://x -u\n admin:s3cr3tpass",
+        "curl https://x --user\t\tadmin:s3cr3tpass",
+    ])
+    def test_a_multi_line_command_inside_an_encoded_string(self, command):
+        """#483 review 4: in JSON or a repr a line break or tab before `curl`
+        or `-u` is the two characters `\\n` or `\\t`, which do not hide it."""
+        import json
+
+        inner = json.dumps({"command": command})
+        call = json.dumps({"name": "bash", "arguments": inner})
+        # #484: encoded three times, a continuation is 12 backslashes and `n`.
+        for encoded in (inner, repr(command), call, repr(inner),
+                        json.dumps({"tool_calls": [call]})):
+            result, redacted = enforce("tool.requested", {"arguments": encoded})
+            assert "s3cr3tpass" not in result["arguments"], encoded
+            assert "admin:" in result["arguments"] and redacted == ["/arguments"]
+
+    @pytest.mark.parametrize("text, expected", [
+        ("curl -u \radmin:s3cr3tpass https://x", f"curl -u \radmin:{MARKER} https://x"),
+        ("curl -u \\\r\n admin:s3cr3tpass https://x",
+         f"curl -u \\\r\n admin:{MARKER} https://x"),
+        ("curl -u admin:s3cr\\\r\n3tpass https://x", f"curl -u admin:{MARKER} https://x"),
+        ("curl -u admin\\:s3cr3tpass https://x", f"curl -u admin\\:{MARKER} https://x"),
+        ("curl -u a\\:" + "b" * 5000 + " https://x",
+         f"curl -u a\\:{MARKER}" + "b" * 904 + " https://x"),
+    ])
+    def test_escapes_and_crlf_continuations(self, text, expected):
+        result, _ = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected
+
+    @pytest.mark.parametrize("text", [
+        "docker run -u 1000:1000 alpine && echo curl-like",
+        "see recurl -u 1000:1000",
+        "x-u admin:pw and curl",
+    ])
+    def test_a_flag_inside_a_word_or_before_curl_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    @pytest.mark.parametrize("flag", list("#0123456aBfgGIijJklLMnNOpqRsSvVZ:"))
+    def test_every_no_argument_short_flag_may_come_before_u(self, flag):
+        text = f"curl -{flag}u admin:s3cr3tpass https://x"
+        result, _ = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == f"curl -{flag}u admin:{MARKER} https://x"
+
+    def test_a_curl_command_inside_tool_arguments(self):
+        import json
+
+        arguments = json.dumps({"description": "Use curl's basic auth",
+                                "command": "curl -u admin:s3cr3tpass https://x"})
+        result, redacted = enforce("tool.requested", {"arguments": arguments})
+        assert result["arguments"] == arguments.replace("s3cr3tpass", MARKER)
+        assert redacted == ["/arguments"]
+
+    @pytest.mark.parametrize("text, expected", [
+        # A documented false positive: another command's `-u` on the same
+        # line after curl is redacted. It costs only replay eligibility.
+        ("I ran curl and then ps -u root:wheel to check",
+         f"I ran curl and then ps -u root:{MARKER} to check"),
+        ("curl https://x & docker run -u 1000:1000 alpine",
+         f"curl https://x & docker run -u 1000:{MARKER} alpine"),
+        ("curl https://x && docker run -u 1000:1000 alpine",
+         f"curl https://x && docker run -u 1000:{MARKER} alpine"),
+        ("curl -s https://x; docker run -u 1000:1000 alpine",
+         f"curl -s https://x; docker run -u 1000:{MARKER} alpine"),
+        ("curl -s https://x | xargs docker run -u 1000:1000 alpine",
+         f"curl -s https://x | xargs docker run -u 1000:{MARKER} alpine"),
+        ("Run `curl https://x` then `docker run -u 1000:1000 img`",
+         f"Run `curl https://x` then `docker run -u 1000:{MARKER} img`"),
+        ("We use curl. In the next paragraph, docker run -u 1000:1000",
+         f"We use curl. In the next paragraph, docker run -u 1000:{MARKER}"),
+        ("$(curl https://x) && docker run -u 1000:1000 img",
+         f"$(curl https://x) && docker run -u 1000:{MARKER} img"),
+        ("(curl https://x) docker run -u 1000:1000 img",
+         f"(curl https://x) docker run -u 1000:{MARKER} img"),
+        ("curl 'https://x; docker' ; docker run -u 1000:1000 img",
+         f"curl 'https://x; docker' ; docker run -u 1000:{MARKER} img"),
+        ("I couldn't get curl's auth working, so I ran docker's run -u 1000:1000 instead",
+         f"I couldn't get curl's auth working, so I ran docker's run -u 1000:{MARKER} instead"),
+    ])
+    def test_a_user_flag_later_on_the_curl_line_is_redacted(self, text, expected):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected and redacted == ["/content"]
+
+    @pytest.mark.parametrize("text", [
+        "curl -ou x:y https://x",
+        "docker run -u 1000:1000 img && curl https://x",
+        "ps -u root:wheel; curl https://x",
+        "curl https://x\ndocker run -u 1000:1000 img",
+        "curl https://x\r\ndocker run -u 1000:1000 img",
+        "curl doesn't work.\n\nSecond paragraph here.\n\nThat's why docker run -u 1000:1000 alpine fails",
+    ])
+    def test_a_user_flag_off_the_curl_line_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    def test_a_user_flag_after_a_multi_line_quoted_argument_is_a_known_gap(self):
+        # The line rule does not track quotes, so a quoted argument that spans
+        # lines ends the command early. docs/capture-policy.md records this.
+        text = "curl -d '{\n  \"a\": 1\n}' -u admin:s3cr3tpass https://x"
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    def test_an_unclosed_quote_redacts_at_most_4096_characters(self):
+        text = "curl -u 'admin:" + "b" * 5000 + " -u admin:s3cr3tpass"
+        result, _ = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == "curl -u 'admin:" + MARKER + "b" * 904 + f" -u admin:{MARKER}"
+
+    @pytest.mark.parametrize("value", [
+        "curl '" * 170_000,
+        'curl "' * 170_000,
+        "curl " * 200_000,
+        "curl -u '" * 110_000,
+        "curl -sSu " * 100_000,
+        "curl " + "\\\n" * 330_000,
+        "curl " + "'a b' " * 170_000 + "-u a:bcdefgh",
+        "curl -u a:'" + "b" * 1_000_000,
+        "curl ." + " " * 1_000_000,
+        "curl " + ". " * 500_000,
+        "curl " + "\\" * 1_000_000,
+        "curl\n" * 200_000,
+        "curl \\\n" * 140_000,
+        "curl " + "-u " * 330_000,
+        "curl " + "-u '" * 250_000,
+        "curl -u " + "\\\n " * 330_000,
+        "curl -u " + "'a'" * 330_000,
+        "curl -u 'a:" + "b" * 1_000_000 + "\n" + "-u a:b " * 100_000,
+        "curl -u \"" + "\\\"" * 500_000,
+        "-u a:bcdefgh " * 70_000,
+        "curl -" + "s" * 1_000_000,
+        "curl " + "-u a:bcdefgh " * 70_000,
+    ])
+    def test_the_command_scan_is_linear(self, value):
+        import time
+
+        started = time.perf_counter()
+        enforce("tool.requested", {"text": value})
+        assert time.perf_counter() - started < 2.0
+
+
+class TestDoubledQuotesAndNestedAssignments:
+    """#484: a single-quoted value holding the `''` escape, and a credential
+    assignment nested in another quoted value, used to be stored whole."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("password: 'it''s Xsecretvalue'", f"password: '{MARKER}'"),
+        ("x: 1\npassword: 'it''s Xsecretvalue'", f"x: 1\npassword: '{MARKER}'"),
+        ("api_key: 'don''t-leak-me'", f"api_key: '{MARKER}'"),
+        ("{'password': 'it''s Xsecretvalue'}", f"{{'password': '{MARKER}'}}"),
+        ("env: DB_PASSWORD='it''s Xsecretvalue' ./run", f"env: DB_PASSWORD='{MARKER}' ./run"),
+        ("password: 'a''''b Xsecretvalue' tail", f"password: '{MARKER}' tail"),
+        ("a='api_key: token='chbsecret'", f"a='api_key: {MARKER}"),
+        ("a='api_key: token='c h b'", f"a='api_key: {MARKER}"),
+        ("a='api_key: token='c h b' tail", f"a='api_key: {MARKER} tail"),
+        ("a='api_key: token=\"c h b\" tail", f"a='api_key: {MARKER} tail"),
+        ("a='api_key: k='c h b'", f"a='api_key: {MARKER}"),
+        ("api_key: token: 'c h b'", f"api_key: {MARKER}"),
+        ("a='api_key: token=''c h b'", f"a='api_key: {MARKER}"),
+    ])
+    def test_the_secret_is_replaced_and_the_text_around_it_kept(self, text, expected):
+        result, redacted = enforce("message.created",
+                                   {"role": "user", "content": text, "replay_safe": True})
+        assert result["content"] == expected
+        assert redacted == ["/content"] and result["replay_safe"] is False
+
+    @pytest.mark.parametrize("text, expected", [
+        # Where the quoted value ends cannot be told, so the rest of its line
+        # is replaced, and the next line is kept.
+        ("password: 'it''s Xsecretvalue\nnext: line", f"password: '{MARKER}\nnext: line"),
+        ("password: 'abcdef''ghi jkl\r\nnext: line", f"password: '{MARKER}\r\nnext: line"),
+        ("{'password': 'it''s Xsecret\n'x': 1}", f"{{'password': '{MARKER}\n'x': 1}}"),
+        ("a='api_key: token='c h b\nnext: line", f"a='api_key: {MARKER}\nnext: line"),
+        ("a='api_key: token=\"c h b\nnext: line", f"a='api_key: {MARKER}\nnext: line"),
+        pytest.param("password: '" + "a" * 5000 + "' tail\nnext", f"password: '{MARKER}\nnext",
+                     id="past-the-4096-bound"),
+    ])
+    def test_a_value_whose_end_is_unclear_is_redacted_to_the_end_of_the_line(self, text,
+                                                                           expected):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected and redacted == ["/content"]
+
+    @pytest.mark.parametrize("text", [
+        "It's a nice day, isn't it? Don't worry, it''s fine.",
+        "name: 'it''s fine and dandy'",
+        "note: 'O''Brien said it''s here'",
+        "title: 'it''s'\npassword: 'it''s'",
+        "token: 'it's here'",
+        "{'note': 'it''s a long story'}",
+        "a='b: c='d e f'",
+        "x='tokenizer: model='bpe large'",
+        "summary: 'don''t panic, it''s only a test'",
+    ])
+    def test_ordinary_text_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    @pytest.mark.parametrize("value", [
+        "password: '" + "''" * 500_000,
+        "password: '" + "''" * 500_000 + "'",
+        "''" * 500_000,
+        "'''" * 340_000,
+        "'password': '" + "''" * 500_000,
+        "password: 'x''" * 75_000,
+        "a: 'x''y: '''" * 80_000,
+        "a='b: c='" * 110_000,
+        "a='api_key: c='" * 70_000,
+        "api_key: " + "c=" * 500_000 + "'",
+        "api_key: c='" * 85_000,
+        "api_key: token: '" * 60_000,
+        "password: 'abcdefg" * 60_000,
+        "curl -u " + "\\" * 1_000_000,
+        "curl " + ("-u " + "\\" * 40) * 23_000,
+        "curl -u " + "\\" * 1_000_000 + "n a:bcdefgh",
+    ])
+    def test_the_changed_rules_are_scanned_in_linear_time(self, value):
+        import time
+
+        started = time.perf_counter()
+        enforce("tool.requested", {"text": value})
+        assert time.perf_counter() - started < 2.0
+
+    @pytest.mark.parametrize("unit", [
+        "''", "a='b: c='", "a: 'x''y: '''", "api_key: c='", "password: 'x''", "-u \\\\\\",
+    ])
+    def test_scan_time_scales_linearly_with_input_length(self, unit):
+        import time
+
+        def best_of_three(length):
+            text = "curl " + unit * (length // len(unit))
+            timings = []
+            for _ in range(3):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        small, large = best_of_three(125_000), best_of_three(1_000_000)
+        # Eight times the input; quadratic work would take about 64 times as
+        # long. The slack absorbs timer noise on a busy machine.
+        assert large < small * 24 + 0.05
+
+
+class TestDoubledQuotesKeepEverythingMainRedacted:
+    """#484 review: reading `''` as an escape must only add redactions.
+
+    An innocent dict-repr value ending in `''` used to run on through the
+    quote that opens the next key, so the password after it was kept. And a
+    closed single-quoted value of exactly 4096 characters is closed, as before.
+    """
+
+    @pytest.mark.parametrize("text, expected", [
+        ("{'note': 'abcdef'', 'password': 'Xsecretvalue'}",
+         f"{{'note': 'abcdef'', 'password': '{MARKER}'}}"),
+        ("{'a': 'it''s', 'b': ''''''''', 'password': 'Xsecretvalue'}",
+         f"{{'a': 'it''s', 'b': ''''''''', 'password': '{MARKER}'}}"),
+        ("{'note': 'abcdef'', 'password': \"Xsecretvalue\"}",
+         f"{{'note': 'abcdef'', 'password': \"{MARKER}\"}}"),
+        ("{'note': '" + "a" * 4097 + "', 'token': 'Xsecretvalue'}",
+         "{'note': '" + "a" * 4097 + f"', 'token': '{MARKER}'}}"),
+        # The ticket's cases stay redacted.
+        ("{'password': 'it''s Xsecretvalue'}", f"{{'password': '{MARKER}'}}"),
+        ("{'password': 'abcdefgh''s Xsecretvalue'}", f"{{'password': '{MARKER}'}}"),
+        # A credential's value read with `''` as an escape must not take in
+        # the next name and leave that name's value.
+        ("'password': 'Xsecretvalue''password: 'Ysecretvalue'",
+         f"'password': '{MARKER}'{MARKER}'"),
+        ("password: 'Xsecretvalue''abcdef''password: 'Ysecretvalue'",
+         f"password: '{MARKER}'{MARKER}'"),
+    ])
+    def test_a_password_after_an_innocent_doubled_quote_is_redacted(self, text, expected):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected and redacted == ["/content"]
+
+    @pytest.mark.parametrize("text, expected", [
+        ("{'token': '" + "a" * 4096 + "', 'x': 1}", f"{{'token': '{MARKER}', 'x': 1}}"),
+        ("token='" + "a" * 4096 + "' x", f"token='{MARKER}' x"),
+        ("e: token='" + "a" * 4096 + "' x", f"e: token='{MARKER}' x"),
+        # `''` counts as the one character it stands for.
+        ("token='" + "''" * 4096 + "' x", f"token='{MARKER}' x"),
+        # One character more and the end cannot be told: the line goes.
+        ("token='" + "a" * 4097 + "' x\ny", f"token='{MARKER}\ny"),
+        ("token='" + "''" * 4097 + "' x\ny", f"token='{MARKER}\ny"),
+    ])
+    def test_a_closed_value_of_4096_characters_is_closed(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected
+
+    def test_a_corpus_keeps_the_secret_only_where_the_policy_before_484_did(self):
+        """A fixed corpus of 6,664 texts: 14 templates x 17 innocent values
+        x 14 credential forms x 2 names. Innocent values hold doubled quotes,
+        unclosed values and values of 4096 characters and more. Templates and
+        forms include chained credential names (`x=password: …`), a nested
+        head before the credential (`a='api_key: k=…`), a credential value
+        that is itself a nested head (`password: Xsecretvalue='x'`) and a
+        separator that crosses a line (`password:\\nXsecretvalue='x'`).
+
+        It checks the stored text only: the secret must be gone from every
+        text except 12, where a credential's own quoted value (`' password:
+        '`) takes in the next name. The policy before #484 (af90609) kept
+        exactly those 12 too, which was checked against it when the corpus
+        was written; this test does not run that policy. Since #496 the
+        policy removes those 12 as well.
+        """
+        secret = "Xsecretvalue"
+        innocent_values = [
+            "'abcdef''", "'it''s'", "'''''''''", "'abcdef'", "'ab'", "\"ab'cd\"", "'x''y: '''",
+            "abcdefgh", "'abc''def ghi'", "'", "''", "'''", "a='b'", "k: 'v''",
+            "'" + "a" * 4096 + "'", "'" + "a" * 4095 + "''", "'" + "a" * 4097 + "'"]
+        credential_forms = [
+            "'{n}': '{s}'", "'{n}': \"{s}\"", "{n}: '{s}'", "{n}='{s}'", '{n}="{s}"',
+            "{n}: {s}", "{n}={s}", '"{n}": "{s}"', '\\"{n}\\": \\"{s}\\"',
+            "https://u:{s}@h/", "?{n}={s}&p=1", "{n}: '{s}''x'",
+            "{n}: {s}='x'", "{n}:\n{s}='x'"]
+        templates = [
+            "{{'note': {iv}, {c}}}", "{{'a': {iv}, 'b': {iv}, {c}}}", "note: {iv}, {c}",
+            "x={iv} {c}", "{iv}\n{c}", "{c} {iv}", "[{iv}, {c}]", "e: {iv} {c};",
+            "'n': {iv},{c}", '"n": {iv}, {c}',
+            "x=password: {iv} {c}", "x=password: {c} {iv}", "a='api_key: k={iv} {c}",
+            "token: {iv} {c}"]
+        names = ("password", "Authorization")
+        kept = [text
+                for template in templates
+                for innocent in innocent_values
+                for form in credential_forms
+                for name in names
+                if secret in enforce("x", {"v": (text := template.format(
+                    iv=innocent, c=form.format(n=name, s=secret)))})[0]["v"]]
+        kept_before = {f"{prefix}' {name}{separator}'{secret}'{tail}"
+                       for prefix in ("x=password: ", "token: ")
+                       for name in names
+                       for separator, tail in ((": ", ""), ("=", ""), (": ", "'x'"))}
+        assert len(templates) * len(innocent_values) * len(credential_forms) * 2 == 6664
+        # #496: the closing quote of `' password: '` has the secret glued
+        # after it, so where that value ends cannot be told and the rest of
+        # the line is replaced. Those 12 are removed now too, and nothing
+        # else is kept.
+        assert set(kept) <= kept_before and kept == []
+
+
+class TestTheSecondStageOnlyAddsRedactions:
+    """#484 second review: the `''` reading used to run between the earlier
+    rules, and kept secrets they had removed. The policy now runs every
+    earlier rule first, unchanged, and the new readings after them, on their
+    output (`_redact_values`).
+    """
+
+    @pytest.mark.parametrize("text, secrets", [
+        # The second review's cases.
+        ("x=password: api_key: Xsecretvalue='x'", ["Xsecretvalue"]),
+        ("{\"log\": \"cfg=password: token: c2VjcmV0cGFzc3dvcmQ=\"}", ["c2VjcmV0cGFzc3dvcmQ="]),
+        ("token: 'it''s abc password:\nXsecretvalue='x'", ["Xsecretvalue"]),
+        ("note=password: password: Xsecretvalue='x'", ["Xsecretvalue"]),
+        ("abcdef=password: password: Xsecretvalue='x'", ["Xsecretvalue"]),
+        ("https://h/?password: token: Xsecretvalue='x'", ["Xsecretvalue"]),
+        ("token: 'it''s here\npassword:\n  c2VjcmV0cGFzc3dvcmQ='", ["c2VjcmV0cGFzc3dvcmQ="]),
+        ("{'note': 'it''s here, password:\n  c2VjcmV0cGFzc3dvcmQ=\"}", ["c2VjcmV0cGFzc3dvcmQ="]),
+        ("token: 'it''s fine' and password:\nXsecretvalue='x'", ["Xsecretvalue"]),
+        ("password: 'abc''def\npassword: Xsecretvalue='x'", ["Xsecretvalue"]),
+        ("secret: 'unterminated value here\napi_key: dGhpc2lzYXNlY3JldA=='",
+         ["dGhpc2lzYXNlY3JldA=="]),
+        ("echo cfg=password: token: c2VjcmV0cGFzc3dvcmQ=\"", ["c2VjcmV0cGFzc3dvcmQ="]),
+        ("note: 'it''s ok, see password:\n  c2VjcmV0cGFzc3dvcmQ='x'", ["c2VjcmV0cGFzc3dvcmQ="]),
+        # The first review's cases.
+        ("{'note': 'abcdef'', 'password': 'Xsecretvalue'}", ["Xsecretvalue"]),
+        ("{'a': 'it''s', 'b': ''''''''', 'password': 'Xsecretvalue'}", ["Xsecretvalue"]),
+        ("{'password': 'Xsecretvalue'', 'note': 'keep me please'}", ["Xsecretvalue"]),
+        ("'password': 'Xsecretvalue''password: 'Ysecretvalue'", ["Xsecretvalue", "Ysecretvalue"]),
+        # The second review's differential fuzz cases.
+        ("]https://u:token: \"'password': ',password: \nSECBBBB2it\\ittoken: \"tokenapi_key: "
+         "k=notetoken: \";k: 'api_key -u \\n", ["SECBBBB2"]),
+        ("abcdef}abcdefabcdef=password: password: \\SECCCCC3=password: 'token=sa='b: c='it:",
+         ["SECCCCC3"]),
+        ("a='b: c=';'SECBBBB2''PASSWORD: api_keyabcdefgh:x='password\n=SECAAAA1a='b: c='",
+         ["SECAAAA1"]),
+        ("api_key: k=x='abcdefgh:k\tpassword: '''SECAAAA1''note'api_key\n=SECBBBB2a='b: "
+         "c=''password': '#@k: 'SECCCCC3':\tPASSWORD -u ", ["SECBBBB2"]),
+        ("|\n  'password'api_key{, abcdef'password': '   ?token=\n@SECBBBB2:SECCCCC3password: "
+         "'abcdefgh:Basic ", ["SECBBBB2", "SECCCCC3"]),
+        ("a='b: c='notetoken=#token: \"\"api_key, token=\r\nSECAAAA1=: 'password'|x=': "
+         "password: '", ["SECAAAA1"]),
+        ("'token'passwordAuthorizationpassword: 'token=, password: \r\n\\=SECBBBB2Authorization"
+         "SECCCCC3=''", ["SECBBBB2", "SECCCCC3"]),
+        ("s'password': '\tSECCCCC3 api_key\\ncurl note:password\r\n=SECAAAA1password: '",
+         ["SECAAAA1"]),
+        ("password: 'abcdefgh:  =SECAAAA1\\\"api_keycurl =token=\r\n[SECBBBB2|password: '|curl  "
+         "|\n  SECCCCC3|", ["SECBBBB2"]),
+        ("k: 'SECCCCC3:[password: [@=SECBBBB2passwordpassword: SECBBBB2@abcdefgh:''#password: "
+         "''token'\r\n  api_key: k={'password': '", ["SECBBBB2"]),
+        ("\"k\tSECCCCC3#\"SECCCCC3a='b: c='[abcdef=password: token=\r\nabcdefgh:SECBBBB2x="
+         "'SECAAAA1:, ://}", ["SECBBBB2"]),
+    ])
+    def test_a_secret_the_earlier_rules_removed_stays_removed(self, text, secrets):
+        result = enforce("x", {"v": text})[0]["v"]
+        assert [secret for secret in secrets if secret in result] == []
+
+    @pytest.mark.parametrize("text, expected", [
+        # The earlier rules leave the marker straight before the nested value.
+        ("x=password: api_key: Xsecretvalue='x'", f"x=password: {MARKER} {MARKER}"),
+        ("a='api_key: token='chbsecret' tail", f"a='api_key: {MARKER} tail"),
+        ("password='api_key: token='chbsecret'", f"password='{MARKER}"),
+    ])
+    def test_a_nested_value_after_the_marker_goes_with_it(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        # A quote after the marker that closes an outer value is kept: the
+        # input holds no nested assignment there.
+        ("curl -H 'Authorization: Bearer abcdefgh' https://api",
+         f"curl -H 'Authorization: {MARKER}' https://api"),
+        ("x='token=abcdefgh' y", f"x='token={MARKER}' y"),
+        ("{'url': 'https://h/?token=abcdefgh', 'x': 1}",
+         f"{{'url': 'https://h/?token={MARKER}', 'x': 1}}"),
+        ("run 'export TOKEN=abcdefgh' now", f"run 'export TOKEN={MARKER}' now"),
+        ("x='token=abcdefgh' y\na='api_key: k='v w'", f"x='token={MARKER}' y\na='api_key: {MARKER}"),
+    ])
+    def test_a_quote_closing_an_outer_value_after_the_marker_is_kept(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected
+
+    @pytest.mark.parametrize("unit", [
+        "api_key: c=c='", "x=password: api_key: abcdef='", "token: 'it''s\npassword:\n",
+        "a='api_key: token='abcdef' ", "[REDACTED]'x", "api_key: token='a''b",
+    ])
+    def test_the_second_stage_is_linear(self, unit):
+        import time
+
+        def best_of_two(length):
+            text = unit * (length // len(unit))
+            timings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
+        # Twice the input; quadratic work would take about 4 times as long.
+        assert one < 2.0 and two < one * 3 + 0.05
+
+    @pytest.mark.parametrize("unit", ["'n': 'abcdef'', ", "'n': '''", "'n': 'abcdefgh', "])
+    def test_the_dict_repr_scan_is_linear(self, unit):
+        import time
+
+        def best_of_two(length):
+            text = unit * (length // len(unit))
+            timings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
+        # Twice the input; quadratic work would take about 4 times as long.
+        assert one < 2.0 and two < one * 3 + 0.05
+
+
+class TestNestedValuesAreFollowedThroughTheOtherRules:
+    """#484 third review: the nested-value rule matched the first stage's
+    output against quoted values collected from the input, so a nested value
+    was kept whenever the first stage rewrote text inside it or later on its
+    line. Nested values are now found in the input, followed through every
+    rule of the first stage by position, and replaced in its output
+    (`_nested_value_spans`, `_map_spans`)."""
+
+    @pytest.mark.parametrize("text, expected", [
+        # The review's cases: unclosed, text glued after the closing quote, a
+        # token inside the value, and a doubled quote with glued text.
+        ("a='api_key: token='c h b password=abcdefgh", f"a='api_key: {MARKER}"),
+        ("a='api_key: token='chbsecret'x password=abcdefgh", f"a='api_key: {MARKER}"),
+        ("a='api_key: token='hunter2 sk-aaaaaaaaaaaaaaaaaaaa'", f"a='api_key: {MARKER}"),
+        ("api_key: token='it''s SECVAL'x password=abcdefgh", f"api_key: {MARKER}"),
+        ("a='api_key: token='c h b password=abcdefgh\nnext: line",
+         f"a='api_key: {MARKER}\nnext: line"),
+        ("a='api_key: token='hunter2 sk-aaaaaaaaaaaaaaaaaaaa' tail",
+         f"a='api_key: {MARKER} tail"),
+    ])
+    def test_the_nested_value_goes_whatever_the_rules_rewrite_in_it(self, text, expected):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == expected and redacted == ["/content"]
+
+    @pytest.mark.parametrize("text", [
+        # A sample of the review's targeted fuzzer's finds.
+        "x: PGPASSWORD=token=\"SECB\"x password=abcdefgh",
+        "cfg=password=https://h:8:\t'SECAxhttps://u:pppppp@hAKIAAAAAAAAAAAAAAAAASECBtoken: "
+        "'q'' 'tail'",
+        "note Authorization: abcdef: 'SECBBearer abcdefghijk;'x https://u:pppppp@h",
+        "api_key=abcdef=\"SECA\tBearer abcdefghijkit''s,",
+        "cfg=token: u.v-w:\t\"SECAhttps://u:pppppp@h=  Bearer abcdefghijk sk-aaaaaaaaaaaaaaaaaaaa",
+        "abc x: secret: u.v-w:\t\"SECAhttps://u:pppppp@h,\",",
+        "cfg=Authorization=https://h:8: 'SECB[REDACTED]sk-aaaaaaaaaaaaaaaaaaaapassword=abcdefgh:"
+        "password=abcdefgh'\nnext",
+        "api_key=https://h:8:' Bearer abcdefghijk SECBSECB[REDACTED] token: 'abcdefgh'",
+        "{'k': 'api_key: abcdef:\t\"sk-aaaaaaaaaaaaaaaaaaaa\\:SECBAKIAAAAAAAAAAAAAAAAA=x "
+        "password=abcdefgh",
+        "cfg=PGPASSWORD=abcdef:\"sk-aaaaaaaaaaaaaaaaaaaatoken: 'q';\\SECAit''s\"x",
+        "a='secret=token: 'SECBAKIAAAAAAAAAAAAAAAAA= {'password': 'abcdefgh'}",
+        "x\nnote password=token: 'AKIAAAAAAAAAAAAAAAAASECAhttps://u:pppppp@hx password=abcdefgh",
+    ])
+    def test_a_secret_in_a_nested_value_is_removed(self, text):
+        result = enforce("x", {"v": text})[0]["v"]
+        assert "SECA" not in result and "SECB" not in result
+
+    @pytest.mark.parametrize("text, secrets", [
+        # Replacing the nested value in the input before the other rules ran
+        # would hide from them what they read inside it: a curl word whose
+        # line continues, a private key's first line, or the quote that
+        # closes a credential's own value.
+        ("api_key: k='curl x' \\\n  -u admin:s3cr3tpass", ["s3cr3tpass"]),
+        ("token: 'Xsecretvalue', api_key: k='-----BEGIN RSA PRIVATE KEY-----'\n"
+         "MIIEsecretbody\n-----END RSA PRIVATE KEY-----", ["Xsecretvalue", "MIIEsecretbody"]),
+        ("token: \"password'password': ']a='b: c='SECBBBB2password: s?token: \">-\n  Basic ",
+         ["SECBBBB2"]),
+        ("x='token: \"'SECAAAA1token==token: \"&\r\ntoken= -u |'SECBBBB2'}\\ ", ["SECAAAA1"]),
+        ("notetoken: \",=PASSWORD'SECCCCC3'token=passwordabcdefgh:\"SECBBBB2\"}curl -u ",
+         ["SECCCCC3"]),
+        ("token='password': '=SECCCCC3{:api_key: k='token'abcdef?@=SECBBBB2#api_key;   , ",
+         ["SECCCCC3"]),
+        ("token: \"]://:''SECAAAA1password: token: \"''://", ["SECAAAA1"]),
+        (": token: \"?{api_keySECBBBB2=SECAAAA1tokentokenSECBBBB2:\\token: \", token: \"=k",
+         ["SECAAAA1", "SECBBBB2"]),
+    ])
+    def test_what_the_earlier_rules_read_inside_a_nested_value_is_still_removed(self, text,
+                                                                               secrets):
+        result = enforce("x", {"v": text})[0]["v"]
+        assert [secret for secret in secrets if secret in result] == []
+
+    @pytest.mark.parametrize("unit", [
+        "api_key: c='", "api_key: token='abcdef' ", "a='api_key: token='c h b password=abcdefgh\n",
+        "api_key: k='x' sk-aaaaaaaaaaaaaaaaaaaa ",
+        "api_key: token='hunter2 sk-aaaaaaaaaaaaaaaaaaaa'x",
+        "password: k=\"Bearer abcdefghijk\", ", "api_key: " + "c" * 4096 + "='x' ",
+        "api_key: c=c=c='",
+    ])
+    def test_finding_and_following_nested_values_is_linear(self, unit):
+        import time
+
+        def best_of_two(length):
+            text = unit * (length // len(unit))
+            timings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
+        # Twice the input; quadratic work would take about 4 times as long.
+        assert one < 2.0 and two < one * 3 + 0.05
+
+
+class TestEscapedQuotesEncodedBreaksAndArgvLists:
+    """#496: credential values that survived #483 and #491, and a base64 value
+    whose `=` padding cut the rest of its line."""
+
+    @pytest.mark.parametrize("text, expected", [
+        # An escaped double quote inside the value.
+        ('password: "abc\\"defghij"', f'password: "{MARKER}"'),
+        # A double quote that never closes: the rest of the line goes.
+        ('password: "abcdefgh', f'password: "{MARKER}'),
+        ('password: "abcdefgh\nnext: line', f'password: "{MARKER}\nnext: line'),
+        # A bare apostrophe inside a single-quoted value.
+        ("password: 'it's a long secret phrase'", f"password: '{MARKER}'"),
+        ("password: 'it's a long secret phrase' tail", f"password: '{MARKER}' tail"),
+        # Text glued after the closing quote: where the value ends cannot be
+        # told, so the rest of the line goes.
+        ("password='abcdef'ghi", f"password='{MARKER}"),
+        ("password='abcdef'ghi\nnext: line", f"password='{MARKER}\nnext: line"),
+        ('password="abcdef"ghi', f'password="{MARKER}'),
+        ('PASSWORD="abcdefgh\\"ijkl"', f'PASSWORD="{MARKER}'),
+        # A JSON-encoded line break glued to the next name.
+        ('"line\\napi_key=abcdefghijkl"', f'"line\\napi_key={MARKER}"'),
+        ('"line\\r\\ntoken: abcdefghijkl"', f'"line\\r\\ntoken: {MARKER}"'),
+        ('"a\\u000apassword=abcdefghijkl"', f'"a\\u000apassword={MARKER}"'),
+        ("\x1b[32mpassword=abcdefghijkl\x1b[0m", f"\x1b[32mpassword={MARKER}"),
+    ])
+    def test_a_quoted_or_encoded_credential_value_is_replaced(self, text, expected):
+        result, redacted = enforce("message.created",
+                                   {"role": "user", "content": text, "replay_safe": True})
+        assert result["content"] == expected
+        assert redacted == ["/content"] and result["replay_safe"] is False
+
+    @pytest.mark.parametrize("text, expected", [
+        # An ANSI colour code right before `curl`.
+        ("\x1b[32mcurl -u admin:hunter2secret https://x",
+         f"\x1b[32mcurl -u admin:{MARKER} https://x"),
+        ("\x1b[1;32mCURL -u admin:hunter2secret https://x",
+         f"\x1b[1;32mCURL -u admin:{MARKER} https://x"),
+        ("\\u001b[32mcurl -u admin:hunter2secret https://x",
+         f"\\u001b[32mcurl -u admin:{MARKER} https://x"),
+        # An encoded blank right before `curl`.
+        ("echo\\u000acurl -u admin:hunter2secret https://x",
+         f"echo\\u000acurl -u admin:{MARKER} https://x"),
+        ("echo\\fcurl -u admin:hunter2secret https://x",
+         f"echo\\fcurl -u admin:{MARKER} https://x"),
+        ("echo\\x0ccurl -u admin:hunter2secret https://x",
+         f"echo\\x0ccurl -u admin:{MARKER} https://x"),
+        # argv as a pretty-printed JSON array.
+        ('["curl",\n  "-u",\n  "admin:hunter2secret"]', f'["curl",\n  "-u",\n  "admin:{MARKER}'),
+        ('["sudo",\n "curl",\n "-u",\n "admin:hunter2secret",\n "https://x"\n]\nnext: line',
+         f'["sudo",\n "curl",\n "-u",\n "admin:{MARKER}\nnext: line'),
+        # argv as a YAML block list.
+        ("- curl\n- -u\n- admin:hunter2secret", f"- curl\n- -u\n- admin:{MARKER}"),
+        ("cmd:\n  - curl\n  - -u\n  - 'admin:hunter2secret'\n  - https://x\nnext: line",
+         f"cmd:\n  - curl\n  - -u\n  - 'admin:{MARKER}'\n  - https://x\nnext: line"),
+        ("- curl\n- --user\n- admin:hunter2secret\n", f"- curl\n- --user\n- admin:{MARKER}\n"),
+    ])
+    def test_a_curl_password_after_an_encoded_break_or_in_an_argv_list(self, text, expected):
+        result, redacted = enforce("tool.requested", {"command": text})
+        assert result["command"] == expected and redacted == ["/command"]
+
+    @pytest.mark.parametrize("text, expected", [
+        ('{"auth": "token=YWJjZGVmZ2g=", "note": "keep this text"}',
+         f'{{"auth": "{MARKER}", "note": "keep this text"}}'),
+        ('{"note": "token=YWJjZGVmZ2g=", "keep": "keep this text"}',
+         f'{{"note": "token={MARKER}", "keep": "keep this text"}}'),
+        ("{'auth': 'token=YWJjZGVmZ2g==', 'note': 'keep this text'}",
+         f"{{'auth': '{MARKER}', 'note': 'keep this text'}}"),
+    ])
+    def test_base64_padding_before_a_closing_quote_keeps_the_next_field(self, text, expected):
+        result, redacted = enforce("tool.requested", {"arguments": text})
+        assert result["arguments"] == expected and redacted == ["/arguments"]
+
+    @pytest.mark.parametrize("text", [
+        '{"data": "aGVsbG8gd29ybGQ=", "note": "keep this text"}',
+        '{"note": "token=", "x": "keep this text"}',
+        "{'note': 'token=', 'x': 'keep this text'}",
+        "token: 'it's here'",
+        "password: 'it's'",
+        'password: "ab"',
+        "password='ab'cd",
+        "\x1b[32mnote: hello world\x1b[0m",
+        '"line\\nmonkey=abcdefghijkl"',
+        "echo\\u000aps -u root:abcdefgh",
+        "- echo\n- -u\n- admin:hunter2secret",
+        '["docker",\n "run",\n "-u",\n "1000:1000"]',
+    ])
+    def test_ordinary_text_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    @pytest.mark.parametrize("value", [
+        'password: "' + '\\"' * 500_000,
+        'password: "' + '\\"' * 500_000 + '"',
+        "password: '" + "a'" * 500_000,
+        "password: 'it's " + "x'" * 500_000,
+        "password: 'ab'" * 100_000,
+        "\x1b[32mcurl " * 140_000,
+        "\x1b[32m" * 200_000 + "curl -u a:bcdefgh",
+        "\\u000acurl -u " * 80_000,
+        "\\u000a" * 170_000 + "password=abcdefgh",
+        '["curl",\n' * 120_000,
+        '["curl",\n "-u",\n "' * 60_000,
+        "- curl\n" * 120_000,
+        "- curl\n- -u\n- " * 80_000,
+        '{"a": "token=x=", ' * 60_000,
+        "\\napi_key=" * 100_000,
+        "\\ntokenizer: x " * 70_000,
+    ])
+    def test_the_new_readings_are_scanned_in_linear_time(self, value):
+        import time
+
+        started = time.perf_counter()
+        enforce("tool.requested", {"text": value})
+        assert time.perf_counter() - started < 2.0
+
+    @pytest.mark.parametrize("unit", [
+        '\\"', "password: \"a\\\"b", "'", "password: 'it's ", "password='ab'c ",
+        "\x1b[32mcurl ", "\x1b[32m", "\\u000acurl -u a", '["curl",\n', '"-u",\n "',
+        "- curl\n- -u\n", '{"a": "token=x=", ', "\\napi_key=",
+    ])
+    def test_scan_time_scales_linearly_with_input_length(self, unit):
+        import time
+
+        def best_of_two(length):
+            text = "password: " + unit * (length // len(unit))
+            timings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
+        # Twice the input; quadratic work would take about 4 times as long.
+        assert one < 2.0 and two < one * 3 + 0.05
+
+
+ARGV_LIST_CLOSING_CASES = [
+    ('["curl",\n "-H",\n "Authorization: Bearer abcdefghijklmnop",\n "-u",\n'
+     ' "admin:hunter2secretXYZ"]',
+     f'["curl",\n "-H",\n "Authorization: {MARKER}",\n "-u",\n "admin:{MARKER}'),
+    ('["curl",\n "-d",\n "token=YWJjZGVmZ2g=",\n "-u",\n "admin:hunter2secretXYZ"]',
+     f'["curl",\n "-d",\n "token={MARKER}",\n "-u",\n "admin:{MARKER}'),
+    ('["curl",\n "-d",\n "[1,2]",\n "-u",\n "admin:hunter2secretXYZ"]\nnext line',
+     f'["curl",\n "-d",\n "[1,2]",\n "-u",\n "admin:{MARKER}\nnext line'),
+    ('["curl",\n "-d",\n "a\\"]b",\n "-u",\n "admin:hunter2secretXYZ"]\nnext: "-u a:b"',
+     f'["curl",\n "-d",\n "a\\"]b",\n "-u",\n "admin:{MARKER}\nnext: "-u a:b"'),
+]
+
+
+class TestAJsonArgvListRunsToTheBracketThatClosesIt:
+    """#497: a `]` inside an earlier argument, or in the `[REDACTED]` marker an
+    earlier stage wrote, does not end a pretty-printed JSON argv list, so a
+    later `-u` password is replaced too."""
+
+    @pytest.mark.parametrize("text, expected", ARGV_LIST_CLOSING_CASES,
+                             ids=["bearer-header", "base64-data", "bracket-data",
+                                  "escaped-quote-bracket"])
+    def test_a_later_curl_password_is_replaced(self, text, expected):
+        result, redacted = enforce("tool.requested", {"command": text})
+        assert result["command"] == expected and redacted == ["/command"]
+
+    def test_a_list_closed_before_the_flag_keeps_it(self):
+        text = '["curl",\n "-d",\n "[1,2]"]\n"-u", "admin:hunter2secretXYZ"'
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    @pytest.mark.parametrize("prefix, unit, suffix", [
+        ('["curl",\n', '"]",\n', ""),
+        ('["curl",\n', '"a",', ""),
+        ('["curl",\n', '"a",', "]"),
+        ('["curl",\n', "]", ""),
+        ("", '["curl",\n"]",\n', "{"),
+        ("", '["curl",\n"a\\"]",\n', ""),
+    ], ids=["bracket-strings", "short-args-open", "short-args-closed", "bare-brackets",
+            "failed-scans", "escaped-brackets"])
+    def test_the_closing_bracket_is_found_in_linear_time(self, prefix, unit, suffix):
+        import time
+
+        def best_of_two(length):
+            text = prefix + unit * (length // len(unit)) + suffix
+            timings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
+        # Twice the input; quadratic work would take about 4 times as long.
+        assert one < 2.0 and two < one * 3 + 0.05
+
+
+class TestFlowListsAndEscapedQuotesInReprs:
+    """#498: curl argv written as a YAML flow list, and a dict repr's
+    double-quoted value with an escaped quote."""
+
+    @pytest.mark.parametrize("text, expected", [
+        # The issue's rows.
+        ("[curl, -u, admin:hunter2secret]", f"[curl, -u, admin:{MARKER}]"),
+        ('args: [curl, -u, "admin:hunter2secret"]', f'args: [curl, -u, "admin:{MARKER}"]'),
+        ("{'password': \"abc\\\"defghij\"}", f"{{'password': \"{MARKER}\"}}"),
+        # Bare and quoted items, `--user`, `-uUSER:PW` and `--user=USER:PW`.
+        ("[curl, --user, admin:hunter2secret, https://x.io]",
+         f"[curl, --user, admin:{MARKER}, https://x.io]"),
+        ("cmd: [curl, -s, -u, admin:hunter2secret, https://x.io]\nnext: line",
+         f"cmd: [curl, -s, -u, admin:{MARKER}, https://x.io]\nnext: line"),
+        ("[sudo, curl, -u, admin:hunter2secret]", f"[sudo, curl, -u, admin:{MARKER}]"),
+        ("args: [curl,\n  -u, admin:hunter2secret,\n  https://x]",
+         f"args: [curl,\n  -u, admin:{MARKER},\n  https://x]"),
+        ("args: [curl,\n  --user=admin:hunter2secret, https://x]",
+         f"args: [curl,\n  --user=admin:{MARKER}, https://x]"),
+        ("args: [curl,\n  -uadmin:hunter2secret, https://x]",
+         f"args: [curl,\n  -uadmin:{MARKER}, https://x]"),
+        ("args: [curl,\n  '-u', 'admin:hunter2secret', x]",
+         f"args: [curl,\n  '-u', 'admin:{MARKER}', x]"),
+        ("args: [curl,\n  \"--user=admin:hunter2secret\", x]",
+         f"args: [curl,\n  \"--user=admin:{MARKER}\", x]"),
+        ("[curl, -u, \"admin:pa\\\"ss2secret\", x]", f"[curl, -u, \"admin:{MARKER}\", x]"),
+        ("[curl, -u, 'admin:it''s2secret', x]", f"[curl, -u, 'admin:{MARKER}', x]"),
+        # A `]` inside a quoted item does not end the list.
+        ("[curl, -d, \"[1,2]\", -u, admin:hunter2secret]",
+         f"[curl, -d, \"[1,2]\", -u, admin:{MARKER}]"),
+        # An unclosed quote: the first `]` ends the list, as before.
+        ("[curl, -u, \"admin:hunter2secret]", f"[curl, -u, \"admin:{MARKER}]"),
+        # A marker an earlier stage wrote does not end the list.
+        ("[curl, -uadmin:hunter2secret,\n -u, bob:secondsecret]",
+         f"[curl, -uadmin:{MARKER}\n -u, bob:{MARKER}]"),
+        # Dict reprs read strictly.
+        ("{'password': \"abc\\\"defghij\", 'user': 'bob'}",
+         f"{{'password': \"{MARKER}\", 'user': 'bob'}}"),
+        ("{'api_key': \"abcdefgh\\\"ij\"}", f"{{'api_key': \"{MARKER}"),
+        ("{'password': \"abcdefgh", f"{{'password': \"{MARKER}"),
+    ])
+    def test_the_credential_is_replaced_and_the_rest_kept(self, text, expected):
+        result, redacted = enforce("tool.requested", {"command": text, "replay_safe": True})
+        assert result["command"] == expected
+        assert redacted == ["/command"] and result["replay_safe"] is False
+
+    @pytest.mark.parametrize("text", [
+        "[docker, run, -u, 1000:1000]",
+        "[curl, -u, admin]",
+        "[curl, -s]\n-u, admin:hunter2secret",
+        "use wget, curl, then -u, admin:hunter2secret",
+        "{'note': \"abc\\\"defghij\"}",
+        "{'password': \"ab\\\"c\"}",
+    ])
+    def test_ordinary_text_is_kept(self, text):
+        result, redacted = enforce("message.created", {"role": "user", "content": text})
+        assert result["content"] == text and redacted == []
+
+    @pytest.mark.parametrize("prefix, unit, suffix", [
+        ("[curl, ", "-u, a:b, ", "]"),
+        ("[curl, ", "-u, a:b, ", ""),
+        ("", "[curl, -u, ", ""),
+        ("", "[curl, -u, a:bcdefgh, ", "]"),
+        ("[curl, ", "-u, 'a:b''", "]"),
+        ("[curl, ", '-u, "a:b\\"', "]"),
+        ("", "[x, curl, ", "]"),
+        ("", "{'password': \"a\\\"b", ""),
+        ("", "{'password': \"abcdef\\\"g\", ", ""),
+        ("", "{'note': \"", ""),
+    ], ids=["flow-flags-closed", "flow-flags-open", "flow-lists-open", "flow-lists-closed",
+            "flow-single-quoted", "flow-escaped-quotes", "flow-curl-items", "repr-escaped-dq",
+            "repr-values", "repr-innocent"])
+    def test_scan_time_scales_linearly_with_input_length(self, prefix, unit, suffix):
+        import time
+
+        def best_of_two(length):
+            text = prefix + unit * (length // len(unit)) + suffix
+            timings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                enforce("tool.requested", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
+        # Twice the input; quadratic work would take about 4 times as long.
+        assert one < 2.0 and two < one * 3 + 0.05
+
+
+class TestAMarkerDoesNotMoveWhereAJsonArgvListEnds:
+    """#498 review: a marker an earlier stage wrote in a JSON argv list does
+    not change where #497's reading ends that list, so a second curl list on
+    the same line is still read, and a flow list may have blanks before the
+    `,` after its `curl` item."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ('["curl",\n  password=hunter2,\n  "x"], ["curl",\n  "-u",\n  "admin:SECRETPW"]',
+         f'["curl",\n  password={MARKER},\n  "x"], ["curl",\n  "-u",\n  "admin:{MARKER}'),
+        ('["curl",\n  token=abc123456,\n  "x"], ["curl",\n  "--user",\n  "admin:SECRETPW"]',
+         f'["curl",\n  token={MARKER},\n  "x"], ["curl",\n  "--user",\n  "admin:{MARKER}'),
+        ('["curl",\n  password=hunter2,\n  "x"], ["curl",\n  "-u",\n  "admin:SECRETPW"]\nnext',
+         f'["curl",\n  password={MARKER},\n  "x"], ["curl",\n  "-u",\n  "admin:{MARKER}\nnext'),
+        ("args: [curl , -u, admin:hunter2secret]", f"args: [curl , -u, admin:{MARKER}]"),
+        ("args: [curl\t, --user, admin:hunter2secret]",
+         f"args: [curl\t, --user, admin:{MARKER}]"),
+        ("args: ['curl' , -u, admin:hunter2secret]",
+         f"args: ['curl' , -u, admin:{MARKER}]"),
+    ], ids=["second-list-u", "second-list-user", "second-list-next-line",
+            "flow-blank-before-comma", "flow-tab-before-comma", "flow-quoted-blank-comma"])
+    def test_the_credential_is_replaced_and_the_rest_kept(self, text, expected):
+        result, redacted = enforce("tool.requested", {"command": text, "replay_safe": True})
+        assert result["command"] == expected
+        assert redacted == ["/command"] and result["replay_safe"] is False
+
+
+class TestPrefixedStringLiterals:
+    """#524: a credential written as a Python string literal with a prefix
+    (`b'…'`, `rb'…'`, `u'…'`, `r'…'`, `f'…'`), as Python prints bytes headers
+    and settings objects, loses its value like the same text without the
+    prefix. The prefix and quotes are kept."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("{'token': 'hunter2secret'}", f"{{'token': '{MARKER}'}}"),
+        ("{'token': b'hunter2secret'}", f"{{'token': b'{MARKER}'}}"),
+        ("{'password': b'hunter2secret'}", f"{{'password': b'{MARKER}'}}"),
+        ("{b'password': b'hunter2secret'}", f"{{b'password': b'{MARKER}'}}"),
+        ("password=b'hunter2secret'", f"password=b'{MARKER}'"),
+        ("settings(password=b'fakepass123')", f"settings(password=b'{MARKER}')"),
+        ("{'api_key': u'hunter2secret'}", f"{{'api_key': u'{MARKER}'}}"),
+        ("{'api_key': f'hunter2secret'}", f"{{'api_key': f'{MARKER}'}}"),
+        ("{'password': r'hunter2secret'}", f"{{'password': r'{MARKER}'}}"),
+        ("{'password': rb'fakepass123', 'token': u'faketoken123'}",
+         f"{{'password': rb'{MARKER}', 'token': u'{MARKER}'}}"),
+        ('{"password": b"hunter2secret"}', f'{{"password": b"{MARKER}"}}'),
+        ("{b'authorization': b'Basic ZmFrZTpmYWtlcGFzcw==', "
+         "b'x-api-key': b'FAKE-not-a-real-key-123'}",
+         f"{{b'authorization': b'Basic {MARKER}', b'x-api-key': b'{MARKER}'}}"),
+        ("{'Authorization': b'Bearer hunter2secret'}", f"{{'Authorization': b'{MARKER}'}}"),
+    ], ids=["control", "token-bytes", "password-bytes", "bytes-key", "named-bytes",
+            "call-keyword", "unicode-prefix", "f-prefix", "raw-prefix", "two-values",
+            "double-quoted", "bytes-headers", "bearer-bytes"])
+    def test_the_value_is_replaced_and_the_prefix_kept(self, text, expected):
+        result, redacted = enforce("tool.result", {"output": text, "replay_safe": True})
+        assert result["output"] == expected
+        assert redacted == ["/output"] and result["replay_safe"] is False
+
+    @pytest.mark.parametrize("text", [
+        "{'token': b'abc'}",
+        "{'tokenizer': b'hunter2secret'}",
+        "data=b'hunter2secret' and {'note': b'hunter2secret'}",
+        "print(b'hunter2secret', r'C:/x/y', u'plain text here')",
+        "{'token': x'hunter2secret'}",
+    ], ids=["short", "tokenizer", "innocent-names", "no-names", "not-a-prefix"])
+    def test_other_text_is_kept(self, text):
+        result, redacted = enforce("tool.result", {"output": text})
+        assert result == {"output": text} and redacted == []
+
+    def test_a_json_escaped_dict_repr_loses_the_value(self):
+        text = '{"content": "{\\"password\\": b\\"hunter2secret\\"}"}'
+        result, redacted = enforce("tool.result", {"output": text})
+        assert result["output"] == '{"content": "{\\"password\\": b\\"' + MARKER + '\\"}"}'
+        assert redacted == ["/output"]
+
+    @pytest.mark.parametrize("name", ["api_key", "apiKey", "private_key", "credentials"])
+    def test_a_name_glued_to_an_encoded_break_is_read(self, name):
+        import json
+        text = json.dumps({"log": f"start\n{name}=b'hunter2secret'\nend"})
+        result, redacted = enforce("tool.result", {"output": text})
+        assert result["output"] == json.dumps({"log": f"start\n{name}=b'{MARKER}'\nend"})
+        assert redacted == ["/output"]
+        text = f"\\u001b[32m{name}=b'hunter2secret'"
+        result, redacted = enforce("tool.result", {"output": text})
+        assert result["output"] == f"\\u001b[32m{name}=b'{MARKER}'"
+
+    @pytest.mark.parametrize("unit", [
+        "password=b'",
+        "{'password': b'x', ",
+        "{b'token': rb'abcdefgh'x",
+        "token: b'abc' ",
+        "a=b'",
+        "=b'",
+        "{'note': b'hunter2secret', ",
+        "Authorization: b'Basic ",
+        "headers[b\"Authorization\"] = b\"Basic abcd ",
+        "'" + "k" * 120 + "': b'",
+        "password=b'x'\n",
+        "{'token': b'it's ",
+        'token= b"abc\\"de" ',
+        '{\\"password\\": b\\"',
+        '{\\"token\\": rb\\"abc\\\\x00',
+        "\\napi_key=b'",
+        "\\u001b[32mapi_key=b'x' ",
+        "\\n\\napiKey: rb'hunter2secret",
+        "{\\\"token\\\": b\\\"abc password='x\\\"y' ",
+        "\\\"token\\\": b\\\"" + "a" * 300 + " ",
+    ], ids=["named-open", "repr-short", "glued-text", "short-values", "innocent-open",
+            "separators", "innocent-repr", "basic-open", "basic-subscript", "long-keys",
+            "short-lines", "contractions", "escaped-double-quotes", "json-escaped-open",
+            "json-escaped-pairs", "encoded-break", "ansi-code", "encoded-open",
+            "escaped-value-holds-a-credential", "escaped-long-open"])
+    def test_scan_time_scales_linearly_with_input_length(self, unit):
+        import time
+
+        def best_of_two(length):
+            text = unit * (length // len(unit))
+            timings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                enforce("tool.result", {"text": text})
+                timings.append(time.perf_counter() - started)
+            return min(timings)
+
+        one, two = best_of_two(512_000), best_of_two(1_024_000)
+        # Twice the input; quadratic work would take about 4 times as long.
+        assert one < 2.0 and two < one * 3 + 0.05

@@ -64,6 +64,32 @@ export async function listRunEvents(client: ReturnType<typeof dashboardClient>, 
   return data;
 }
 
+export type CaptureGap = components["schemas"]["CaptureGapEvidence"];
+
+function validGap(value: unknown): value is CaptureGap {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const gap = value as Record<string, unknown>;
+  const count = (field: unknown, nullable: boolean) =>
+    (nullable && field === null) || (Number.isSafeInteger(field) && (field as number) >= 0);
+  return typeof gap.event_id === "string" && uuid.test(gap.event_id) &&
+    typeof gap.stream_id === "string" && uuid.test(gap.stream_id) && count(gap.sequence, false) &&
+    (gap.reason === null || typeof gap.reason === "string") &&
+    (gap.after_sequence === null || Number.isSafeInteger(gap.after_sequence)) &&
+    count(gap.expected_count, true) && count(gap.recovery_evidence_events, false);
+}
+
+export async function listRunCaptureGaps(client: ReturnType<typeof dashboardClient>, signal: AbortSignal,
+                                         projectId: string, runId: string) {
+  const { data } = await client.GET("/runs/{run_id}/capture-gaps", {
+    params: { path: { run_id: runId }, query: { project_id: projectId, limit: 500 } }, signal,
+  });
+  if (!data || !Array.isArray(data.items) || !data.items.every(validGap) ||
+      !(data.next_cursor === null || (typeof data.next_cursor === "string" && data.next_cursor.length > 0))) {
+    throw new Error("The API returned an invalid capture gap page.");
+  }
+  return data;
+}
+
 export async function readRecording(client: ReturnType<typeof dashboardClient>, signal: AbortSignal,
                                     projectId: string, recordingId: string): Promise<Recording> {
   const { data } = await client.GET("/recordings/{recording_id}", {
@@ -288,6 +314,12 @@ export async function listProjects(
 
 export type CaptureState = Run["capture_state"];
 
+/** The label a run is shown under: its agent name, or "Unknown agent" when the
+ * run carries no agent metadata (`agent_name` is `null`). */
+export function runAgentLabel(run: Pick<Run, "agent_name">): string {
+  return run.agent_name ?? "Unknown agent";
+}
+
 export async function listProjectRuns(client: ReturnType<typeof dashboardClient>,
                                       signal: AbortSignal, projectId: string, cursor?: string,
                                       captureState?: CaptureState) {
@@ -301,7 +333,7 @@ export async function listProjectRuns(client: ReturnType<typeof dashboardClient>
       data.items.some((run) => !run || run.project_id !== projectId || typeof run.id !== "string" ||
         (captureState !== undefined && run.capture_state !== captureState) ||
         typeof run.capture_state !== "string" || typeof run.execution_state !== "string" ||
-        typeof run.agent_name !== "string") ||
+        !(run.agent_name === null || typeof run.agent_name === "string")) ||
       new Set(data.items.map((run) => run.id)).size !== data.items.length) {
     throw new Error("The API returned an invalid project run page.");
   }

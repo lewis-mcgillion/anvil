@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -298,6 +299,114 @@ def test_overflow_is_nonblocking_bounded_and_emits_gap() -> None:
     assert_contract(transport.events)
 
 
+@pytest.mark.parametrize(("config", "streams"), [
+    (ExporterConfig(max_events=1, max_bytes=1, request_timeout=10), 3),
+    (ExporterConfig(max_bytes=1, request_timeout=10), 130),
+    # Past the 1024 streams the reverted fold allowed their own marker (#520).
+    (ExporterConfig(max_bytes=1, request_timeout=10), 1100),
+], ids=["max-events-1", "130-streams", "1100-streams"])
+def test_every_stream_that_drops_an_event_gets_a_gap_marker(config, streams, restore_run_context) -> None:
+    """Issue #518: once other streams hold pending markers, a further stream's drop still gets one.
+
+    Without its marker the stream's surviving events are contiguous on the
+    wire, so the server would seal the run complete with an event missing.
+    """
+    transport = RecordingTransport()
+    transport.release.clear()
+    sdk = client(transport, exporter=config)
+    run_id, stream_ids = uuid7(), [uuid7() for _ in range(streams)]
+    with pytest.warns(CaptureWarning):
+        for index, stream_id in enumerate(stream_ids):
+            with sdk.run("agent", run_id=run_id, stream_id=stream_id):
+                pass
+            if index == 0:
+                # The worker holds the first stream's marker, so the others
+                # stay pending: more streams than the old limit of
+                # min(max_events, 128) pending markers, plus that one.
+                assert transport.entered.wait(5)
+    transport.release.set()
+    with pytest.raises(CaptureIncomplete):
+        sdk.close()
+    gaps = [e for e in transport.events if e["type"] == "capture.gap"]
+    assert {e["stream_id"] for e in gaps} == set(stream_ids)
+    assert {e["payload"]["reason"] for e in gaps} == {"buffer_overflow"}
+    assert sum(e["payload"]["expected_count"] for e in gaps) == sdk.status.dropped_events == 2 * streams
+    assert sdk.status.pending_gaps == 0
+
+
+@pytest.fixture
+def restore_run_context():
+    """Leave the anvil_run and anvil_scope contextvars as the test found them."""
+    from anvil._client import _CURRENT, _SCOPE
+
+    current, scope = _CURRENT.set(None), _SCOPE.set(None)
+    yield
+    _SCOPE.reset(scope)
+    _CURRENT.reset(current)
+
+
+class _HoldsEveryBatch:
+    """Holds every request, so the first event stays in flight and later ones overflow."""
+
+    def __init__(self) -> None:
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def post(self, path: str, body: bytes, idempotency_key: str, timeout: float) -> Response:
+        self.entered.set()
+        self.release.wait(timeout)
+        raise CaptureError("test transport timeout")
+
+
+def _dropped_event(run_id: str, stream_id: str) -> dict:
+    return {
+        "schema_version": "1", "event_id": uuid7(), "run_id": run_id, "stream_id": stream_id,
+        "sequence": 0, "type": "run.started", "occurred_at": "2026-01-01T00:00:00.000Z",
+        "trace_id": uuid.uuid4().hex, "span_id": uuid.uuid4().hex[:16], "parent_event_ids": [],
+        "invocation_id": uuid7(), "payload": {"agent_name": "agent", "adapter": None, "adapter_version": None},
+    }
+
+
+def test_a_pending_gap_marker_holds_only_its_own_fields(restore_run_context) -> None:
+    """Issue #520: pending-gap memory grows with lossy streams, so each marker is small.
+
+    A pending marker keeps the dropped event's identifiers, its position, its
+    reason and its count, and is built into an event only when it is sent or
+    spooled: it holds no event dict and no wire bytes.
+    """
+    import gc
+    import tracemalloc
+
+    from anvil._exporter import Exporter, _PendingGap
+    from anvil._types import Sequence
+
+    transport = _HoldsEveryBatch()
+    exporter = Exporter(transport, ExporterConfig(max_events=1, request_timeout=10, max_attempts=1))
+    try:
+        assert exporter.submit(_dropped_event(uuid7(), uuid7()), Sequence())
+        assert transport.entered.wait(5)
+        streams = [(uuid7(), uuid7(), Sequence()) for _ in range(2000)]
+        gc.collect()
+        tracemalloc.start()
+        try:
+            before = tracemalloc.get_traced_memory()[0]
+            for run_id, stream_id, sequence in streams:
+                assert not exporter.submit(_dropped_event(run_id, stream_id), sequence)
+            gc.collect()
+            per_stream = (tracemalloc.get_traced_memory()[0] - before) / len(streams)
+        finally:
+            tracemalloc.stop()
+        assert len(exporter._gaps) == len(streams)
+        for marker in exporter._gaps.values():
+            assert type(marker) is _PendingGap and not hasattr(marker, "__dict__")
+            assert {type(getattr(marker, name)) for name in _PendingGap.__slots__} <= {str, int, Sequence}
+        # About 2.6 KiB each when a marker held a built event and its wire bytes.
+        assert per_stream < 1024, per_stream
+    finally:
+        transport.release.set()
+        with contextlib.suppress(CaptureIncomplete):
+            exporter.close(5)
+
+
 def test_size_limit_gap_and_byte_limit() -> None:
     for config, reason in [
         (ExporterConfig(), "size_limit"),
@@ -405,6 +514,71 @@ def test_a_backlog_of_large_events_is_sent_in_batches_the_server_accepts() -> No
         assert sum(server_measured_bytes(event) for event in batch) <= 4 * 1024 * 1024
 
 
+class TimeoutRecordingTransport(RecordingTransport):
+    """Records the timeout each request asks for but never waits for it.
+
+    The hold ends only when the test releases it, never because the requested
+    timeout ran out, so no attempt times out and the recorded timeouts do not
+    depend on how fast this machine queues the backlog (issue #492).
+    """
+
+    def post(self, path: str, body: bytes, idempotency_key: str, timeout: float) -> Response:
+        self.entered.set()
+        assert self.release.wait(60), "the test never released the held batch"
+        # Released, so the parent records the call and answers without waiting.
+        return super().post(path, body, idempotency_key, timeout)
+
+
+def _backlog_batch_calls(config: ExporterConfig) -> list[tuple[bytes, float]]:
+    """Queue a backlog behind a held first batch and return each batch request's body and timeout."""
+    transport = TimeoutRecordingTransport()
+    sdk = client(transport, exporter=config, redaction=RedactionPolicy(allow=("/content",)))
+    transport.release.clear()
+    with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
+        for index in range(900):
+            run.message("user", f"{index:06d}" + "x" * 10_000)
+        assert transport.entered.wait(30)
+        transport.release.set()
+    sdk.close(timeout=60)
+    assert not sdk.status.incomplete, sdk.status
+    batches = [(body, key, timeout) for path, body, key, timeout in transport.calls
+               if path.split("?")[0].endswith("events:batch")]
+    # Each batch was attempted exactly once, so the timeouts below are the
+    # ones the exporter chose for each batch, not those of a retry.
+    keys = [key for _, key, _ in batches]
+    assert len(set(keys)) == len(keys), keys
+    return [(body, timeout) for body, _, timeout in batches]
+
+
+def test_request_timeout_scales_with_the_size_of_the_batch() -> None:
+    # A full batch costs the server more than a second to redact and store
+    # (issue #492), so its request gets time in proportion to its bytes;
+    # request_timeout stays the floor, so small requests still fail fast.
+    calls = _backlog_batch_calls(ExporterConfig())
+    mib = 1024 * 1024
+    assert [timeout for _, timeout in calls] == [max(1.0, 2.0 * len(body) / mib) for body, _ in calls]
+    largest = max(calls, key=lambda call: len(call[0]))
+    assert len(largest[0]) > 3.5 * mib
+    assert largest[1] > 7.0
+
+
+def test_request_timeout_scaling_is_configurable() -> None:
+    mib = 1024 * 1024
+    calls = _backlog_batch_calls(ExporterConfig(request_timeout=0.5, request_timeout_per_mib=5.0))
+    assert [timeout for _, timeout in calls] == [max(0.5, 5.0 * len(body) / mib) for body, _ in calls]
+    assert max(timeout for _, timeout in calls) > 5.0 * 3.5  # A full batch gets the per-MiB rate.
+    fixed = _backlog_batch_calls(ExporterConfig(request_timeout=30.0, request_timeout_per_mib=0.0))
+    assert {timeout for _, timeout in fixed} == {30.0}
+
+
+def test_exporter_config_timeout_for_a_request_body() -> None:
+    config = ExporterConfig()
+    assert config.timeout_for(0) == 1.0
+    assert config.timeout_for(512 * 1024) == 1.0
+    assert config.timeout_for(4 * 1024 * 1024) == 8.0
+    assert ExporterConfig(request_timeout=10.0).timeout_for(4 * 1024 * 1024) == 10.0
+
+
 @pytest.mark.parametrize("first", [
     Response(429, {"Retry-After": "0"}, b""),
     Response(503, {}, b""),
@@ -495,6 +669,8 @@ def test_policy_rejects_invalid_pointers_patterns_and_json() -> None:
     {"max_events": 0}, {"max_bytes": -1}, {"batch_events": 501},
     {"batch_bytes": 4 * 1024 * 1024 + 1}, {"request_timeout": float("nan")},
     {"max_attempts": 0}, {"max_retry_delay": 0},
+    {"request_timeout_per_mib": -1.0}, {"request_timeout_per_mib": float("nan")},
+    {"request_timeout_per_mib": float("inf")},
 ])
 def test_invalid_exporter_config(kwargs) -> None:
     with pytest.raises(ValueError):
@@ -931,6 +1107,19 @@ def test_redaction_scrubs_plural_credential_keys(key: str) -> None:
     "ephemeral_30s_input_tokens",
 ])
 def test_redaction_keeps_plural_token_usage_keys(key: str) -> None:
+    payload = RedactionPolicy(allow=("/request",)).apply(
+        "model.requested", {"model": "m", "request": {key: 7}},
+    )
+    assert payload["request"] == {key: 7}
+    assert payload["redactions"] == []
+
+
+@pytest.mark.parametrize("key", [
+    "thinking_tokens_value", "budget_tokens_used", "ephemeral_5m_input_tokens_value",
+    "max_tokens_jwt", "input_tokens_value",
+])
+def test_redaction_keeps_usage_keys_followed_by_non_credential_words(key: str) -> None:
+    """Only the words before `tokens` are matched exactly; later words that name no credential are kept."""
     payload = RedactionPolicy(allow=("/request",)).apply(
         "model.requested", {"model": "m", "request": {key: 7}},
     )

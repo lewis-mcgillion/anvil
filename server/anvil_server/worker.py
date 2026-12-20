@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from .capture import seal_run
 from .comparisons import process_comparison
-from .database import engine_for, project_connection
+from .database import engine_for, project_connection, worker_database_limits
 from .identifiers import new_uuid7
 from .deletion import process_deletion
 from .exports import process_export
@@ -117,7 +117,9 @@ def main():
     project_id = UUID(os.environ["ANVIL_WORKER_PROJECT_ID"])
 
     async def run():
-        engine = engine_for(database_url)
+        # Jobs read and write whole recordings, so they keep the worker's own,
+        # longer database limits rather than the API's.
+        engine = engine_for(database_url, worker_database_limits())
         try:
             await serve(engine, project_id)
         finally:

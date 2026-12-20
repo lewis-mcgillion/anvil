@@ -44,10 +44,11 @@ STORED = ("SELECT event_id, content_hash FROM events "
 INSERT = normalize("""
     INSERT INTO events (event_id, project_id, run_id, stream_id, sequence,
       schema_version, event_type, occurred_at, trace_id, span_id,
-      parent_event_ids, invocation_id, payload, content_hash, replay_safe)
+      parent_event_ids, invocation_id, payload, content_hash, replay_safe,
+      delivered_from_spool)
     SELECT event_id, :project, :run, :stream, sequence, '1', event_type,
       occurred_at, trace_id, span_id, parent_event_ids, invocation_id,
-      payload, content_hash, replay_safe
+      payload, content_hash, replay_safe, :from_spool
     FROM unnest(CAST(:ids AS uuid[]), CAST(:sequences AS bigint[]),
       CAST(:types AS text[]), CAST(:occurred AS timestamptz[]),
       CAST(:traces AS text[]), CAST(:spans AS text[]), CAST(:parents AS jsonb[]),
@@ -122,12 +123,12 @@ def event(sequence, index=None, **changes):
 
 
 def ingest(events, run_bytes=0, next_sequence=0, stored=None, status="open", limits=None,
-           run=True, stream=True, open_bytes=0, raises=None, match=None):
+           run=True, stream=True, open_bytes=0, raises=None, match=None, **options):
     """Run `accept_batch` on a fake connection; return its outcome and the statements issued."""
     connection = FakeConnection(
         SimpleNamespace(capture_status=status, capture_bytes=run_bytes) if run else None,
         next_sequence if stream else None, stored or {}, open_bytes)
-    call = accept_batch(FakeEngine(connection), PROJECT, RUN, STREAM, events, limits)
+    call = accept_batch(FakeEngine(connection), PROJECT, RUN, STREAM, events, limits, **options)
     if raises is None:
         return asyncio.run(call), connection.statements
     with pytest.raises(raises, match=match) as error:
@@ -155,7 +156,7 @@ def insert_params(events):
             "invocations": [item.invocation_id for item in events],
             "payloads": [json.dumps(item.payload) for item in events],
             "hashes": [event_hash(item) for item in events],
-            "replay_safe": [item.replay_safe for item in events]}
+            "replay_safe": [item.replay_safe for item in events], "from_spool": False}
 
 
 def test_new_batch_issues_each_statement_once_with_its_parameters():
@@ -182,6 +183,18 @@ def test_new_batch_issues_each_statement_once_with_its_parameters():
     assert params["payloads"] == ['{"a": 1, "b": 2}', '{"content": "hi", "replay_safe": true}']
     assert params["traces"] == ["0" * 31 + "a", None]
     assert params["replay_safe"] == [False, True]
+
+
+def test_a_spool_drain_batch_is_stored_with_its_delivery_and_nothing_else_changes():
+    # Issue #514: the flag is evidence of recovery, written once with the
+    # events; the events, hashes and statements are exactly a live batch's.
+    events = [event(0), event(1)]
+    _, live = ingest(events)
+    _, drained = ingest(events, from_spool=True)
+    assert sqls(drained) == sqls(live)
+    assert drained[4][1] == {**insert_params(apply_policy(events)), "from_spool": True}
+    assert [params for _, params in drained if params is not None and "from_spool" not in params] \
+        == [params for _, params in live if params is not None and "from_spool" not in params]
 
 
 @pytest.mark.parametrize("size", [1, 2, 37, MAX_BATCH_EVENTS])

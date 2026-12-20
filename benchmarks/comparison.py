@@ -74,7 +74,7 @@ async def measure(engine, project_id, baseline_recording_id, candidate_run_id, r
 
 async def run(api: str, seed: dict, database_url: str, events: int, repeats: int) -> dict:
     from anvil import AnvilClient
-    from anvil_server.database import engine_for, project_connection
+    from anvil_server.database import engine_for, project_connection, worker_database_limits
     from sqlalchemy import text
 
     from benchmarks.workload import CAPTURE_POLICY, record_agent_run, seal
@@ -85,7 +85,8 @@ async def run(api: str, seed: dict, database_url: str, events: int, repeats: int
         with AnvilClient(api, seed["capture_key"], project_id=seed["project_id"],
                          redaction=CAPTURE_POLICY) as capture:
             runs[variant], _ = await asyncio.to_thread(record_agent_run, capture, events, variant)
-    engine = engine_for(database_url)
+    # Times the worker's job, so it runs under the worker's database limits.
+    engine = engine_for(database_url, worker_database_limits())
     try:
         async with httpx.AsyncClient(base_url=api, timeout=60, headers={
                 "Authorization": f"Bearer {seed['capture_key']}"}) as client:

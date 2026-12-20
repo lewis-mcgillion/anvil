@@ -242,8 +242,10 @@ These come from the case format of Claude Code 2.1.351:
   sent. The recorder stores the hook's input, so a recording does not hold
   whether the model sent a relative path. The case expects the absolute path
   in the case's working directory: when the model sends a relative path, even
-  the one it sent in the recorded session, `call-<n>` and `recorded-calls`
-  fail and the command exits 1. This fails closed. Claude Code's tool
+  the one it sent in the recorded session, `recorded-calls` fails and the
+  command exits 1. `call-<n>` matches the path only by its `/<relative path>`
+  suffix, so it still passes for `./notes.txt` and fails only for a path with
+  no directory part, such as `notes.txt`. This fails closed. Claude Code's tool
   descriptions ask for absolute paths.
 - The final assistant text is not graded: wording is not tool behaviour.
 - The recorder plugin is verified on Claude Code 2.1.348 to 2.1.351 and

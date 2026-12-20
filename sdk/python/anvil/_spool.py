@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import stat
 import tempfile
@@ -55,8 +56,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from ._transport import (SERVER_EVENT_OVERHEAD, CaptureError, CaptureRejected, Transport,
-                         acknowledged, batch_path)
+from ._transport import (REQUEST_TIMEOUT_PER_MIB, SERVER_EVENT_OVERHEAD, CaptureError,
+                         CaptureRejected, Transport, acknowledged, batch_path, scaled_timeout)
 from ._types import check_uuid7, uuid7
 
 __all__ = ["SPOOL_VERSION", "SpoolConfig", "SpoolStatus", "SpoolError", "Spool"]
@@ -337,7 +338,8 @@ class Spool:
     # -- draining ----------------------------------------------------------
 
     def drain(self, transport: Transport, *, timeout: float = 5.0,
-              max_batch: int = 100, project_id: str | None = None) -> int:
+              max_batch: int = 100, project_id: str | None = None,
+              timeout_per_mib: float = REQUEST_TIMEOUT_PER_MIB) -> int:
         """Re-send recovered records and return how many were accepted.
 
         ``project_id`` scopes the upload; the Anvil server rejects event
@@ -345,18 +347,33 @@ class Spool:
         request (``ValueError`` otherwise), because the server answers 400 to
         a malformed one whatever the batch holds.
 
-        Records are grouped per run, sent with an idempotency key and deleted
-        only after the server acknowledges them, so a crash mid-drain
-        re-sends rather than loses. When ``project_id`` is given, a batch the
-        server rejects for its content (400, 409 or 422) is deleted, counted
-        in ``status.rejected`` and skipped, so one bad run cannot block the
-        others. Any other failure, including 404 and every failure of a drain
-        without ``project_id`` (which the server answers with 400 whatever
-        the records hold), stops the drain and leaves every unconfirmed
+        Each batch request waits ``max(timeout, timeout_per_mib * body MiB)``,
+        the exporter's rule (:meth:`ExporterConfig.timeout_for`): the server
+        takes longer to ingest a larger batch, and ``timeout`` stays the floor.
+        ``timeout_per_mib=0`` gives every request a flat ``timeout``; a
+        negative or non-finite rate raises ``ValueError`` before any request.
+
+        Records are grouped per run and stream, because the server refuses a
+        batch whose events carry more than one ``stream_id``: a new batch
+        starts whenever ``(run_id, stream_id)`` changes, and records are sent
+        in the order they were spooled. Each batch is sent with an
+        idempotency key and its records deleted only after the server
+        acknowledges them, so a crash mid-drain re-sends rather than loses.
+        Every batch reports itself as a spool drain (``delivery=spool``), so
+        the server can show evidence of recovery next to a run's gaps; it
+        changes nothing the server stores about the events or the run.
+        When ``project_id`` is given, a batch the server rejects for its
+        content (400, 409 or 422) is deleted, counted in ``status.rejected``
+        and skipped, so one bad run or stream cannot block the others. Any
+        other failure, including 404 and every failure of a drain without
+        ``project_id`` (which the server answers with 400 whatever the
+        records hold), stops the drain and leaves every unconfirmed
         record in place; the caller can retry later.
         """
         if max_batch < 1:
             raise ValueError("max_batch must be positive")
+        if not math.isfinite(timeout_per_mib) or timeout_per_mib < 0:
+            raise ValueError("timeout_per_mib must be finite and nonnegative")
         if project_id is not None:
             check_uuid7(project_id)
         batch: list[tuple[Path, bytes]] = []
@@ -364,6 +381,7 @@ class Spool:
         envelope_bytes = len(prefix) + len(suffix)
         batch_bytes = envelope_bytes
         run_id: str | None = None
+        stream: tuple[object, object] | None = None
         accepted = 0
 
         def flush() -> bool:
@@ -373,8 +391,8 @@ class Spool:
             body = prefix + b",".join(wire for _, wire in batch) + suffix
             rejected = False
             try:
-                response = transport.post(batch_path(run_id, project_id), body,
-                                          uuid7(), timeout)
+                response = transport.post(batch_path(run_id, project_id, spooled=True), body,
+                                          uuid7(), scaled_timeout(timeout, timeout_per_mib, len(body)))
                 acknowledged(response, len(batch))
             except CaptureRejected:
                 if project_id is None:
@@ -397,12 +415,14 @@ class Spool:
             return 0
         for path, event in records:
             wire = json.dumps(event, ensure_ascii=True, separators=(",", ":")).encode()
-            if batch and (event.get("run_id") != run_id or len(batch) >= max_batch
+            key = (event.get("run_id"), event.get("stream_id"))
+            if batch and (key != stream or len(batch) >= max_batch
                           or batch_bytes + 1 + len(wire) + SERVER_EVENT_OVERHEAD
                           > _MAX_BATCH_BYTES):
                 if not flush():
                     return accepted
                 batch_bytes = envelope_bytes
+            stream = key
             run_id = event.get("run_id")
             # The server counts its own re-serialization of each event, which
             # is larger than the bytes sent; budget for that as the exporter does.
@@ -433,7 +453,14 @@ class Spool:
             key = (event.get("run_id"), event.get("stream_id"))
             if type(event.get("sequence")) is int:
                 if event["sequence"] != following[key]:
-                    event = {**event, "sequence": following[key]}
+                    payload = event.get("payload")
+                    moved = {**event, "sequence": following[key]}
+                    if (event.get("type") == "capture.gap" and isinstance(payload, dict)
+                            and payload.get("after_sequence") == event["sequence"] - 1):
+                        # The exporter's markers follow the event they report
+                        # a loss after; keep them pointing at it.
+                        moved["payload"] = {**payload, "after_sequence": following[key] - 1}
+                    event = moved
                     if not self._rewrite(path, event):
                         return None
                 following[key] += 1
