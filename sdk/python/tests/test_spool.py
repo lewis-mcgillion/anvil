@@ -1691,3 +1691,228 @@ class TestExporterSpoolsResolvableGaps:
         assert spool.drain(accepting) == 1
         assert [e["type"] for e in _received(accepting)] == ["run.started"]
         assert spool.status.resolved == 1
+
+
+class _OutageThenHold:
+    """Refuses ``outage``, fails gap markers, holds ``hold`` until released; accepts the rest.
+
+    A released ``hold`` fails unless ``hold_succeeds``.
+    """
+
+    def __init__(self, hold_succeeds: bool = False) -> None:
+        import threading
+
+        self.entered, self.release = threading.Event(), threading.Event()
+        self.hold_succeeds = hold_succeeds
+
+    def post(self, path, body, key, timeout):
+        if path.endswith("/runs"):
+            return Response(201, {}, json.dumps({"id": uuid7()}).encode())
+        events = json.loads(body)["events"]
+        if events[0]["type"] == "capture.gap":
+            raise CaptureError("network down")
+        contents = [item["payload"].get("content") for item in events]
+        if "outage" in contents:
+            return Response(503, {}, b"")
+        if "hold" in contents:
+            self.entered.set()
+            self.release.wait(timeout)
+            if not self.hold_succeeds:
+                raise CaptureError("test transport timeout")
+        return Response(200, {}, json.dumps({"accepted": len(events), "duplicates": 0}).encode())
+
+
+class TestGapIsNeverResolvedOverALoss:
+    """Issue #514 review: a drain must not resolve a gap while any event of its stream is lost."""
+
+    @pytest.fixture(autouse=True)
+    def _restore_run_context(self):
+        # Some tests enter a run without exiting it; restore the context they leave set.
+        from anvil._client import _CURRENT, _SCOPE
+
+        current, scope = _CURRENT.set(None), _SCOPE.set(None)
+        yield
+        _SCOPE.reset(scope)
+        _CURRENT.reset(current)
+
+    def _client(self, directory: Path, transport) -> AnvilClient:
+        return AnvilClient(project_id=uuid7(), transport=transport,
+                           exporter=ExporterConfig(max_attempts=1, request_timeout=60.0,
+                                                   max_retry_delay=0.05),
+                           spool=SpoolConfig(directory=directory),
+                           redaction=RedactionPolicy(allow=("/content",)))
+
+    @staticmethod
+    def _fail_to_spool(client: AnvilClient, content: str) -> None:
+        original = client.spool.store
+
+        def store(item, **options):
+            if item["payload"].get("content") == content:
+                raise OSError(28, "No space left on device")
+            return original(item, **options)
+
+        client.spool.store = store
+
+    def _outage_then_close(self, tmp_path: Path, *, lose: str, finish: bool,
+                           hold_succeeds: bool = False) -> Path:
+        from anvil import CaptureIncomplete
+
+        directory = tmp_path / "spool"
+        transport = _OutageThenHold(hold_succeeds)
+        client = self._client(directory, transport)
+        run = client.run("agent", run_id=uuid7(), stream_id=uuid7()).__enter__()
+        client.flush(5)
+        run.message("user", "outage")
+        # The event and then its gap marker fail, and both are spooled.
+        _wait_for(lambda: client.spool.status.records == 2)
+        run.message("user", "hold")
+        assert transport.entered.wait(5)
+        run.message("user", "lost-at-close" if lose == "queued" else "last")
+        if finish:
+            run.message("user", "after")
+            run.__exit__(None, None, None)
+        self._fail_to_spool(client, lose if lose != "queued" else "lost-at-close")
+        with pytest.raises(CaptureIncomplete):
+            client.close(0.3)
+        transport.release.set()
+        client._exporter._thread.join(5)
+        assert not client._exporter._thread.is_alive()
+        return directory
+
+    def test_event_close_fails_to_spool_keeps_the_gap(self, tmp_path: Path) -> None:
+        directory = self._outage_then_close(tmp_path, lose="queued", finish=True)
+        spool = Spool(SpoolConfig(directory=directory))
+        accepting = _Accepting()
+        spool.drain(accepting)
+        sent = _received(accepting)
+        assert "lost-at-close" not in [e["payload"].get("content") for e in sent]
+        assert "capture.gap" in [e["type"] for e in sent]
+        assert spool.status.resolved == 0
+
+    def test_last_event_of_a_stream_close_fails_to_spool_keeps_the_gap(
+            self, tmp_path: Path) -> None:
+        # Nothing follows the lost event, so no hole in the spooled sequences shows it.
+        directory = self._outage_then_close(tmp_path, lose="last", finish=False,
+                                            hold_succeeds=True)
+        spool = Spool(SpoolConfig(directory=directory))
+        accepting = _Accepting()
+        spool.drain(accepting)
+        sent = _received(accepting)
+        assert [e["payload"].get("content") for e in sent if e["type"] == "message.created"] == [
+            "outage", "hold"]
+        assert [e["type"] for e in sent].count("capture.gap") == 1
+        assert spool.status.resolved == 0
+
+    def test_nothing_lost_at_close_still_resolves(self, tmp_path: Path) -> None:
+        directory = self._outage_then_close(tmp_path, lose="nothing", finish=True)
+        spool = Spool(SpoolConfig(directory=directory))
+        accepting = _Accepting()
+        spool.drain(accepting)
+        sent = _received(accepting)
+        assert [e["payload"].get("content") for e in sent if e["type"] == "message.created"] == [
+            "outage", "hold", "last", "after"]
+        assert "capture.gap" not in [e["type"] for e in sent]
+        assert spool.status.resolved == 2
+
+    def test_gap_stays_when_close_cannot_mark_it_resolvable(
+            self, tmp_path: Path, monkeypatch) -> None:
+        # A full disk may refuse the rewrite that makes a marker resolvable too.
+        monkeypatch.setattr(Spool, "_rewrite", lambda *args: False)
+        directory = self._outage_then_close(tmp_path, lose="nothing", finish=True)
+        monkeypatch.undo()
+        spool = Spool(SpoolConfig(directory=directory))
+        accepting = _Accepting()
+        spool.drain(accepting)
+        assert "capture.gap" in [e["type"] for e in _received(accepting)]
+        assert spool.status.resolved == 0
+
+    def _resolvable(self, spool: Spool, after: int = 2):
+        return TestDrainResolvesGaps()._outage(spool, after=after)
+
+    def test_corrupt_record_of_the_stream_keeps_the_gap(self, spool) -> None:
+        events, marker, later = self._resolvable(spool)
+        [path] = [path for path, item in spool.recover()
+                  if item["event_id"] == later[0]["event_id"]]
+        path.write_bytes(b"{not json\n")
+        # The first drain fails after dropping the corrupt record and
+        # renumbering over it; the next must still send the gap.
+        assert spool.drain(_Recording503()) == 0
+        assert spool.status.corrupt == 1
+        accepting = _Accepting()
+        fresh = Spool(SpoolConfig(directory=spool.config.directory))
+        fresh.drain(accepting)
+        sent = _received(accepting)
+        assert marker["event_id"] in [e["event_id"] for e in sent]
+        assert fresh.status.resolved == 0
+
+    def test_corrupt_last_record_of_the_stream_keeps_the_gap(self, spool) -> None:
+        events, marker, later = self._resolvable(spool)
+        [path] = [path for path, item in spool.recover()
+                  if item["event_id"] == later[-1]["event_id"]]
+        path.write_bytes(b"garbage\n")
+        accepting = _Accepting()
+        spool.drain(accepting)
+        assert marker["event_id"] in [e["event_id"] for e in _received(accepting)]
+        assert (spool.status.corrupt, spool.status.resolved) == (1, 0)
+
+    @pytest.mark.parametrize("which", [0, -1], ids=["middle", "last"])
+    def test_expired_record_of_the_stream_keeps_the_gap(self, spool, which) -> None:
+        events, marker, later = self._resolvable(spool)
+        [path] = [path for path, item in spool.recover()
+                  if item["event_id"] == later[which]["event_id"]]
+        old = time.time() - spool.config.max_age_seconds - 60
+        os.utime(path, (old, old))
+        # Another process expires it, as its own store() would, before the drain.
+        assert Spool(SpoolConfig(directory=spool.config.directory)).expire() == 1
+        accepting = _Accepting()
+        fresh = Spool(SpoolConfig(directory=spool.config.directory))
+        fresh.drain(accepting)
+        assert marker["event_id"] in [e["event_id"] for e in _received(accepting)]
+        assert fresh.status.resolved == 0
+
+    def test_rejected_record_of_the_stream_keeps_the_gap_for_the_next_drain(
+            self, spool) -> None:
+        run, stream = uuid7(), uuid7()
+        first = {**event(run, stream_id=stream), "sequence": 5}
+        spool.store(first)
+        stray = {**event(run, stream_id=stream), "sequence": 6}
+        spool.store(stray)
+        lost = {**event(run, stream_id=stream), "sequence": 7}
+        spool.store(lost)
+        marker = _marker(run, stream, 8, 1)
+        spool.store(marker, resolves=[lost["event_id"]])
+
+        class RejectsStrayThen503(_Accepting):
+            def post(self, path, body, key, timeout):
+                ids = [e["event_id"] for e in json.loads(body)["events"]]
+                if stray["event_id"] in ids:
+                    return Response(422, {}, b"")
+                if lost["event_id"] in ids:
+                    return Response(503, {}, b"")
+                return super().post(path, body, key, timeout)
+
+        spool.drain(RejectsStrayThen503(), project_id=uuid7(), max_batch=1)
+        assert spool.status.rejected == 1
+        accepting = _Accepting()
+        fresh = Spool(SpoolConfig(directory=spool.config.directory))
+        fresh.drain(accepting, project_id=uuid7())
+        assert marker["event_id"] in [e["event_id"] for e in _received(accepting)]
+        assert fresh.status.resolved == 0
+
+    def test_edited_resolves_fails_safe(self, spool) -> None:
+        # The marker counts two events, one of them never spooled; an edit
+        # naming an earlier event of the stream must not make it resolvable.
+        run, stream = uuid7(), uuid7()
+        earlier, kept = ({**event(run, stream_id=stream), "sequence": 5} for _ in range(2))
+        spool.store(earlier)
+        spool.store(kept)
+        marker = _marker(run, stream, 7, 2)
+        spool.store(marker, resolves=[kept["event_id"]])
+        [path] = [path for path, item in spool.recover() if item["event_id"] == marker["event_id"]]
+        record = json.loads(path.read_bytes())
+        record["resolves"] = sorted([earlier["event_id"], kept["event_id"]])
+        path.write_bytes(json.dumps(record, separators=(",", ":")).encode() + b"\n")
+        accepting = _Accepting()
+        spool.drain(accepting)
+        assert marker["event_id"] in [e["event_id"] for e in _received(accepting)]
+        assert (spool.status.corrupt, spool.status.resolved) == (0, 0)

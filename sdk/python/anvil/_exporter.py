@@ -172,6 +172,7 @@ class Exporter:
         # Ids of in-flight events close() spooled, so a gap the worker
         # records for them afterwards can name them.
         self._spooled_at_close: set[str] = set()
+        self._reset_resolution()
         self._active = False
         # The worker's current batch, gap marker or events, until close()
         # hands it to the spool.
@@ -197,6 +198,7 @@ class Exporter:
         self._in_flight = []
         self._events = self._bytes = self._dropped = self._failed = self._spooled_gaps = 0
         self._spooled_at_close = set()
+        self._reset_resolution()
         self._active = False
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._work, name="anvil-exporter", daemon=True)
@@ -208,6 +210,32 @@ class Exporter:
         with self._condition:
             return ExportStatus(self._events, self._bytes, self._dropped, self._failed,
                                 len(self._gaps) + self._spooled_gaps, self._closed)
+
+    def _reset_resolution(self) -> None:
+        # A spooled gap marker is stored unresolvable; once close() has
+        # spooled everything, those of streams that lost nothing else are
+        # marked resolvable. A marker that cannot be marked, say on a full
+        # disk, is sent: every failure leaves the gap (issue #514).
+        self._resolution = threading.Lock()
+        # Streams with an event the spool did not keep and no gap counts.
+        self._unkept: set[tuple[str, str]] = set()
+        # Spooled markers with covers, not yet marked resolvable.
+        self._unmarked: list[tuple[str, tuple[str, str], tuple[str, ...]]] = []
+        self._close_spooled = False
+
+    def _mark_resolvable(self) -> None:
+        """Once close() has spooled everything, let a drain resolve each marker whose stream lost nothing else."""
+        with self._resolution:
+            if not self._close_spooled or self._spool is None:
+                return
+            unmarked, self._unmarked = self._unmarked, []
+            for event_id, key, covers in unmarked:
+                if key in self._unkept:
+                    continue
+                try:
+                    self._spool.mark_resolvable(event_id, covers)
+                except (SpoolError, OSError):
+                    continue
 
     def _gap(self, event: Event, reason: str, sequence: Sequence, spooled: bool = False) -> None:
         """Count ``event`` as lost in its stream's pending marker; ``spooled`` if it is in the spool."""
@@ -344,6 +372,10 @@ class Exporter:
                 event["event_id"] for event, covers in events[:flying] if self._persist(event, covers))
         for event, covers in events[flying:]:
             self._persist(event, covers)
+        # Every event close() could spool is now in the spool or known lost.
+        with self._resolution:
+            self._close_spooled = True
+        self._mark_resolvable()
 
     def _persist(self, event: Event, covers: tuple[str, ...] = ()) -> bool:
         """Best-effort hand-off to the optional crash-recovery spool.
@@ -354,10 +386,21 @@ class Exporter:
         """
         if self._spool is None:
             return False
+        key = (event["run_id"], event["stream_id"])
         try:
-            return self._spool.store(event, resolves=covers)
+            # Stored unresolvable: only _mark_resolvable, after every later
+            # event of the stream was spooled, lets a drain resolve it.
+            kept = self._spool.store(event)
         except (SpoolError, OSError):
-            return False
+            kept = False
+        with self._resolution:
+            if not kept:
+                # Lost with no gap that names it, so no marker of its stream
+                # may be resolved: nothing would show the loss.
+                self._unkept.add(key)
+            elif event["type"] == "capture.gap" and covers:
+                self._unmarked.append((event["event_id"], key, covers))
+        return kept
 
     def _send(self, entries: list[_Entry]) -> None:
         body = b'{"events":[' + b",".join(e.wire for e in entries) + b"]}"
@@ -493,6 +536,7 @@ class Exporter:
                             if late is not None:
                                 self._persist(_numbered(late), late.covers)
                                 self._spooled_gaps += 1
+                                self._mark_resolvable()
                     if not backoff:
                         self._failed += 1
             finally:

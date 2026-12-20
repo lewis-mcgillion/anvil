@@ -831,13 +831,18 @@ A `Spool.drain` that delivers every event a spooled `exporter_failure` gap
 marker counts now deletes the marker instead of sending it, so an outage the
 spool fully recovers no longer leaves the run incomplete (#514). The marker
 is sent as before whenever any counted event is missing, rejected, or was
-never spooled. The spool record gains an optional `resolves` list of event
-ids beside `event`, outside its digest; `SPOOL_VERSION` stays `1`. An older
-SDK reading a new spool ignores the field and sends the marker, and a new SDK
-reading an old spool finds no field and sends the marker, so mixing versions
-only ever errs towards reporting the gap. `Spool.store` gains a keyword-only
-`resolves` argument and `SpoolStatus` a `resolved` count, defaulting to none
-and `0`. A batch that fails after `close()` spooled it now has its gap marker
+never spooled, or when any event of its stream was lost without a gap of
+its own (not spooled at close, or a record dropped as corrupt, expired or
+rejected). The spool record gains an optional `resolves` list of event ids
+beside `event`, outside the event's digest, and a `resolves_sha256` binding
+the list to that digest; `SPOOL_VERSION` stays `1`. An older SDK reading a
+new spool ignores both fields and sends the marker, and a new SDK reading an
+old spool, or a record whose `resolves` does not match its
+`resolves_sha256`, finds no usable list and sends the marker, so mixing
+versions or editing a record only ever errs towards reporting the gap.
+`Spool.store` gains a keyword-only `resolves` argument, `Spool` a
+`mark_resolvable(event_id, resolves)` method, and `SpoolStatus` a `resolved`
+count, defaulting to none and `0`. A batch that fails after `close()` spooled it now has its gap marker
 spooled too. No event, schema, API or server behavior changes: the server
 never sees the field, and a resolved gap is one it never receives.
 
