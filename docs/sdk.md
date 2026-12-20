@@ -254,7 +254,11 @@ names the event just before it. A gap marker whose request fails without a
 refusal is spooled by the worker rather than dropped; one `close()` already
 spooled is not spooled again. If an event batch `close()` already spooled then
 fails, the worker spools the marker it records for it, after that stream's
-other records, so a drain still records the loss (#518). `close()` takes its
+other records, so a drain still records the failure (#518). The worker writes
+that marker only if the process lives until it does: if the process exits
+while the worker is still waiting, the marker is never written. No event is
+lost then, because `close()` had already spooled the whole batch, so a drain
+delivers every event and the run is complete. `close()` takes its
 records under the exporter lock but writes them outside it, so `status`,
 `emit` and fork never wait for spool I/O; the worker's late marker waits until
 every `close()` has written them, so it always follows the batch (#520). The
