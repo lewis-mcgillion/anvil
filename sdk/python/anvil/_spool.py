@@ -353,14 +353,18 @@ class Spool:
         ``timeout_per_mib=0`` gives every request a flat ``timeout``; a
         negative or non-finite rate raises ``ValueError`` before any request.
 
-        Records are grouped per run, sent with an idempotency key and deleted
-        only after the server acknowledges them, so a crash mid-drain
-        re-sends rather than loses. When ``project_id`` is given, a batch the
-        server rejects for its content (400, 409 or 422) is deleted, counted
-        in ``status.rejected`` and skipped, so one bad run cannot block the
-        others. Any other failure, including 404 and every failure of a drain
-        without ``project_id`` (which the server answers with 400 whatever
-        the records hold), stops the drain and leaves every unconfirmed
+        Records are grouped per run and stream, because the server refuses a
+        batch whose events carry more than one ``stream_id``: a new batch
+        starts whenever ``(run_id, stream_id)`` changes, and records are sent
+        in the order they were spooled. Each batch is sent with an
+        idempotency key and its records deleted only after the server
+        acknowledges them, so a crash mid-drain re-sends rather than loses.
+        When ``project_id`` is given, a batch the server rejects for its
+        content (400, 409 or 422) is deleted, counted in ``status.rejected``
+        and skipped, so one bad run or stream cannot block the others. Any
+        other failure, including 404 and every failure of a drain without
+        ``project_id`` (which the server answers with 400 whatever the
+        records hold), stops the drain and leaves every unconfirmed
         record in place; the caller can retry later.
         """
         if max_batch < 1:
@@ -374,6 +378,7 @@ class Spool:
         envelope_bytes = len(prefix) + len(suffix)
         batch_bytes = envelope_bytes
         run_id: str | None = None
+        stream: tuple[object, object] | None = None
         accepted = 0
 
         def flush() -> bool:
@@ -407,11 +412,13 @@ class Spool:
             return 0
         for path, event in records:
             wire = json.dumps(event, ensure_ascii=True, separators=(",", ":")).encode()
-            if batch and (event.get("run_id") != run_id or len(batch) >= max_batch
+            key = (event.get("run_id"), event.get("stream_id"))
+            if batch and (key != stream or len(batch) >= max_batch
                           or batch_bytes + 1 + len(wire) > _MAX_BATCH_BYTES):
                 if not flush():
                     return accepted
                 batch_bytes = envelope_bytes
+            stream = key
             run_id = event.get("run_id")
             batch_bytes += len(wire) + int(bool(batch))
             batch.append((path, wire))

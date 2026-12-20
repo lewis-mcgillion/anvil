@@ -727,6 +727,23 @@ valid; and `timeout_per_mib=0` restores the flat timeout. The drain still
 stops at the first failure, so a server that cannot answer delays it by at
 most one bounded request. No wire format, schema or server behavior changes.
 
+## Python SDK spool drain batches per run and stream
+
+`Spool.drain` now starts a new batch whenever `(run_id, stream_id)` changes,
+where it used to split only on `run_id` (#506). The server answers
+`400 invalid_request` to a batch whose events carry more than one
+`stream_id`, and a drain given `project_id` deletes a rejected batch, so a
+spool holding one run's records on two streams lost all of them, including
+records the server would have stored. Each batch now holds one stream, the
+same rule the exporter already follows. This changes behaviour in two ways: a
+drain of such a spool makes more requests (one or more per stream, and one
+more each time the spooled order moves to another stream), and records are no
+longer rejected because another stream shares their batch; only the records
+of a stream the server refuses are counted in `SpoolStatus.rejected`. Records
+are still sent in the order they were spooled, `max_batch` and the 4 MiB body
+limit still apply, and a spool with one stream per run drains exactly as
+before. No wire format, schema or server behavior changes.
+
 ## Bounded database statement time
 
 The API now sets PostgreSQL `statement_timeout` (10 seconds) and
@@ -772,6 +789,20 @@ read are bounded at 300 seconds in all; a `Retry-After` that would pass that
 bound ends the export with an error saying so, rather than retrying early.
 Only the dashboard changes. The API, wire formats, schemas and stored data are
 unchanged.
+
+## Run list items omit a missing trace id
+
+`GET /runs` and `GET /projects/{project_id}/runs` (`listRuns`) now omit
+`trace_id` from an item whose run has no trace id, instead of sending
+`"trace_id": null` (#509). The published `Run` schema has always declared
+`trace_id` as an optional, non-nullable string with `additionalProperties:
+false`, and `createRun` and `getRun` already omitted it (#326), so strict
+clients generated from the contract rejected the list page. List items are now
+rendered by the same `run_resource` serializer as the single-run responses.
+Every other field is unchanged, including the nullable `recording_id`, which
+only list items carry. Clients that tested `trace_id === null` should test for
+an absent field, as they already do for `getRun`. The OpenAPI document is
+unchanged; no migration.
 
 ## Sunset and migration
 

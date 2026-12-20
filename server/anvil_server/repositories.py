@@ -12,8 +12,11 @@ from .database import project_connection
 def run_resource(run: dict, stream_id: UUID | None = None) -> dict:
     """Render a `RunRepository.get` row as the published `Run` resource.
 
+    Every route that returns a `Run` renders it here, so they cannot drift.
     `trace_id` is optional in the schema and not nullable, so it is omitted
     when the run has none; `started_at` falls back to the creation time.
+    `recording_id` is nullable and rendered only for rows that carry it (the
+    run list selects the latest recording; single-run reads do not).
     """
     resource = {"id": str(run["id"]), "project_id": str(run["project_id"]),
                 "execution_state": run["execution_outcome"], "capture_state": run["capture_status"],
@@ -25,6 +28,8 @@ def run_resource(run: dict, stream_id: UUID | None = None) -> dict:
         resource["stream_id"] = str(stream_id)
     if run["trace_id"] is not None:
         resource["trace_id"] = run["trace_id"]
+    if "recording_id" in run:
+        resource["recording_id"] = str(run["recording_id"]) if run["recording_id"] else None
     return resource
 
 

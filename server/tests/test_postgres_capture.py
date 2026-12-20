@@ -17,8 +17,8 @@ import uvicorn
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
-from anvil import (AnvilClient, CaptureIncomplete, ExporterConfig, RedactionPolicy, Response,
-                   Spool, SpoolConfig)
+from anvil import (AnvilClient, CaptureError, CaptureIncomplete, ExporterConfig, RedactionPolicy,
+                   Response, Spool, SpoolConfig)
 from anvil._transport import HTTPTransport, batch_path
 from anvil_server.app import app
 from anvil_server.auth import issue_key, key_hash
@@ -376,6 +376,75 @@ async def test_spool_drains_an_outage_of_several_batches_into_a_real_server(
     assert [item["payload"]["content"] for item in stored[1:4]] == [
         "during outage 0", "during outage 1", "during outage 2"]
     assert len({item["event_id"] for item in stored}) == 5
+
+
+class _Unreachable:
+    """A transport that never reaches a server, so every event is spooled."""
+
+    def post(self, path, body, idempotency_key, timeout):
+        raise CaptureError("server unreachable")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_stream_known", [True, False], ids=["known", "unknown"])
+async def test_spool_drain_sends_each_stream_of_a_run_in_its_own_batch(
+        engine, monkeypatch, tmp_path, second_stream_known):
+    # Issue #506: the server refuses a batch whose events carry more than one
+    # stream_id, so a drain that mixed a run's streams lost all of them.
+    capture = await _key(engine, ["capture:write"])
+    monkeypatch.setenv("ANVIL_DATABASE_URL", os.environ["ANVIL_TEST_DATABASE_URL"])
+    monkeypatch.setenv("ANVIL_CURSOR_SECRET", CURSOR_SECRET.decode())
+    run_id, first = await create_run(engine, PROJECT, agent_name="spool-agent", adapter="x",
+                                     adapter_version="1", trace_id="0" * 32)
+    second = new_uuid7()
+    if second_stream_known:
+        async with project_connection(engine, PROJECT) as connection:
+            await connection.execute(text("""
+                INSERT INTO run_streams(id, run_id, project_id, name)
+                VALUES (:stream, :run, :project, 'second')
+            """), {"stream": second, "run": run_id, "project": PROJECT})
+    directory = tmp_path / "spool"
+    sdk = AnvilClient(project_id=str(PROJECT), transport=_Unreachable(),
+                      redaction=RedactionPolicy(allow=("/content",)),
+                      spool=SpoolConfig(directory=directory))
+    # Both captures are open at once, so the spool interleaves their streams.
+    with sdk.run("spool-agent", run_id=str(run_id), stream_id=str(first)) as one, \
+            sdk.run("spool-agent", run_id=str(run_id), stream_id=str(second)) as two:
+        for index in range(2):
+            one.message("user", f"first {index}")
+            two.message("user", f"second {index}")
+    with pytest.raises(CaptureIncomplete):
+        sdk.close(timeout=1)
+    assert sdk.spool.status.records == 8
+
+    def drain(endpoint):
+        spool = Spool(SpoolConfig(directory=directory))
+        accepted = spool.drain(HTTPTransport(endpoint, capture), project_id=str(PROJECT))
+        return accepted, spool.status
+
+    with LiveServer(app) as endpoint:
+        accepted, status = await asyncio.to_thread(drain, endpoint)
+    async with project_connection(engine, PROJECT) as connection:
+        rows = (await connection.execute(text("""
+            SELECT stream_id, sequence, event_type, payload->>'content' AS content
+            FROM events WHERE run_id = :run AND project_id = :project
+            ORDER BY stream_id, sequence
+        """), {"run": run_id, "project": PROJECT})).mappings().all()
+    stored = {}
+    for row in rows:
+        stored.setdefault(row["stream_id"], []).append(
+            (row["sequence"], row["event_type"], row["content"]))
+    expected = {
+        stream: [(0, "run.started", None), (1, "message.created", f"{name} 0"),
+                 (2, "message.created", f"{name} 1"), (3, "run.completed", None)]
+        for stream, name in ((first, "first"), (second, "second"))}
+    if second_stream_known:
+        assert (accepted, status.drained, status.rejected) == (8, 8, 0)
+        assert stored == expected
+    else:
+        assert (accepted, status.drained, status.rejected) == (4, 4, 4)
+        assert stored == {first: expected[first]}
+    assert status.records == 0
 
 
 async def _project(engine, scopes=("capture:write",)):
