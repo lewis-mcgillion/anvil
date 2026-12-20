@@ -3,7 +3,8 @@ import tempfile
 import unittest
 
 from scripts.backup_verify import recording_hashes, verify_restore
-from scripts.backup_restore_evidence import database_name, postgres_url
+from scripts.backup_restore_evidence import (compare_evidence, database_name, postgres_url,
+                                             suite_hash)
 
 
 class BackupVerifyTests(unittest.TestCase):
@@ -18,6 +19,28 @@ class BackupVerifyTests(unittest.TestCase):
             database_name(libpq_url),
             "db",
         )
+
+    def test_suite_hash_is_canonical_and_covers_every_row(self):
+        state = {"case_results": [{"case_id": "a", "status": "pass", "position": 0},
+                                  {"case_id": "b", "status": "fail", "position": 1}],
+                 "suites": [{"id": "s", "created_at": "2026-01-01T00:00:00+00:00"}]}
+        reordered_keys = {"suites": [{"created_at": "2026-01-01T00:00:00+00:00", "id": "s"}],
+                          "case_results": [{"position": 0, "status": "pass", "case_id": "a"},
+                                           {"position": 1, "status": "fail", "case_id": "b"}]}
+        self.assertEqual(suite_hash(state), suite_hash(reordered_keys))
+        changed = {**state, "case_results": [state["case_results"][0],
+                                             {**state["case_results"][1], "status": "pass"}]}
+        lost = {**state, "case_results": state["case_results"][:1]}
+        retimed = {**state, "suites": [{"id": "s", "created_at": "2026-01-02T00:00:00+00:00"}]}
+        for other in (changed, lost, retimed):
+            self.assertNotEqual(suite_hash(state), suite_hash(other))
+
+    def test_restored_evidence_must_match_every_hash(self):
+        baseline = {"recording_archive_sha256": "a" * 64, "projection_hash": "b" * 64,
+                    "suite_hash": "c" * 64}
+        compare_evidence(baseline, dict(baseline))
+        with self.assertRaisesRegex(AssertionError, "suite_hash"):
+            compare_evidence(baseline, {**baseline, "suite_hash": "d" * 64})
 
     def test_restored_archive_hashes_match_byte_for_byte(self):
         with tempfile.TemporaryDirectory() as directory:
