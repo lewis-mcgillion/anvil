@@ -248,6 +248,45 @@ LOCK_MODES = {"ACCESS SHARE": ACCESS_SHARE, "ROW SHARE": ROW_SHARE, "ROW EXCLUSI
               "ACCESS EXCLUSIVE": ACCESS_EXCLUSIVE}
 LOCK_NAMES = {rank: name for name, rank in LOCK_MODES.items()}
 
+# Which modes each mode conflicts with: PostgreSQL 16 documentation, section 13.3.1
+# "Table-Level Locks", Table 13.2 "Conflicting Lock Modes". A transaction's own locks
+# never conflict with each other; another session's do.
+LOCK_CONFLICTS = {
+    ACCESS_SHARE: {ACCESS_EXCLUSIVE},
+    ROW_SHARE: {EXCLUSIVE, ACCESS_EXCLUSIVE},
+    ROW_EXCLUSIVE: {SHARE, SHARE_ROW_EXCLUSIVE, EXCLUSIVE, ACCESS_EXCLUSIVE},
+    SHARE_UPDATE_EXCLUSIVE: {SHARE_UPDATE_EXCLUSIVE, SHARE, SHARE_ROW_EXCLUSIVE, EXCLUSIVE, ACCESS_EXCLUSIVE},
+    SHARE: {ROW_EXCLUSIVE, SHARE_UPDATE_EXCLUSIVE, SHARE_ROW_EXCLUSIVE, EXCLUSIVE, ACCESS_EXCLUSIVE},
+    SHARE_ROW_EXCLUSIVE: {ROW_EXCLUSIVE, SHARE_UPDATE_EXCLUSIVE, SHARE, SHARE_ROW_EXCLUSIVE, EXCLUSIVE,
+                          ACCESS_EXCLUSIVE},
+    EXCLUSIVE: {ROW_SHARE, ROW_EXCLUSIVE, SHARE_UPDATE_EXCLUSIVE, SHARE, SHARE_ROW_EXCLUSIVE, EXCLUSIVE,
+                ACCESS_EXCLUSIVE},
+    ACCESS_EXCLUSIVE: set(LOCK_NAMES),
+}
+
+# The modes the sessions running beside a migration hold: the API, the worker and
+# ingest only read and write (SELECT: ACCESS SHARE; SELECT ... FOR UPDATE / FOR
+# SHARE: ROW SHARE; INSERT, UPDATE, DELETE, MERGE: ROW EXCLUSIVE). SHARE and
+# stronger come only from DDL and maintenance, and migrations are applied one at a
+# time. A session holding SHARE that then writes would deadlock with any migration
+# lock it let in, but such a session is itself a lock upgrade by this rule.
+CONCURRENT_MODES = (ACCESS_SHARE, ROW_SHARE, ROW_EXCLUSIVE)
+
+# The lock each ALTER TABLE subcommand takes, from the PostgreSQL 16 ALTER TABLE
+# reference and section 13.3.1. A statement with several subcommands takes the
+# strongest; any subcommand not listed takes ACCESS EXCLUSIVE.
+ALTER_TABLE_LOCKS = (
+    (r"VALIDATE CONSTRAINT ", SHARE_UPDATE_EXCLUSIVE),
+    (r"ALTER (?:COLUMN )?\S+ SET STATISTICS ", SHARE_UPDATE_EXCLUSIVE),
+    (r"ALTER (?:COLUMN )?\S+ (?:SET|RESET) ?\(", SHARE_UPDATE_EXCLUSIVE),
+    (r"CLUSTER ON |SET WITHOUT CLUSTER$", SHARE_UPDATE_EXCLUSIVE),
+    (r"ATTACH PARTITION ", SHARE_UPDATE_EXCLUSIVE),
+    (r"ADD (?:CONSTRAINT \S+ )?FOREIGN KEY ", SHARE_ROW_EXCLUSIVE),
+    (r"(?:ENABLE|DISABLE) (?:ALWAYS |REPLICA )?TRIGGER ", SHARE_ROW_EXCLUSIVE),
+)
+# Storage parameters ALTER TABLE ... SET (...) changes under SHARE UPDATE EXCLUSIVE.
+WEAK_STORAGE_PARAMETERS = r"(?:fillfactor|parallel_workers|autovacuum_\w+|toast\.\w+)"
+
 NAME = r'(?:(?:\w+|"(?:[^"]|"")+")\.)?(?:\w+|"(?:[^"]|"")+")'
 
 
@@ -305,12 +344,100 @@ def identifier(name):
     return quoted.replace('""', '"') if quoted else bare.lower()
 
 
+def top_level_split(text):
+    """text split at the commas outside parentheses and quotes."""
+    parts, depth, quote, start = [], 0, None, 0
+    for i, char in enumerate(text):
+        if quote:
+            quote = None if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append(text[start:i].strip())
+            start = i + 1
+    parts.append(text[start:].strip())
+    return [part for part in parts if part]
+
+
+def alter_table_lock(subcommands):
+    """The table lock an ALTER TABLE with these subcommands takes: the strongest any needs."""
+    strongest = 0
+    for subcommand in top_level_split(subcommands):
+        mode = ACCESS_EXCLUSIVE
+        for pattern, weaker in ALTER_TABLE_LOCKS:
+            if re.match(pattern, subcommand, re.IGNORECASE):
+                mode = weaker
+                break
+        parameters = re.match(r"SET ?\((.*)\)$", subcommand, re.IGNORECASE)
+        if parameters and all(re.match(rf"{WEAK_STORAGE_PARAMETERS} ?(?:=|$)", parameter, re.IGNORECASE)
+                              for parameter in top_level_split(parameters.group(1))):
+            mode = SHARE_UPDATE_EXCLUSIVE
+        strongest = max(strongest, mode)
+    return strongest
+
+
+def query_locks(statement):
+    """The table locks a SELECT, INSERT, UPDATE, DELETE or MERGE takes, as (table, mode)
+    pairs: ROW EXCLUSIVE on the table it writes, ROW SHARE on the tables a FOR UPDATE
+    or FOR SHARE clause locks rows of, ACCESS SHARE on the other tables it reads.
+    Other statements yield nothing; a function body is not run when it is created."""
+    flags = re.IGNORECASE
+    if not re.match(r"(?:SELECT|WITH|INSERT|UPDATE|DELETE|MERGE)\b", statement, flags):
+        return []
+    # Blank out literals, then mark each FROM, JOIN or USING that sits inside
+    # parentheses which do not open a subquery (EXTRACT(epoch FROM t)): it names no table.
+    text = re.sub(r"'(?:[^']|'')*'", "''", statement)
+    text = re.sub(r"\$(\w*)\$.*?\$\1\$", "''", text)
+    keep, stack = [], [True]
+    for match in re.finditer(r"\(|\)|\b(?:FROM|JOIN|USING)\b|[^()]", text, flags):
+        token = match.group(0)
+        if token == "(":
+            stack.append(bool(re.match(r"\s*(?:SELECT|WITH|VALUES)\b", text[match.end():], flags)))
+        elif token == ")" and len(stack) > 1:
+            stack.pop()
+        elif len(token) > 1 and not stack[-1]:
+            token = "_" * len(token)
+        keep.append(token)
+    text = "".join(keep)
+    ctes = {identifier(name) for name in re.findall(rf"(?:WITH (?:RECURSIVE )?|, ?)({NAME}) AS (?:NOT )?(?:MATERIALIZED )?\(",
+                                                    text, flags)}
+    locks = []
+    for name in re.findall(rf"(?<!FOR )(?<!KEY )(?<!DO )\b(?:UPDATE (?:ONLY )?|INSERT INTO |DELETE FROM (?:ONLY )?"
+                           rf"|MERGE INTO (?:ONLY )?)({NAME})", text, flags):
+        locks.append((identifier(name), ROW_EXCLUSIVE))
+    read = []
+    alias = r"(?: (?:AS )?(?!WHERE\b|JOIN\b|ON\b|USING\b|SET\b)\w+)?"
+    for listed in re.finditer(rf"\b(?:FROM|JOIN|USING) (?:ONLY |LATERAL )?({NAME}{alias}(?: ?, ?{NAME}{alias})*)",
+                              text, flags):
+        for item in re.split(r" ?, ?", listed.group(1)):
+            name = re.match(NAME, item).group(0)
+            if identifier(name) not in ctes and not re.match(r"(?:SELECT|VALUES)$", name, flags):
+                read.append(identifier(name))
+    row_locked = re.search(rf"\bFOR (?:NO KEY UPDATE|UPDATE|KEY SHARE|SHARE)(?: OF ((?:{NAME})(?: ?, ?{NAME})*))?",
+                           text, flags)
+    if row_locked and row_locked.group(1):
+        row_locked = {identifier(name) for name in re.findall(NAME, row_locked.group(1))}
+    elif row_locked:
+        row_locked = set(read)
+    else:
+        row_locked = set()
+    for table in read:
+        locks.append((table, ROW_SHARE if table in row_locked else ACCESS_SHARE))
+    return locks
+
+
 def table_locks(statement, index_tables):
     """The table locks a statement inside a migration's transaction takes, as
     (table, lock mode) pairs. Records the indexes it creates or renames in
     index_tables (index -> table). Statements run CONCURRENTLY cannot run in a
     transaction block, so they take no lock that is held to COMMIT; they yield
-    nothing. ALTER TABLE is taken as ACCESS EXCLUSIVE, the mode of most of its forms."""
+    nothing. ALTER TABLE takes the strongest lock its subcommands need
+    (ALTER_TABLE_LOCKS); SELECT, INSERT, UPDATE, DELETE and MERGE take the locks
+    query_locks reads."""
     flags = re.IGNORECASE
     match = re.match(rf"LOCK (?:TABLE )?(?:ONLY )?((?:{NAME})(?: ?, ?{NAME})*)"
                      r"(?: IN ((?:\w+ )*?\w+) MODE)?", statement, flags)
@@ -339,10 +466,10 @@ def table_locks(statement, index_tables):
         # A rename locks the index, not its table.
         index_tables[identifier(match.group(2))] = index_tables.get(identifier(match.group(1)))
         return []
-    locks = []
-    match = re.match(rf"ALTER TABLE (?:IF EXISTS )?(?:ONLY )?({NAME})", statement, flags)
+    locks = query_locks(statement)
+    match = re.match(rf"ALTER TABLE (?:IF EXISTS )?(?:ONLY )?({NAME}) ?", statement, flags)
     if match:
-        locks.append((identifier(match.group(1)), ACCESS_EXCLUSIVE))
+        locks.append((identifier(match.group(1)), alter_table_lock(statement[match.end():])))
     match = re.match(rf"(?:CREATE|DROP) POLICY {NAME} ON ({NAME})", statement, flags)
     if match:
         locks.append((identifier(match.group(1)), ACCESS_EXCLUSIVE))
@@ -356,16 +483,28 @@ def table_locks(statement, index_tables):
     return locks
 
 
+def admitted_modes(held):
+    """The CONCURRENT_MODES another session may hold on a table while this
+    transaction holds the modes in held: those none of them conflicts with."""
+    return [mode for mode in CONCURRENT_MODES if not any(mode in LOCK_CONFLICTS[own] for own in held)]
+
+
 def lock_upgrades(sql, index_tables):
-    """Each place where the migration, holding a lock on an existing table that
-    blocks writes but not reads (SHARE up to EXCLUSIVE), asks for a stronger one.
-    A writer that read the table in the meantime holds a weak lock and waits on the
-    held one, and the stronger request waits on the writer: a deadlock, and
-    PostgreSQL rolls the migration back (#529, PR 530)."""
+    """Each place where the migration, inside one transaction, holds a lock on an
+    existing table and then asks for a lock on it that conflicts with a mode the
+    held locks let other sessions hold. A session that came in under the held
+    lock then blocks the request, and if it waits on the migration in turn (for a
+    write the held lock blocks, or for a row the migration changed) the two
+    deadlock and PostgreSQL rolls one back (#529, PR 530, #531). Taking the
+    strongest lock first, with LOCK TABLE ... IN ACCESS EXCLUSIVE MODE, admits no
+    one, so nothing later can wait on another session."""
     created = set()
     held = {}
     upgrades = []
     for statement in sql_statements(sql):
+        if re.match(r"(?:COMMIT|END|ROLLBACK|ABORT)\b", statement, re.IGNORECASE):
+            held.clear()
+            continue
         match = re.match(rf"CREATE (?:UNLOGGED )?TABLE (?:IF NOT EXISTS )?({NAME})", statement, re.IGNORECASE)
         if match:
             # Nobody else can see a table until the migration commits.
@@ -373,11 +512,13 @@ def lock_upgrades(sql, index_tables):
         for table, mode in table_locks(statement, index_tables):
             if table in created:
                 continue
-            before = held.get(table, 0)
-            if SHARE <= before < mode:
+            modes = held.setdefault(table, set())
+            blocked = [other for other in admitted_modes(modes) if other in LOCK_CONFLICTS[mode]]
+            if modes and blocked:
                 upgrades.append(f"{statement!r} asks for {LOCK_NAMES[mode]} on {table} while holding "
-                                f"{LOCK_NAMES[before]}")
-            held[table] = max(before, mode)
+                                f"{', '.join(LOCK_NAMES[own] for own in sorted(modes))}, which let other "
+                                f"sessions hold {', '.join(LOCK_NAMES[other] for other in blocked)}")
+            modes.add(mode)
     return upgrades
 
 
@@ -457,12 +598,14 @@ class IndexReplacementLockContractTests(unittest.TestCase):
 
 
 class MigrationLockUpgradeContractTests(unittest.TestCase):
-    """A migration must not hold a lock that blocks writes to a table and then ask
-    for a stronger one on it. Live ingest deadlocks with it: a quota charge reads
-    runs (ROW SHARE from SELECT ... FOR UPDATE), then its UPDATE waits on the
-    migration's SHARE lock from CREATE INDEX, and the migration's later DROP INDEX
-    waits for ACCESS EXCLUSIVE on the charge. PostgreSQL rolls the migration back
-    (#529, PR 530). Take the strongest lock first with LOCK TABLE."""
+    """A migration must not take a lock on a table and later, in the same
+    transaction, ask for one that conflicts with a mode the first let ingest hold.
+    Live ingest deadlocks with it: a quota charge reads runs (ROW SHARE from SELECT
+    ... FOR UPDATE), then its UPDATE waits on the migration's SHARE lock from CREATE
+    INDEX, and the migration's later DROP INDEX waits for ACCESS EXCLUSIVE on the
+    charge. PostgreSQL rolls the migration back (#529, PR 530). An UPDATE followed
+    by ALTER TABLE deadlocks the same way through the rows it changed (#531). Take
+    the strongest lock first with LOCK TABLE."""
 
     # Published migrations are never edited. 0017 builds runs_unsealed_capture_bytes
     # (SHARE on runs) and then drops runs_open_capture_bytes (ACCESS EXCLUSIVE on
@@ -506,3 +649,147 @@ class MigrationLockUpgradeContractTests(unittest.TestCase):
         self.assertEqual(sql_statements(sql), [
             "CREATE FUNCTION f() RETURNS int AS $body$ BEGIN; DROP INDEX b; END $body$",
             "INSERT INTO t VALUES ('a;b', 'it''s')"])
+
+
+# (id, migration SQL, whether the guard rejects it). Indexes x and y are on runs,
+# z_on_other on other. Each rejected shape lets ingest (ROW SHARE from SELECT ...
+# FOR UPDATE, then ROW EXCLUSIVE from UPDATE) in under its first lock and then
+# waits on it; each accepted one does not.
+LOCK_SHAPES = [
+    ("issue-529-create-index-then-drop-index", "CREATE INDEX x_new ON runs (c); DROP INDEX x;", True),
+    ("issue-531-update-then-add-column", "UPDATE runs SET c = 0; ALTER TABLE runs ADD COLUMN d int;", True),
+    ("insert-then-add-column", "INSERT INTO runs (c) VALUES (1); ALTER TABLE runs ADD COLUMN d int;", True),
+    ("delete-then-drop-index", "DELETE FROM runs WHERE c = 0; DROP INDEX x;", True),
+    ("update-then-create-index", "UPDATE runs SET c = 0; CREATE INDEX x_new ON runs (c);", True),
+    ("select-for-update-then-add-column",
+     "SELECT id FROM runs WHERE c = 0 FOR UPDATE; ALTER TABLE runs ADD COLUMN d int;", True),
+    ("select-for-key-share-then-lock-exclusive",
+     "SELECT id FROM runs FOR KEY SHARE; LOCK TABLE runs IN EXCLUSIVE MODE;", True),
+    ("select-then-add-column", "SELECT count(*) FROM runs; ALTER TABLE runs ADD COLUMN d int;", True),
+    ("insert-select-then-add-column",
+     "INSERT INTO other (c) SELECT c FROM runs; ALTER TABLE runs ADD COLUMN d int;", True),
+    ("cte-update-then-add-column",
+     "WITH moved AS (UPDATE runs SET c = 0 RETURNING id) SELECT count(*) FROM moved; "
+     "ALTER TABLE runs ADD COLUMN d int;", True),
+    ("qualified-update-then-quoted-alter",
+     'UPDATE public.runs SET c = 0; ALTER TABLE "runs" ALTER COLUMN c SET NOT NULL;', True),
+    ("create-index-then-add-column", "CREATE INDEX x_new ON runs (c); ALTER TABLE runs ADD COLUMN d int;", True),
+    ("create-index-then-set-not-null",
+     "CREATE INDEX x_new ON runs (c); ALTER TABLE runs ALTER COLUMN c SET NOT NULL;", True),
+    ("create-index-then-validate-and-add-column",
+     "CREATE INDEX x_new ON runs (c); ALTER TABLE runs VALIDATE CONSTRAINT k, ADD COLUMN d int;", True),
+    ("create-index-then-access-exclusive-storage-parameter",
+     "CREATE INDEX x_new ON runs (c); ALTER TABLE runs SET (fillfactor = 90, user_catalog_table = true);", True),
+    ("lock-share-then-drop-index", "LOCK TABLE runs IN SHARE MODE; DROP INDEX x;", True),
+    ("lock-share-row-exclusive-then-exclusive",
+     "LOCK TABLE runs IN SHARE ROW EXCLUSIVE MODE; LOCK TABLE runs IN EXCLUSIVE MODE;", True),
+    ("lock-exclusive-then-access-exclusive",
+     "LOCK TABLE runs IN EXCLUSIVE MODE; LOCK TABLE runs IN ACCESS EXCLUSIVE MODE;", True),
+    ("create-index-then-lock-access-exclusive",
+     "CREATE INDEX x_new ON runs (c); LOCK TABLE runs IN ACCESS EXCLUSIVE MODE; DROP INDEX x;", True),
+    ("foreign-key-then-drop-index",
+     "CREATE TABLE f (r uuid REFERENCES runs (id)); DROP INDEX y;", True),
+    ("issue-531-validate-constraint-after-create-index",
+     "CREATE INDEX x_new ON runs (c); ALTER TABLE runs VALIDATE CONSTRAINT runs_fk;", False),
+    ("set-statistics-after-create-index",
+     "CREATE INDEX x_new ON runs (c); ALTER TABLE runs ALTER COLUMN c SET STATISTICS 500;", False),
+    ("set-fillfactor-after-create-index",
+     "CREATE INDEX x_new ON runs (c); ALTER TABLE runs SET (fillfactor = 90, autovacuum_enabled = false);", False),
+    ("cluster-on-after-create-index", "CREATE INDEX x_new ON runs (c); ALTER TABLE runs CLUSTER ON x_new;", False),
+    ("add-foreign-key-after-create-index",
+     "CREATE INDEX x_new ON runs (c); ALTER TABLE runs ADD CONSTRAINT runs_fk FOREIGN KEY (p) "
+     "REFERENCES projects (id) NOT VALID;", False),
+    ("enable-trigger-after-create-index",
+     "CREATE INDEX x_new ON runs (c); ALTER TABLE runs ENABLE TRIGGER runs_t;", False),
+    ("two-index-builds", "CREATE INDEX a ON runs (c); CREATE INDEX b ON runs (d);", False),
+    ("update-then-validate-constraint", "UPDATE runs SET c = 0; ALTER TABLE runs VALIDATE CONSTRAINT runs_fk;", False),
+    ("select-for-update-then-update", "SELECT id FROM runs FOR UPDATE; UPDATE runs SET c = 0;", False),
+    ("lock-access-exclusive-first",
+     "LOCK TABLE runs IN ACCESS EXCLUSIVE MODE; UPDATE runs SET c = 0; CREATE INDEX x_new ON runs (c); "
+     "DROP INDEX x; ALTER TABLE runs ADD COLUMN d int;", False),
+    ("bare-lock-first", "LOCK runs; CREATE INDEX x_new ON runs (c); DROP INDEX x;", False),
+    ("add-column-first", "ALTER TABLE runs ADD COLUMN d int; UPDATE runs SET d = 0; CREATE INDEX x_new ON runs (d);",
+     False),
+    ("drop-index-first", "DROP INDEX x; CREATE INDEX x ON runs (c);", False),
+    ("concurrently-build-and-drop", "CREATE INDEX CONCURRENTLY x_new ON runs (c); DROP INDEX CONCURRENTLY x;", False),
+    ("new-table", "CREATE TABLE f (c int); INSERT INTO f VALUES (1); CREATE INDEX f_c ON f (c); "
+     "ALTER TABLE f ADD COLUMN d int;", False),
+    ("update-other-table-then-alter-runs", "UPDATE other SET c = 0; ALTER TABLE runs ADD COLUMN d int;", False),
+    ("create-index-then-drop-index-on-other-table", "CREATE INDEX x_new ON runs (c); DROP INDEX z_on_other;", False),
+    ("update-committed-before-alter",
+     "BEGIN; UPDATE runs SET c = 0; COMMIT; BEGIN; ALTER TABLE runs ADD COLUMN d int; COMMIT;", False),
+    ("extract-from-is-no-table",
+     "SELECT extract(epoch FROM runs) FROM other; ALTER TABLE runs ADD COLUMN d int;", False),
+    ("function-body-is-not-run",
+     "CREATE FUNCTION f() RETURNS void AS $$ UPDATE runs SET c = 0 $$ LANGUAGE sql; "
+     "ALTER TABLE runs ADD COLUMN d int;", False),
+]
+
+
+class PostgresLockConflictGuardTests(unittest.TestCase):
+    """The lock-upgrade guard follows PostgreSQL's table lock conflicts (#531)."""
+
+    TABLES = {"x": "runs", "y": "runs", "z_on_other": "other"}
+
+    def test_a_write_then_alter_table_on_the_same_table_is_an_upgrade(self):
+        self.assertNotEqual(lock_upgrades(
+            "UPDATE runs SET capture_bytes = 0; ALTER TABLE runs ADD COLUMN d int;", dict(self.TABLES)), [])
+
+    def test_validate_constraint_after_create_index_is_no_upgrade(self):
+        self.assertEqual(lock_upgrades(
+            "CREATE INDEX x_new ON runs (c); ALTER TABLE runs VALIDATE CONSTRAINT runs_fk;", dict(self.TABLES)), [])
+
+    def test_the_guard_judges_each_shape(self):
+        self.assertEqual(len({shape_id for shape_id, _, _ in LOCK_SHAPES}), len(LOCK_SHAPES))
+        for shape_id, sql, rejected in LOCK_SHAPES:
+            with self.subTest(shape=shape_id):
+                self.assertTrue(shape_id.isascii())
+                self.assertEqual(lock_upgrades(sql, dict(self.TABLES)) != [], rejected)
+
+    def test_the_conflict_table_is_symmetric(self):
+        for mode, conflicts in LOCK_CONFLICTS.items():
+            for other in conflicts:
+                with self.subTest(mode=LOCK_NAMES[mode], other=LOCK_NAMES[other]):
+                    self.assertIn(mode, LOCK_CONFLICTS[other])
+
+    def test_each_statement_takes_its_documented_lock(self):
+        for statement, locks in (
+                ("SELECT * FROM runs", [("runs", ACCESS_SHARE)]),
+                ("SELECT * FROM runs r JOIN events e ON true", [("runs", ACCESS_SHARE), ("events", ACCESS_SHARE)]),
+                ("SELECT * FROM runs, events", [("runs", ACCESS_SHARE), ("events", ACCESS_SHARE)]),
+                ("SELECT 1 FROM runs FOR UPDATE", [("runs", ROW_SHARE)]),
+                ("SELECT 1 FROM runs JOIN events ON true FOR NO KEY UPDATE OF events",
+                 [("runs", ACCESS_SHARE), ("events", ROW_SHARE)]),
+                ("UPDATE runs SET c = 1", [("runs", ROW_EXCLUSIVE)]),
+                ("INSERT INTO runs (c) VALUES (1) ON CONFLICT (c) DO UPDATE SET c = 2", [("runs", ROW_EXCLUSIVE)]),
+                ("DELETE FROM runs", [("runs", ROW_EXCLUSIVE), ("runs", ACCESS_SHARE)]),
+                ("SELECT substring('a FROM b' FROM 1) FROM runs", [("runs", ACCESS_SHARE)]),
+                ("CREATE INDEX i ON runs (c)", [("runs", SHARE)]),
+                ("CREATE INDEX CONCURRENTLY i ON runs (c)", []),
+                ("DROP INDEX x", [("runs", ACCESS_EXCLUSIVE)]),
+                ("LOCK TABLE runs IN ROW EXCLUSIVE MODE", [("runs", ROW_EXCLUSIVE)]),
+                ("ALTER TABLE runs ADD COLUMN d int", [("runs", ACCESS_EXCLUSIVE)]),
+                ("ALTER TABLE runs VALIDATE CONSTRAINT k", [("runs", SHARE_UPDATE_EXCLUSIVE)]),
+                ("ALTER TABLE runs ALTER c SET STATISTICS 100", [("runs", SHARE_UPDATE_EXCLUSIVE)]),
+                ("ALTER TABLE runs ALTER COLUMN c SET (n_distinct = 10)", [("runs", SHARE_UPDATE_EXCLUSIVE)]),
+                ("ALTER TABLE runs SET WITHOUT CLUSTER", [("runs", SHARE_UPDATE_EXCLUSIVE)]),
+                ("ALTER TABLE runs DISABLE TRIGGER t", [("runs", SHARE_ROW_EXCLUSIVE)]),
+                ("ALTER TABLE runs VALIDATE CONSTRAINT k, DISABLE TRIGGER t", [("runs", SHARE_ROW_EXCLUSIVE)]),
+                ("ALTER TABLE runs ADD FOREIGN KEY (p) REFERENCES projects (id)",
+                 [("runs", SHARE_ROW_EXCLUSIVE), ("projects", SHARE_ROW_EXCLUSIVE)]),
+                ("ALTER TABLE runs ENABLE ROW LEVEL SECURITY", [("runs", ACCESS_EXCLUSIVE)])):
+            with self.subTest(statement=statement):
+                self.assertEqual(table_locks(statement, dict(self.TABLES)), locks)
+
+    def test_the_guards_reject_both_earlier_versions_of_0020(self):
+        tables = migration_index_tables()
+        drop_first = ("BEGIN; DROP INDEX runs_unsealed_capture_bytes; CREATE INDEX runs_unsealed_capture_bytes "
+                      "ON runs (project_id) WHERE capture_status IN ('open', 'sealing'); COMMIT;")
+        build_first = ("BEGIN; CREATE INDEX runs_unsealed_capture_bytes_new ON runs (project_id) "
+                       "WHERE capture_status IN ('open', 'sealing'); DROP INDEX runs_unsealed_capture_bytes; "
+                       "ALTER INDEX runs_unsealed_capture_bytes_new RENAME TO runs_unsealed_capture_bytes; COMMIT;")
+        self.assertNotEqual(drops_before_rebuild(drop_first, dict(tables)), [])
+        self.assertNotEqual(lock_upgrades(build_first, dict(tables)), [])
+        current = (MIGRATIONS_DIR / "0020_hot_capture_bytes.sql").read_text(encoding="utf-8")
+        self.assertEqual(drops_before_rebuild(current, dict(tables)), [])
+        self.assertEqual(lock_upgrades(current, dict(tables)), [])

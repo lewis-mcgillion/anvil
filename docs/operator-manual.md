@@ -21,6 +21,11 @@ public contracts. Interface changes require schema and compatibility tests.
   only the missing migrations, in order; on a current schema it prints
   `nothing to apply`. It refuses, with one line and exit 1, a database that
   records a version the checkout does not know or that skips a migration.
+  A migration that locks a table waits for the lock without limit, and new
+  ingest queues behind it while it waits. Apply migrations that lock `runs`
+  with ingest paused, or bound the wait with
+  `PGOPTIONS='-c lock_timeout=5s' python scripts/apply_migrations.py`; see
+  `docs/compatibility.md`, "Applying migrations that take strong locks".
 - Use separate PostgreSQL roles. A migration-owner role owns the schema and
   applies migrations but is never used by the API or worker. Configure both
   services with a distinct `LOGIN NOSUPERUSER NOBYPASSRLS` runtime role that
