@@ -212,7 +212,11 @@ class Exporter:
                 raise AssertionError("invalid internal gap count")
             previous["payload"]["expected_count"] = count + 1
             self._gaps[key] = _Entry(previous, encode(previous), sequence)
-        elif len(self._gaps) < min(self.config.max_events, 128):
+        else:
+            # Every stream that loses an event gets a marker, however many
+            # others are pending: without one, its surviving events reach
+            # the server contiguous, and the run seals complete (#518). The
+            # table holds at most one marker per stream.
             gap: Event = {
                 **event, "event_id": uuid7(), "occurred_at": timestamp(), "sequence": sequence.next(),
                 "type": "capture.gap", "parent_event_ids": [],
@@ -296,7 +300,8 @@ class Exporter:
         the queued events follow it, and a drain that sent them first would be
         answered 409. Spooling it here, rather than when its request finally
         fails, also keeps it if the process exits before then. The worker then
-        spools it no more.
+        spools it no more; if its request fails, the worker spools the gap
+        marker it records for it, after the stream's other records (#518).
 
         Each pending gap marker is spooled where its stream lost the event:
         ahead of the first queued event of its stream captured after it, or
@@ -462,6 +467,15 @@ class Exporter:
                             if unspooled:
                                 self._persist(spooled)
                             self._gap(entry.event, "exporter_failure", entry.sequence)
+                        if not unspooled:
+                            # close() spooled this batch, and every marker
+                            # then pending, before its request failed; nothing
+                            # else will spool the marker just recorded for it
+                            # (#518). It follows the stream's spooled events.
+                            late = self._gaps.pop((entries[0].event["run_id"],
+                                                   entries[0].event["stream_id"]))
+                            self._persist(_numbered(late))
+                            self._spooled_gaps += 1
                     if not backoff:
                         self._failed += 1
             finally:

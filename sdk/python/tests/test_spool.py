@@ -1001,11 +1001,13 @@ class TestCloseSpoolsAtWireSequences:
         transport.never.set()
         client._exporter._thread.join(5)
         assert [item["sequence"] for item in _spooled_events(client.spool)] == [2, 3, 4]
-        # So a drain sends them where the server's copy of the stream ends.
+        # So a drain sends them where the server's copy of the stream ends,
+        # followed by the marker the worker spooled when the in-flight
+        # request failed (#518).
         accepting = _Accepting()
-        assert Spool(SpoolConfig(directory=tmp_path / "spool")).drain(accepting) == 3
+        assert Spool(SpoolConfig(directory=tmp_path / "spool")).drain(accepting) == 4
         assert [e["sequence"] for _, body, _, _ in accepting.calls
-                for e in json.loads(body)["events"]] == [2, 3, 4]
+                for e in json.loads(body)["events"]] == [2, 3, 4, 5]
 
 
 class TestWorkerAndCloseSpoolABatchOnce:
@@ -1167,11 +1169,15 @@ class TestCloseSpoolsGapMarkers:
         transport.never.set()
         client._exporter._thread.join(5)
         assert not client._exporter._thread.is_alive()
-        assert len(_spooled_gaps(client.spool)) == 1
+        # The in-flight request then failed, so the worker spooled its own
+        # marker for that batch after the stream (#518).
+        assert [gap["payload"]["reason"] for gap in _spooled_gaps(client.spool)] == [
+            "size_limit", "exporter_failure"]
         accepting = _Accepting()
-        assert Spool(SpoolConfig(directory=tmp_path / "spool")).drain(accepting) == 4
+        assert Spool(SpoolConfig(directory=tmp_path / "spool")).drain(accepting) == 5
         assert [(e["sequence"], e["type"]) for e in _received(accepting)] == [
-            (1, "message.created"), (2, "capture.gap"), (3, "message.created"), (4, "run.completed")]
+            (1, "message.created"), (2, "capture.gap"), (3, "message.created"), (4, "run.completed"),
+            (5, "capture.gap")]
         assert _received(accepting)[1]["payload"]["after_sequence"] == 1
 
     def test_gap_spooled_at_close_points_at_the_wire_sequence_before_it(
@@ -1376,6 +1382,55 @@ class TestCloseSpoolsGapMarkers:
         assert client.status.pending_gaps == 1
         transport.never.set()
         client._exporter._thread.join(5)
+
+
+class TestABatchThatFailsAfterCloseSpooledIt:
+    """Issue #518: the batch's gap marker is spooled once, whichever of close() and the worker is first."""
+
+    @pytest.fixture(autouse=True)
+    def _restore_run_context(self):
+        from anvil._client import _CURRENT, _SCOPE
+
+        current, scope = _CURRENT.set(None), _SCOPE.set(None)
+        yield
+        _SCOPE.reset(scope)
+        _CURRENT.reset(current)
+
+    def test_its_gap_marker_is_spooled_by_the_worker_after_the_batch(self, tmp_path: Path) -> None:
+        from anvil import CaptureIncomplete
+
+        transport = _HoldsEventBatches()
+        client = AnvilClient(project_id=uuid7(), transport=transport,
+                             exporter=ExporterConfig(request_timeout=60.0, max_attempts=1),
+                             spool=SpoolConfig(directory=tmp_path / "spool"),
+                             redaction=RedactionPolicy(allow=("/content",)))
+        with client.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
+            # run.started (sequence 0) is in flight; the rest queue behind it.
+            assert transport.entered.wait(5)
+            run.message("user", "queued")
+        with pytest.raises(CaptureIncomplete):
+            client.close(0)
+        # close() spooled the batch as sent, and nothing was pending yet.
+        assert _spooled_stream(client.spool) == [
+            (0, "run.started"), (1, "message.created"), (2, "run.completed")]
+        assert client.status.pending_gaps == 0
+        # Now its request fails: nothing else will spool the marker.
+        transport.never.set()
+        client._exporter._thread.join(5)
+        assert not client._exporter._thread.is_alive()
+        assert _spooled_stream(client.spool) == [
+            (0, "run.started"), (1, "message.created"), (2, "run.completed"), (3, "capture.gap")]
+        [gap] = _spooled_gaps(client.spool)
+        assert gap["payload"]["reason"] == "exporter_failure"
+        assert gap["payload"]["expected_count"] == 1
+        assert gap["payload"]["after_sequence"] == 2
+        assert client.status.pending_gaps == 1
+        assert client.status.failed_batches == 1
+        assert not client._exporter._gaps
+        # A drain sends the marker with the events (#514).
+        accepting = _Accepting()
+        assert Spool(SpoolConfig(directory=tmp_path / "spool")).drain(accepting) == 4
+        assert [(e["sequence"], e["type"]) for e in _received(accepting)][-1] == (3, "capture.gap")
 
 
 class TestDrainRenumbersGapMarkers:

@@ -298,6 +298,39 @@ def test_overflow_is_nonblocking_bounded_and_emits_gap() -> None:
     assert_contract(transport.events)
 
 
+@pytest.mark.parametrize(("config", "streams"), [
+    (ExporterConfig(max_events=1, max_bytes=1, request_timeout=10), 3),
+    (ExporterConfig(max_bytes=1, request_timeout=10), 130),
+], ids=["max-events-1", "130-streams"])
+def test_every_stream_that_drops_an_event_gets_a_gap_marker(config, streams) -> None:
+    """Issue #518: once other streams hold pending markers, a further stream's drop still gets one.
+
+    Without its marker the stream's surviving events are contiguous on the
+    wire, so the server would seal the run complete with an event missing.
+    """
+    transport = RecordingTransport()
+    transport.release.clear()
+    sdk = client(transport, exporter=config)
+    run_id, stream_ids = uuid7(), [uuid7() for _ in range(streams)]
+    with pytest.warns(CaptureWarning):
+        for index, stream_id in enumerate(stream_ids):
+            with sdk.run("agent", run_id=run_id, stream_id=stream_id):
+                pass
+            if index == 0:
+                # The worker holds the first stream's marker, so the others
+                # stay pending: more streams than the old limit of
+                # min(max_events, 128) pending markers, plus that one.
+                assert transport.entered.wait(5)
+    transport.release.set()
+    with pytest.raises(CaptureIncomplete):
+        sdk.close()
+    gaps = [e for e in transport.events if e["type"] == "capture.gap"]
+    assert {e["stream_id"] for e in gaps} == set(stream_ids)
+    assert {e["payload"]["reason"] for e in gaps} == {"buffer_overflow"}
+    assert sum(e["payload"]["expected_count"] for e in gaps) == sdk.status.dropped_events == 2 * streams
+    assert sdk.status.pending_gaps == 0
+
+
 def test_size_limit_gap_and_byte_limit() -> None:
     for config, reason in [
         (ExporterConfig(), "size_limit"),

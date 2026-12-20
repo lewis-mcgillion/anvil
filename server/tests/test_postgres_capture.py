@@ -24,7 +24,7 @@ from anvil_server.app import app
 from anvil_server.auth import issue_key, key_hash
 from anvil_server.bundles import MAX_ARTIFACT
 from anvil_server.database import project_connection
-from anvil_server.capture import create_run
+from anvil_server.capture import create_run, seal_run
 from anvil_server.events import MAX_EVENT_BYTES, MAX_RUN_BYTES, Event, accept_batch
 from anvil_server.quota import CaptureLimits, claim_in_flight_slot
 from anvil_server.worker import process_seal
@@ -534,11 +534,15 @@ async def test_a_gap_pending_at_close_reaches_the_server_through_the_spool(
     # Issue #507: the drained run used to read 0..3 with no capture.gap,
     # indistinguishable from a complete capture.
     stored = await _drained_gap_run(engine, monkeypatch, tmp_path, gap_in_flight=False)
+    # The in-flight batch close() spooled then failed, so the worker spooled
+    # its marker after the stream (#518).
     assert [(sequence, kind) for sequence, kind, _ in stored] == [
         (0, "run.started"), (1, "message.created"), (2, "capture.gap"),
-        (3, "message.created"), (4, "run.completed")]
+        (3, "message.created"), (4, "run.completed"), (5, "capture.gap")]
     gap = stored[2][2]
     assert (gap["after_sequence"], gap["reason"], gap["expected_count"]) == (1, "size_limit", 1)
+    late = stored[5][2]
+    assert (late["after_sequence"], late["reason"], late["expected_count"]) == (4, "exporter_failure", 1)
     assert [stored[1][2]["content"], stored[3][2]["content"]] == ["in flight", "after"]
 
 
@@ -549,6 +553,76 @@ async def test_a_gap_in_flight_at_close_reaches_the_server_once(engine, monkeypa
         (0, "run.started"), (1, "capture.gap"), (2, "message.created"), (3, "run.completed")]
     gap = stored[1][2]
     assert (gap["after_sequence"], gap["reason"], gap["expected_count"]) == (0, "size_limit", 1)
+
+
+class _HoldsContent:
+    """Real HTTP transport that holds the event batch carrying ``content`` until released, then sends it."""
+
+    def __init__(self, inner, content):
+        self.inner, self.content = inner, content
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def post(self, path, body, idempotency_key, timeout):
+        if path.split("?")[0].endswith("events:batch") and self.content in [
+                item["payload"].get("content") for item in json.loads(body)["events"]]:
+            self.entered.set()
+            self.release.wait(timeout)
+        return self.inner.post(path, body, idempotency_key, timeout)
+
+
+@pytest.mark.asyncio
+async def test_a_drop_while_another_runs_marker_is_pending_never_seals_complete(
+        engine, monkeypatch):
+    # Issue #518: with min(max_events, 128) markers pending, a further
+    # stream's buffer_overflow drop got no marker, so its run sealed complete.
+    capture = await _key(engine, ["capture:write"])
+    monkeypatch.setenv("ANVIL_DATABASE_URL", os.environ["ANVIL_TEST_DATABASE_URL"])
+    monkeypatch.setenv("ANVIL_CURSOR_SECRET", CURSOR_SECRET.decode())
+    runs = [await create_run(engine, PROJECT, agent_name="gap-agent", adapter="x",
+                             adapter_version="1", trace_id="0" * 32) for _ in range(2)]
+
+    def capture_both(endpoint):
+        transport = _HoldsContent(HTTPTransport(endpoint, capture), "held")
+        sdk = AnvilClient(project_id=str(PROJECT), transport=transport,
+                          redaction=RedactionPolicy(allow=("/content",)),
+                          exporter=ExporterConfig(max_events=1, request_timeout=10.0, max_attempts=1))
+        (first, first_stream), (second, second_stream) = runs
+        with sdk.run("gap-agent", run_id=str(first), stream_id=str(first_stream)) as one:
+            sdk.flush(timeout=10)
+            with sdk.run("gap-agent", run_id=str(second), stream_id=str(second_stream)) as two:
+                sdk.flush(timeout=10)
+                one.message("user", "held")
+                assert transport.entered.wait(10)
+                # The queue is full: the first run's drop takes the one
+                # marker slot the old limit allowed, then the second's.
+                one.message("user", "first lost")
+                two.message("user", "second lost")
+                transport.release.set()
+                with pytest.raises(CaptureIncomplete):
+                    sdk.flush(timeout=10)
+                # One at a time, so no later event of either run overflows.
+                two.message("user", "second after")
+                with pytest.raises(CaptureIncomplete):
+                    sdk.flush(timeout=10)
+            with pytest.raises(CaptureIncomplete):
+                sdk.flush(timeout=10)
+        with pytest.raises(CaptureIncomplete):
+            sdk.close(timeout=10)
+
+    with LiveServer(app) as endpoint:
+        await asyncio.to_thread(capture_both, endpoint)
+    second = runs[1][0]
+    async with project_connection(engine, PROJECT) as connection:
+        rows = (await connection.execute(text("""
+            SELECT event_type, payload FROM events
+            WHERE run_id = :run AND project_id = :project ORDER BY sequence
+        """), {"run": second, "project": PROJECT})).mappings().all()
+    sealed = await seal_run(engine, PROJECT, second, acknowledge_incomplete=True)
+    assert sealed["manifest"]["capture_completeness"] == "sealed_incomplete"
+    assert [row["payload"].get("content") for row in rows if row["event_type"] == "message.created"] == [
+        "second after"]
+    assert [(row["event_type"], row["payload"].get("reason")) for row in rows
+            if row["event_type"] == "capture.gap"] == [("capture.gap", "buffer_overflow")]
 
 
 async def _project(engine, scopes=("capture:write",)):
