@@ -98,6 +98,54 @@ async def test_run_responses_match_the_published_run_schema(engine):
 
 
 @pytest.mark.asyncio
+async def test_every_route_returning_runs_matches_the_published_run_schema(engine):
+    """createRun, getRun (both paths) and listRuns (both paths) for runs with and without a trace.
+
+    A fresh project holds only runs created through the API, so every list item is checked.
+    """
+    from httpx import ASGITransport, AsyncClient
+
+    from test_postgres_capture import CURSOR_SECRET, _project, _project_headers
+    from test_postgres_integration import new_uuid7
+
+    PROJECT, writer = await _project(engine)
+    reader = await _project_headers(engine, PROJECT, ("runs:read",))
+    app.state.engine = engine
+    app.state.cursor_secret = CURSOR_SECRET
+    bodies = {"untraced": {"agent_name": "a", "adapter": "manual", "adapter_version": "1"},
+              "traced": {"agent_name": "a", "adapter": "manual", "adapter_version": "1",
+                         "trace_id": "0123456789abcdef0123456789abcdef"}}
+    documents, run_ids = [], {}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for name, body in bodies.items():
+            created = await client.post(f"/v1/projects/{PROJECT}/runs",
+                                        headers={**writer, "Idempotency-Key": str(new_uuid7())}, json=body)
+            assert created.status_code == 201, created.text
+            run_ids[name] = created.json()["id"]
+            documents.append((f"createRun {name}", created.json()))
+            for path, params in ((f"/v1/runs/{run_ids[name]}", {"project_id": str(PROJECT)}),
+                                 (f"/v1/projects/{PROJECT}/runs/{run_ids[name]}", {})):
+                fetched = await client.get(path, params=params, headers=reader)
+                assert fetched.status_code == 200, fetched.text
+                documents.append((f"GET {path}", fetched.json()))
+        listed = {}
+        for path, params in (("/v1/runs", {"project_id": str(PROJECT), "limit": 500}),
+                             (f"/v1/projects/{PROJECT}/runs", {"limit": 500})):
+            page = await client.get(path, params=params, headers=reader)
+            assert page.status_code == 200, page.text
+            assert schema_errors("RunPage", page.json()) == [], path
+            assert len(page.json()["items"]) == len(bodies), path
+            listed[path] = {item["id"]: item for item in page.json()["items"]}
+            documents += [(f"GET {path} item {item['id']}", item) for item in page.json()["items"]]
+    failures = {label: errors for label, document in documents if (errors := schema_errors("Run", document))}
+    assert failures == {}
+    for path, items in listed.items():
+        assert "trace_id" not in items[run_ids["untraced"]], path
+        assert items[run_ids["traced"]]["trace_id"] == bodies["traced"]["trace_id"], path
+        assert items[run_ids["untraced"]]["recording_id"] is None, path
+
+
+@pytest.mark.asyncio
 async def test_captured_events_match_the_published_event_schema(engine, monkeypatch):
     import asyncio
     import os
