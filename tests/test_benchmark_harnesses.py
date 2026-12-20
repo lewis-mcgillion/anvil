@@ -158,6 +158,28 @@ class SeekHarnessTests(unittest.TestCase):
                      if route.matches(scope)[0] is Match.FULL]
         self.assertEqual(endpoints, [app_module.get_projection])
 
+    def test_the_seal_jobs_it_works_run_under_the_worker_limits(self):
+        from unittest import mock
+
+        import anvil_server.database as database
+        from benchmarks import seek
+
+        class Stop(Exception):
+            pass
+
+        seen = {}
+
+        def engine_for(url, limits=None):
+            seen["limits"] = limits
+            raise Stop
+
+        with mock.patch.object(database, "engine_for", engine_for):
+            with self.assertRaises(Stop):
+                asyncio.run(seek.run("http://127.0.0.1:1", {}, "postgresql+asyncpg://a:b@127.0.0.1:1/a",
+                                     events=1, seeks=1, cold_seeks=1, restart_command="",
+                                     random_seed=1))
+        self.assertEqual(seen["limits"], database.worker_database_limits())
+
     def test_every_seek_is_timed_and_lands_on_its_cursor(self):
         from benchmarks.seek import measure
 

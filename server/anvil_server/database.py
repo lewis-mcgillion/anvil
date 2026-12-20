@@ -22,6 +22,10 @@ CONNECT_TIMEOUT_SECONDS = 3.0
 #: catches a server that stopped answering, such as a stalled host or disk.
 COMMAND_TIMEOUT_GRACE_SECONDS = 2.0
 
+#: PostgreSQL takes ``statement_timeout`` and ``idle_in_transaction_session_timeout``
+#: as a 32-bit count of milliseconds, so it refuses anything above about 24.8 days.
+MAX_LIMIT_MILLISECONDS = 2_147_483_647
+
 
 @dataclass(frozen=True)
 class DatabaseLimits:
@@ -29,7 +33,9 @@ class DatabaseLimits:
 
     Both are in seconds and sent to PostgreSQL as ``statement_timeout`` and
     ``idle_in_transaction_session_timeout`` when the connection opens. Zero
-    sends nothing, leaving the server's or role's own setting in force.
+    sends nothing, leaving the server's or role's own setting in force. A value
+    above PostgreSQL's maximum, 2147483.647 s, is refused here, at startup,
+    rather than by PostgreSQL on every connection.
     """
 
     statement_timeout_seconds: float
@@ -37,8 +43,10 @@ class DatabaseLimits:
 
     def __post_init__(self):
         for value in (self.statement_timeout_seconds, self.idle_in_transaction_timeout_seconds):
-            if (type(value) not in (int, float) or not math.isfinite(value) or value < 0):
-                raise ValueError("Database limits must be finite, non-negative seconds")
+            if (type(value) not in (int, float) or not math.isfinite(value) or value < 0
+                    or round(value * 1000) > MAX_LIMIT_MILLISECONDS):
+                raise ValueError("Database limits must be finite, non-negative seconds "
+                                 "no greater than 2147483.647")
 
     def server_settings(self) -> dict[str, str]:
         settings = {}
@@ -78,7 +86,8 @@ def database_limits(prefix: str, defaults: DatabaseLimits,
                 defaults.idle_in_transaction_timeout_seconds)),
         )
     except ValueError as error:
-        raise ValueError(f"{prefix}* database limits must be finite, non-negative seconds") from error
+        raise ValueError(f"{prefix}* database limits must be finite, non-negative seconds "
+                         "no greater than 2147483.647") from error
 
 
 def api_database_limits(environ: Mapping[str, str] | None = None) -> DatabaseLimits:

@@ -80,7 +80,7 @@ def test_api_statement_limit_fits_inside_client_and_proxy_timeouts():
     assert api_database_limits({}).statement_timeout_seconds + COMMAND_TIMEOUT_GRACE_SECONDS + 2 < 30
 
 
-@pytest.mark.parametrize("value", ["soon", "-1", "nan", "inf", ""])
+@pytest.mark.parametrize("value", ["soon", "-1", "nan", "inf", "", "2147484", "1e7"])
 def test_invalid_limits_are_refused(value):
     from anvil_server.database import api_database_limits, worker_database_limits
 
@@ -130,3 +130,15 @@ def test_a_cancelled_statement_is_recognised_as_a_timeout():
     assert not database_unreachable(wrapped)
     assert not database_timed_out(ProgrammingError("SELECT 1", {}, Other("UndefinedTable")))
     assert not database_timed_out(RuntimeError("bug"))
+
+
+def test_limits_above_the_postgresql_maximum_are_refused():
+    from anvil_server.database import DatabaseLimits
+
+    # PostgreSQL takes both settings as a 32-bit count of milliseconds.
+    highest = DatabaseLimits(2147483.647, 2147483)
+    assert highest.server_settings() == {"statement_timeout": "2147483647",
+                                         "idle_in_transaction_session_timeout": "2147483000"}
+    for limits in ((2147484, 0), (0, 2147484), (1e7, 1e7)):
+        with pytest.raises(ValueError):
+            DatabaseLimits(*limits)
