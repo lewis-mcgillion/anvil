@@ -278,7 +278,11 @@ Migration `0017_open_capture_index` replaces the partial index
 `runs_open_capture_bytes` (open runs only) with `runs_unsealed_capture_bytes`
 (open and sealing runs), which serves the per-project open-bytes quota check.
 It builds the index inside the migration's transaction, which blocks writes to
-`runs` while it builds.
+`runs` while it builds. It then drops the old index, which asks for
+`ACCESS EXCLUSIVE` on `runs` while the build's `SHARE` lock is held. A quota
+charge that read `runs` during the build waits on that `SHARE` lock, so
+PostgreSQL can roll the migration back as a deadlock; apply it with ingest
+stopped. The migration is published and is not changed.
 
 Migration `0020_hot_capture_bytes` rebuilds `runs_unsealed_capture_bytes`
 without `INCLUDE (capture_bytes)`; its name, key and predicate are unchanged.
@@ -288,19 +292,36 @@ bloated until the planner preferred a full scan of `runs_id_project_id_key`
 (#529). Charges are now HOT updates. The open-bytes check reads the open runs'
 rows instead of an index-only scan. No API, wire format or query changes.
 
-The migration runs in one transaction and takes these locks on `runs`:
+The migration runs in one transaction. Its first statement is
+`LOCK TABLE runs IN ACCESS EXCLUSIVE MODE`. It then builds the replacement as
+`runs_unsealed_capture_bytes_new`, drops the old index and renames the new one
+to `runs_unsealed_capture_bytes`, and holds the lock until commit.
 
-- It builds the replacement as `runs_unsealed_capture_bytes_new` with a plain
-  `CREATE INDEX`, which takes a `SHARE` lock for the whole build. Writes to
-  `runs` (inserts, updates such as quota charges, deletes) wait until the
-  transaction commits. Reads of `runs`, including foreign-key checks from
-  inserts into other tables, go on.
-- It then drops the old index and renames the new one to
-  `runs_unsealed_capture_bytes`. `DROP INDEX` takes an `ACCESS EXCLUSIVE` lock
-  on `runs`, which blocks reads as well as writes, and holds it until commit.
-  Only the rename and the version insert follow, so the lock is held for
-  milliseconds. Before it is granted, it waits for transactions that already
-  read or write `runs` to finish, and new reads queue behind it while it waits.
+- Every read and write of `runs` waits until the migration commits: API reads
+  of runs, run creation, quota charges for batches and uploads, sealing, and
+  foreign-key checks from inserts into tables that reference `runs` (events,
+  artifacts and the rest). The wait is about the length of the index build.
+  The index is partial, so the build sorts only open and sealing runs, but it
+  scans the whole `runs` table to find them: the wait grows with the size of
+  `runs` and with the number of open and sealing runs. On PostgreSQL 16 the
+  build took about 80 to 90 ms with 1.2 million runs, 48,000 of them open or
+  sealing, and about 190 ms with 2 million runs. With four quota chargers and
+  a reader running against 1.2 million runs, reads waited at most 100 ms and
+  charges at most 300 ms (a charge also queues behind other charges of its
+  project).
+- Before the lock is granted, the migration waits for transactions that
+  already read or write `runs` to finish, and new reads and writes queue
+  behind it while it waits.
+- It cannot deadlock with ingest. After the lock is granted the migration asks
+  for no other lock on `runs`, so a quota charge that waits on it holds
+  nothing the migration needs. Building first under the weaker `SHARE` lock of
+  `CREATE INDEX` and then dropping the old index would have upgraded to
+  `ACCESS EXCLUSIVE` mid-transaction: a charge that read `runs` during the
+  build then waits on the migration while the migration waits on the charge,
+  and PostgreSQL rolls the migration back as a deadlock.
+- An API request that waits longer than its `statement_timeout` (10 seconds by
+  default) is cancelled and answers `503 not_ready`; the migration itself sets
+  no lock or statement timeout.
 
 A failure at any step rolls the transaction back and leaves the old index in
 place.

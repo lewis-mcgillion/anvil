@@ -1,6 +1,7 @@
 """Contract checks for the first PostgreSQL migration."""
 
 from pathlib import Path
+import re
 import unittest
 
 
@@ -222,11 +223,12 @@ class HotCaptureBytesMigrationContractTests(unittest.TestCase):
         statements = [" ".join(statement.split()) + ";" for statement in "\n".join(
             line for line in self.sql.splitlines() if not line.startswith("--")).split(";")
             if statement.strip()]
-        # The replacement builds under a temporary name first, so the build
-        # holds only the SHARE lock CREATE INDEX takes: reads of runs go on.
-        # Only the DROP and RENAME at the end take ACCESS EXCLUSIVE.
+        # ACCESS EXCLUSIVE comes first, so the DROP INDEX after the build is no
+        # lock upgrade that could deadlock with a quota charge (PR 530). The
+        # replacement builds under a temporary name and is renamed into place.
         self.assertEqual(statements, [
             "BEGIN;",
+            "LOCK TABLE runs IN ACCESS EXCLUSIVE MODE;",
             "CREATE INDEX runs_unsealed_capture_bytes_new ON runs (project_id) "
             "WHERE capture_status IN ('open', 'sealing');",
             "DROP INDEX runs_unsealed_capture_bytes;",
@@ -235,24 +237,272 @@ class HotCaptureBytesMigrationContractTests(unittest.TestCase):
             "COMMIT;"])
 
 
+MIGRATIONS_DIR = Path(__file__).parents[1] / "migrations"
+
+# PostgreSQL table lock modes, weakest first.
+ACCESS_SHARE, ROW_SHARE, ROW_EXCLUSIVE, SHARE_UPDATE_EXCLUSIVE, SHARE, SHARE_ROW_EXCLUSIVE, EXCLUSIVE, \
+    ACCESS_EXCLUSIVE = range(1, 9)
+LOCK_MODES = {"ACCESS SHARE": ACCESS_SHARE, "ROW SHARE": ROW_SHARE, "ROW EXCLUSIVE": ROW_EXCLUSIVE,
+              "SHARE UPDATE EXCLUSIVE": SHARE_UPDATE_EXCLUSIVE, "SHARE": SHARE,
+              "SHARE ROW EXCLUSIVE": SHARE_ROW_EXCLUSIVE, "EXCLUSIVE": EXCLUSIVE,
+              "ACCESS EXCLUSIVE": ACCESS_EXCLUSIVE}
+LOCK_NAMES = {rank: name for name, rank in LOCK_MODES.items()}
+
+NAME = r'(?:(?:\w+|"(?:[^"]|"")+")\.)?(?:\w+|"(?:[^"]|"")+")'
+
+
+def sql_statements(sql):
+    """Split SQL into statements, dropping comments and respecting quotes and dollar quotes.
+    Whitespace in each statement is collapsed to single spaces."""
+    statements, current, i = [], [], 0
+    while i < len(sql):
+        char = sql[i]
+        if sql.startswith("--", i):
+            end = sql.find("\n", i)
+            i = len(sql) if end < 0 else end
+            current.append(" ")
+            continue
+        if sql.startswith("/*", i):
+            end = sql.find("*/", i + 2)
+            i = len(sql) if end < 0 else end + 2
+            current.append(" ")
+            continue
+        if char in "'\"":
+            end = i + 1
+            while end < len(sql):
+                if sql[end] == char:
+                    if sql[end + 1:end + 2] == char:
+                        end += 2
+                        continue
+                    break
+                end += 1
+            current.append(sql[i:end + 1])
+            i = end + 1
+            continue
+        dollar = re.match(r"\$(?:[A-Za-z_]\w*)?\$", sql[i:])
+        if dollar:
+            tag = dollar.group(0)
+            end = sql.find(tag, i + len(tag))
+            end = len(sql) if end < 0 else end + len(tag)
+            current.append(sql[i:end])
+            i = end
+            continue
+        if char == ";":
+            statements.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+        i += 1
+    statements.append("".join(current))
+    return [" ".join(statement.split()) for statement in statements if statement.strip()]
+
+
+def identifier(name):
+    """The object a possibly schema-qualified, possibly quoted name refers to, in the
+    public schema the migrations use: public.x, x and "x" are the same index."""
+    parts = re.findall(r'"((?:[^"]|"")+)"|(\w+)', name)
+    quoted, bare = parts[-1]
+    return quoted.replace('""', '"') if quoted else bare.lower()
+
+
+def table_locks(statement, index_tables):
+    """The table locks a statement inside a migration's transaction takes, as
+    (table, lock mode) pairs. Records the indexes it creates or renames in
+    index_tables (index -> table). Statements run CONCURRENTLY cannot run in a
+    transaction block, so they take no lock that is held to COMMIT; they yield
+    nothing. ALTER TABLE is taken as ACCESS EXCLUSIVE, the mode of most of its forms."""
+    flags = re.IGNORECASE
+    match = re.match(rf"LOCK (?:TABLE )?(?:ONLY )?((?:{NAME})(?: ?, ?{NAME})*)"
+                     r"(?: IN ((?:\w+ )*?\w+) MODE)?", statement, flags)
+    if match:
+        mode = LOCK_MODES[(match.group(2) or "ACCESS EXCLUSIVE").upper()]
+        return [(identifier(name), mode) for name in re.findall(NAME, match.group(1))]
+    match = re.match(rf"CREATE (?:UNIQUE )?INDEX (CONCURRENTLY )?(?:IF NOT EXISTS )?({NAME} )?ON (?:ONLY )?({NAME})",
+                     statement, flags)
+    if match:
+        table = identifier(match.group(3))
+        if match.group(2):
+            index_tables[identifier(match.group(2))] = table
+        return [] if match.group(1) else [(table, SHARE)]
+    match = re.match(rf"DROP INDEX (CONCURRENTLY )?(?:IF EXISTS )?((?:{NAME})(?: ?, ?{NAME})*)", statement, flags)
+    if match:
+        if match.group(1):
+            return []
+        locks = []
+        for name in re.findall(NAME, match.group(2)):
+            if identifier(name) not in index_tables:
+                raise AssertionError(f"cannot tell which table index {name} belongs to: {statement}")
+            locks.append((index_tables[identifier(name)], ACCESS_EXCLUSIVE))
+        return locks
+    match = re.match(rf"ALTER INDEX (?:IF EXISTS )?({NAME}) RENAME TO ({NAME})", statement, flags)
+    if match:
+        # A rename locks the index, not its table.
+        index_tables[identifier(match.group(2))] = index_tables.get(identifier(match.group(1)))
+        return []
+    locks = []
+    match = re.match(rf"ALTER TABLE (?:IF EXISTS )?(?:ONLY )?({NAME})", statement, flags)
+    if match:
+        locks.append((identifier(match.group(1)), ACCESS_EXCLUSIVE))
+    match = re.match(rf"(?:CREATE|DROP) POLICY {NAME} ON ({NAME})", statement, flags)
+    if match:
+        locks.append((identifier(match.group(1)), ACCESS_EXCLUSIVE))
+    match = re.match(rf"CREATE (?:OR REPLACE )?TRIGGER .*? ON ({NAME})", statement, flags)
+    if match:
+        locks.append((identifier(match.group(1)), SHARE_ROW_EXCLUSIVE))
+    if re.match(r"(?:CREATE|ALTER) TABLE ", statement, flags):
+        # A foreign key adds triggers to the table it references.
+        locks.extend((identifier(name), SHARE_ROW_EXCLUSIVE)
+                     for name in re.findall(rf"REFERENCES ({NAME})", statement, flags))
+    return locks
+
+
+def lock_upgrades(sql, index_tables):
+    """Each place where the migration, holding a lock on an existing table that
+    blocks writes but not reads (SHARE up to EXCLUSIVE), asks for a stronger one.
+    A writer that read the table in the meantime holds a weak lock and waits on the
+    held one, and the stronger request waits on the writer: a deadlock, and
+    PostgreSQL rolls the migration back (#529, PR 530)."""
+    created = set()
+    held = {}
+    upgrades = []
+    for statement in sql_statements(sql):
+        match = re.match(rf"CREATE (?:UNLOGGED )?TABLE (?:IF NOT EXISTS )?({NAME})", statement, re.IGNORECASE)
+        if match:
+            # Nobody else can see a table until the migration commits.
+            created.add(identifier(match.group(1)))
+        for table, mode in table_locks(statement, index_tables):
+            if table in created:
+                continue
+            before = held.get(table, 0)
+            if SHARE <= before < mode:
+                upgrades.append(f"{statement!r} asks for {LOCK_NAMES[mode]} on {table} while holding "
+                                f"{LOCK_NAMES[before]}")
+            held[table] = max(before, mode)
+    return upgrades
+
+
+def drops_before_rebuild(sql, index_tables):
+    """Each index the migration drops and then gives back its name to, by building it
+    again or renaming a replacement to it, while the drop's ACCESS EXCLUSIVE lock on
+    the table was not asked for explicitly first. Such a migration blocks reads for
+    the whole build without saying so. A CONCURRENTLY drop or build runs outside a
+    transaction block and holds no lock across statements, so it is not counted."""
+    flags = re.IGNORECASE
+    explicit = set()
+    dropped = {}
+    built_after_drop = set()
+    found = []
+    for statement in sql_statements(sql):
+        locks = table_locks(statement, index_tables)
+        if re.match(r"LOCK ", statement, flags):
+            explicit.update(table for table, mode in locks if mode == ACCESS_EXCLUSIVE)
+            continue
+        drop = re.match(rf"DROP INDEX (?:IF EXISTS )?((?:{NAME})(?: ?, ?{NAME})*)", statement, flags)
+        if drop and not re.match(r"DROP INDEX CONCURRENTLY ", statement, flags):
+            for (table, _), name in zip(locks, re.findall(NAME, drop.group(1))):
+                dropped[identifier(name)] = table
+            continue
+        name = None
+        built = re.match(rf"CREATE (?:UNIQUE )?INDEX (?:IF NOT EXISTS )?({NAME}) ON", statement, flags)
+        if built and dropped:
+            built_after_drop.add(identifier(built.group(1)))
+            name = identifier(built.group(1))
+        renamed = re.match(rf"ALTER INDEX (?:IF EXISTS )?({NAME}) RENAME TO ({NAME})", statement, flags)
+        if renamed and identifier(renamed.group(1)) in built_after_drop:
+            name = identifier(renamed.group(2))
+        if name in dropped and dropped[name] not in explicit:
+            found.append(f"drops {name} and builds it back without LOCK TABLE {dropped[name]} "
+                         "IN ACCESS EXCLUSIVE MODE first")
+    return found
+
+
+def migration_index_tables():
+    """index -> table for every index the migrations before the one checked create."""
+    index_tables = {}
+    for path in sorted(MIGRATIONS_DIR.glob("*.sql")):
+        for statement in sql_statements(path.read_text(encoding="utf-8")):
+            table_locks(statement, index_tables)
+    return index_tables
+
+
 class IndexReplacementLockContractTests(unittest.TestCase):
     """A DROP INDEX takes ACCESS EXCLUSIVE on its table until COMMIT, which blocks
     reads. Dropping an index before building its replacement in the same
-    transaction would hold that lock for the whole build (#529, PR 530)."""
+    transaction holds that lock for the whole build (#529, PR 530). A migration
+    may do that only when it says so with an explicit LOCK TABLE first."""
 
-    def test_no_migration_drops_an_index_before_building_its_replacement(self):
-        import re
+    def test_no_migration_silently_drops_an_index_before_building_its_replacement(self):
+        index_tables = migration_index_tables()
+        for path in sorted(MIGRATIONS_DIR.glob("*.sql")):
+            with self.subTest(migration=path.name):
+                self.assertEqual(drops_before_rebuild(path.read_text(encoding="utf-8"), dict(index_tables)), [])
 
-        for path in sorted((Path(__file__).parents[1] / "migrations").glob("*.sql")):
-            sql = "\n".join(line.split("--", 1)[0] for line in path.read_text(encoding="utf-8").splitlines())
-            statements = [" ".join(statement.split()) for statement in sql.split(";") if statement.strip()]
-            dropped = set()
-            for statement in statements:
-                drop = re.match(r"DROP INDEX (?:IF EXISTS )?(\w+)", statement, re.IGNORECASE)
-                # Renaming a replacement built earlier to the dropped name is the safe order.
-                built = re.match(r"CREATE (?:UNIQUE )?INDEX (?:IF NOT EXISTS )?(\w+)", statement, re.IGNORECASE)
-                if built:
-                    self.assertNotIn(built.group(1), dropped,
-                                     f"{path.name} drops {built.group(1)} before building its replacement")
-                if drop:
-                    dropped.add(drop.group(1))
+    def test_the_guard_reads_names_as_postgresql_does(self):
+        tables = {"x": "t", "a": "t"}
+        for sql in ("DROP INDEX x; CREATE INDEX x ON t (c);",
+                    "DROP INDEX x; CREATE INDEX x_new ON t (c); ALTER INDEX x_new RENAME TO x;",
+                    "DROP INDEX public.x; CREATE INDEX x ON t (c);",
+                    'DROP INDEX "x"; CREATE INDEX public."x" ON t (c);',
+                    "drop index if exists X; create unique index x on t (c);"):
+            with self.subTest(sql=sql):
+                self.assertNotEqual(drops_before_rebuild(sql, dict(tables)), [])
+        for sql in ("DROP INDEX CONCURRENTLY a; CREATE INDEX CONCURRENTLY b ON t (x);",
+                    "DROP INDEX CONCURRENTLY x; CREATE INDEX CONCURRENTLY x ON t (c);",
+                    "DROP INDEX a; CREATE INDEX b ON t (c);",
+                    'DROP INDEX x; CREATE INDEX "X" ON t (c);',
+                    "LOCK TABLE t IN ACCESS EXCLUSIVE MODE; DROP INDEX x; CREATE INDEX x ON t (c);",
+                    "CREATE INDEX x_new ON t (c); DROP INDEX x; ALTER INDEX x_new RENAME TO x;"):
+            with self.subTest(sql=sql):
+                self.assertEqual(drops_before_rebuild(sql, dict(tables)), [])
+
+
+class MigrationLockUpgradeContractTests(unittest.TestCase):
+    """A migration must not hold a lock that blocks writes to a table and then ask
+    for a stronger one on it. Live ingest deadlocks with it: a quota charge reads
+    runs (ROW SHARE from SELECT ... FOR UPDATE), then its UPDATE waits on the
+    migration's SHARE lock from CREATE INDEX, and the migration's later DROP INDEX
+    waits for ACCESS EXCLUSIVE on the charge. PostgreSQL rolls the migration back
+    (#529, PR 530). Take the strongest lock first with LOCK TABLE."""
+
+    # Published migrations are never edited. 0017 builds runs_unsealed_capture_bytes
+    # (SHARE on runs) and then drops runs_open_capture_bytes (ACCESS EXCLUSIVE on
+    # runs), so it can deadlock with ingest in the same way. It has already been
+    # applied wherever 0020 runs; a fresh install applies it to an empty runs table.
+    PUBLISHED_WITH_UPGRADE = {"0017_open_capture_index.sql"}
+
+    def test_no_migration_upgrades_a_write_blocking_lock(self):
+        index_tables = migration_index_tables()
+        for path in sorted(MIGRATIONS_DIR.glob("*.sql")):
+            with self.subTest(migration=path.name):
+                upgrades = lock_upgrades(path.read_text(encoding="utf-8"), dict(index_tables))
+                if path.name in self.PUBLISHED_WITH_UPGRADE:
+                    self.assertNotEqual(upgrades, [], f"{path.name} no longer upgrades; drop it from the list")
+                else:
+                    self.assertEqual(upgrades, [])
+
+    def test_the_guard_finds_an_upgrade_and_accepts_the_strongest_lock_first(self):
+        tables = {"x": "runs", "y": "runs"}
+        for sql in ("CREATE INDEX x_new ON runs (c); DROP INDEX x;",
+                    "CREATE INDEX x_new ON public.runs (c); ALTER TABLE runs ADD COLUMN d int;",
+                    'CREATE INDEX x_new ON "runs" (c); DROP INDEX public."y";',
+                    "LOCK TABLE runs IN SHARE MODE; DROP INDEX x;",
+                    "CREATE TABLE f (r uuid REFERENCES runs(id)); ALTER TABLE runs ADD COLUMN d int;"):
+            with self.subTest(sql=sql):
+                self.assertNotEqual(lock_upgrades(sql, dict(tables)), [])
+        for sql in ("LOCK TABLE runs IN ACCESS EXCLUSIVE MODE; CREATE INDEX x_new ON runs (c); DROP INDEX x;",
+                    "LOCK runs; CREATE INDEX x_new ON runs (c); DROP INDEX x;",
+                    "DROP INDEX x; CREATE INDEX x ON runs (c);",
+                    "ALTER TABLE runs ADD COLUMN d int; CREATE INDEX x_new ON runs (d);",
+                    "CREATE INDEX a ON runs (c); CREATE INDEX b ON runs (d);",
+                    "CREATE INDEX CONCURRENTLY x_new ON runs (c); DROP INDEX CONCURRENTLY x;",
+                    "CREATE TABLE f (c int); CREATE INDEX f_c ON f (c); ALTER TABLE f ADD COLUMN d int;",
+                    "CREATE INDEX x_new ON runs (c); DROP INDEX z_on_other;"):
+            with self.subTest(sql=sql):
+                self.assertEqual(lock_upgrades(sql, dict(tables, z_on_other="other")), [])
+
+    def test_the_statement_splitter_keeps_function_bodies_and_strings_whole(self):
+        sql = ("-- DROP INDEX a;\nCREATE FUNCTION f() RETURNS int AS $body$ BEGIN; DROP INDEX b; END $body$;\n"
+               "/* ALTER TABLE runs; */ INSERT INTO t VALUES ('a;b', 'it''s');")
+        self.assertEqual(sql_statements(sql), [
+            "CREATE FUNCTION f() RETURNS int AS $body$ BEGIN; DROP INDEX b; END $body$",
+            "INSERT INTO t VALUES ('a;b', 'it''s')"])

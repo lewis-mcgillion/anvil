@@ -14,11 +14,18 @@ BEGIN;
 -- open runs it reads are the rows being updated, so their pages are seldom
 -- all-visible. The index keeps its name and predicate.
 --
--- Locks: the replacement builds under a temporary name first, holding only the
--- SHARE lock of CREATE INDEX, which blocks writes to runs but not reads. Only
--- then does DROP INDEX take ACCESS EXCLUSIVE on runs, which blocks reads too
--- and is held until COMMIT, after just the rename and the version insert. A
--- failure anywhere rolls the whole transaction back and leaves the old index.
+-- Locks: the migration takes ACCESS EXCLUSIVE on runs before anything else,
+-- because DROP INDEX needs it. Building the replacement first under only the
+-- SHARE lock of CREATE INDEX and then asking for ACCESS EXCLUSIVE would be a
+-- lock upgrade: a quota charge that read runs during the build (SELECT ... FOR
+-- UPDATE) waits on the SHARE lock for its UPDATE, the DROP INDEX waits on the
+-- charge, and PostgreSQL rolls the migration back as a deadlock. Holding the
+-- strongest lock from the start, reads and writes of runs wait for the build
+-- and the swap, and nothing that waits on the migration holds a lock it needs.
+-- The replacement still builds under a temporary name and is then swapped in,
+-- so the index keeps its name. A failure anywhere rolls the whole transaction
+-- back and leaves the old index.
+LOCK TABLE runs IN ACCESS EXCLUSIVE MODE;
 CREATE INDEX runs_unsealed_capture_bytes_new ON runs (project_id)
     WHERE capture_status IN ('open', 'sealing');
 DROP INDEX runs_unsealed_capture_bytes;
