@@ -331,6 +331,51 @@ def test_every_stream_that_drops_an_event_gets_a_gap_marker(config, streams) -> 
     assert sdk.status.pending_gaps == 0
 
 
+def test_pending_gap_markers_are_bounded_and_every_lossy_run_keeps_one(monkeypatch) -> None:
+    """Issue #520: past the cap, a stream's drop folds into its run's pending marker.
+
+    The table holds at most the cap plus one marker per run with none
+    pending, and every run that loses an event still sends a capture.gap.
+    """
+    from anvil import _exporter
+
+    monkeypatch.setattr(_exporter, "MAX_PENDING_GAP_STREAMS", 1)
+    transport = RecordingTransport()
+    transport.release.clear()
+    sdk = client(transport, exporter=ExporterConfig(max_events=1, request_timeout=10))
+    run_a, run_b = uuid7(), uuid7()
+    a_streams, b_streams = [uuid7() for _ in range(2)], [uuid7() for _ in range(2)]
+    with pytest.warns(CaptureWarning):
+        with sdk.run("agent", run_id=run_a, stream_id=a_streams[0]) as first:
+            # run.started is in flight and holds the queue's one slot, so
+            # every later event is dropped.
+            assert transport.entered.wait(5)
+            with sdk.run("agent", run_id=run_a, stream_id=a_streams[1]):
+                pass
+            # The cap is reached, so this stream's drops fold into the
+            # other stream's marker, which keeps its own stream's numbers.
+            first.message("user", "lost")
+        for stream_id in b_streams:
+            with sdk.run("agent", run_id=run_b, stream_id=stream_id):
+                pass
+    pending = sdk._exporter._gaps
+    # Run B had no marker pending, so it gets its own past the cap.
+    assert list(pending) == [(run_a, a_streams[1]), (run_b, b_streams[0])]
+    assert [entry.event["payload"]["expected_count"] for entry in pending.values()] == [4, 4]
+    assert [entry.event["stream_id"] for entry in pending.values()] == [a_streams[1], b_streams[0]]
+    assert sdk.status.pending_gaps == 2
+    transport.release.set()
+    with pytest.raises(CaptureIncomplete):
+        sdk.close()
+    gaps = [e for e in transport.events if e["type"] == "capture.gap"]
+    assert [(e["run_id"], e["stream_id"], e["payload"]["expected_count"]) for e in gaps] == [
+        (run_a, a_streams[1], 4), (run_b, b_streams[0], 4)]
+    assert [e["payload"]["after_sequence"] for e in gaps] == [-1, -1]
+    assert sdk.status.dropped_events == 8
+    assert sdk.status.pending_gaps == 0
+    assert_contract(transport.events)
+
+
 def test_size_limit_gap_and_byte_limit() -> None:
     for config, reason in [
         (ExporterConfig(), "size_limit"),

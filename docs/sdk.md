@@ -143,9 +143,13 @@ are dropped with a `size_limit` signal. The event path never waits
 for queue space. Overflow emits a static `CaptureWarning`, increments sticky
 loss counters and reserves out-of-band `capture.gap` evidence, retained
 separately from the data budget. Each stream that loses an event gets a
-pending marker, however many other streams hold one, and later losses merge
-into it, so the table holds at most one marker per stream. A stream whose
-loss had no marker would reach the server contiguous and seal complete (#518).
+pending marker, and later losses merge into it. A stream whose loss had no
+marker would reach the server contiguous and seal complete (#518). Once 1024
+streams (`MAX_PENDING_GAP_STREAMS`) hold one, a further stream's losses merge
+into a pending marker of its run instead; a run with none still gets its own.
+Any `capture.gap` seals its run `sealed_incomplete`, so no loss goes
+unrecorded, and the table holds at most 1024 markers plus one per run with
+losses, each a few KiB (#520).
 
 The worker sends immutable JSON with an `Idempotency-Key`. Timeouts,
 transport errors, 429 and 5xx retry identical bytes and keys, at most three
@@ -246,10 +250,11 @@ names the event just before it. A gap marker whose request fails without a
 refusal is spooled by the worker rather than dropped; one `close()` already
 spooled is not spooled again. If an event batch `close()` already spooled then
 fails, the worker spools the marker it records for it, after that stream's
-other records, so a drain still records the loss (#518). Markers hold no payload from the dropped event,
+other records, so a drain still records the loss (#518). `close()` spools under
+the exporter lock, so that marker is always written after the batch (#520). Markers hold no payload from the dropped event,
 only the stream's identifiers, reason and count, so they are as redacted as
 any other record. Spooled markers still count as `pending_gaps`. `close()`
-stays bounded: spooling is local, and at most one marker per stream is pending.
+stays bounded: spooling is local, and the pending markers are bounded as above.
 
 ```python
 from pathlib import Path

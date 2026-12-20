@@ -1432,6 +1432,59 @@ class TestABatchThatFailsAfterCloseSpooledIt:
         assert Spool(SpoolConfig(directory=tmp_path / "spool")).drain(accepting) == 4
         assert [(e["sequence"], e["type"]) for e in _received(accepting)][-1] == (3, "capture.gap")
 
+    def test_its_late_gap_marker_is_never_spooled_ahead_of_the_batch(self, tmp_path: Path) -> None:
+        # Issue #520: close() spooled the batch outside the exporter lock, so
+        # the worker's late marker could be written first; a drain then stored
+        # the gap at sequence 0, before run.started.
+        import threading
+
+        from anvil import CaptureIncomplete
+
+        transport = _HoldsEventBatches()
+        client = AnvilClient(project_id=uuid7(), transport=transport,
+                             exporter=ExporterConfig(request_timeout=60.0, max_attempts=1),
+                             spool=SpoolConfig(directory=tmp_path / "spool"),
+                             redaction=RedactionPolicy(allow=("/content",)))
+        exporter, spool = client._exporter, client._exporter._spool
+        store, forced = spool.store, []
+
+        def store_after_the_request_fails(event: dict) -> bool:
+            if not forced:
+                # close() is about to spool the batch. Fail its request now,
+                # and if close() does not hold the exporter lock, let the
+                # worker spool its late marker before the batch.
+                forced.append(event["type"])
+                free = []
+
+                def probe() -> None:
+                    free.append(exporter._condition.acquire(blocking=False))
+                    if free[0]:
+                        exporter._condition.release()
+
+                prober = threading.Thread(target=probe)
+                prober.start()
+                prober.join()
+                transport.never.set()
+                if free[0]:
+                    exporter._thread.join(5)
+            return store(event)
+
+        spool.store = store_after_the_request_fails
+        with client.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
+            assert transport.entered.wait(5)
+            run.message("user", "queued")
+        with pytest.raises(CaptureIncomplete):
+            client.close(0)
+        exporter._thread.join(5)
+        assert not exporter._thread.is_alive()
+        assert forced == ["run.started"]
+        assert _spooled_stream(client.spool) == [
+            (0, "run.started"), (1, "message.created"), (2, "run.completed"), (3, "capture.gap")]
+        accepting = _Accepting()
+        assert Spool(SpoolConfig(directory=tmp_path / "spool")).drain(accepting) == 4
+        assert [(e["sequence"], e["type"]) for e in _received(accepting)] == [
+            (0, "run.started"), (1, "message.created"), (2, "run.completed"), (3, "capture.gap")]
+
 
 class TestDrainRenumbersGapMarkers:
     def test_a_gap_marker_moved_by_renumbering_keeps_pointing_at_the_event_before_it(
