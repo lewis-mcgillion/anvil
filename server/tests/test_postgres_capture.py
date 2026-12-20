@@ -317,9 +317,8 @@ async def test_sdk_batches_of_large_events_fit_the_servers_batch_limit(engine, m
     assert [item["sequence"] for item in stored] == list(range(902))
 
 
-@pytest.mark.asyncio
-async def test_spool_drains_an_outage_of_several_batches_into_a_real_server(
-        engine, monkeypatch, tmp_path):
+async def _drain_outage(engine, monkeypatch, tmp_path, lose_one):
+    """Capture a run through an outage, drain its spool, seal it; return the stored events and seal."""
     capture = await _key(engine, ["capture:write"])
     reader = await _key(engine, ["runs:read"])
     monkeypatch.setenv("ANVIL_DATABASE_URL", os.environ["ANVIL_TEST_DATABASE_URL"])
@@ -352,34 +351,68 @@ async def test_spool_drains_an_outage_of_several_batches_into_a_real_server(
     def drain(endpoint):
         # A new process: nothing but the spool directory survives.
         spool = Spool(SpoolConfig(directory=directory))
+        if lose_one:
+            # One lost event never reaches the server, as if its record expired.
+            spool.release(next(path for path, item in spool.recover()
+                               if item["payload"].get("content") == "during outage 1"))
         first = spool.drain(HTTPTransport(endpoint, capture), project_id=str(PROJECT))
-        records = spool.status.records
+        records, resolved = spool.status.records, spool.status.resolved
         second = Spool(SpoolConfig(directory=directory)).drain(
             HTTPTransport(endpoint, capture), project_id=str(PROJECT))
-        return first, records, second
+        return first, records, resolved, second
 
     with LiveServer(app) as endpoint:
         run_id = await asyncio.to_thread(capture_through_outage, endpoint)
-        first, records, second = await asyncio.to_thread(drain, endpoint)
-    # The outage's gap marker was refused too, so close() spooled it (#507).
-    assert (first, records, second) == (5, 0, 0)
+        drained = await asyncio.to_thread(drain, endpoint)
     app.state.engine = engine
     app.state.cursor_secret = CURSOR_SECRET
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.get(f"/v1/runs/{run_id}/events",
                                     params={"project_id": str(PROJECT), "limit": 500},
                                     headers={"Authorization": f"Bearer {reader}"})
-    assert response.status_code == 200, response.text
-    stored = response.json()["items"]
-    assert [item["sequence"] for item in stored] == [0, 1, 2, 3, 4, 5]
+        assert response.status_code == 200, response.text
+        sealed = await client.post(f"/v1/projects/{PROJECT}/runs/{run_id}:seal",
+                                   params={"acknowledge_incomplete": "true"},
+                                   headers={"Authorization": f"Bearer {capture}"})
+    assert sealed.status_code == 202, sealed.text
+    assert await process_seal(engine, PROJECT, UUID(sealed.json()["job_id"]))
+    async with project_connection(engine, PROJECT) as connection:
+        status = (await connection.execute(text(
+            "SELECT capture_status FROM runs WHERE project_id = :project AND id = :run"),
+            {"project": PROJECT, "run": UUID(run_id)})).scalar_one()
+    return response.json()["items"], drained, status
+
+
+@pytest.mark.asyncio
+async def test_spool_drains_an_outage_of_several_batches_into_a_real_server(
+        engine, monkeypatch, tmp_path):
+    stored, drained, status = await _drain_outage(engine, monkeypatch, tmp_path, lose_one=False)
+    # The outage's gap marker was spooled at close (#507), but the drain
+    # delivered every event it counts, so it resolved the gap (#514).
+    assert drained == (4, 0, 1, 0)
+    assert [item["sequence"] for item in stored] == [0, 1, 2, 3, 4]
     assert [item["type"] for item in stored] == [
-        "run.started", "message.created", "message.created", "message.created", "run.completed",
-        "capture.gap"]
+        "run.started", "message.created", "message.created", "message.created", "run.completed"]
     assert [item["payload"]["content"] for item in stored[1:4]] == [
         "during outage 0", "during outage 1", "during outage 2"]
-    assert stored[5]["payload"]["reason"] == "exporter_failure"
-    assert stored[5]["payload"]["after_sequence"] == 4
-    assert len({item["event_id"] for item in stored}) == 6
+    assert len({item["event_id"] for item in stored}) == 5
+    assert status == "sealed_complete"
+
+
+@pytest.mark.asyncio
+async def test_spool_drain_missing_an_event_leaves_the_outage_gap_unresolved(
+        engine, monkeypatch, tmp_path):
+    stored, drained, status = await _drain_outage(engine, monkeypatch, tmp_path, lose_one=True)
+    assert drained == (4, 0, 0, 0)
+    assert [item["sequence"] for item in stored] == [0, 1, 2, 3, 4]
+    assert [item["type"] for item in stored] == [
+        "run.started", "message.created", "message.created", "run.completed", "capture.gap"]
+    assert [item["payload"]["content"] for item in stored[1:3]] == [
+        "during outage 0", "during outage 2"]
+    gap = stored[4]["payload"]
+    assert (gap["reason"], gap["expected_count"], gap["after_sequence"]) == (
+        "exporter_failure", 4, 3)
+    assert status == "sealed_incomplete"
 
 
 class _Unreachable:
@@ -449,15 +482,18 @@ async def test_spool_drain_sends_each_stream_of_a_run_in_its_own_batch(
                  ("message.created", f"{name} 1"), ("run.completed", None)]
         for stream, name in ((first, "first"), (second, "second"))}
     assert all(numbers == list(range(len(numbers))) for numbers in sequences.values())
+    # Every event a gap marker counts was spooled, so a stream whose events
+    # the drain delivered has its gaps resolved rather than stored (#514).
+    assert gaps == {}
     if second_stream_known:
-        assert (accepted, status.drained, status.rejected) == (spooled, spooled, 0)
+        assert (accepted, status.drained, status.rejected) == (8, 8, 0)
+        assert status.resolved == spooled - 8
         assert stored == expected
-        assert set(gaps) == {first, second}
     else:
-        assert (accepted, status.drained) == (len(rows), len(rows))
-        assert status.rejected == spooled - len(rows)
+        assert (accepted, status.drained) == (len(rows), len(rows)) == (4, 4)
+        assert status.resolved >= 1
+        assert status.rejected == spooled - len(rows) - status.resolved
         assert stored == {first: expected[first]}
-        assert set(gaps) == {first}
     assert status.records == 0
 
 
@@ -519,7 +555,10 @@ async def _drained_gap_run(engine, monkeypatch, tmp_path, gap_in_flight):
     with LiveServer(app) as endpoint:
         run_id, spooled = await asyncio.to_thread(capture_and_close, endpoint)
         accepted, status = await asyncio.to_thread(drain, endpoint)
-    assert (accepted, status.rejected, status.records) == (spooled, 0, 0)
+    # A held event batch that fails after close() spooled it gets its own gap
+    # marker, which the drain resolves by delivering the event (#514).
+    assert (accepted + status.resolved, status.rejected, status.records) == (spooled, 0, 0)
+    assert status.resolved == (0 if gap_in_flight else 1)
     async with project_connection(engine, PROJECT) as connection:
         rows = (await connection.execute(text("""
             SELECT sequence, event_type, payload FROM events

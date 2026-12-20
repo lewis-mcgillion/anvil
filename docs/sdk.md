@@ -349,10 +349,33 @@ records stay until they expire.
 A spool failure never becomes a capture failure: the exporter's hand-off is
 best effort, because the event is already lost from the server's point of
 view and raising there would replace a recorded gap with an exception.
-Spooling an event does **not** remove its `capture.gap`: the server has not
-accepted it, and may never be given it. A gap marker that never reached the
-server is spooled too, so a drained run reports the loss even when the drain
-delivers the events.
+Spooling an event does **not** by itself remove its `capture.gap`: the server
+has not accepted it, and may never be given it. A gap marker that never
+reached the server is spooled too, so a drained run reports the loss unless
+the drain resolves it.
+
+A spooled gap counts as **resolved** when the drain proves that nothing it
+counts is lost (#514). When the exporter spools an event whose batch failed,
+the stream's pending `exporter_failure` marker records that event's id, and
+the spooled marker carries those ids (`resolves`, beside the event in the
+record, outside its digest). The drain resolves the marker, deleting it
+unsent and counting it in `SpoolStatus.resolved`, only if all of these hold:
+
+- the marker names exactly as many events as its `expected_count`, so it
+  counts no drop that was never spooled (a `size_limit` or `buffer_overflow`
+  drop merged into the same marker keeps it unresolved);
+- the server acknowledged every one of them in this same drain (a rejected
+  batch does not count), before the drain reached the marker.
+
+Otherwise the marker is sent and the run stays incomplete. That includes a
+partial drain: a named event that expired, was corrupt, or was delivered by
+an earlier drain that stopped before the marker can no longer be checked,
+so the gap is reported even if the server holds every event. A resolved
+marker's later records in its stream move down one sequence, written to disk
+before the marker is deleted, so a crash in between leaves the marker in
+place to be sent. A batch that `close()` spooled while its request was in
+flight, and whose request then fails, gets its own marker, which the worker
+spools exactly once; it names the events `close()` spooled.
 
 ## Compatibility, packaging and verification
 

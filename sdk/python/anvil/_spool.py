@@ -41,6 +41,11 @@ deletes each record only after the server has acknowledged it, so a crash
 mid-drain re-sends rather than loses; the server's idempotency key makes that
 safe. :meth:`Spool.drain` stops at the first transport failure and leaves
 everything it has not confirmed.
+
+A ``capture.gap`` record may name the spooled events it counts
+(``resolves``). The drain resolves such a gap, deleting it unsent, only once
+the server has acknowledged every one of them in that drain and they are all
+the events it counts (issue #514). Otherwise it is sent like any record.
 """
 
 from __future__ import annotations
@@ -54,7 +59,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
+from typing import Iterable, Iterator
 
 from ._transport import (REQUEST_TIMEOUT_PER_MIB, CaptureError, CaptureRejected, Transport,
                          acknowledged, batch_path, scaled_timeout)
@@ -70,13 +75,25 @@ _MAX_RECORD_BYTES = 256 * 1024
 _MAX_BATCH_BYTES = 4 * 1024 * 1024
 
 
-def _record(body: bytes) -> bytes:
-    """One spool line: the event bytes with their own SHA-256."""
-    return json.dumps({
+def _record(body: bytes, resolves: list[str]) -> bytes:
+    """One spool line: the event bytes with their own SHA-256, and any events a gap counts."""
+    record = {
         "spool_version": SPOOL_VERSION,
         "sha256": hashlib.sha256(body).hexdigest(),
         "event": json.loads(body),
-    }, ensure_ascii=True, separators=(",", ":")).encode() + b"\n"
+    }
+    if resolves:
+        # Outside the event and its digest, so a reader that predates it
+        # still reads the record, and sends the gap.
+        record["resolves"] = resolves
+    return json.dumps(record, ensure_ascii=True, separators=(",", ":")).encode() + b"\n"
+
+
+def _resolvable(event: dict, resolves: frozenset[str]) -> bool:
+    """Whether ``resolves`` names every event the gap ``event`` counts."""
+    payload = event.get("payload")
+    return (event.get("type") == "capture.gap" and isinstance(payload, dict)
+            and payload.get("expected_count") == len(resolves))
 
 
 class SpoolError(CaptureError):
@@ -113,6 +130,8 @@ class SpoolStatus:
     expired: int
     drained: int
     rejected: int = 0
+    #: Gaps deleted unsent because the drain delivered every event they count.
+    resolved: int = 0
 
     @property
     def incomplete(self) -> bool:
@@ -126,6 +145,7 @@ class Spool:
     def __init__(self, config: SpoolConfig) -> None:
         self.config = config
         self._refused = self._corrupt = self._expired = self._drained = self._rejected = 0
+        self._resolved = 0
         self._prepare()
 
     # -- directory ---------------------------------------------------------
@@ -148,8 +168,11 @@ class Spool:
 
     # -- writing -----------------------------------------------------------
 
-    def store(self, event: dict) -> bool:
+    def store(self, event: dict, *, resolves: Iterable[str] = ()) -> bool:
         """Persist one already-redacted event. ``False`` means it was refused.
+
+        ``resolves`` names, for a ``capture.gap`` marker, the event ids of the
+        lost events it counts that are already in the spool.
 
         The caller treats a refusal exactly as it treats a dropped event: as a
         gap. Nothing here raises for a full spool, because a full spool is an
@@ -173,7 +196,7 @@ class Spool:
             self._refused += 1
             return False
 
-        record = _record(body)
+        record = _record(body, list(resolves))
 
         self.expire()
         held_records, held_bytes = self._usage()
@@ -204,7 +227,7 @@ class Spool:
             self._refused += 1
             return False
 
-    def _rewrite(self, path: Path, event: dict) -> bool:
+    def _rewrite(self, path: Path, event: dict, resolves: frozenset[str]) -> bool:
         """Replace one record's event in place, keeping its name, order and age."""
         body = json.dumps(event, ensure_ascii=True, separators=(",", ":"),
                           allow_nan=False).encode()
@@ -217,7 +240,7 @@ class Spool:
             info = path.lstat()
             with os.fdopen(handle, "wb") as stream:
                 os.fchmod(stream.fileno(), 0o600)
-                stream.write(_record(body))
+                stream.write(_record(body, sorted(resolves)))
                 stream.flush()
                 os.fsync(stream.fileno())
             # Expiry reads the age from the mtime, so renumbering must not
@@ -284,17 +307,22 @@ class Spool:
         is counted, deleted and skipped. The caller deletes a yielded record
         once it has been accepted somewhere else.
         """
+        for path, event, _ in self._recovered():
+            yield path, event
+
+    def _recovered(self) -> Iterator[tuple[Path, dict, frozenset[str]]]:
+        """:meth:`recover`, with the events each record's gap counts."""
         self.expire()
         self._cleanup_temporaries()
         for path in self._records():
-            event = self._read(path)
-            if event is None:
+            read = self._read(path)
+            if read is None:
                 self._corrupt += 1
                 path.unlink(missing_ok=True)
                 continue
-            yield path, event
+            yield path, *read
 
-    def _read(self, path: Path) -> dict | None:
+    def _read(self, path: Path) -> tuple[dict, frozenset[str]] | None:
         try:
             info = path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_RECORD_BYTES * 2:
@@ -325,7 +353,11 @@ class Spool:
         payload = event.get("payload")
         if not isinstance(payload, dict) or "redactions" not in payload:
             return None
-        return event
+        resolves = record.get("resolves", [])
+        if not isinstance(resolves, list) or not all(isinstance(item, str) for item in resolves):
+            # Not evidence that the gap's events were spooled: send the gap.
+            resolves = []
+        return event, frozenset(resolves)
 
     def _cleanup_temporaries(self) -> None:
         for path in self.config.directory.glob("*" + _TEMP_SUFFIX):
@@ -359,6 +391,10 @@ class Spool:
         in the order they were spooled. Each batch is sent with an
         idempotency key and its records deleted only after the server
         acknowledges them, so a crash mid-drain re-sends rather than loses.
+        A gap marker whose record names the events it counts is resolved
+        instead of sent when the server has acknowledged all of them in this
+        drain: it is deleted, counted in ``status.resolved``, and the stream's
+        later records move down one sequence to close its place.
         When ``project_id`` is given, a batch the server rejects for its
         content (400, 409 or 422) is deleted, counted in ``status.rejected``
         and skipped, so one bad run or stream cannot block the others. Any
@@ -380,12 +416,14 @@ class Spool:
         run_id: str | None = None
         stream: tuple[object, object] | None = None
         accepted = 0
+        # Events the server acknowledged in this drain.
+        delivered: set[object] = set()
 
         def flush() -> bool:
-            nonlocal accepted
+            nonlocal accepted, batch_bytes
             if not batch:
                 return True
-            body = prefix + b",".join(wire for _, wire in batch) + suffix
+            body = prefix + b",".join(wire for _, wire, _ in batch) + suffix
             rejected = False
             try:
                 response = transport.post(batch_path(run_id, project_id), body, uuid7(),
@@ -397,35 +435,58 @@ class Spool:
                 rejected = True
             except CaptureError:
                 return False
-            for path, _ in batch:
+            for path, _, _ in batch:
                 self.release(path)
             if rejected:
                 self._rejected += len(batch)
             else:
                 accepted += len(batch)
                 self._drained += len(batch)
+                delivered.update(event_id for _, _, event_id in batch)
             batch.clear()
+            batch_bytes = envelope_bytes
             return True
 
-        records = self._renumber(list(self.recover()))
+        recovered = list(self._recovered())
+        resolves = {path: ids for path, _, ids in recovered if ids}
+        records = self._renumber([(path, event) for path, event, _ in recovered], resolves)
         if records is None:
             return 0
-        for path, event in records:
-            wire = json.dumps(event, ensure_ascii=True, separators=(",", ":")).encode()
+        position = 0
+        while position < len(records):
+            path, event = records[position]
+            position += 1
             key = (event.get("run_id"), event.get("stream_id"))
+            covered = resolves.get(path)
+            if covered and _resolvable(event, covered):
+                # Learn the fate of the events it counts before deciding.
+                if not flush():
+                    return accepted
+                if covered <= delivered:
+                    # Later records move down first: a crash before the
+                    # release leaves the gap in place, to be sent next time.
+                    rest = self._renumber(records[position:], resolves, {key: event["sequence"]})
+                    if rest is None:
+                        return accepted
+                    records[position:] = rest
+                    self.release(path)
+                    self._resolved += 1
+                    continue
+            wire = json.dumps(event, ensure_ascii=True, separators=(",", ":")).encode()
             if batch and (key != stream or len(batch) >= max_batch
                           or batch_bytes + 1 + len(wire) > _MAX_BATCH_BYTES):
                 if not flush():
                     return accepted
-                batch_bytes = envelope_bytes
             stream = key
             run_id = event.get("run_id")
             batch_bytes += len(wire) + int(bool(batch))
-            batch.append((path, wire))
+            batch.append((path, wire, event.get("event_id")))
         flush()
         return accepted
 
-    def _renumber(self, records: list[tuple[Path, dict]]) -> list[tuple[Path, dict]] | None:
+    def _renumber(self, records: list[tuple[Path, dict]], resolves: dict[Path, frozenset[str]],
+                  start: dict[tuple[object, object], int] | None = None,
+                  ) -> list[tuple[Path, dict]] | None:
         """Make each stream's spooled sequences contiguous, on disk, before sending.
 
         The server stores a stream's events only at consecutive sequences. A
@@ -436,11 +497,13 @@ class Spool:
         written back before anything is sent, so a drain that fails or
         crashes re-sends byte-identical events, which the server
         deduplicates. ``None`` means a record could not be rewritten.
+        ``start`` gives the first number of a stream instead of its lowest one.
         """
-        following: dict[tuple[object, object], int] = {}
+        start = start or {}
+        following = dict(start)
         for _, event in records:
             key, sequence = (event.get("run_id"), event.get("stream_id")), event.get("sequence")
-            if type(sequence) is int:
+            if type(sequence) is int and key not in start:
                 following[key] = min(following.get(key, sequence), sequence)
         renumbered: list[tuple[Path, dict]] = []
         for path, event in records:
@@ -455,7 +518,7 @@ class Spool:
                         # a loss after; keep them pointing at it.
                         moved["payload"] = {**payload, "after_sequence": following[key] - 1}
                     event = moved
-                    if not self._rewrite(path, event):
+                    if not self._rewrite(path, event, resolves.get(path, frozenset())):
                         return None
                 following[key] += 1
             renumbered.append((path, event))
@@ -468,4 +531,5 @@ class Spool:
         records, held = self._usage()
         return SpoolStatus(records=records, bytes=held, refused=self._refused,
                            corrupt=self._corrupt, expired=self._expired,
-                           drained=self._drained, rejected=self._rejected)
+                           drained=self._drained, rejected=self._rejected,
+                           resolved=self._resolved)

@@ -577,13 +577,14 @@ class TestDrainAfterAnOutage:
     def test_a_drain_renumbers_each_stream_contiguously(self, tmp_path) -> None:
         directory, run_id = self._outage(tmp_path)
         transport = _Accepting()
-        assert Spool(SpoolConfig(directory=directory)).drain(transport) == 5
+        # The drain delivers every event the gap marker counts, so it
+        # resolves the gap rather than sending it (issue #514).
+        assert Spool(SpoolConfig(directory=directory)).drain(transport) == 4
         sent = [e for _, body, _, _ in transport.calls for e in json.loads(body)["events"]]
         assert [(e["sequence"], e["type"]) for e in sent] == [
             (1, "message.created"), (2, "message.created"), (3, "message.created"),
-            (4, "run.completed"), (5, "capture.gap"),
+            (4, "run.completed"),
         ]
-        assert sent[4]["payload"]["after_sequence"] == 4
         assert [e["payload"]["content"] for e in sent[:3]] == [
             "[REDACTED]", "[REDACTED]", "[REDACTED]"]
         assert {e["run_id"] for e in sent} == {run_id}
@@ -594,7 +595,7 @@ class TestDrainAfterAnOutage:
         failing = _Recording503()
         assert spool.drain(failing) == 0
         accepting = _Accepting()
-        assert spool.drain(accepting) == 5
+        assert spool.drain(accepting) == 4
         assert accepting.calls[0][1] == failing.calls[0][1]
         assert spool.drain(_Accepting()) == 0
 
@@ -1028,10 +1029,10 @@ class TestWorkerAndCloseSpoolABatchOnce:
         stored, triggered = threading.Event(), threading.Event()
         original_store = client.spool.store
 
-        def store(event):
+        def store(event, **options):
             if threading.current_thread() is worker:
                 stored.set()
-            return original_store(event)
+            return original_store(event, **options)
 
         client.spool.store = store
 
@@ -1063,6 +1064,10 @@ class TestWorkerAndCloseSpoolABatchOnce:
         # whether the worker sent run.started's gap marker before run.completed.
         assert [item["type"] for item in spooled] == ["run.started", "run.completed"]
         assert len({item["event_id"] for item in spooled}) == 2
+        # Each gap marker once too, and every lost event counted once.
+        gaps = _spooled_gaps(client.spool)
+        assert len({gap["event_id"] for gap in gaps}) == len(gaps)
+        assert sum(gap["payload"]["expected_count"] for gap in gaps) == 2
 
 
 def _spooled_stream(spool) -> list[tuple[int, str]]:
@@ -1167,7 +1172,10 @@ class TestCloseSpoolsGapMarkers:
         transport.never.set()
         client._exporter._thread.join(5)
         assert not client._exporter._thread.is_alive()
-        assert len(_spooled_gaps(client.spool)) == 1
+        # The in-flight message then failed, so the worker spooled its own
+        # marker (issue #514); a drain resolves it, since close() spooled the message.
+        assert [gap["payload"]["reason"] for gap in _spooled_gaps(client.spool)] == [
+            "size_limit", "exporter_failure"]
         accepting = _Accepting()
         assert Spool(SpoolConfig(directory=tmp_path / "spool")).drain(accepting) == 4
         assert [(e["sequence"], e["type"]) for e in _received(accepting)] == [
@@ -1411,3 +1419,275 @@ class TestDrainRenumbersGapMarkers:
         sent = _received(accepting)
         assert [e["sequence"] for e in sent] == [5, 6]
         assert sent[1]["payload"]["after_sequence"] == 2
+
+
+def _marker(run_id: str, stream_id: str, sequence: int, count: int) -> dict:
+    return {**event(run_id, stream_id=stream_id, type="capture.gap", payload={
+        "after_sequence": sequence - 1, "reason": "exporter_failure", "expected_count": count,
+        "redactions": [], "replay_safe": False}), "sequence": sequence}
+
+
+class _AcceptsThen503(_Accepting):
+    """Accepts the first ``accepted`` batches and answers 503 to every later one."""
+
+    def __init__(self, accepted: int) -> None:
+        super().__init__()
+        self.accepted = accepted
+
+    def post(self, path, body, key, timeout):
+        if len(self.calls) >= self.accepted:
+            return Response(503, {}, b"")
+        return super().post(path, body, key, timeout)
+
+
+class _RejectsFirst(_Accepting):
+    """Answers 422 to the first batch and accepts every later one."""
+
+    def post(self, path, body, key, timeout):
+        if not self.calls:
+            self.calls.append((path, body, key, timeout))
+            return Response(422, {}, b"")
+        return super().post(path, body, key, timeout)
+
+
+class TestDrainResolvesGaps:
+    """Issue #514: a gap whose every lost event the drain delivers is resolved, never sent."""
+
+    def _outage(self, spool, *, lost: int = 2, after: int = 1, resolves=None):
+        run, stream = uuid7(), uuid7()
+        events = [{**event(run, stream_id=stream), "sequence": 5} for _ in range(lost)]
+        for item in events:
+            spool.store(item)
+        marker = _marker(run, stream, 5, lost)
+        spool.store(marker, resolves=[item["event_id"] for item in events]
+                    if resolves is None else resolves)
+        later = [{**event(run, stream_id=stream), "sequence": 6} for _ in range(after)]
+        for item in later:
+            spool.store(item)
+        return events, marker, later
+
+    def test_gap_is_resolved_when_the_drain_delivers_every_event_it_counts(self, spool) -> None:
+        events, marker, later = self._outage(spool)
+        accepting = _Accepting()
+        assert spool.drain(accepting) == 3
+        sent = _received(accepting)
+        assert [(e["event_id"], e["sequence"]) for e in sent] == [
+            (events[0]["event_id"], 5), (events[1]["event_id"], 6), (later[0]["event_id"], 7)]
+        status = spool.status
+        assert (status.records, status.drained, status.resolved) == (0, 3, 1)
+        assert not status.incomplete
+
+    def test_events_after_a_resolved_gap_close_up_its_sequence(self, spool) -> None:
+        events, _, _ = self._outage(spool, after=0)
+        other = _marker(events[0]["run_id"], events[0]["stream_id"], 6, 1)
+        spool.store(other)
+        accepting = _Accepting()
+        assert spool.drain(accepting) == 3
+        sent = _received(accepting)
+        assert [(e["type"], e["sequence"]) for e in sent] == [
+            ("message.created", 5), ("message.created", 6), ("capture.gap", 7)]
+        # It still points at the event before it.
+        assert sent[2]["payload"]["after_sequence"] == 6
+        assert spool.status.resolved == 1
+
+    def test_gap_with_an_event_missing_from_the_spool_is_sent(self, spool) -> None:
+        events, marker, _ = self._outage(spool)
+        [path] = [path for path, item in spool.recover() if item["event_id"] == events[0]["event_id"]]
+        spool.release(path)
+        accepting = _Accepting()
+        assert spool.drain(accepting) == 3
+        sent = _received(accepting)
+        assert [(e["type"], e["sequence"]) for e in sent] == [
+            ("message.created", 5), ("capture.gap", 6), ("message.created", 7)]
+        assert sent[1]["event_id"] == marker["event_id"]
+        assert spool.status.resolved == 0
+
+    def test_gap_counting_a_drop_that_was_never_spooled_is_sent(self, spool) -> None:
+        events, marker, _ = self._outage(spool, resolves=[])
+        spool.release(next(path for path, item in spool.recover()
+                           if item["event_id"] == marker["event_id"]))
+        spool.store(marker, resolves=[events[0]["event_id"]])
+        accepting = _Accepting()
+        assert spool.drain(accepting) == 4
+        assert [e["type"] for e in _received(accepting)].count("capture.gap") == 1
+        assert spool.status.resolved == 0
+
+    def test_gap_whose_events_were_rejected_is_sent(self, spool) -> None:
+        events, marker, later = self._outage(spool)
+        transport = _RejectsFirst()
+        assert spool.drain(transport, project_id=uuid7()) == 2
+        sent = [e for _, body, _, _ in transport.calls[1:] for e in json.loads(body)["events"]]
+        assert [(e["event_id"], e["sequence"]) for e in sent] == [
+            (marker["event_id"], 7), (later[0]["event_id"], 8)]
+        assert (spool.status.rejected, spool.status.resolved) == (2, 0)
+
+    def test_failed_drain_keeps_the_gap_resolvable_by_the_next(self, spool) -> None:
+        self._outage(spool)
+        assert spool.drain(_Recording503()) == 0
+        assert spool.status.records == 4
+        accepting = _Accepting()
+        assert spool.drain(accepting) == 3
+        assert [e["sequence"] for e in _received(accepting)] == [5, 6, 7]
+        assert spool.status.resolved == 1
+
+    def test_partial_drain_leaves_the_gap_unresolved(self, spool) -> None:
+        events, marker, _ = self._outage(spool)
+        assert spool.drain(_AcceptsThen503(1), max_batch=1) == 1
+        accepting = _Accepting()
+        assert spool.drain(accepting) == 3
+        sent = _received(accepting)
+        # The first event is no longer in the spool, so nothing proves the
+        # server holds it: the gap is sent rather than resolved.
+        assert [(e["event_id"], e["sequence"]) for e in sent] == [
+            (events[1]["event_id"], 6), (marker["event_id"], 7), (sent[2]["event_id"], 8)]
+        assert spool.status.resolved == 0
+
+    def test_gap_stays_when_the_later_records_cannot_move_up(self, spool, monkeypatch) -> None:
+        run, stream = uuid7(), uuid7()
+        events = [{**event(run, stream_id=stream), "sequence": number} for number in (5, 6)]
+        for item in events:
+            spool.store(item)
+        marker = _marker(run, stream, 7, 2)
+        spool.store(marker, resolves=[item["event_id"] for item in events])
+        spool.store({**event(run, stream_id=stream), "sequence": 8})
+        monkeypatch.setattr(spool, "_rewrite", lambda *args: False)
+        assert spool.drain(_Accepting()) == 2
+        assert [item["event_id"] for _, item in spool.recover()][0] == marker["event_id"]
+        assert (spool.status.records, spool.status.resolved) == (2, 0)
+
+    def test_resolves_on_an_ordinary_event_is_ignored(self, spool) -> None:
+        run, stream = uuid7(), uuid7()
+        first = {**event(run, stream_id=stream), "sequence": 0}
+        spool.store(first)
+        odd = {**event(run, stream_id=stream, payload={
+            "expected_count": 1, "redactions": [], "replay_safe": True}), "sequence": 1}
+        spool.store(odd, resolves=[first["event_id"]])
+        accepting = _Accepting()
+        assert spool.drain(accepting) == 2
+        assert spool.status.resolved == 0
+
+    def test_malformed_resolves_is_ignored_and_the_gap_sent(self, spool) -> None:
+        events, marker, _ = self._outage(spool, after=0)
+        [path] = [path for path, item in spool.recover() if item["event_id"] == marker["event_id"]]
+        record = json.loads(path.read_bytes())
+        assert record["resolves"] == [item["event_id"] for item in events]
+        for bogus in ("x", [1, 2]):
+            path.write_bytes(json.dumps({**record, "resolves": bogus}).encode() + b"\n")
+            assert [item["event_id"] for _, item in spool.recover()][-1] == marker["event_id"]
+        accepting = _Accepting()
+        assert spool.drain(accepting) == 3
+        assert _received(accepting)[2]["event_id"] == marker["event_id"]
+        assert (spool.status.corrupt, spool.status.resolved) == (0, 0)
+
+    def test_a_record_without_resolves_has_no_resolves_key(self, spool) -> None:
+        spool.store({**event(), "sequence": 0})
+        [(path, _)] = list(spool.recover())
+        assert "resolves" not in json.loads(path.read_bytes())
+
+
+class TestExporterSpoolsResolvableGaps:
+    @pytest.fixture(autouse=True)
+    def _restore_run_context(self):
+        # Some tests enter a run without exiting it; restore the context they leave set.
+        from anvil._client import _CURRENT, _SCOPE
+
+        current, scope = _CURRENT.set(None), _SCOPE.set(None)
+        yield
+        _SCOPE.reset(scope)
+        _CURRENT.reset(current)
+
+    def test_gap_of_a_batch_close_spooled_before_it_failed_is_spooled_once(
+            self, tmp_path: Path) -> None:
+        from anvil import CaptureIncomplete
+
+        transport = _HoldsEventBatches()
+        client = AnvilClient(project_id=uuid7(), transport=transport,
+                             spool=SpoolConfig(directory=tmp_path / "spool"),
+                             redaction=RedactionPolicy(allow=("/content",)))
+        with client.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
+            assert transport.entered.wait(5)
+            run.message("user", "queued")
+        with pytest.raises(CaptureIncomplete):
+            client.close(0.3)
+        assert _spooled_gaps(client.spool) == []
+        # The in-flight run.started fails only after close() spooled it.
+        transport.never.set()
+        client._exporter._thread.join(5)
+        [gap] = _spooled_gaps(client.spool)
+        assert (gap["payload"]["reason"], gap["payload"]["expected_count"]) == ("exporter_failure", 1)
+        assert client.status.pending_gaps == 1
+        assert client._exporter._gaps == {}
+        client._exporter._spool_queued()
+        assert len(_spooled_gaps(client.spool)) == 1
+        # close() spooled the event the marker counts, so a full drain resolves it.
+        accepting = _Accepting()
+        assert Spool(SpoolConfig(directory=tmp_path / "spool")).drain(accepting) == 3
+        assert [e["type"] for e in _received(accepting)] == [
+            "run.started", "message.created", "run.completed"]
+
+    def test_outage_then_full_drain_resolves_the_gap(self, tmp_path: Path) -> None:
+        directory, run_id = TestDrainAfterAnOutage()._outage(tmp_path)
+        spool = Spool(SpoolConfig(directory=directory))
+        accepting = _Accepting()
+        assert spool.drain(accepting) == 4
+        assert [(e["sequence"], e["type"]) for e in _received(accepting)] == [
+            (1, "message.created"), (2, "message.created"), (3, "message.created"),
+            (4, "run.completed")]
+        assert (spool.status.records, spool.status.resolved) == (0, 1)
+
+    def test_gap_that_also_counts_an_unspooled_drop_is_never_resolved(
+            self, tmp_path: Path) -> None:
+        from anvil import CaptureIncomplete
+
+        directory = tmp_path / "spool"
+        client = AnvilClient(project_id=uuid7(), transport=_Recording503(),
+                             exporter=ExporterConfig(max_attempts=1, max_retry_delay=0.05),
+                             spool=SpoolConfig(directory=directory),
+                             redaction=RedactionPolicy(allow=("/content",)))
+        run = client.run("agent", run_id=uuid7(), stream_id=uuid7()).__enter__()
+        _wait_for(lambda: client.spool.status.records == 1)
+        run.message("user", "x" * 300_000)
+        with pytest.raises(CaptureIncomplete):
+            client.close(0.3)
+        [gap] = _spooled_gaps(client.spool)
+        assert gap["payload"]["expected_count"] == 2
+        accepting = _Accepting()
+        spool = Spool(SpoolConfig(directory=directory))
+        assert spool.drain(accepting) == 2
+        assert [e["type"] for e in _received(accepting)] == ["run.started", "capture.gap"]
+        assert spool.status.resolved == 0
+
+    @pytest.mark.parametrize("hold", [True, False], ids=["in_flight", "failed"])
+    def test_gap_marker_spooled_after_its_send_names_its_events(
+            self, tmp_path: Path, hold: bool) -> None:
+        import threading
+
+        from anvil import CaptureIncomplete
+
+        entered, never = threading.Event(), threading.Event()
+
+        class RefusesEventsFailsGaps:
+            def post(self, path, body, key, timeout):
+                if json.loads(body)["events"][0]["type"] != "capture.gap":
+                    return Response(503, {}, b"")
+                entered.set()
+                if hold:
+                    never.wait(timeout)
+                raise CaptureError("network down")
+
+        client = AnvilClient(project_id=uuid7(), transport=RefusesEventsFailsGaps(),
+                             exporter=ExporterConfig(max_attempts=1, request_timeout=60.0),
+                             spool=SpoolConfig(directory=tmp_path / "spool"))
+        client.run("agent", run_id=uuid7(), stream_id=uuid7()).__enter__()
+        assert entered.wait(5)
+        _wait_for(lambda: client.spool.status.records == 2 or hold)
+        with pytest.raises(CaptureIncomplete):
+            client.close(0.3)
+        never.set()
+        client._exporter._thread.join(5)
+        assert [gap["payload"]["expected_count"] for gap in _spooled_gaps(client.spool)] == [1]
+        accepting = _Accepting()
+        spool = Spool(SpoolConfig(directory=tmp_path / "spool"))
+        assert spool.drain(accepting) == 1
+        assert [e["type"] for e in _received(accepting)] == ["run.started"]
+        assert spool.status.resolved == 1

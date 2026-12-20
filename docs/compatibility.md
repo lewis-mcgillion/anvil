@@ -825,6 +825,22 @@ spooled marker's `after_sequence` with it when it renumbers the marker,
 provided it named the event just before the marker, so the marker keeps
 pointing at the same event. No wire format, schema or server behavior changes.
 
+## Python SDK drain resolves gaps it repairs
+
+A `Spool.drain` that delivers every event a spooled `exporter_failure` gap
+marker counts now deletes the marker instead of sending it, so an outage the
+spool fully recovers no longer leaves the run incomplete (#514). The marker
+is sent as before whenever any counted event is missing, rejected, or was
+never spooled. The spool record gains an optional `resolves` list of event
+ids beside `event`, outside its digest; `SPOOL_VERSION` stays `1`. An older
+SDK reading a new spool ignores the field and sends the marker, and a new SDK
+reading an old spool finds no field and sends the marker, so mixing versions
+only ever errs towards reporting the gap. `Spool.store` gains a keyword-only
+`resolves` argument and `SpoolStatus` a `resolved` count, defaulting to none
+and `0`. A batch that fails after `close()` spooled it now has its gap marker
+spooled too. No event, schema, API or server behavior changes: the server
+never sees the field, and a resolved gap is one it never receives.
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one
