@@ -447,7 +447,14 @@ class Spool:
             key = (event.get("run_id"), event.get("stream_id"))
             if type(event.get("sequence")) is int:
                 if event["sequence"] != following[key]:
-                    event = {**event, "sequence": following[key]}
+                    payload = event.get("payload")
+                    moved = {**event, "sequence": following[key]}
+                    if (event.get("type") == "capture.gap" and isinstance(payload, dict)
+                            and payload.get("after_sequence") == event["sequence"] - 1):
+                        # The exporter's markers follow the event they report
+                        # a loss after; keep them pointing at it.
+                        moved["payload"] = {**payload, "after_sequence": following[key] - 1}
+                    event = moved
                     if not self._rewrite(path, event):
                         return None
                 following[key] += 1

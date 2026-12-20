@@ -790,6 +790,27 @@ only list items carry. Clients that tested `trace_id === null` should test for
 an absent field, as they already do for `getRun`. The OpenAPI document is
 unchanged; no migration.
 
+## Python SDK spools capture.gap markers at close
+
+`close()` now hands the spool every `capture.gap` marker the server has not
+acknowledged, as well as the events it already spooled (#507). A marker still
+pending at close is spooled where its stream lost the event (ahead of the
+first queued event of that stream captured after it), and one the worker has
+in flight is spooled with that batch, exactly once. A marker whose request
+fails with an ambiguous result is now spooled by the worker instead of being
+dropped. Before, the loss evidence stayed only in the dying process, so a
+later `Spool.drain` delivered the surviving events as a complete stream. This
+changes behaviour in three ways: a spool can now hold `capture.gap` records
+(redacted like every record, with no payload from the dropped event), so it
+fills a little sooner and a drain sends more events; a drained run now carries
+its `capture.gap` and reports the loss, as ADR 0003 expects, including after
+an outage whose events the drain delivered (spooling an event never removed
+its gap); and `ExportStatus.pending_gaps` keeps counting markers spooled at
+close, since the server has not received them. `Spool.drain` also moves a
+spooled marker's `after_sequence` with it when it renumbers the marker,
+provided it named the event just before the marker, so the marker keeps
+pointing at the same event. No wire format, schema or server behavior changes.
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one
