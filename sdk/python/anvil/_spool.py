@@ -56,8 +56,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from ._transport import (REQUEST_TIMEOUT_PER_MIB, CaptureError, CaptureRejected, Transport,
-                         acknowledged, batch_path, scaled_timeout)
+from ._transport import (REQUEST_TIMEOUT_PER_MIB, SERVER_EVENT_OVERHEAD, CaptureError,
+                         CaptureRejected, Transport, acknowledged, batch_path, scaled_timeout)
 from ._types import check_uuid7, uuid7
 
 __all__ = ["SPOOL_VERSION", "SpoolConfig", "SpoolStatus", "SpoolError", "Spool"]
@@ -417,13 +417,16 @@ class Spool:
             wire = json.dumps(event, ensure_ascii=True, separators=(",", ":")).encode()
             key = (event.get("run_id"), event.get("stream_id"))
             if batch and (key != stream or len(batch) >= max_batch
-                          or batch_bytes + 1 + len(wire) > _MAX_BATCH_BYTES):
+                          or batch_bytes + 1 + len(wire) + SERVER_EVENT_OVERHEAD
+                          > _MAX_BATCH_BYTES):
                 if not flush():
                     return accepted
                 batch_bytes = envelope_bytes
             stream = key
             run_id = event.get("run_id")
-            batch_bytes += len(wire) + int(bool(batch))
+            # The server counts its own re-serialization of each event, which
+            # is larger than the bytes sent; budget for that as the exporter does.
+            batch_bytes += len(wire) + SERVER_EVENT_OVERHEAD + int(bool(batch))
             batch.append((path, wire))
         flush()
         return accepted
