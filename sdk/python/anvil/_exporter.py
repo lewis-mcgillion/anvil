@@ -444,6 +444,10 @@ class Exporter:
                         if unspooled:
                             self._persist(unspooled[0].event if unspooled[0].numbered
                                           else _numbered(unspooled[0]))
+                            if self._spool is not None:
+                                # Spooled, not delivered: it stays pending,
+                                # as a marker close() spools does.
+                                self._spooled_gaps += 1
                     else:
                         # Every entry was given a wire sequence unless numbering
                         # itself failed part-way; the rest keep their local one.

@@ -1118,6 +1118,18 @@ class _FailsGaps:
 class TestCloseSpoolsGapMarkers:
     """Issue #507: a gap marker the server has not acknowledged survives close() in the spool."""
 
+    @pytest.fixture(autouse=True)
+    def _restore_run_context(self):
+        # Several tests enter a run without exiting it, so the run is still
+        # open at close(). Restore the context they leave set, or every later
+        # test in the process sees their run as the current one.
+        from anvil._client import _CURRENT, _SCOPE
+
+        current, scope = _CURRENT.set(None), _SCOPE.set(None)
+        yield
+        _SCOPE.reset(scope)
+        _CURRENT.reset(current)
+
     def test_gap_pending_at_close_is_spooled_in_stream_order_and_drained(
             self, tmp_path: Path) -> None:
         from anvil import CaptureIncomplete
@@ -1297,6 +1309,28 @@ class TestCloseSpoolsGapMarkers:
             client.close(1)
         # close() does not spool it a second time.
         assert _spooled_stream(client.spool) == [(1, "capture.gap")]
+
+    def test_gap_the_worker_spools_after_a_failed_send_still_counts_as_pending(
+            self, tmp_path: Path) -> None:
+        from anvil import CaptureIncomplete
+
+        transport = _FailsGaps()
+        client = AnvilClient(project_id=uuid7(), transport=transport,
+                             exporter=ExporterConfig(max_attempts=1),
+                             spool=SpoolConfig(directory=tmp_path / "spool"),
+                             redaction=RedactionPolicy(allow=("/content",)))
+        with client.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
+            run.message("user", "x" * 300_000)
+            with pytest.raises(CaptureIncomplete):
+                client.flush(5)
+            assert len(_spooled_gaps(client.spool)) == 1
+            # Spooled, not delivered: the server has no record of the loss.
+            assert client.status.pending_gaps == 1
+        with pytest.raises(CaptureIncomplete):
+            client.close(1)
+        # close() neither spools nor counts it a second time.
+        assert len(_spooled_gaps(client.spool)) == 1
+        assert client.status.pending_gaps == 1
 
     def test_spooling_a_gap_writes_none_of_the_dropped_payload(self, tmp_path: Path) -> None:
         from anvil import CaptureIncomplete
