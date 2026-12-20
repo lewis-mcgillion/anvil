@@ -27,11 +27,17 @@ from anvil._types import uuid7
 SECRET = "sk-never-written-to-disk"
 
 
-def event(run_id: str = "", *, payload: dict | None = None, type: str = "message.created") -> dict:
+_STREAMS: dict[str, str] = {}
+
+
+def event(run_id: str = "", *, payload: dict | None = None, type: str = "message.created",
+          stream_id: str = "") -> dict:
+    """A redacted event. A run's events share one stream unless ``stream_id`` says otherwise."""
+    run_id = run_id or uuid7()
     return {
         "event_id": uuid7(),
-        "run_id": run_id or uuid7(),
-        "stream_id": uuid7(),
+        "run_id": run_id,
+        "stream_id": stream_id or _STREAMS.setdefault(run_id, uuid7()),
         "sequence": 1,
         "type": type,
         "occurred_at": "2026-01-01T00:00:00.000Z",
@@ -321,6 +327,43 @@ class TestRecoveryAndDrain:
         transport = _Accepting()
         assert spool.drain(transport) == 2
         assert len(transport.calls) == 2
+
+    def test_a_drain_never_mixes_a_runs_streams_in_one_batch(self, spool) -> None:
+        # Issue #506: the server answers 400 to a batch holding more than one
+        # stream_id, so a new batch starts whenever (run_id, stream_id) changes.
+        run, first, second = uuid7(), uuid7(), uuid7()
+        stored = [event(run, stream_id=stream) for stream in (first, first, second, second, first)]
+        for item in stored:
+            assert spool.store(item)
+        transport = _Accepting()
+        assert spool.drain(transport) == 5
+        batches = [json.loads(body)["events"] for _, body, _, _ in transport.calls]
+        assert [[e["event_id"] for e in batch] for batch in batches] == [
+            [stored[0]["event_id"], stored[1]["event_id"]],
+            [stored[2]["event_id"], stored[3]["event_id"]],
+            [stored[4]["event_id"]]]
+        assert [{e["stream_id"] for e in batch} for batch in batches] == [
+            {first}, {second}, {first}]
+        assert {path for path, _, _, _ in transport.calls} == {f"/runs/{run}/events:batch"}
+        assert spool.status.records == 0
+        assert spool.status.drained == 5
+
+    def test_a_drain_splits_on_the_run_even_when_the_stream_id_repeats(self, spool) -> None:
+        one, two, stream = uuid7(), uuid7(), uuid7()
+        for run in (one, one, two):
+            assert spool.store(event(run, stream_id=stream))
+        transport = _Accepting()
+        assert spool.drain(transport) == 3
+        assert [(path, len(json.loads(body)["events"])) for path, body, _, _ in transport.calls] == [
+            (f"/runs/{one}/events:batch", 2), (f"/runs/{two}/events:batch", 1)]
+
+    def test_a_stream_batch_is_still_bounded_by_max_batch(self, spool) -> None:
+        run, first, second = uuid7(), uuid7(), uuid7()
+        for stream in (first, first, first, second, second):
+            spool.store(event(run, stream_id=stream))
+        transport = _Accepting()
+        assert spool.drain(transport, max_batch=2) == 5
+        assert [len(json.loads(body)["events"]) for _, body, _, _ in transport.calls] == [2, 1, 2]
 
     def test_a_failed_drain_keeps_everything_it_did_not_confirm(self, spool) -> None:
         run = uuid7()
@@ -698,6 +741,28 @@ class TestPermanentRejection:
         assert spool.status.records == 0
         assert spool.status.drained == 2
         assert spool.status.incomplete is True
+
+    @pytest.mark.parametrize("status", [400, 409, 422])
+    def test_a_rejected_stream_does_not_take_the_runs_other_stream_down(
+            self, spool, status) -> None:
+        run, good, bad = uuid7(), uuid7(), uuid7()
+        for stream in (bad, bad, good, good):
+            assert spool.store(event(run, stream_id=stream))
+
+        class RefusesOneStream(_Accepting):
+            def post(self, path, body, key, timeout):
+                if bad in {e["stream_id"] for e in json.loads(body)["events"]}:
+                    self.calls.append((path, body, key, timeout))
+                    return Response(status, {}, b"")
+                return super().post(path, body, key, timeout)
+
+        transport = RefusesOneStream()
+        assert spool.drain(transport, project_id=self.PROJECT) == 2
+        assert [{e["stream_id"] for e in json.loads(body)["events"]}
+                for _, body, _, _ in transport.calls] == [{bad}, {good}]
+        assert spool.status.rejected == 2
+        assert spool.status.drained == 2
+        assert spool.status.records == 0
 
     def test_a_rejected_record_is_never_posted_again(self, spool) -> None:
         first, _, _ = self.three_runs(spool)
