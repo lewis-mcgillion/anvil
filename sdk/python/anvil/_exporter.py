@@ -96,6 +96,39 @@ class _Entry:
     numbered: bool = False
 
 
+def _numbered(entry: _Entry) -> Event:
+    """``entry``'s event at the next wire sequence of its stream.
+
+    A gap marker's ``after_sequence`` names the event just before it on the
+    wire, as the worker sends it, so the drain can keep it there.
+    """
+    sequence = entry.sequence.export_next()
+    event: Event = {**entry.event, "sequence": sequence}
+    if event["type"] == "capture.gap":
+        event["payload"] = {**event["payload"], "after_sequence": sequence - 1}
+    return event
+
+
+def _in_stream_order(queued: list[_Entry], gaps: list[_Entry]) -> list[_Entry]:
+    """``queued`` with each pending gap marker where its stream lost the event.
+
+    A marker's local sequence was taken when its first event was dropped, so
+    it goes ahead of the first queued event of its stream with a later local
+    sequence, or after the stream's last queued event if none has one. A
+    stream has at most one pending marker, so markers never compete.
+    """
+    ordered = list(queued)
+    for gap in gaps:
+        key = (gap.event["run_id"], gap.event["stream_id"])
+        position = next(
+            (index for index, entry in enumerate(ordered)
+             if (entry.event["run_id"], entry.event["stream_id"]) == key
+             and entry.event["sequence"] > gap.event["sequence"]),
+            len(ordered))
+        ordered.insert(position, gap)
+    return ordered
+
+
 #: Every live exporter, so a fork can give each a working copy in the child.
 _EXPORTERS: weakref.WeakSet[Exporter] = weakref.WeakSet()
 
@@ -131,8 +164,11 @@ class Exporter:
         self._queue: deque[_Entry] = deque()
         self._gaps: dict[tuple[str, str], _Entry] = {}
         self._events = self._bytes = self._dropped = self._failed = 0
+        # Gap markers close() handed to the spool: still not on the server.
+        self._spooled_gaps = 0
         self._active = False
-        # The worker's current batch, until close() hands it to the spool.
+        # The worker's current batch, gap marker or events, until close()
+        # hands it to the spool.
         self._in_flight: list[_Entry] = []
         self._closed = False
         self._stop = threading.Event()
@@ -153,7 +189,7 @@ class Exporter:
         # The parent's worker may have had a batch on the wire; it is the
         # parent's too, and the child's close() would otherwise spool it.
         self._in_flight = []
-        self._events = self._bytes = self._dropped = self._failed = 0
+        self._events = self._bytes = self._dropped = self._failed = self._spooled_gaps = 0
         self._active = False
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._work, name="anvil-exporter", daemon=True)
@@ -163,7 +199,8 @@ class Exporter:
     @property
     def status(self) -> ExportStatus:
         with self._condition:
-            return ExportStatus(self._events, self._bytes, self._dropped, self._failed, len(self._gaps), self._closed)
+            return ExportStatus(self._events, self._bytes, self._dropped, self._failed,
+                                len(self._gaps) + self._spooled_gaps, self._closed)
 
     def _gap(self, event: Event, reason: str, sequence: Sequence) -> None:
         self._dropped += 1
@@ -248,32 +285,41 @@ class Exporter:
             self._spool_queued()
 
     def _spool_queued(self) -> None:
-        """Hand every event still queued at close to the spool, if one is configured.
+        """Hand every event and gap marker still unsent at close to the spool, if one is configured.
 
         The worker has stopped, so nothing else will send them, and the process
-        may exit next. They still count as buffered: the server never received them.
+        may exit next. They still count as buffered events and pending gaps:
+        the server never received them.
 
-        A batch the worker still has in flight is spooled first, so the spool
-        keeps each run's events in sequence order: the queued events follow it,
-        and a drain that sent them first would be answered 409. Spooling it
-        here, rather than when its request finally fails, also keeps it if
-        the process exits before then. The worker then spools it no more.
+        A batch the worker still has in flight, events or a gap marker, is
+        spooled first, so the spool keeps each run's events in sequence order:
+        the queued events follow it, and a drain that sent them first would be
+        answered 409. Spooling it here, rather than when its request finally
+        fails, also keeps it if the process exits before then. The worker then
+        spools it no more.
+
+        Each pending gap marker is spooled where its stream lost the event:
+        ahead of the first queued event of its stream captured after it, or
+        after the stream's last event if none was. Without it, a drain would
+        deliver the survivors as a complete stream (issue #507).
         """
         if self._spool is None:
             return
         with self._condition:
-            entries = self._in_flight + list(self._queue)
+            gaps = list(self._gaps.values())
+            entries = self._in_flight + _in_stream_order(list(self._queue), gaps)
+            self._spooled_gaps += len(gaps) + sum(
+                entry.event["type"] == "capture.gap" for entry in self._in_flight)
             self._in_flight = []
             self._queue.clear()
+            self._gaps.clear()
             # Each event is spooled with the wire sequence the worker gave it,
             # or would have given it next, never its local one: gap markers
             # consume local numbers, so those have holes the server refuses.
             # The worker numbers a batch only under this lock, so a batch is
             # either wholly numbered here or not at all. One it numbers after
             # this is never sent: _stop is already set.
-            events = [entry.event if entry.numbered
-                      else {**entry.event, "sequence": entry.sequence.export_next()}
-                      for entry in entries]
+            events = [entry.event if entry.numbered else _numbered(entry) for entry in entries]
         for event in events:
             self._persist(event)
 
@@ -351,8 +397,7 @@ class Exporter:
                         entries.append(self._queue.popleft())
                         size += added
                 self._active = True
-                if not control:
-                    self._in_flight = entries
+                self._in_flight = entries
             backoff = False
             sending: list[_Entry] = []
             try:
@@ -364,7 +409,7 @@ class Exporter:
                         if control:
                             event["payload"] = {**event["payload"], "after_sequence": event["sequence"] - 1}
                         sending.append(_Entry(event, encode(event), entry.sequence, True))
-                    if not control and self._in_flight:
+                    if self._in_flight:
                         # Not yet taken by close(), which spools it as sent.
                         self._in_flight = sending
                 self._send(sending)
@@ -379,17 +424,31 @@ class Exporter:
                     # leave a hole the server rejects with 409.
                     entries[0].sequence.release_export(sending[0].event["sequence"])
                 with self._condition:
+                    # Empty if close() already spooled this batch. Cleared
+                    # in this same locked block, so close() cannot spool
+                    # it again after the worker has.
+                    unspooled, self._in_flight = self._in_flight, []
                     if control and refused:
                         # Dropping a refused marker would let later events be
                         # stored with nothing recording the loss (ADR 0003).
                         # Nothing is lost yet, so it is not a failed batch.
-                        self._requeue_gap(entries[0])
+                        # One close() already spooled is not queued again.
+                        if unspooled:
+                            self._requeue_gap(entries[0])
                         backoff = True
-                    elif not control:
-                        # Empty if close() already spooled this batch. Cleared
-                        # in this same locked block, so close() cannot spool
-                        # it again after the worker has.
-                        unspooled, self._in_flight = self._in_flight, []
+                    elif control:
+                        # The server may never have stored the marker, so it
+                        # is spooled rather than dropped: otherwise a drain
+                        # would deliver the stream with nothing recording the
+                        # loss. It is spooled at the wire sequence it was sent at.
+                        if unspooled:
+                            self._persist(unspooled[0].event if unspooled[0].numbered
+                                          else _numbered(unspooled[0]))
+                            if self._spool is not None:
+                                # Spooled, not delivered: it stays pending,
+                                # as a marker close() spools does.
+                                self._spooled_gaps += 1
+                    else:
                         # Every entry was given a wire sequence unless numbering
                         # itself failed part-way; the rest keep their local one.
                         unsent = [entry.event for entry in entries[len(sending):]]

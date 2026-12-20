@@ -233,6 +233,21 @@ succeeds after all, the drain re-sends those events and the server
 acknowledges them as duplicates. Spooled events still count as
 `buffered_events` in `ExportStatus`, because the server has not received them.
 
+`close()` also spools every `capture.gap` marker the server has not
+acknowledged, so a drained run still records its loss instead of reading as
+complete (#507). In order, `close()` spools: the batch in flight, whether
+events or a gap marker; then the queued events, with each pending gap marker
+placed where its stream lost the event, ahead of the first queued event of
+that stream captured after it (or after the stream's last event); a marker
+that merged several drops sits at the first. Each record carries the wire
+sequence the exporter would have sent it at, and a marker's `after_sequence`
+names the event just before it. A gap marker whose request fails without a
+refusal is spooled by the worker rather than dropped; one `close()` already
+spooled is not spooled again. Markers hold no payload from the dropped event,
+only the stream's identifiers, reason and count, so they are as redacted as
+any other record. Spooled markers still count as `pending_gaps`. `close()`
+stays bounded: spooling is local, and at most 128 markers are pending.
+
 ```python
 from pathlib import Path
 
@@ -323,7 +338,9 @@ several records can share one number. An event spooled by `close()` that was
 never sent carries the sequence the exporter would have sent it at next, so a
 stream's lowest spooled number is where the server's copy of it ends. Before sending, the drain numbers each
 stream's records on from the lowest one, in the order they were spooled, and
-writes the new numbers back to the records (keeping their age). A drain that
+writes the new numbers back to the records (keeping their age). A
+`capture.gap` record whose `after_sequence` named the event just before it
+is moved with it, so it still does. A drain that
 fails or crashes then re-sends identical events, which the server counts as
 duplicates. This fits the stream as the failed process left it; if that
 process later stored more events on the stream, the drain is refused and the
@@ -333,7 +350,9 @@ A spool failure never becomes a capture failure: the exporter's hand-off is
 best effort, because the event is already lost from the server's point of
 view and raising there would replace a recorded gap with an exception.
 Spooling an event does **not** remove its `capture.gap`: the server has not
-accepted it, and may never be given it.
+accepted it, and may never be given it. A gap marker that never reached the
+server is spooled too, so a drained run reports the loss even when the drain
+delivers the events.
 
 ## Compatibility, packaging and verification
 
