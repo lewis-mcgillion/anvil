@@ -310,8 +310,13 @@ to `runs_unsealed_capture_bytes`, and holds the lock until commit.
   charges at most 300 ms (a charge also queues behind other charges of its
   project).
 - Before the lock is granted, the migration waits for transactions that
-  already read or write `runs` to finish, and new reads and writes queue
-  behind it while it waits.
+  already read or write `runs` to finish. The migration sets no
+  `lock_timeout`, so this wait has no limit: a long report query or a
+  transaction left idle on `runs` holds it up for as long as it runs. While it
+  waits, every new read and write of `runs` queues behind it, so all ingest
+  (run creation, event batches, uploads, sealing) stops until the migration
+  has the lock and commits. To bound the wait, see
+  [Applying migrations that take strong locks](#applying-migrations-that-take-strong-locks).
 - It cannot deadlock with ingest. After the lock is granted the migration asks
   for no other lock on `runs`, so a quota charge that waits on it holds
   nothing the migration needs. Building first under the weaker `SHARE` lock of
@@ -325,6 +330,41 @@ to `runs_unsealed_capture_bytes`, and holds the lock until commit.
 
 A failure at any step rolls the transaction back and leaves the old index in
 place.
+
+## Applying migrations that take strong locks
+
+A migration that locks a table waits for that lock without limit unless the
+operator sets one, and while it waits every new statement that needs a
+conflicting lock on the table queues behind it. For `runs` that is all
+ingest. Apply such a migration (`0017_open_capture_index` and
+`0020_hot_capture_bytes` lock `runs`) in one of two ways:
+
+- With ingest paused: stop the API and the worker, or stop sending capture
+  traffic, apply the migration, then start them again.
+- With a lock timeout set by the operator. `scripts/apply_migrations.py` runs
+  each migration through `psql`, which reads libpq's `PGOPTIONS`, so
+
+  ```sh
+  PGOPTIONS='-c lock_timeout=5s' python scripts/apply_migrations.py
+  ```
+
+  gives up any lock wait after 5 seconds. The migration then fails with
+  `canceling statement due to lock timeout`, its transaction rolls back, the
+  script exits 1 and ingest carries on; run it again at a quieter time. The
+  timeout bounds only each wait for a lock. Once a migration holds its lock,
+  ingest still waits for the rest of the migration (for `0020`, the index
+  build). Do not use `statement_timeout` for this: it would also cancel the
+  build itself.
+
+A migration must not take a lock on a table and later, in the same
+transaction, ask for a lock that conflicts with a mode the first one let other
+sessions hold (PostgreSQL 16 documentation, section 13.3.1, Table 13.2). A
+reader or writer that came in under the first lock blocks the second, and if
+it then waits on the migration, for a write the first lock blocks or for a row
+the migration changed, PostgreSQL rolls one of them back as a deadlock. A
+migration that needs a strong lock takes it first, with
+`LOCK TABLE … IN ACCESS EXCLUSIVE MODE`. `tests/test_migration_contract.py`
+checks every migration for this; only the published `0017` is exempt.
 
 ## Retention index
 
