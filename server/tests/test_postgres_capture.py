@@ -1382,8 +1382,55 @@ async def test_the_open_bytes_check_is_served_by_an_index(engine):
         await connection.execute(text("SET LOCAL enable_seqscan = off"))
         plan = "\n".join((await connection.execute(
             text("EXPLAIN " + OPEN_BYTES_SQL), {"project": PROJECT})).scalars())
-    assert "Seq Scan on runs" not in plan, plan
-    assert "runs_unsealed_capture_bytes" in plan, plan
+        served = "Seq Scan on runs" not in plan and "runs_unsealed_capture_bytes" in plan
+        diagnosis = "" if served else await _planner_diagnosis(connection, OPEN_BYTES_SQL)
+    assert "Seq Scan on runs" not in plan, plan + diagnosis
+    assert "runs_unsealed_capture_bytes" in plan, plan + diagnosis
+
+
+@pytest.mark.asyncio
+async def test_no_index_on_runs_covers_capture_bytes(engine):
+    # Every charge updates capture_bytes. While an index covers it (as
+    # runs_unsealed_capture_bytes' INCLUDE did), no charge is a HOT update: each
+    # adds an entry to every runs index, and the partial index bloats until it
+    # costs more than a full scan of runs_id_project_id_key (#529).
+    async with project_connection(engine, PROJECT) as connection:
+        covering = (await connection.execute(text("""
+            SELECT index.indexrelid::regclass::text FROM pg_index AS index
+            JOIN pg_attribute AS attribute ON attribute.attrelid = index.indrelid
+             AND attribute.attname = 'capture_bytes'
+            WHERE index.indrelid = 'runs'::regclass
+              AND (attribute.attnum = ANY (index.indkey)
+                   OR pg_get_expr(index.indexprs, index.indrelid) LIKE '%capture_bytes%'
+                   OR pg_get_expr(index.indpred, index.indrelid) LIKE '%capture_bytes%')
+        """))).scalars().all()
+    assert covering == []
+
+
+async def _planner_diagnosis(connection, sql):
+    """The executed plan and the runs statistics the planner priced it with (#529).
+
+    pg_stats hides tables under row-level security from the runtime role, so
+    the column statistics are not shown.
+    """
+    analyzed = "\n".join((await connection.execute(
+        text("EXPLAIN (ANALYZE, BUFFERS, SETTINGS) " + sql), {"project": PROJECT})).scalars())
+    table = (await connection.execute(text(
+        "SELECT * FROM pg_stat_user_tables WHERE relname = 'runs'"))).mappings().one()
+    # The planner reads an index's size from its file and its tuple density from
+    # relpages and reltuples, which only VACUUM and ANALYZE refresh.
+    sizes = (await connection.execute(text("""
+        SELECT relname, pg_relation_size(oid) / current_setting('block_size')::int AS pages,
+               relpages, reltuples, relallvisible FROM pg_class
+        WHERE oid = 'runs'::regclass
+           OR oid IN (SELECT indexrelid FROM pg_index WHERE indrelid = 'runs'::regclass)
+        ORDER BY relname
+    """))).mappings().all()
+    return "\n".join([
+        "", "EXPLAIN (ANALYZE, BUFFERS, SETTINGS):", analyzed,
+        f"pg_stat_user_tables runs: {dict(table)}",
+        "pg_class: " + "; ".join(str(dict(row)) for row in sizes),
+    ])
 
 
 def _same_bytes(name="shot.png", contents=b"identical artifact bytes"):
