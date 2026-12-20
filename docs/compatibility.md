@@ -776,6 +776,20 @@ change to any status the server already sends. Clients generated from the
 contract, including the dashboard's types, now see the 503 as a declared
 `Problem` instead of an undeclared response.
 
+## Run list items omit a missing trace id
+
+`GET /runs` and `GET /projects/{project_id}/runs` (`listRuns`) now omit
+`trace_id` from an item whose run has no trace id, instead of sending
+`"trace_id": null` (#509). The published `Run` schema has always declared
+`trace_id` as an optional, non-nullable string with `additionalProperties:
+false`, and `createRun` and `getRun` already omitted it (#326), so strict
+clients generated from the contract rejected the list page. List items are now
+rendered by the same `run_resource` serializer as the single-run responses.
+Every other field is unchanged, including the nullable `recording_id`, which
+only list items carry. Clients that tested `trace_id === null` should test for
+an absent field, as they already do for `getRun`. The OpenAPI document is
+unchanged; no migration.
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one

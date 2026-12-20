@@ -263,14 +263,7 @@ async def list_project_runs(request: Request, project_id: UUID, limit: int = 100
         """), {"project": project_id, "after": str(after) if after else None,
                "execution": execution_state, "capture": capture_state, "label": checkpoint_label,
                "limit": limit + 1})).mappings().all()
-    items = [{"id": str(row["id"]), "project_id": str(row["project_id"]),
-              "capture_state": row["capture_status"], "execution_state": row["execution_outcome"],
-              "agent_name": row["agent_name"], "adapter": row["adapter"],
-              "adapter_version": row["adapter_version"], "trace_id": row["trace_id"],
-              "started_at": (row["started_at"] or row["created_at"]).isoformat(),
-              "ended_at": row["finished_at"].isoformat() if row["finished_at"] else None,
-              "recording_id": str(row["recording_id"]) if row["recording_id"] else None}
-             for row in rows[:limit]]
+    items = [run_resource(row) for row in rows[:limit]]
     next_cursor = codec.encode("runs", str(project_id), str(rows[limit - 1]["id"]), filters) if len(rows) > limit else None
     return {"items": items, "next_cursor": next_cursor}
 
