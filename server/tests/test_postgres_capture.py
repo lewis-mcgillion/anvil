@@ -1708,3 +1708,83 @@ async def test_a_spool_delivery_report_is_evidence_only_and_cannot_change_a_seal
             "SELECT capture_status FROM runs WHERE id = :run AND project_id = :project"),
             {"run": UUID(run_id), "project": project})).scalar_one()
     assert status != "sealed_complete"
+
+
+async def _run_with_gaps(engine, api, count):
+    """A run whose one stream holds run.started and then `count` capture gaps."""
+    project, headers = await _project(engine)
+    run_id, stream_id = await _open_run(api, project, headers)
+    started = {**_event(run_id, stream_id, 0, dict(SAFE)), "type": "run.started"}
+    gaps = [{**_event(run_id, stream_id, sequence, {
+        "after_sequence": sequence - 1, "reason": "exporter_failure", "expected_count": 1,
+        "redactions": [], "replay_safe": False}), "type": "capture.gap"}
+        for sequence in range(1, count + 1)]
+    response = await api.post(f"/v1/runs/{run_id}/events:batch", headers=headers,
+                              params={"project_id": str(project)}, json={"events": [started, *gaps]})
+    assert response.status_code == 200, response.text
+    return project, run_id, [gap["event_id"] for gap in gaps]
+
+
+@pytest.mark.asyncio
+async def test_capture_gaps_follow_the_cursor_across_pages(engine, api):
+    # Review of #528: the cursor is followed, not just issued.
+    project, run_id, gap_ids = await _run_with_gaps(engine, api, 5)
+    reader = await _reader_headers(engine, project)
+    for path, params in ((f"/v1/runs/{run_id}/capture-gaps", {"project_id": str(project)}),
+                         (f"/v1/projects/{project}/runs/{run_id}/capture-gaps", {})):
+        pages, cursor = [], None
+        while True:
+            response = await api.get(path, headers=reader, params={
+                **params, "limit": 2, **({"cursor": cursor} if cursor else {})})
+            assert response.status_code == 200, response.text
+            pages.append([(item["event_id"], item["sequence"]) for item in response.json()["items"]])
+            cursor = response.json()["next_cursor"]
+            if cursor is None:
+                break
+            assert len(pages) < 5, "the cursor never ends"
+        assert [len(page) for page in pages] == [2, 2, 1]
+        assert [item for page in pages for item in page] == list(zip(gap_ids, range(1, 6)))
+    # A cursor is bound to its run.
+    _, other_run, _ = await _run_with_gaps(engine, api, 1)
+    first = await api.get(f"/v1/runs/{run_id}/capture-gaps", headers=reader,
+                          params={"project_id": str(project), "limit": 2})
+    foreign = await api.get(f"/v1/runs/{other_run}/capture-gaps", headers=reader,
+                            params={"project_id": str(project), "cursor": first.json()["next_cursor"]})
+    assert foreign.status_code == 400, foreign.text
+    assert foreign.json()["code"] == "invalid_cursor"
+
+
+@pytest.mark.asyncio
+async def test_capture_gaps_are_isolated_by_project(engine, api):
+    # Review of #528: another project's key or project_id never reads the gaps,
+    # and answers as the run's event listing does.
+    project, run_id, _ = await _run_with_gaps(engine, api, 2)
+    other, _ = await _project(engine)
+    other_reader = await _reader_headers(engine, other)
+    own = await api.get(f"/v1/runs/{run_id}/capture-gaps", headers=await _reader_headers(engine, project),
+                        params={"project_id": str(project)})
+    assert len(own.json()["items"]) == 2
+    attempts = [
+        # Another project's key, naming the run's project.
+        (f"/v1/runs/{run_id}/capture-gaps", f"/v1/runs/{run_id}/events", {"project_id": str(project)}),
+        (f"/v1/projects/{project}/runs/{run_id}/capture-gaps", f"/v1/projects/{project}/runs/{run_id}/events", {}),
+        # Another project's key and project_id, naming this run.
+        (f"/v1/runs/{run_id}/capture-gaps", f"/v1/runs/{run_id}/events", {"project_id": str(other)}),
+        (f"/v1/projects/{other}/runs/{run_id}/capture-gaps", f"/v1/projects/{other}/runs/{run_id}/events", {}),
+    ]
+    for gaps_path, events_path, params in attempts:
+        gaps = await api.get(gaps_path, headers=other_reader, params=params)
+        events = await api.get(events_path, headers=other_reader, params=params)
+        assert gaps.status_code == events.status_code, (gaps_path, gaps.text, events.text)
+        if gaps.status_code == 200:
+            assert gaps.json()["items"] == []
+        else:
+            assert gaps.status_code in (401, 403, 404), gaps.text
+            assert "items" not in gaps.json()
+    # A key for the run's project but without runs:read is refused.
+    writer = await _project_headers(engine, project)
+    refused = await api.get(f"/v1/runs/{run_id}/capture-gaps", headers=writer,
+                            params={"project_id": str(project)})
+    assert refused.status_code == 403, refused.text
+    missing = await api.get(f"/v1/runs/{run_id}/capture-gaps", headers=other_reader)
+    assert missing.status_code == 400, missing.text

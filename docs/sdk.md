@@ -383,7 +383,10 @@ batch reports itself with `delivery=spool`, and the server's
 `recovery_evidence_events`: how many events of the gap's stream a spool drain
 stored. That is evidence of recovery, not proof. The drain renumbers, so the
 server cannot tell which events were the lost ones, and the count includes
-events spooled for other reasons, such as ones still queued at `close()`. An
+events spooled for other reasons, such as ones still queued at `close()`. The
+count is per stream, not per gap: every gap of a stream reports the same total,
+so two outages on one stream share it and it must be weighed against both
+losses together. An
 SDK that predates this reports nothing, so its drains count zero (#514).
 
 ## Compatibility, packaging and verification

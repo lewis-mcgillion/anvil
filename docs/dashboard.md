@@ -135,8 +135,10 @@ The dashboard has no execution controls and makes no execution requests.
 The inspector's "Capture gaps" section (`web/src/capture-gaps.ts`) lists each
 stored gap. An `exporter_failure` gap whose stream had events delivered later
 from a spool reads as an outage with recovery evidence (when that count
-reaches the gap's `expected_count`) or with partial recovery evidence; any
-other gap reads as an unrecovered loss. Every one also says the capture is
+reaches the summed `expected_count` of every loaded `exporter_failure` gap of
+the stream, because the server reports one shared count per stream, not per
+gap) or with partial recovery evidence; any other gap reads as an unrecovered
+loss, and its label still states the stream's spool count. Every one also says the capture is
 still incomplete: the count is evidence of recovery, not proof, because a
 drain renumbers events and the server cannot tell which were lost.
 

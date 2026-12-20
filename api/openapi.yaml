@@ -319,6 +319,12 @@ paths:
             with.
           schema:
             type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EventBatch'
       responses:
         '200':
           description: Batch accepted.
@@ -2071,7 +2077,11 @@ components:
             `expected_count` while an event is still missing. Uploaders that
             do not report delivery, and events stored before the server
             recorded it, count zero. Only `exporter_failure` losses are ever
-            spooled. The gap stays, and the run stays `sealed_incomplete`.
+            spooled. The count is per stream, not per gap: every gap of the
+            stream reports the same total, including events stored before
+            the gap, so weigh it against the losses of all the stream's
+            gaps, not one. The gap stays, and the run stays
+            `sealed_incomplete`.
     CaptureGapPage:
       type: object
       additionalProperties: false

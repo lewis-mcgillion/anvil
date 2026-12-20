@@ -225,3 +225,29 @@ def test_the_transport_sends_no_other_batch_query(query) -> None:
     transport = HTTPTransport("http://127.0.0.1/v1", "key")
     with pytest.raises(ValueError, match="only capture"):
         transport.post(f"/runs/{uuid7()}/events:batch{query}", b"{}", uuid7(), 1)
+
+
+def test_a_spool_drain_without_a_project_reaches_the_server(capture_server, tmp_path) -> None:
+    # Review of #528: a drain with no project_id sends ?delivery=spool alone,
+    # and the transport must send that path rather than refuse it.
+    endpoint, calls, responses, _ = capture_server
+    from anvil import Spool, SpoolConfig
+    run_id = uuid7()
+    spool = Spool(SpoolConfig(directory=tmp_path / "spool"))
+    assert spool.store({
+        "event_id": uuid7(), "run_id": run_id, "stream_id": uuid7(), "sequence": 0,
+        "type": "message.created", "occurred_at": "2026-01-01T00:00:00.000Z",
+        "parent_event_ids": [], "invocation_id": None,
+        "payload": {"content": "hi", "redactions": [], "replay_safe": True}})
+    responses.append((200, b'{"accepted":1,"duplicates":0}', {}))
+    assert spool.drain(HTTPTransport(endpoint, "key")) == 1
+    assert [c[0] for c in calls] == [f"/v1/runs/{run_id}/events:batch?delivery=spool"]
+
+
+@pytest.mark.parametrize("delivery", ["live", "spoolx", "spoo", "x"])
+def test_the_transport_sends_no_other_delivery_after_a_project(delivery) -> None:
+    # Review of #528: only delivery=spool may follow project_id.
+    transport = HTTPTransport("http://127.0.0.1/v1", "key")
+    with pytest.raises(ValueError, match="only capture"):
+        transport.post(f"/runs/{uuid7()}/events:batch?project_id={uuid7()}&delivery={delivery}",
+                       b"{}", uuid7(), 1)

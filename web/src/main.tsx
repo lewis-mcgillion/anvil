@@ -75,12 +75,13 @@ function CaptureGaps({ client, projectId, runId }: { client: ReturnType<typeof d
   return <section aria-label="Capture gaps">
     <h3>Capture gaps</h3>
     <p role="note">Spool deliveries are evidence of recovery, not proof: a drain renumbers events, so the
-      server cannot tell which were the lost ones. A run with any gap stays incomplete.</p>
+      server cannot tell which were the lost ones. The count is per stream, shared by every gap of the
+      stream, so it is weighed against all of the stream's outages shown here. A run with any gap stays incomplete.</p>
     {error && <p>Capture gaps unavailable: {error}</p>}
     {gaps && gaps.length === 0 && <p>No capture gaps are stored for this run.</p>}
-    {gaps && gaps.length > 0 && <ul>{gaps.map((gap) => <li key={gap.event_id} data-recovery={gapRecovery(gap)}
-      className={`capture-gap capture-gap-${gapRecovery(gap)}`}>
-      Stream {gap.stream_id}, sequence {gap.sequence}, {gap.reason ?? "unknown reason"}: {gapRecoveryLabel(gap)}
+    {gaps && gaps.length > 0 && <ul>{gaps.map((gap) => <li key={gap.event_id} data-recovery={gapRecovery(gap, gaps)}
+      className={`capture-gap capture-gap-${gapRecovery(gap, gaps)}`}>
+      Stream {gap.stream_id}, sequence {gap.sequence}, {gap.reason ?? "unknown reason"}: {gapRecoveryLabel(gap, gaps)}
     </li>)}</ul>}
     {more && <p>More capture gaps exist than are shown.</p>}
   </section>;

@@ -51,3 +51,49 @@ test("capture gaps show spool recovery evidence and never read as complete", asy
   expect(new Set(gapQueries)).toEqual(new Set([`?project_id=${project.id}&limit=500`]));
   expect(writes).toBe(0);
 });
+
+// Review of #528: the spool count is per stream, so two outages on one stream
+// that share a count covering only one of them must not both read as recovered.
+test("two outages sharing one stream's spool count need both losses covered", async ({ page }) => {
+  const project = { id: "0199b167-0000-7000-8000-000000000011", name: "Alpha",
+    retention_days: 30, created_at: "2026-01-01T12:00:00Z" };
+  const runId = "0199b167-0000-7000-8000-000000000021";
+  const stream = "0199b167-0000-7000-8000-000000000031";
+  await page.route("**/v1/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/projects")) return route.fulfill({ json: { items: [project], next_cursor: null } });
+    if (url.pathname.match(/\/runs$/)) return route.fulfill({ json: { items: [], next_cursor: null } });
+    if (url.pathname.endsWith(`/runs/${runId}/events`)) return route.fulfill({ json: { items: [], next_cursor: null } });
+    if (url.pathname.endsWith(`/runs/${runId}/capture-gaps`)) {
+      return route.fulfill({ json: { items: [
+        { event_id: "0199b167-0000-7000-8000-000000000041", stream_id: stream, sequence: 2,
+          reason: "exporter_failure", after_sequence: 1, expected_count: 3, recovery_evidence_events: 3 },
+        { event_id: "0199b167-0000-7000-8000-000000000042", stream_id: stream, sequence: 9,
+          reason: "exporter_failure", after_sequence: 8, expected_count: 3, recovery_evidence_events: 3 },
+        { event_id: "0199b167-0000-7000-8000-000000000043", stream_id: stream, sequence: 12,
+          reason: "size_limit", after_sequence: 11, expected_count: 1, recovery_evidence_events: 3 },
+      ], next_cursor: null } });
+    }
+    return route.abort();
+  });
+  await page.goto("/");
+  await page.getByLabel("API key", { exact: true }).fill("test-read-key");
+  await page.getByLabel("Project ID", { exact: true }).fill(project.id);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await page.getByLabel("Run ID").fill(runId);
+  await page.getByRole("button", { name: "Inspect run" }).click();
+
+  const items = page.getByRole("region", { name: "Capture gaps" }).getByRole("listitem");
+  await expect(items).toHaveCount(3);
+  for (const index of [0, 1]) {
+    await expect(items.nth(index)).toHaveAttribute("data-recovery", "partial");
+    await expect(items.nth(index)).toContainText("6 reported lost on this stream; 3 events of this stream");
+    await expect(items.nth(index)).toContainText("shared by every gap of this stream");
+    await expect(items.nth(index)).toContainText("Still incomplete");
+  }
+  await expect(items.nth(2)).toHaveAttribute("data-recovery", "unrecovered");
+  await expect(items.nth(2)).toContainText("3 events of this stream delivered from a spool");
+  await expect(items.nth(2)).not.toContainText("no events");
+  await expect(items.nth(2)).toContainText("Still incomplete");
+});
