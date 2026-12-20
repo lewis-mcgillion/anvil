@@ -286,7 +286,11 @@ intact ones around it.
 Writes go to a temporary file, are `fsync`-ed and renamed into place, so a
 crash leaves either a complete record or a `.partial` file that recovery
 deletes. `Spool.drain(transport, project_id=...)` re-sends recovered records
-in per-run batches of at most `max_batch` events (default 100). Each serialized
+in batches grouped per run and stream, of at most `max_batch` events (default
+100). The server refuses a batch whose events carry more than one `stream_id`,
+as the exporter's batches never do, so the drain starts a new batch whenever
+`(run_id, stream_id)` changes and sends records in the order they were
+spooled. Each serialized
 request body is at most 4 MiB, including the JSON envelope and separators.
 Each batch request gets the exporter's scaled timeout,
 `max(timeout, timeout_per_mib * MiB)` of its body: `timeout` (default five
@@ -302,8 +306,9 @@ re-sends rather than loses — the idempotency key makes that safe.
 When the drain is given `project_id`, a batch the server rejects for its
 content (`400`, `409` or `422`) cannot succeed on any later attempt. The drain
 deletes it, counts its records in `SpoolStatus.rejected` (which makes
-`SpoolStatus.incomplete` true) and moves on, so one bad run cannot block the
-others. Any other failure, such as a network error, `401`, `403`, `404`, `413`,
+`SpoolStatus.incomplete` true) and moves on, so one bad run or stream cannot
+block the others: records of a stream the server does not know are rejected
+without taking another stream's records with them. Any other failure, such as a network error, `401`, `403`, `404`, `413`,
 `429` or a `5xx`, stops the drain and leaves everything it has not confirmed.
 `404` is not a rejection because a wrong base URL or proxy answers it for every
 batch. A drain without `project_id` never deletes a record on a rejection: the
