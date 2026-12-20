@@ -222,10 +222,37 @@ class HotCaptureBytesMigrationContractTests(unittest.TestCase):
         statements = [" ".join(statement.split()) + ";" for statement in "\n".join(
             line for line in self.sql.splitlines() if not line.startswith("--")).split(";")
             if statement.strip()]
+        # The replacement builds under a temporary name first, so the build
+        # holds only the SHARE lock CREATE INDEX takes: reads of runs go on.
+        # Only the DROP and RENAME at the end take ACCESS EXCLUSIVE.
         self.assertEqual(statements, [
             "BEGIN;",
-            "DROP INDEX runs_unsealed_capture_bytes;",
-            "CREATE INDEX runs_unsealed_capture_bytes ON runs (project_id) "
+            "CREATE INDEX runs_unsealed_capture_bytes_new ON runs (project_id) "
             "WHERE capture_status IN ('open', 'sealing');",
+            "DROP INDEX runs_unsealed_capture_bytes;",
+            "ALTER INDEX runs_unsealed_capture_bytes_new RENAME TO runs_unsealed_capture_bytes;",
             "INSERT INTO schema_migrations (version) VALUES ('0020_hot_capture_bytes');",
             "COMMIT;"])
+
+
+class IndexReplacementLockContractTests(unittest.TestCase):
+    """A DROP INDEX takes ACCESS EXCLUSIVE on its table until COMMIT, which blocks
+    reads. Dropping an index before building its replacement in the same
+    transaction would hold that lock for the whole build (#529, PR 530)."""
+
+    def test_no_migration_drops_an_index_before_building_its_replacement(self):
+        import re
+
+        for path in sorted((Path(__file__).parents[1] / "migrations").glob("*.sql")):
+            sql = "\n".join(line.split("--", 1)[0] for line in path.read_text(encoding="utf-8").splitlines())
+            statements = [" ".join(statement.split()) for statement in sql.split(";") if statement.strip()]
+            dropped = set()
+            for statement in statements:
+                drop = re.match(r"DROP INDEX (?:IF EXISTS )?(\w+)", statement, re.IGNORECASE)
+                # Renaming a replacement built earlier to the dropped name is the safe order.
+                built = re.match(r"CREATE (?:UNIQUE )?INDEX (?:IF NOT EXISTS )?(\w+)", statement, re.IGNORECASE)
+                if built:
+                    self.assertNotIn(built.group(1), dropped,
+                                     f"{path.name} drops {built.group(1)} before building its replacement")
+                if drop:
+                    dropped.add(drop.group(1))

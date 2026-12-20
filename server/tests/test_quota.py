@@ -124,9 +124,11 @@ def test_without_limits_the_charge_is_written_unchecked():
 
 def test_the_open_bytes_query_matches_the_partial_index_predicate():
     migration = squash(INDEX_MIGRATION.read_text())
-    index = re.search(r"CREATE INDEX runs_unsealed_capture_bytes ON runs \(project_id\) "
+    # 0020 builds the index under a temporary name, then renames it over the old one.
+    index = re.search(r"CREATE INDEX runs_unsealed_capture_bytes_new ON runs \(project_id\) "
                       r"WHERE (.+?);", migration)
     assert index, "0020 must create the partial index the quota query relies on"
+    assert "ALTER INDEX runs_unsealed_capture_bytes_new RENAME TO runs_unsealed_capture_bytes;" in migration
     predicate = index.group(1)
     assert predicate == "capture_status IN ('open', 'sealing')"
     query = SUM[0]

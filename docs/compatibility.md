@@ -286,9 +286,24 @@ While the index covered `capture_bytes`, no quota charge could be a HOT update,
 so every charge added an entry to every `runs` index and the quota index
 bloated until the planner preferred a full scan of `runs_id_project_id_key`
 (#529). Charges are now HOT updates. The open-bytes check reads the open runs'
-rows instead of an index-only scan. The migration drops and rebuilds the index
-inside its transaction, which blocks writes to `runs` while it builds. No API,
-wire format or query changes.
+rows instead of an index-only scan. No API, wire format or query changes.
+
+The migration runs in one transaction and takes these locks on `runs`:
+
+- It builds the replacement as `runs_unsealed_capture_bytes_new` with a plain
+  `CREATE INDEX`, which takes a `SHARE` lock for the whole build. Writes to
+  `runs` (inserts, updates such as quota charges, deletes) wait until the
+  transaction commits. Reads of `runs`, including foreign-key checks from
+  inserts into other tables, go on.
+- It then drops the old index and renames the new one to
+  `runs_unsealed_capture_bytes`. `DROP INDEX` takes an `ACCESS EXCLUSIVE` lock
+  on `runs`, which blocks reads as well as writes, and holds it until commit.
+  Only the rename and the version insert follow, so the lock is held for
+  milliseconds. Before it is granted, it waits for transactions that already
+  read or write `runs` to finish, and new reads queue behind it while it waits.
+
+A failure at any step rolls the transaction back and leaves the old index in
+place.
 
 ## Retention index
 

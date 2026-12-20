@@ -13,9 +13,16 @@ BEGIN;
 -- entries. The check loses only its index-only scan, which saved little: the
 -- open runs it reads are the rows being updated, so their pages are seldom
 -- all-visible. The index keeps its name and predicate.
-DROP INDEX runs_unsealed_capture_bytes;
-CREATE INDEX runs_unsealed_capture_bytes ON runs (project_id)
+--
+-- Locks: the replacement builds under a temporary name first, holding only the
+-- SHARE lock of CREATE INDEX, which blocks writes to runs but not reads. Only
+-- then does DROP INDEX take ACCESS EXCLUSIVE on runs, which blocks reads too
+-- and is held until COMMIT, after just the rename and the version insert. A
+-- failure anywhere rolls the whole transaction back and leaves the old index.
+CREATE INDEX runs_unsealed_capture_bytes_new ON runs (project_id)
     WHERE capture_status IN ('open', 'sealing');
+DROP INDEX runs_unsealed_capture_bytes;
+ALTER INDEX runs_unsealed_capture_bytes_new RENAME TO runs_unsealed_capture_bytes;
 
 INSERT INTO schema_migrations (version) VALUES ('0020_hot_capture_bytes');
 
