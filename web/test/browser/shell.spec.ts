@@ -651,6 +651,38 @@ test("a failed run list offers a retry", async ({ page }) => {
   await expect(page.getByText("planner", { exact: true })).toBeVisible();
 });
 
+test("a run without agent metadata is listed as an unknown agent", async ({ page }) => {
+  const unnamed = { id: "0199b167-0000-7000-8000-000000000021", project_id: first.id, agent_name: null,
+    adapter: null, adapter_version: null, capture_state: "sealed_complete", execution_state: "succeeded",
+    recording_id: null, started_at: "2026-01-01T12:00:00Z", ended_at: null };
+  const named = { ...unnamed, id: "0199b167-0000-7000-8000-000000000022", agent_name: "planner",
+    adapter: "python", adapter_version: "1.0.0" };
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [unnamed, named], next_cursor: null } }));
+  await openProject(page);
+  await expect(page.getByText("Unknown agent", { exact: true })).toBeVisible();
+  await expect(page.getByText("planner", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Inspect Unknown agent events", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Watch Unknown agent", exact: true })).toBeVisible();
+  await expect(page.getByText("null", { exact: false })).toHaveCount(0);
+  await page.getByLabel("Filter runs by agent or ID").fill("unknown agent");
+  await expect(page.getByText("planner", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Unknown agent", { exact: true })).toBeVisible();
+  await page.getByLabel("Filter runs by agent or ID").fill("000000000021");
+  await expect(page.getByText("Unknown agent", { exact: true })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("a run whose agent name is neither a string nor null rejects the run page", async ({ page }) => {
+  const run = { id: "0199b167-0000-7000-8000-000000000021", project_id: first.id, agent_name: 7,
+    capture_state: "sealed_complete", execution_state: "succeeded", recording_id: null,
+    started_at: "2026-01-01T12:00:00Z" };
+  await page.route("**/v1/runs?*", (route) => route.fulfill({ json: { items: [run], next_cursor: null } }));
+  await openProject(page);
+  await expect(page.getByRole("alert")).toContainText("invalid project run page");
+});
+
 test("resubmitting a lookup with the same ID fetches it again", async ({ page }) => {
   const comparisonId = "0199b167-0000-7000-8000-000000000021";
   const deletionId = "0199b167-0000-7000-8000-000000000022";

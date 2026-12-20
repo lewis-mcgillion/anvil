@@ -288,6 +288,12 @@ export async function listProjects(
 
 export type CaptureState = Run["capture_state"];
 
+/** The label a run is shown under: its agent name, or "Unknown agent" when the
+ * run carries no agent metadata (`agent_name` is `null`). */
+export function runAgentLabel(run: Pick<Run, "agent_name">): string {
+  return run.agent_name ?? "Unknown agent";
+}
+
 export async function listProjectRuns(client: ReturnType<typeof dashboardClient>,
                                       signal: AbortSignal, projectId: string, cursor?: string,
                                       captureState?: CaptureState) {
@@ -301,7 +307,7 @@ export async function listProjectRuns(client: ReturnType<typeof dashboardClient>
       data.items.some((run) => !run || run.project_id !== projectId || typeof run.id !== "string" ||
         (captureState !== undefined && run.capture_state !== captureState) ||
         typeof run.capture_state !== "string" || typeof run.execution_state !== "string" ||
-        typeof run.agent_name !== "string") ||
+        !(run.agent_name === null || typeof run.agent_name === "string")) ||
       new Set(data.items.map((run) => run.id)).size !== data.items.length) {
     throw new Error("The API returned an invalid project run page.");
   }
