@@ -1155,3 +1155,79 @@ def test_narrow_repeated_gaps_pushing_text_off_screen_are_flagged_unreadable(gap
 
 def test_ordinary_prose_with_single_spaces_is_not_flagged_unreadable():
     assert not corpus._opaque("ok\n" + "word " * 90 + "\nend")
+
+
+# #525: removing invisible characters keeps whitespace, so a word split by a
+# newline or a tab next to an invisible character is still found.
+
+SPLIT_BY_WHITESPACE_AND_INVISIBLE = [
+    "Acme\u200b\nCorp",
+    "Acme\n\u200bCorp",
+    "Acme\t\u200bCorp",
+    "Acme\u200d\r\nCorp",
+    "Acme\ufeff\tCorp",
+    "Acme\u00ad\nCorp",
+    "Acme\u200b\x0bCorp",
+    "Acme\u200b\x0cCorp",
+    "Acme\u2060\u2028Corp",
+]
+
+
+@pytest.mark.parametrize("value", ["Acme\nCorp", "Acme\u200b Corp", *SPLIT_BY_WHITESPACE_AND_INVISIBLE])
+def test_a_deny_word_split_by_whitespace_next_to_an_invisible_character_is_found(value):
+    assert corpus.DenyList.parse("Acme Corp\n").word_hits(value) == ["acme corp"], repr(value)
+    assert [term for _, term in deny_hits("Acme Corp\n", value)] == ["acme corp"], repr(value)
+
+
+@pytest.mark.parametrize("deny, value", [
+    ("pineapple", "pine\napple"),
+    ("pineapple", "pine\u200b\napple"),
+    ("pineapple", "pine\t\u200dapple"),
+    ("acmecorp", "Acme\u200b\nCorp"),
+    ("Acme Corp", "AcmeCorp"),
+])
+def test_removing_invisible_characters_does_not_join_words_across_whitespace(deny, value):
+    assert corpus.DenyList.parse(deny + "\n").word_hits(value) == [], (deny, value)
+
+
+@pytest.mark.parametrize("deny, value", [
+    ("acme", "Ac\u200bme Corp"),
+    ("Acme Corp", "Ac\u200bme\u00ad Co\ufeffrp"),
+    ("Acme Corp", "Acme \u200bCorp"),
+])
+def test_invisible_characters_inside_a_word_are_still_removed(deny, value):
+    assert corpus.DenyList.parse(deny + "\n").word_hits(value), (deny, value)
+
+
+@pytest.mark.parametrize("deny, value, hit", [
+    ("**/Acme Corp/*", "/srv/Acme\u200b Corp/plan.md", True),
+    ("**/clients/*", "/srv/cli\u200bents/plan.md", True),
+    ("acme*corp", "acme\u200bcorp", True),
+    ("acme*corp", "acme\u200b\ncorp", False),
+    ("acme*corp", "acme\n\u200bcorp", False),
+    ("acme **corp", "acme\u200b\ncorp", False),
+    ("**/clients/*", "/srv/cli\nents/plan.md", False),
+])
+def test_deny_globs_do_not_cross_whitespace_beside_an_invisible_character(deny, value, hit):
+    assert bool(corpus.DenyList.parse(deny + "\n").glob_hits(value)) is hit, (deny, value)
+
+
+@pytest.mark.parametrize("value", SPLIT_BY_WHITESPACE_AND_INVISIBLE[:6])
+def test_review_flags_and_add_refuses_a_deny_word_split_by_whitespace_and_an_invisible_character(
+        workspace, secrets_pattern, value):
+    deny = corpus.DenyList.parse("Acme Corp\n")
+    content = content_with("notes for " + value)
+    assert [term for _, term in corpus.inspect(content, secrets=secrets_pattern, deny=deny).deny] == ["acme corp"]
+    text = corpus.render_review(content, secrets=secrets_pattern, deny=deny)
+    assert "## Deny-list matches (1)" in text
+    assert "[deny-list]" in text
+    (workspace.repo / ".anvil-corpus-deny").write_text("Acme Corp\n")
+    data = edited(with_bash_output("notes for " + value))
+    source = write_archive(workspace.root / "runs", data)
+    assert review(workspace, str(source)).returncode == 0
+    reviewed = (workspace.reviews / f"{run_id_of(data)}.review.txt").read_text()
+    assert "## Deny-list matches (1)" in reviewed
+    result = add(workspace, str(source), "--approver", APPROVER, approve=approval_of(workspace, run_id_of(data)))
+    assert result.returncode == corpus.EXIT_REFUSED
+    assert "deny_list_match" in result.stderr
+    assert_nothing_exported(workspace)

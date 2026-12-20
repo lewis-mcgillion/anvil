@@ -245,8 +245,8 @@ def _cached(function):
 @_cached
 def _forms(text: str) -> tuple[str, ...]:
     """``text`` as scanned: also JSON-unescaped, percent-decoded and HTML-unescaped
-    (up to three levels deep), each also without invisible characters and without
-    combining marks, all folded."""
+    (up to three levels deep), each also without invisible characters (whitespace
+    is kept) and without combining marks, all folded."""
     seen = {text}
     frontier = [text]
     for _ in range(3):
@@ -260,7 +260,10 @@ def _forms(text: str) -> tuple[str, ...]:
         frontier = decoded
     folded = set()
     for form in seen:
-        visible = "".join(character for character in form if not _hidden(character))
+        # Whitespace (newline, tab, CR and the like) is kept: dropping it would
+        # glue the words it separates, so "Acme\u200b\nCorp" would read "AcmeCorp".
+        visible = "".join(character for character in form
+                          if character.isspace() or not _hidden(character))
         for variant in (form, visible, _without_marks(visible)):
             folded.add(_fold(variant))
     return tuple(sorted(folded))
@@ -424,7 +427,8 @@ class DenyList:
 
     Entries and every scanned string are compared after NFKC normalisation and
     case folding, and strings are also scanned JSON-unescaped, percent-decoded,
-    HTML-unescaped, without invisible characters and without combining marks.
+    HTML-unescaped, without invisible characters (whitespace is kept, so words
+    stay apart) and without combining marks.
 
     An entry holding ``*``, ``?`` or ``[`` is a path glob, searched for
     anywhere in every string and key, also with ``\\`` read as ``/``: ``**/``
