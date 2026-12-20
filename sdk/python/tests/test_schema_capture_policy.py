@@ -1673,7 +1673,7 @@ class TestTheFirstStageHelpersPinned:
         import functools
         rules = [rule for rule in policy._FIRST_STAGE
                  if isinstance(rule, functools.partial) and rule.func is policy._sub_edits]
-        assert len(rules) == len(policy._FIRST_STAGE) - 4
+        assert len(rules) == len(policy._FIRST_STAGE) - 5
         for rule in rules:
             pattern, replace = rule.args
             text_rule = policy._as_text_rule(rule)
@@ -1686,7 +1686,8 @@ class TestTheFirstStageHelpersPinned:
     def test_an_edit_rule_runs_as_its_edits_applied(self):
         from anvil_schema import capture_policy as policy
         import functools
-        rules = [policy._private_key_edits, policy._curl_user_edits, policy._yaml_block_edits,
+        rules = [policy._private_key_edits, policy._curl_user_edits,
+                 policy._escaped_prefixed_edits, policy._yaml_block_edits,
                  policy._hidden_assignment_edits]
         assert [rule for rule in policy._FIRST_STAGE
                 if not isinstance(rule, functools.partial)] == rules
@@ -2546,7 +2547,8 @@ class TestRedactionIsUnchangedByItsShortcuts:
         assert pointers == case["pointers"]
 
     RULES = ["bearer", "openai", "aws", "github", "slack", "jwt", "private_key", "basic", "curl",
-             "repr", "escaped", "yaml", "json_pair", "quoted", "bare", "url_password"]
+             "repr", "escaped", "escaped_prefixed", "yaml", "json_pair", "quoted", "bare",
+             "url_password"]
     NAMED = ["repr", "escaped", "json_pair", "quoted", "bare"]
 
     @pytest.mark.parametrize("text, expected", [
@@ -2572,10 +2574,13 @@ class TestRedactionIsUnchangedByItsShortcuts:
         ("AUTHORIZATION", ["basic"]),
         ("authoriSation", []),
         ("CURL", ["curl"]),
+        ('{\\"token\\": 1}', ["repr", "escaped", "escaped_prefixed", "json_pair", "quoted",
+                             "bare"]),
+        ('{\\"note\\": 1}', []),
     ], ids=["prose", "curl", "innocent-names", "credential-name", "upper-case-name", "pwd-name",
             "yaml-literal", "yaml-folded", "yaml-without-name", "url", "bearer", "openai", "aws-asia",
             "aws-akia", "github", "not-github", "slack", "jwt", "private-key", "basic",
-            "not-authorization", "upper-case-curl"])
+            "not-authorization", "upper-case-curl", "escaped-name", "escaped-innocent-name"])
     def test_a_first_stage_rule_runs_only_on_text_it_may_change(self, text, expected, monkeypatch):
         from anvil_schema import capture_policy as policy
         ran = []
@@ -2829,3 +2834,153 @@ class TestPrefixedStringLiterals:
             "authoriSation: b'Basic abcdefgh'")
         assert policy._redact_prefixed_literals("zat: b'Basic abcdefgh'") == (
             "zat: b'Basic abcdefgh'")
+
+
+def _json_escaped(text: str) -> str:
+    """`text` as a JSON string inside a JSON document, without its outer
+    quotes: each `"` becomes a backslash and a quote."""
+    return json.dumps(text)[1:-1]
+
+
+class TestPrefixedLiteralsInEncodedText:
+    """#524 review: a prefixed literal inside a JSON-escaped dict repr, and
+    one after a name glued to an encoded break or ANSI code, loses its value
+    as the same text without the prefix does."""
+
+    @pytest.mark.parametrize("inner, expected", [
+        ('{"password": b"hunter2secret"}', f'{{"password": b"{MARKER}"}}'),
+        ('{"token": rb"hunter2secret"}', f'{{"token": rb"{MARKER}"}}'),
+        ('{"api_key": U"hunter2secret", "x": 1}', f'{{"api_key": U"{MARKER}", "x": 1}}'),
+        ('{b"password": b"hunter2secret"}', f'{{b"password": b"{MARKER}"}}'),
+        ('{"password":Rb"abc"}', f'{{"password":Rb"{MARKER}"}}'),
+        ('{"password" : f"hunter2secret"}', f'{{"password" : f"{MARKER}"}}'),
+        ('{"password": b"a\\\\x00bcdefgh"}', f'{{"password": b"{MARKER}"}}'),
+        ('{"password": b"it\'s secret"}', f'{{"password": b"{MARKER}"}}'),
+        ('{"Authorization": b"Basic ZmFrZTpmYWtlcGFzcw=="}',
+         f'{{"Authorization": b"{MARKER}"}}'),
+        ('{"password": b"hunter2secret", "token": br"faketoken123"}',
+         f'{{"password": b"{MARKER}", "token": br"{MARKER}"}}'),
+    ], ids=["review-case", "raw-bytes", "upper-u", "bytes-key", "short-glued", "spaced",
+            "escaped-bytes", "single-quote-inside", "basic", "two-values"])
+    def test_a_json_escaped_dict_repr_loses_the_value(self, inner, expected):
+        from anvil_schema import capture_policy as policy
+        text = '{"content": "' + _json_escaped(inner) + '"}'
+        want = '{"content": "' + _json_escaped(expected) + '"}'
+        assert policy._redact_values(text) == want
+        result, redacted = enforce("tool.result", {"output": text})
+        assert result["output"] == want and redacted == ["/output"]
+
+    def test_the_review_input_is_redacted(self):
+        text = '{"content": "{\\"password\\": b\\"hunter2secret\\"}"}'
+        result, redacted = enforce("tool.result", {"output": text})
+        assert result["output"] == '{"content": "{\\"password\\": b\\"' + MARKER + '\\"}"}'
+        assert redacted == ["/output"]
+
+    @pytest.mark.parametrize("inner", [
+        '{"password": b""}',
+        '{"tokenizer": b"hunter2secret"}',
+        '{"note": rb"hunter2secret"}',
+        '{"password": x"hunter2secret"}',
+        '{"password": bb"hunter2secret"}',
+        '{"password" b"hunter2secret"}',
+        '{"password": b"hunter2secret}',
+        '{"' + "k" * 126 + 'key": b"hunter2secret"}',
+        '{"password":' + " " * 17 + 'b"hunter2secret"}',
+        f'{{"password": b"{MARKER}"}}',
+    ], ids=["empty", "tokenizer", "innocent-name", "not-a-prefix", "doubled-prefix",
+            "no-separator", "unclosed", "name-of-129", "seventeen-blanks", "marker"])
+    def test_other_json_escaped_text_is_kept(self, inner):
+        from anvil_schema import capture_policy as policy
+        text = '{"content": "' + _json_escaped(inner) + '"}'
+        assert policy._redact_values(text) == text
+
+    @pytest.mark.parametrize("text, expected", [
+        ('b\\"content\\":  br\\"C:/x\', \\"password\\" : \\"hunter2secret\\"',
+         'b\\"content\\":  br\\"C:/x\', \\"password\\" : \\"' + MARKER + '\\"'),
+        ('\\"note\\": b\\"x, \\"token\\": b\\"hunter2secret\\"',
+         '\\"note\\": b\\"x, \\"token\\": b\\"' + MARKER + '\\"'),
+        ('\\"note\\": b\\"password\\": b\\"hunter2secret\\"',
+         '\\"note\\": b\\"password\\": b\\"' + MARKER + '\\"'),
+    ], ids=["innocent-value-before-unprefixed", "innocent-value-before-prefixed",
+            "innocent-value-is-a-head"])
+    def test_an_innocent_escaped_value_hides_no_credential(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._redact_values(text) == expected
+
+    def test_the_escaped_reading_is_bounded_by_sixteen_blanks(self):
+        from anvil_schema import capture_policy as policy
+        text = '\\"token\\"' + " " * 16 + ":" + " " * 16 + 'b\\"hunter2secret\\"'
+        assert policy._redact_values(text) == (
+            '\\"token\\"' + " " * 16 + ":" + " " * 16 + 'b\\"' + MARKER + '\\"')
+
+    @pytest.mark.parametrize("name", ["api_key", "apiKey", "private_key", "credentials",
+                                      "password", "token"])
+    @pytest.mark.parametrize("glue", ["\n", "\t", "\r"], ids=["newline", "tab", "return"])
+    def test_a_name_glued_to_an_encoded_break_is_read(self, name, glue):
+        from anvil_schema import capture_policy as policy
+        text = json.dumps({"log": f"start{glue}{name}=b'hunter2secret'{glue}end"})
+        want = json.dumps({"log": f"start{glue}{name}=b'{MARKER}'{glue}end"})
+        assert policy._redact_values(text) == want
+        result, redacted = enforce("tool.result", {"output": text})
+        assert result["output"] == want and redacted == ["/output"]
+
+    @pytest.mark.parametrize("text, expected", [
+        ("start\\u000aapi_key=b'hunter2secret'", f"start\\u000aapi_key=b'{MARKER}'"),
+        ("\\u001b[32mapi_key=b'hunter2secret'", f"\\u001b[32mapi_key=b'{MARKER}'"),
+        ("\x1b[32mapiKey: rb'hunter2secret'", f"\x1b[32mapiKey: rb'{MARKER}'"),
+        ("\\x1b[1;32mprivate_key=u'hunter2secret'", f"\\x1b[1;32mprivate_key=u'{MARKER}'"),
+        ("\\x0ccredentials=b\"hunter2secret\"", f"\\x0ccredentials=b\"{MARKER}\""),
+        ("x\\napi_key = B'hunter2secret' y", f"x\\napi_key = B'{MARKER}' y"),
+    ], ids=["unicode-break", "ansi-encoded", "ansi-raw", "ansi-two-codes", "form-feed",
+            "spaced"])
+    def test_a_name_glued_to_an_encoding_is_read(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._redact_values(text) == expected
+
+    @pytest.mark.parametrize("text", [
+        "start\\nnote=b'hunter2secret'",
+        "start\\ntokenizer=b'hunter2secret'",
+        "[32mapi_key_no=b'hunter2secret'",
+        "x[32mapi_key=b'hunter2secret'",
+        "start\\qapi_key=b'hunter2secret'",
+        "start\\napi_key: b'abc'",
+    ], ids=["innocent", "tokenizer", "no-escape-before-ansi", "bracket-only",
+            "not-an-encoding", "short"])
+    def test_other_glued_names_are_kept(self, text):
+        from anvil_schema import capture_policy as policy
+        assert policy._redact_values(text) == text
+
+
+class TestPrefixedLiteralBounds:
+    """#524 review: the scan-consumption guards and the 16-blank limits."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("token=b'abc password=b'hunter2secret' x", f"token=b'{MARKER}' x"),
+        ("token=b'hunter2secret' password=b'hunter2secret'",
+         f"token=b'{MARKER}' password=b'{MARKER}'"),
+    ], ids=["value-holds-a-name", "two-values"])
+    def test_a_name_inside_a_read_value_is_not_read_again(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._redact_prefixed_literals(text) == expected
+        assert policy._redact_values(text) == expected
+
+    def test_sixteen_blanks_after_the_separator_are_read(self):
+        from anvil_schema import capture_policy as policy
+        text = "token=" + " " * 16 + "b'hunter2secret'"
+        assert policy._redact_prefixed_literals(text) == (
+            "token=" + " " * 16 + f"b'{MARKER}'")
+
+    @pytest.mark.parametrize("text, expected", [
+        ("{'Authorization': b'Basic abcd'}", f"{{'Authorization': b'Basic {MARKER}'}}"),
+        ("{'Authorization': b'Basic abc'}", f"{{'Authorization': b'{MARKER}'}}"),
+        ("{'Authorization': b'Basic" + " " * 16 + "abcdefgh'}",
+         "{'Authorization': b'Basic" + " " * 16 + f"{MARKER}'}}"),
+        ("{'Authorization': b'Basic" + " " * 17 + "abcdefgh'}",
+         f"{{'Authorization': b'{MARKER}'}}"),
+        ("Authorization" + " " * 16 + ":" + " " * 16 + "b'Basic abcdefgh'",
+         "Authorization" + " " * 16 + ":" + " " * 16 + f"b'Basic {MARKER}'"),
+    ], ids=["four-characters", "three-characters", "sixteen-blanks", "seventeen-blanks",
+            "spaced-separator"])
+    def test_the_basic_reading_bounds(self, text, expected):
+        from anvil_schema import capture_policy as policy
+        assert policy._redact_prefixed_literals(text) == expected

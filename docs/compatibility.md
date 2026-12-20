@@ -836,8 +836,12 @@ prefix, as Python prints bytes headers and settings objects:
 `fr`, `rf`, in any letter case) right before the quote that opens a
 credential's value is now part of the quoting: the value is replaced with
 `[REDACTED]` and the prefix and quotes are kept, as is the `Basic` scheme.
-The reading runs after every other rule and only adds redactions, so text
-without such a literal is redacted exactly as before, and nothing the policy
+The same holds after a name glued to an encoded line break or ANSI colour
+code (`\napi_key=b'…'`) and in a dict repr encoded inside a JSON string
+(`{\"password\": b\"…\"}`), as it does for those forms without a prefix.
+The reading runs after every other rule (the encoded form right after the
+rule for escaped JSON pairs) and only adds redactions, so text without such a
+literal is redacted exactly as before, and nothing the policy
 removed before is kept now. A byte string with no credential name before it,
 such as `data=b'…'`, is kept, and values under 6 characters are still kept.
 This changes default redaction behavior, which this policy lists as

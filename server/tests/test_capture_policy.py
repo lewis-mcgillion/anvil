@@ -1877,6 +1877,23 @@ class TestPrefixedStringLiterals:
         result, redacted = enforce("tool.result", {"output": text})
         assert result == {"output": text} and redacted == []
 
+    def test_a_json_escaped_dict_repr_loses_the_value(self):
+        text = '{"content": "{\\"password\\": b\\"hunter2secret\\"}"}'
+        result, redacted = enforce("tool.result", {"output": text})
+        assert result["output"] == '{"content": "{\\"password\\": b\\"' + MARKER + '\\"}"}'
+        assert redacted == ["/output"]
+
+    @pytest.mark.parametrize("name", ["api_key", "apiKey", "private_key", "credentials"])
+    def test_a_name_glued_to_an_encoded_break_is_read(self, name):
+        import json
+        text = json.dumps({"log": f"start\n{name}=b'hunter2secret'\nend"})
+        result, redacted = enforce("tool.result", {"output": text})
+        assert result["output"] == json.dumps({"log": f"start\n{name}=b'{MARKER}'\nend"})
+        assert redacted == ["/output"]
+        text = f"\\u001b[32m{name}=b'hunter2secret'"
+        result, redacted = enforce("tool.result", {"output": text})
+        assert result["output"] == f"\\u001b[32m{name}=b'{MARKER}'"
+
     @pytest.mark.parametrize("unit", [
         "password=b'",
         "{'password': b'x', ",
@@ -1891,9 +1908,15 @@ class TestPrefixedStringLiterals:
         "password=b'x'\n",
         "{'token': b'it's ",
         'token= b"abc\\"de" ',
+        '{\\"password\\": b\\"',
+        '{\\"token\\": rb\\"abc\\\\x00',
+        "\\napi_key=b'",
+        "\\u001b[32mapi_key=b'x' ",
+        "\\n\\napiKey: rb'hunter2secret",
     ], ids=["named-open", "repr-short", "glued-text", "short-values", "innocent-open",
             "separators", "innocent-repr", "basic-open", "basic-subscript", "long-keys",
-            "short-lines", "contractions", "escaped-double-quotes"])
+            "short-lines", "contractions", "escaped-double-quotes", "json-escaped-open",
+            "json-escaped-pairs", "encoded-break", "ansi-code", "encoded-open"])
     def test_scan_time_scales_linearly_with_input_length(self, unit):
         import time
 

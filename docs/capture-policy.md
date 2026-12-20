@@ -252,9 +252,28 @@ The rules run in stages:
   `headers[b"Authorization"] = b"Basic …"`. A byte string with no credential
   name before it (`data=b'…'`, `print(b'…')`), a name that is not a
   credential (`{'tokenizer': b'…'}`) and letters that are not a prefix
-  (`x'…'`, `bb'…'`, `ub'…'`) are kept. This reading runs last in stage 3
-  and only replaces more text, so text without such a literal is redacted
-  exactly as before.
+  (`x'…'`, `bb'…'`, `ub'…'`) are kept. A bare name glued to an encoded
+  line break, tab or ANSI colour code is read as stage 3 reads it without a
+  prefix, so `json.dumps("start\napi_key=b'…'")` and
+  `\u001b[32mapi_key=b'…'` lose the value too. This reading runs last in
+  stage 3 and only replaces more text, so text without such a literal is
+  redacted exactly as before. In a dict repr or JSON document encoded inside
+  a JSON string and carried in another string, a rule of stage 1 right after
+  the escaped pair rule (`\"name\": \"…\"`) reads the same pair with a
+  prefix before the value's quote, so `{\"password\": b\"…\"}` becomes
+  `{\"password\": b\"[REDACTED]\"}` and, as without a prefix, any non-empty
+  value is replaced, an Authorization value whole. It reads on only at a
+  credential's name, so a value after an innocent name never hides one. Text
+  without a `\"` skips it. A doubly escaped form
+  (`\\\"password\\\": b\\\"…\\\"`) is kept, as it is without a prefix.
+
+  Limits shared with the same text without a prefix, kept by both: a
+  single-quoted value holding an escaped `'` (`{'token': b'abc\'123…'}`, as
+  Python prints a byte string holding both kinds of quote) is kept when
+  fewer than 6 characters come before the escape; a triple-quoted value
+  (`password=b"""…"""`) is kept; of adjacent literals
+  (`password=b'…' b'…'`) only the first is read; and a quoted subscript name (`headers[b"x-api-key"] = b"…"`) is read only for
+  Authorization's `Basic` form.
 - The password in URL userinfo: `https://admin:…@db.internal/x` becomes
   `https://admin:[REDACTED]@db.internal/x`. A URL with no password is kept.
 
@@ -472,7 +491,9 @@ only on such text with a `|` or `>`, and each token pattern only on text
 that holds its fixed start (`sk-`, `AKIA` or `ASIA`, `gh` and its letter
 and `_`, `xox`, `eyJ`, `bearer` in any case). The private-key rule needs
 `PRIVATE KEY-----`, the Basic rule `author` and `zat` in any case, the curl
-rule `curl` in any case and the URL rule `://`. A scan for credential
+rule `curl` in any case, the URL rule `://`, and the rule for escaped
+pairs with a prefixed value (#524) a `\"` in text that may hold a
+credential assignment. A scan for credential
 names, as stage 1's last rule, stage 0, stage 2's last scan and stage 3
 make, no longer stops at every name followed by `:` or `=`: it finds the
 credential name parts in the text in lower case and reads only the names
@@ -517,7 +538,8 @@ escaped-quote items, of `curl` items after other items, and of dict-repr
 values with escaped quotes, glued text and innocent names, and (#524)
 512 KB and 1 MB runs of prefixed literals: open, short, glued to more
 text, with innocent names, long quoted names, contractions, escaped quotes
-and `Basic` credentials. Stage 0 is one
+and `Basic` credentials, JSON-escaped pairs, open and closed, and names
+glued to an encoded break or ANSI code. Stage 0 is one
 pass over the input: it reads each run of bare characters once however many
 names start in it, consumes each nested value it finds, and finds the line
 end it needs once per line. Following the nested values through stage 1 walks
@@ -537,7 +559,9 @@ it, or that there is none, walks a YAML list's lines once, resumes after
 each command, and looks for an encoding before a glued `curl` word or name
 in a window of 48 characters. The prefixed-literal reading tries each
 separator once, reads the name before it in at most 146 characters, and
-consumes a value it replaces.
+consumes a value it replaces. The escaped prefixed pair rule resumes after
+an innocent name at its value's quote, and a value holds no `\"`, so it
+reads each value at most twice and consumes one it replaces.
 
 Nesting is walked to a bounded depth. A payload too deep to inspect is
 rejected rather than stored unexamined — the policy never stores what it could

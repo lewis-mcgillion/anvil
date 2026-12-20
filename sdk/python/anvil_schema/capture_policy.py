@@ -217,6 +217,15 @@ _REPR_ASSIGNMENT = re.compile(
 _ESCAPED_QUOTED_ASSIGNMENT = re.compile(
     rf'\\"(?P<name>{_NAME})\\"(?P<sep>\s{{0,16}}:\s{{0,16}})'
     r'\\"(?P<value>(?:[^"\\\n]|\\[^"\n]){1,4096})\\"')
+# The same pair with a Python string prefix before the value's quote, as in
+# an encoded dict repr (`\"password\": b\"…\"`, #524): `b`, `r`, `u`, `f`,
+# `rb`, `br`, `fr`, `rf`, in any letter case. The prefix is kept with the
+# quotes. Only a credential's head is read on (`_escaped_prefixed_edits`), so
+# a value after an innocent name never hides a credential's head.
+_STRING_PREFIX = r"(?:[bBfF][rR]?|[rR][bBfF]?|[uU])"
+_ESCAPED_PREFIXED_HEAD = re.compile(
+    rf'\\"(?P<name>{_NAME})\\"\s{{0,16}}:\s{{0,16}}{_STRING_PREFIX}\\"')
+_ESCAPED_VALUE = re.compile(r'(?:[^"\\\n]|\\[^"\n]){1,4096}(?=\\")')
 # curl's user flag, `curl -u user:password` (also `-uuser:password`,
 # `--user user:password`, `--user=user:password` and combined short flags
 # such as `-sSu`), with the argument bare, quoted or partly quoted. `-u` means
@@ -345,6 +354,26 @@ def _redact_escaped_value(match: re.Match[str]) -> str:
     if not _is_credential_name(match["name"]):
         return match[0]
     return f'\\"{match["name"]}\\"{match["sep"]}\\"{MARKER}\\"'
+
+
+def _escaped_prefixed_edits(value: str) -> list[_Edit]:
+    """The value of each credential's escaped pair with a prefixed value
+    (`_ESCAPED_PREFIXED_HEAD`), read as `_ESCAPED_QUOTED_ASSIGNMENT` reads
+    one. A head whose name is not a credential is passed over, and the scan
+    resumes at its value's quote; a value that is replaced is consumed. A
+    value holds no `\\"`, so each is read at most twice and the scan stays
+    linear."""
+    edits: list[_Edit] = []
+    search_from = 0
+    while (head := _ESCAPED_PREFIXED_HEAD.search(value, search_from)) is not None:
+        search_from = head.end() - 2
+        if not _is_credential_name(head["name"]):
+            continue
+        if (held := _ESCAPED_VALUE.match(value, head.end())) is None:
+            continue
+        edits.append((head.end(), held.end(), MARKER))
+        search_from = held.end()
+    return edits
 
 
 _QUOTES = "'\""
@@ -895,6 +924,7 @@ _FIRST_STAGE = (
     _curl_user_edits,
     functools.partial(_sub_edits, _REPR_ASSIGNMENT, _redact_repr_value),
     functools.partial(_sub_edits, _ESCAPED_QUOTED_ASSIGNMENT, _redact_escaped_value),
+    _escaped_prefixed_edits,
     _yaml_block_edits,
     functools.partial(_sub_edits, _QUOTED_ASSIGNMENT, _redact_named),
     functools.partial(_sub_edits, _QUOTED_VALUE_ASSIGNMENT, _redact_quoted_value),
@@ -1287,16 +1317,20 @@ _ENCODED_NAME_AFTER = frozenset("\\[;")
 def _encoded_name(value: str, head: re.Match[str]) -> bool:
     """Whether a name that is not a credential is one once the letters an
     encoded break or an ANSI code left at its start are taken off it."""
-    start = head.start()
+    return _encoded_credential_name(value, head.start(), head.end("name"))
+
+
+def _encoded_credential_name(value: str, start: int, end: int) -> bool:
+    """`_encoded_name` for the name at `start` to `end`."""
     before = value[start - 1:start]
     if before == "\\":
-        prefix = _ENCODED_NAME_PREFIX.match(value, start, head.end("name"))
+        prefix = _ENCODED_NAME_PREFIX.match(value, start, end)
     elif before in ("[", ";") and _ANSI_BEFORE_NAME.search(
             value, max(0, start - _ENCODED_BREAK_WINDOW), start) is not None:
-        prefix = _ANSI_NAME_PREFIX.match(value, start, head.end("name"))
+        prefix = _ANSI_NAME_PREFIX.match(value, start, end)
     else:
         return False
-    return prefix is not None and _is_credential_name(value[prefix.end():head.end("name")])
+    return prefix is not None and _is_credential_name(value[prefix.end():end])
 
 
 def _strict_marker(match: re.Match[str]) -> str:
@@ -1465,6 +1499,8 @@ _FIRST_STAGE_GATES = (
     # with `:` or `=` after it.
     _may_hold_credential_assignment,
     _may_hold_credential_assignment,
+    lambda value, lowered: ('\\"' in value
+                            and _may_hold_credential_assignment(value, lowered)),
     lambda value, lowered: (("|" in value or ">" in value)
                             and _may_hold_credential_assignment(value, lowered)),
     _may_hold_credential_assignment,
@@ -1522,7 +1558,6 @@ def _may_hold_flow_list(value: str) -> bool:
 # the quoting. A `:` or `=`, at most 16 blanks and a prefix with a quote after
 # it is where such a value starts (`_PREFIXED_LITERAL`); the name is read
 # backwards from the separator (`_prefixed_literal_name`).
-_STRING_PREFIX = r"(?:[bBfF][rR]?|[rR][bBfF]?|[uU])"
 _PREFIXED_LITERAL = re.compile(r"[:=]\s{0,16}" + _STRING_PREFIX + r"(?=['\"])")
 # `Authorization: b'Basic …'`, the `Basic` rule (`_BASIC_AUTHORIZATION`) with
 # a prefix before the value's quote. The scheme is kept.
@@ -1534,18 +1569,28 @@ _PREFIXED_BASIC_AUTHORIZATION = re.compile(
 
 def _prefixed_literal_name(value: str, separator: int) -> str | None:
     """The name before the separator at `separator`, or None when there is
-    none: a name in quotes before a `:`, as a dict repr or JSON writes it
-    (the bytes key `b'password'` included), or a bare name before a `:` or
-    `=`. At most 16 blanks may come between. A name is 1 to 128 name
-    characters, and a bare one the whole run of them, as `_ASSIGNMENT_HEAD`
-    reads it. Each call reads at most 146 characters."""
+    none (`_prefixed_literal_span`)."""
+    if (span := _prefixed_literal_span(value, separator)) is None:
+        return None
+    return value[span[0]:span[1]]
+
+
+def _prefixed_literal_span(value: str, separator: int) -> tuple[int, int, bool] | None:
+    """Where the name before the separator at `separator` starts and ends,
+    and whether it is quoted, or None when there is no name: a name in
+    quotes before a `:`, as a dict repr or JSON writes it (the bytes key
+    `b'password'` included), or a bare name before a `:` or `=`. At most 16
+    blanks may come between. A name is 1 to 128 name characters, and a bare
+    one the whole run of them, as `_ASSIGNMENT_HEAD` reads it. Each call
+    reads at most 146 characters."""
     end = separator
     while end > 0 and separator - end < 16 and value[end - 1].isspace():
         end -= 1
     if end > 0 and value[end - 1].isspace():
         return None
     quote = value[end - 1:end]
-    if quote in _QUOTES_AT:
+    quoted = quote in _QUOTES_AT
+    if quoted:
         if value[separator] != ":":
             return None
         end -= 1
@@ -1554,9 +1599,9 @@ def _prefixed_literal_name(value: str, separator: int) -> str | None:
         start -= 1
     if start == end or end - start > 128:
         return None
-    if quote in _QUOTES_AT and value[start - 1:start] != quote:
+    if quoted and value[start - 1:start] != quote:
         return None
-    return value[start:end]
+    return start, end, quoted
 
 
 def _redact_prefixed_literals(value: str) -> str:
@@ -1579,8 +1624,11 @@ def _redact_prefixed_literals(value: str) -> str:
     for head in _PREFIXED_LITERAL.finditer(value):
         if head.start() < search_from:
             continue
-        name = _prefixed_literal_name(value, head.start())
-        if name is None or not _is_credential_name(name):
+        if (span := _prefixed_literal_span(value, head.start())) is None:
+            continue
+        name_start, name_end, quoted = span
+        if not (_is_credential_name(value[name_start:name_end])
+                or (not quoted and _encoded_credential_name(value, name_start, name_end))):
             continue
         if (strict := _strict_quoted_edit(value, head.end())) is None:
             continue
