@@ -721,10 +721,20 @@ space (path globs are matched without that folding), so `Acme Corp` also matches
 or two spaces. Each string is also scanned
 with JSON escapes decoded (`Nestl\u00e9` inside a tool result that is itself
 JSON), percent-decoded, HTML-unescaped (up to three levels of these
-together), with invisible characters removed (whitespace such as a newline
-or a tab is kept, so `Acme\u200b` and a newline before `Corp` still match
-`Acme Corp`, and words on separate lines are never joined), and with combining
-marks removed (so `A\u0336cme` and `Nestle` match `Acme` and `Nestlé`).
+together), with invisible characters removed, and with combining marks
+removed (so `A\u0336cme` and `Nestle` match `Acme` and `Nestlé`).
+Invisible characters are removed in two ways, and a string matches if either
+form does (an entry matching both is still one match):
+
+- squashed: whitespace other than a plain space is removed too, so `acme`
+  matches `Ac` and `me` split by a newline, a no-break space (U+00A0), a thin
+  or hair space (U+2009, U+200A) or a line separator (U+2028), and words on
+  separate lines can be joined (`pineapple` matches `pine` and `apple` on two
+  lines);
+- spaced: whitespace such as a newline or a tab is kept, so `Acme\u200b`
+  followed by a newline and `Corp` still matches `Acme Corp`.
+
+Path globs are searched in both forms as well.
 
 - An entry holding `*`, `?` or `[` is a path glob. It is searched for
   anywhere in every string and key, unanchored, not matched against tokens
