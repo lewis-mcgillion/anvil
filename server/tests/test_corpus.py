@@ -1155,3 +1155,134 @@ def test_narrow_repeated_gaps_pushing_text_off_screen_are_flagged_unreadable(gap
 
 def test_ordinary_prose_with_single_spaces_is_not_flagged_unreadable():
     assert not corpus._opaque("ok\n" + "word " * 90 + "\nend")
+
+
+# #525: removing invisible characters keeps whitespace, so a word split by a
+# newline or a tab next to an invisible character is still found.
+
+SPLIT_BY_WHITESPACE_AND_INVISIBLE = [
+    "Acme\u200b\nCorp",
+    "Acme\n\u200bCorp",
+    "Acme\t\u200bCorp",
+    "Acme\u200d\r\nCorp",
+    "Acme\ufeff\tCorp",
+    "Acme\u00ad\nCorp",
+    "Acme\u200b\x0bCorp",
+    "Acme\u200b\x0cCorp",
+    "Acme\u2060\u2028Corp",
+    # A combining mark too: only the spaced form with marks removed reads "acme corp".
+    "Acme\u0301\u200b\nCorp",
+]
+
+
+@pytest.mark.parametrize("value", ["Acme\nCorp", "Acme\u200b Corp", *SPLIT_BY_WHITESPACE_AND_INVISIBLE])
+def test_a_deny_word_split_by_whitespace_next_to_an_invisible_character_is_found(value):
+    assert corpus.DenyList.parse("Acme Corp\n").word_hits(value) == ["acme corp"], repr(value)
+    assert [term for _, term in deny_hits("Acme Corp\n", value)] == ["acme corp"], repr(value)
+
+
+@pytest.mark.parametrize("deny, value, hits", [
+    # The squashed form (every invisible character and every whitespace but a
+    # plain space removed) is still scanned, as before #525, so these still match.
+    ("pineapple", "pine\napple", ["pineapple"]),
+    ("pineapple", "pine\u200b\napple", ["pineapple"]),
+    ("pineapple", "pine\t\u200dapple", ["pineapple"]),
+    ("acmecorp", "Acme\u200b\nCorp", ["acmecorp"]),
+    # Neither form invents a space that is not there.
+    ("Acme Corp", "AcmeCorp", []),
+])
+def test_removing_invisible_characters_scans_both_the_squashed_and_the_spaced_form(deny, value, hits):
+    assert corpus.DenyList.parse(deny + "\n").word_hits(value) == hits, (deny, value)
+
+
+@pytest.mark.parametrize("deny, value", [
+    ("acme", "Ac\u200bme Corp"),
+    ("Acme Corp", "Ac\u200bme\u00ad Co\ufeffrp"),
+    ("Acme Corp", "Acme \u200bCorp"),
+])
+def test_invisible_characters_inside_a_word_are_still_removed(deny, value):
+    assert corpus.DenyList.parse(deny + "\n").word_hits(value), (deny, value)
+
+
+@pytest.mark.parametrize("deny, value, hit", [
+    ("**/Acme Corp/*", "/srv/Acme\u200b Corp/plan.md", True),
+    ("**/clients/*", "/srv/cli\u200bents/plan.md", True),
+    ("acme*corp", "acme\u200bcorp", True),
+    # The squashed form glues these, as before #525, so they still match.
+    ("acme*corp", "acme\u200b\ncorp", True),
+    ("acme*corp", "acme\n\u200bcorp", True),
+    ("**/clients/*", "/srv/cli\nents/plan.md", True),
+    ("ac*me", "ac\u2009me", True),
+    ("acme **corp", "acme\u200b\ncorp", False),
+])
+def test_deny_globs_scan_both_the_squashed_and_the_spaced_form(deny, value, hit):
+    assert bool(corpus.DenyList.parse(deny + "\n").glob_hits(value)) is hit, (deny, value)
+
+
+@pytest.mark.parametrize("value", SPLIT_BY_WHITESPACE_AND_INVISIBLE[:6])
+def test_review_flags_and_add_refuses_a_deny_word_split_by_whitespace_and_an_invisible_character(
+        workspace, secrets_pattern, value):
+    deny = corpus.DenyList.parse("Acme Corp\n")
+    content = content_with("notes for " + value)
+    assert [term for _, term in corpus.inspect(content, secrets=secrets_pattern, deny=deny).deny] == ["acme corp"]
+    text = corpus.render_review(content, secrets=secrets_pattern, deny=deny)
+    assert "## Deny-list matches (1)" in text
+    assert "[deny-list]" in text
+    (workspace.repo / ".anvil-corpus-deny").write_text("Acme Corp\n")
+    data = edited(with_bash_output("notes for " + value))
+    source = write_archive(workspace.root / "runs", data)
+    assert review(workspace, str(source)).returncode == 0
+    reviewed = (workspace.reviews / f"{run_id_of(data)}.review.txt").read_text()
+    assert "## Deny-list matches (1)" in reviewed
+    result = add(workspace, str(source), "--approver", APPROVER, approve=approval_of(workspace, run_id_of(data)))
+    assert result.returncode == corpus.EXIT_REFUSED
+    assert "deny_list_match" in result.stderr
+    assert_nothing_exported(workspace)
+
+
+# Review of #525: the spaced form is scanned as well as, not instead of, the
+# squashed form, so whitespace inside a word does not hide it.
+
+SPLIT_INSIDE_A_WORD = ["Ac\u00a0me", "Ac\u2009me", "Ac\u200ame", "Ac\nme", "Ac\u2028me"]
+
+
+@pytest.mark.parametrize("value", SPLIT_INSIDE_A_WORD)
+def test_a_deny_word_split_inside_by_whitespace_is_still_found(value):
+    assert corpus.DenyList.parse("acme\n").word_hits(value) == ["acme"], repr(value)
+    assert [term for _, term in deny_hits("acme\n", value)] == ["acme"], repr(value)
+
+
+@pytest.mark.parametrize("value", SPLIT_INSIDE_A_WORD)
+def test_review_flags_and_add_refuses_a_deny_word_split_inside_by_whitespace(
+        workspace, secrets_pattern, value):
+    deny = corpus.DenyList.parse("acme\n")
+    content = content_with("notes for " + value)
+    assert [term for _, term in corpus.inspect(content, secrets=secrets_pattern, deny=deny).deny] == ["acme"]
+    text = corpus.render_review(content, secrets=secrets_pattern, deny=deny)
+    assert "## Deny-list matches (1)" in text
+    assert "`acme`" in text
+    (workspace.repo / ".anvil-corpus-deny").write_text("acme\n")
+    data = edited(with_bash_output("notes for " + value))
+    source = write_archive(workspace.root / "runs", data)
+    assert review(workspace, str(source)).returncode == 0
+    reviewed = (workspace.reviews / f"{run_id_of(data)}.review.txt").read_text()
+    assert "## Deny-list matches (1)" in reviewed
+    result = add(workspace, str(source), "--approver", APPROVER, approve=approval_of(workspace, run_id_of(data)))
+    assert result.returncode == corpus.EXIT_REFUSED
+    assert "deny_list_match" in result.stderr
+    assert_nothing_exported(workspace)
+
+
+@pytest.mark.parametrize("deny, value, hits", [
+    # Both forms match: one hit per entry, not one per form.
+    ("acme\n", "Ac\u200bme and Ac\nme", ["acme"]),
+    ("Acme Corp\nacmecorp\n", "Acme\u200b\nCorp", ["acme corp", "acmecorp"]),
+    ("acme*corp\n", "acme\u200bcorp and acme\u200b\ncorp", ["acme*corp"]),
+])
+def test_an_entry_matching_both_forms_is_one_hit(deny, value, hits):
+    found = corpus.DenyList.parse(deny)
+    assert found.word_hits(value) + found.glob_hits(value) == hits
+    content = content_with(value)
+    secrets = corpus.secret_pattern(ROOT)
+    assert [term for _, term in corpus.inspect(content, secrets=secrets, deny=found).deny] == hits[:1]
+    assert "## Deny-list matches (1)" in corpus.render_review(content, secrets=secrets, deny=found)
