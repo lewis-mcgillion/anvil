@@ -961,8 +961,8 @@ const archiveBody = "PK\u0003\u0004mocked-anvil-archive";
 type SeenRequest = { method: string; path: string; search: URLSearchParams;
   headers: Record<string, string>; body: string | null };
 // A job entry with `httpStatus` answers that poll with an error response (with
-// `retryAfter` as its Retry-After header) instead of a job, and one with
-// `networkError` aborts the request. The jobs array is used as given, so a test
+// X-Request-ID `request-<status>` and `retryAfter` as its Retry-After header)
+// instead of a job, and one with `networkError` aborts the request. The jobs array is used as given, so a test
 // can append to it.
 type ExportMock = { post?: { status: number; json: unknown }; jobs?: object[] };
 
@@ -992,7 +992,9 @@ async function exportDashboard(page: Page, mock: ExportMock = {}) {
       if (job && "networkError" in job) return route.abort("failed");
       if (job && "httpStatus" in job) {
         const { httpStatus: status, retryAfter } = job as { httpStatus: number; retryAfter?: string };
-        return route.fulfill({ status, headers: retryAfter ? { "Retry-After": retryAfter } : {}, json: { type: "https://anvil.dev/problems/error", title: "Error",
+        const headers: Record<string, string> = { "X-Request-ID": `request-${status}` };
+        if (retryAfter) headers["Retry-After"] = retryAfter;
+        return route.fulfill({ status, headers, json: { type: "https://anvil.dev/problems/error", title: "Error",
           status, code: "error", request_id: `request-${status}` } });
       }
       return route.fulfill({ json: job });

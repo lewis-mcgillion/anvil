@@ -108,7 +108,10 @@ five times in a row (`web/src/export-retry.ts`), following the client rules in
 [the API contract](api-contract.md#retries-and-throttling). Each wait is
 exponential backoff with jitter, between one and two times 1, 2, 4, 8 and 16
 seconds, and never shorter than the server's `Retry-After` (delay-seconds or
-HTTP date). The consecutive waits of one read add up to at most 300 seconds: a
+HTTP date). An HTTP-date `Retry-After` is measured against the browser's
+clock, not the server's, so a client clock that is fast shortens that wait (down
+to the jittered backoff) and one that is slow lengthens it; delay-seconds is not
+affected. The consecutive waits of one read add up to at most 300 seconds: a
 `Retry-After` that would pass that bound ends the export with an error that
 says so, instead of retrying early. A 401 ends the session like any other
 dashboard request.
