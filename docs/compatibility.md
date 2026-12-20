@@ -825,6 +825,39 @@ spooled marker's `after_sequence` with it when it renumbers the marker,
 provided it named the event just before the marker, so the marker keeps
 pointing at the same event. No wire format, schema or server behavior changes.
 
+## Server redaction of prefixed string literals
+
+The server's mandatory capture policy used to store a credential in
+cleartext when its value was written as a Python string literal with a
+prefix, as Python prints bytes headers and settings objects:
+`{'token': b'…'}`, `{b'password': rb'…'}`, `password=b'…'`,
+`{'api_key': u'…'}`, `{"password": b"…"}` and
+`{b'authorization': b'Basic …'}`. A prefix (`b`, `r`, `u`, `f`, `rb`, `br`,
+`fr`, `rf`, in any letter case) right before the quote that opens a
+credential's value is now part of the quoting: the value is replaced with
+`[REDACTED]` and the prefix and quotes are kept, as is the `Basic` scheme.
+The same holds after a name glued to an encoded line break or ANSI colour
+code (`\napi_key=b'…'`) and in a dict repr encoded inside a JSON string
+(`{\"password\": b\"…\"}`), as it does for those forms without a prefix.
+The reading runs after every other rule, the JSON-encoded form last of all,
+and only adds redactions, so text without such a
+literal is redacted exactly as before, and nothing the policy
+removed before is kept now. A byte string with no credential name before it,
+such as `data=b'…'`, is kept, and values under 6 characters are still kept.
+This changes default redaction behavior, which this policy lists as
+breaking, and is made deliberately because a stored credential is a defect,
+not a contract. Events captured from now on that hold these forms are stored
+with `[REDACTED]` and lose replay eligibility. Stored events are not
+rewritten. Local recorder mode applies the same policy, so its recordings
+change the same way.
+
+Verified import applies the same policy and refuses with `400 invalid_request`
+any archive that it would redact (`import_verified_recording`). An archive
+exported before this change that holds one of these forms, such as
+`{'token': b'…'}` in a tool result, can therefore no longer be imported. No
+published fixture or canonical hash changes. See
+[capture-policy.md](capture-policy.md#what-it-removes).
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one
