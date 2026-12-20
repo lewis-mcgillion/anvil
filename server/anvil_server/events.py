@@ -120,6 +120,30 @@ def event_resource(row) -> dict:
     return resource
 
 
+def capture_gap_resource(row) -> dict:
+    """Render a stored ``capture.gap`` with the spool delivery evidence beside it (#514).
+
+    ``recovery_evidence_events`` counts the events of the gap's stream, other
+    than gap markers, stored from batches their uploader reported as a spool
+    drain. It is evidence that lost events may have been recovered, never
+    proof: a drain renumbers, so nothing says which events were the lost
+    ones, and the count includes events spooled for other reasons. It never
+    resolves the gap or changes how the run seals. Payload fields that are
+    missing or of the wrong type are reported as ``None``, never guessed.
+    """
+    payload = row["payload"] if isinstance(row["payload"], dict) else {}
+
+    def integer(name):
+        value = payload.get(name)
+        return value if type(value) is int else None
+
+    reason = payload.get("reason")
+    return {"event_id": str(row["event_id"]), "stream_id": str(row["stream_id"]),
+            "sequence": row["sequence"], "reason": reason if isinstance(reason, str) else None,
+            "after_sequence": integer("after_sequence"), "expected_count": integer("expected_count"),
+            "recovery_evidence_events": row["recovery_evidence_events"] or 0}
+
+
 def validate_batch(run_id: UUID, stream_id: UUID, events: list[Event]) -> None:
     if not events or len(events) > MAX_BATCH_EVENTS:
         raise ValueError("Invalid batch size")
@@ -153,7 +177,14 @@ def apply_policy(events: list[Event]) -> list[Event]:
 
 async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
                        stream_id: UUID, events: list[Event],
-                       limits: CaptureLimits | None = None) -> dict[str, int]:
+                       limits: CaptureLimits | None = None, from_spool: bool = False) -> dict[str, int]:
+    """Store a batch atomically; ``from_spool`` is the uploader's report that it is a spool drain.
+
+    That report is stored beside each new event as recovery evidence only
+    (#514). It is not part of the event, its hash or any seal input, so it
+    cannot change what a run seals as; any client with ``capture:write`` can
+    set it. A duplicate keeps the delivery it was first stored with.
+    """
     # Limits first: the policy scans every string, so an oversized batch must be
     # refused before it can spend CPU on the event loop. Checked again after,
     # because redacting a credential-named field can grow the payload.
@@ -209,10 +240,11 @@ async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
                 await connection.execute(text("""
                     INSERT INTO events (event_id, project_id, run_id, stream_id, sequence,
                       schema_version, event_type, occurred_at, trace_id, span_id,
-                      parent_event_ids, invocation_id, payload, content_hash, replay_safe)
+                      parent_event_ids, invocation_id, payload, content_hash, replay_safe,
+                      delivered_from_spool)
                     SELECT event_id, :project, :run, :stream, sequence, '1', event_type,
                       occurred_at, trace_id, span_id, parent_event_ids, invocation_id,
-                      payload, content_hash, replay_safe
+                      payload, content_hash, replay_safe, :from_spool
                     FROM unnest(CAST(:ids AS uuid[]), CAST(:sequences AS bigint[]),
                       CAST(:types AS text[]), CAST(:occurred AS timestamptz[]),
                       CAST(:traces AS text[]), CAST(:spans AS text[]), CAST(:parents AS jsonb[]),
@@ -231,7 +263,8 @@ async def accept_batch(engine: AsyncEngine, project_id: UUID, run_id: UUID,
                        "invocations": [event.invocation_id for event, _ in new],
                        "payloads": [json.dumps(event.payload) for event, _ in new],
                        "hashes": [digest for _, digest in new],
-                       "replay_safe": [event.replay_safe for event, _ in new]})
+                       "replay_safe": [event.replay_safe for event, _ in new],
+                       "from_spool": from_spool})
             except IntegrityError as error:
                 if is_unique_violation(error):
                     raise Conflict("Event identity already exists") from None

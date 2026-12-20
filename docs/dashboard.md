@@ -87,6 +87,8 @@ project in the path or in a required `project_id` query parameter:
 - `GET /v1/runs/{run_id}/events?project_id=...` pages events in
   `(stream_id, sequence, event_id)` order, with `stream_id` and `type`
   filters, up to 500 per page.
+- `GET /v1/runs/{run_id}/capture-gaps?project_id=...` lists the run's
+  `capture.gap` events, each with `recovery_evidence_events` (#514).
 - `GET /v1/runs/{run_id}/watch?project_id=...` is an authenticated SSE stream
   that resumes with `Last-Event-ID`.
 - `GET /v1/recordings/{recording_id}?project_id=...` returns manifest
@@ -129,6 +131,14 @@ Capture completeness, execution outcome and eligibility are shown separately;
 absent evidence never appears complete or successful. Seeking happens in the
 browser over loaded events; the dashboard does not call the projection API.
 The dashboard has no execution controls and makes no execution requests.
+
+The inspector's "Capture gaps" section (`web/src/capture-gaps.ts`) lists each
+stored gap. An `exporter_failure` gap whose stream had events delivered later
+from a spool reads as an outage with recovery evidence (when that count
+reaches the gap's `expected_count`) or with partial recovery evidence; any
+other gap reads as an unrecovered loss. Every one also says the capture is
+still incomplete: the count is evidence of recovery, not proof, because a
+drain renumbers events and the server cannot tell which were lost.
 
 ## Browser checks
 

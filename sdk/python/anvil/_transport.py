@@ -91,7 +91,10 @@ class HTTPTransport:
         self._api_key = api_key
 
     def post(self, path: str, body: bytes, idempotency_key: str, timeout: float) -> Response:
-        if not re.fullmatch(r"/(?:projects/[0-9a-f-]+/runs|runs/[0-9a-f-]+/events:batch(?:\?project_id=[0-9a-f-]+)?)", path):
+        # The one query a batch may carry besides project_id is batch_path's
+        # delivery=spool, always last.
+        if not re.fullmatch(r"/(?:projects/[0-9a-f-]+/runs|runs/[0-9a-f-]+/events:batch"
+                            r"(?:\?project_id=[0-9a-f-]+(?:&delivery=spool)?|\?delivery=spool)?)", path):
             raise ValueError("transport permits only capture creation and ingestion")
         if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", idempotency_key):
             raise ValueError("invalid idempotency key")
@@ -114,9 +117,17 @@ class HTTPTransport:
             connection.close()
 
 
-def batch_path(run_id: str, project_id: str | None) -> str:
+def batch_path(run_id: str, project_id: str | None, *, spooled: bool = False) -> str:
+    """The event batch path. ``spooled`` reports the batch as a spool drain (#514).
+
+    The server records that report beside the events it stores, as evidence
+    of recovery only: it never changes what is stored, how a run seals or
+    whether it is replay-eligible. A server that predates it ignores it.
+    """
+    query = ([f"project_id={project_id}"] if project_id is not None else []) + \
+        (["delivery=spool"] if spooled else [])
     path = f"/runs/{run_id}/events:batch"
-    return path if project_id is None else f"{path}?project_id={project_id}"
+    return f"{path}?{'&'.join(query)}" if query else path
 
 
 def retry_after(headers: Mapping[str, str]) -> float:

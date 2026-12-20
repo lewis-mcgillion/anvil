@@ -46,10 +46,11 @@ EXISTING = flat("""
 INSERT_EVENT = flat("""
     INSERT INTO events (event_id, project_id, run_id, stream_id, sequence,
       schema_version, event_type, occurred_at, trace_id, span_id,
-      parent_event_ids, invocation_id, payload, content_hash, replay_safe)
+      parent_event_ids, invocation_id, payload, content_hash, replay_safe,
+      delivered_from_spool)
     SELECT event_id, :project, :run, :stream, sequence, '1', event_type,
       occurred_at, trace_id, span_id, parent_event_ids, invocation_id,
-      payload, content_hash, replay_safe
+      payload, content_hash, replay_safe, :from_spool
     FROM unnest(CAST(:ids AS uuid[]), CAST(:sequences AS bigint[]),
       CAST(:types AS text[]), CAST(:occurred AS timestamptz[]),
       CAST(:traces AS text[]), CAST(:spans AS text[]), CAST(:parents AS jsonb[]),
@@ -165,7 +166,7 @@ def insert(*items):
         "invocations": [item.invocation_id for item in items],
         "payloads": ['{"text": "hi"}' for _ in items],
         "hashes": [event_hash(item) for item in stored],
-        "replay_safe": [item.replay_safe for item in stored]})
+        "replay_safe": [item.replay_safe for item in stored], "from_spool": False})
 
 
 def test_a_fresh_batch_is_stored_in_order_and_advances_the_stream():

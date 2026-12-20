@@ -87,8 +87,9 @@ async def create_run(engine: AsyncEngine, project_id: UUID, name: str = "main",
 
 
 async def ingest(engine: AsyncEngine, project_id: UUID, run_id: UUID,
-                 stream_id: UUID, events: list[Event], limits: CaptureLimits | None = None):
-    return await accept_batch(engine, project_id, run_id, stream_id, events, limits)
+                 stream_id: UUID, events: list[Event], limits: CaptureLimits | None = None,
+                 from_spool: bool = False):
+    return await accept_batch(engine, project_id, run_id, stream_id, events, limits, from_spool)
 
 
 async def seal_run(engine: AsyncEngine, project_id: UUID, run_id: UUID,

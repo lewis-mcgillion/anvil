@@ -259,7 +259,7 @@ Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
 `0008_privacy_deletion`, `0008_attempt_evidence`, `0009_fault_reports`,
 `0010_background_jobs`, `0011_capture_quota`, `0012_scrub_key_secrets`,
 `0013_reexecutions`, `0014_suites`, `0015_artifact_run_scope`, `0016_project_rls`,
-`0017_open_capture_index`, then `0018_retention_index`.
+`0017_open_capture_index`, `0018_retention_index`, then `0019_spool_delivery`.
 
 ## Project row-level security
 
@@ -824,6 +824,44 @@ close, since the server has not received them. `Spool.drain` also moves a
 spooled marker's `after_sequence` with it when it renumbers the marker,
 provided it named the event just before the marker, so the marker keeps
 pointing at the same event. No wire format, schema or server behavior changes.
+
+## Spool recovery evidence beside capture gaps
+
+After an outage, a run whose spooled events a drain later delivered keeps its
+`exporter_failure` gap and still seals `sealed_incomplete` (#514, option B).
+What is new is evidence of recovery reported beside the gap. Every part is
+additive and optional:
+
+- **Ingest query parameter `delivery`.** `POST /runs/{run_id}/events:batch`
+  accepts an optional `delivery`. `Spool.drain` now sends `delivery=spool`;
+  the exporter's live batches send nothing. The server stores the report in a
+  new `events.delivered_from_spool` column (migration `0019_spool_delivery`,
+  a column with a constant default, so existing rows read `false` and the
+  table is not rewritten). Any other value, or none, is a live delivery: an
+  unknown value is ignored rather than refused, so a newer client is never
+  rejected for one. An older server ignores the parameter, as it ignores
+  every unknown query parameter, so a new SDK drains into it unchanged.
+- **New read endpoint `GET /runs/{run_id}/capture-gaps`** (`runs:read`,
+  cursor-paged). For each stored `capture.gap` it reports the gap's fields
+  and `recovery_evidence_events`: how many events of the gap's stream, other
+  than gap markers, were stored from batches reported as a spool drain.
+- **Python SDK.** `HTTPTransport` now also sends that one query, after
+  `project_id`; it still refuses any other.
+
+It is evidence, not proof. A drain renumbers events, so the server cannot
+tell which events were the lost ones, and the count includes events spooled
+for other reasons (for example ones still queued at `close()`), so it can
+reach `expected_count` while an event is missing. It is reporting only: the
+flag is not part of the event, its content hash, the recording manifest or
+any seal input, and any `capture:write` key can set it, so it cannot change
+a run's capture status, seal, gaps or replay eligibility. Nothing is
+resolved, deleted or hidden. Events from an SDK that does not report
+delivery, and events stored before this migration, count zero, so an older
+SDK reports zero recovered. A duplicate keeps the delivery it was first
+stored with. No event schema, `proto/` contract, published fixture or
+canonical hash changes. The dashboard shows each gap of an inspected run as
+an outage with recovery evidence, partial evidence or an unrecovered loss,
+and every one of them as incomplete.
 
 ## Server redaction of prefixed string literals
 

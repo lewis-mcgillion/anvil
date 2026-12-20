@@ -197,3 +197,31 @@ def test_other_failures_are_not_rejections(status) -> None:
     with pytest.raises(CaptureError, match=f"^capture HTTP status {status}$") as raised:
         acknowledged(Response(status, {}, b""), 1)
     assert not isinstance(raised.value, CaptureRejected)
+
+
+def test_a_spool_drain_reaches_the_server_with_its_delivery_report(capture_server, tmp_path) -> None:
+    # Issue #514: the drain's batch path carries delivery=spool, and the
+    # real transport must send it rather than refuse it.
+    endpoint, calls, responses, _ = capture_server
+    from anvil import Spool, SpoolConfig
+    run_id, project_id = uuid7(), uuid7()
+    spool = Spool(SpoolConfig(directory=tmp_path / "spool"))
+    assert spool.store({
+        "event_id": uuid7(), "run_id": run_id, "stream_id": uuid7(), "sequence": 0,
+        "type": "message.created", "occurred_at": "2026-01-01T00:00:00.000Z",
+        "parent_event_ids": [], "invocation_id": None,
+        "payload": {"content": "hi", "redactions": [], "replay_safe": True}})
+    responses.append((200, b'{"accepted":1,"duplicates":0}', {}))
+    assert spool.drain(HTTPTransport(endpoint, "key"), project_id=project_id) == 1
+    assert [c[0] for c in calls] == [
+        f"/v1/runs/{run_id}/events:batch?project_id={project_id}&delivery=spool"]
+
+
+@pytest.mark.parametrize("query", [
+    "?delivery=live", "?project_id=0&delivery=spool&x=1", "?delivery=spool&project_id=0",
+    "?project_id=0&delivery=", "?project_id=0&steal=spool",
+], ids=["other-value", "extra", "reordered", "empty", "other-name"])
+def test_the_transport_sends_no_other_batch_query(query) -> None:
+    transport = HTTPTransport("http://127.0.0.1/v1", "key")
+    with pytest.raises(ValueError, match="only capture"):
+        transport.post(f"/runs/{uuid7()}/events:batch{query}", b"{}", uuid7(), 1)

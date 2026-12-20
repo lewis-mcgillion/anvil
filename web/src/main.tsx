@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { HashRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
-import { ApiError, dashboardClient, downloadExportArchive, listProjectRuns, readExportJob, startRecordingExport, listProjects, listRunEvents, readComparison, readDeletion, readDivergences, readRecording, runAgentLabel, watchRunEvents, type CaptureEvent, type CaptureState, type Comparison, type Deletion, type Divergence, type Project, type Run } from "./client";
+import { ApiError, dashboardClient, downloadExportArchive, listProjectRuns, readExportJob, startRecordingExport, listProjects, listRunCaptureGaps, listRunEvents, readComparison, readDeletion, readDivergences, readRecording, runAgentLabel, watchRunEvents, type CaptureEvent, type CaptureGap, type CaptureState, type Comparison, type Deletion, type Divergence, type Project, type Run } from "./client";
 import { captureQualityLabel } from "./capture-quality";
+import { gapRecovery, gapRecoveryLabel } from "./capture-gaps";
 import { confirmProjectDeletion, type DeleteTarget } from "./destructive-confirm";
 import { EXPORT_POLL_MS, ExportRetryLimitError, pause, withRetry, type RetryDecision } from "./export-retry";
 import { timelineWindow } from "./timeline-window";
@@ -52,6 +53,37 @@ function Page({ title, children }: React.PropsWithChildren<{ title: string }>) {
     heading.current?.focus();
   }, [title, location.pathname]);
   return <><h1 ref={heading} tabIndex={-1}>{title}</h1>{children}</>;
+}
+
+// Read-only: a recovered outage is told apart from real loss, and every gap
+// still marks the capture incomplete (issue #514).
+function CaptureGaps({ client, projectId, runId }: { client: ReturnType<typeof dashboardClient>; projectId: string; runId: string }) {
+  const [gaps, setGaps] = useState<CaptureGap[]>();
+  const [more, setMore] = useState(false);
+  const [error, setError] = useState<string>();
+  useEffect(() => {
+    const controller = new AbortController();
+    listRunCaptureGaps(client, controller.signal, projectId, runId).then((page) => {
+      if (controller.signal.aborted) return;
+      setGaps(page.items);
+      setMore(page.next_cursor !== null);
+    }).catch((failure: unknown) => {
+      if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Capture gaps unavailable");
+    });
+    return () => controller.abort();
+  }, [client, projectId, runId]);
+  return <section aria-label="Capture gaps">
+    <h3>Capture gaps</h3>
+    <p role="note">Spool deliveries are evidence of recovery, not proof: a drain renumbers events, so the
+      server cannot tell which were the lost ones. A run with any gap stays incomplete.</p>
+    {error && <p>Capture gaps unavailable: {error}</p>}
+    {gaps && gaps.length === 0 && <p>No capture gaps are stored for this run.</p>}
+    {gaps && gaps.length > 0 && <ul>{gaps.map((gap) => <li key={gap.event_id} data-recovery={gapRecovery(gap)}
+      className={`capture-gap capture-gap-${gapRecovery(gap)}`}>
+      Stream {gap.stream_id}, sequence {gap.sequence}, {gap.reason ?? "unknown reason"}: {gapRecoveryLabel(gap)}
+    </li>)}</ul>}
+    {more && <p>More capture gaps exist than are shown.</p>}
+  </section>;
 }
 
 function EventInspector({ client, projectId, runId }: { client: ReturnType<typeof dashboardClient>; projectId: string; runId: string }) {
@@ -138,6 +170,7 @@ function EventInspector({ client, projectId, runId }: { client: ReturnType<typeo
   const activePosition = filtered.findIndex((event) => event.event_id === selected);
   return <section ref={inspector} tabIndex={-1} aria-label="Read-only event inspector">
     <p>Events are read-only. Playback and seeking never execute agents, models or tools.</p>
+    <CaptureGaps client={client} projectId={projectId} runId={runId} />
     <h3>Observed causal branches</h3>
     <p role="note">Only loaded events are analyzed. Missing parent references may be on unloaded pages;
       this view does not establish capture completeness or replay eligibility.</p>
