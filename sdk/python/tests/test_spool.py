@@ -1916,3 +1916,87 @@ class TestGapIsNeverResolvedOverALoss:
         spool.drain(accepting)
         assert marker["event_id"] in [e["event_id"] for e in _received(accepting)]
         assert (spool.status.corrupt, spool.status.resolved) == (0, 0)
+
+
+class TestALossAnywhereKeepsEveryGap:
+    """Issue #514 re-review: a loss in any run or stream makes every spooled gap unresolvable.
+
+    The drain renumbers a stream over a resolved gap, so a resolved gap in one
+    stream hides nothing by itself; but the exporter cannot tell which gap
+    would have shown an event it failed to spool, so it resolves none.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _restore_run_context(self):
+        # The runs below are entered and exited in a with block, but a failed
+        # assertion inside it must not leave another test a current run.
+        from anvil._client import _CURRENT, _SCOPE
+
+        current, scope = _CURRENT.set(None), _SCOPE.set(None)
+        yield
+        _SCOPE.reset(scope)
+        _CURRENT.reset(current)
+
+    def _close_two_streams(self, tmp_path: Path, *, same_run: bool, lose: str | None) -> Path:
+        from anvil import CaptureIncomplete
+
+        directory = tmp_path / "spool"
+        transport = _OutageThenHold()
+        client = TestGapIsNeverResolvedOverALoss()._client(directory, transport)
+        run_a = uuid7()
+        run_b = run_a if same_run else uuid7()
+        with client.run("agent", run_id=run_a, stream_id=uuid7()) as one, \
+                client.run("agent", run_id=run_b, stream_id=uuid7()) as two:
+            client.flush(5)
+            one.message("user", "outage")
+            # The event and then its gap marker fail, and both are spooled.
+            _wait_for(lambda: client.spool.status.records == 2)
+            one.message("user", "hold")
+            assert transport.entered.wait(5)
+            for content in ("t-before", "t-lost", "t-after"):
+                two.message("user", content)
+        if lose is not None:
+            TestGapIsNeverResolvedOverALoss._fail_to_spool(client, lose)
+        with pytest.raises(CaptureIncomplete):
+            client.close(0.3)
+        transport.release.set()
+        client._exporter._thread.join(5)
+        assert not client._exporter._thread.is_alive()
+        return directory
+
+    @pytest.mark.parametrize("same_run", [True, False], ids=["other_stream", "other_run"])
+    def test_event_another_stream_lost_at_close_keeps_the_outage_gap(
+            self, tmp_path: Path, same_run: bool) -> None:
+        directory = self._close_two_streams(tmp_path, same_run=same_run, lose="t-lost")
+        spool = Spool(SpoolConfig(directory=directory))
+        accepting = _Accepting()
+        spool.drain(accepting)
+        sent = _received(accepting)
+        contents = [e["payload"].get("content") for e in sent]
+        assert "t-lost" not in contents
+        assert {"outage", "hold", "t-before", "t-after"} <= set(contents)
+        gaps = [e for e in sent if e["type"] == "capture.gap"]
+        assert gaps and all(gap["payload"]["reason"] == "exporter_failure" for gap in gaps)
+        assert spool.status.resolved == 0
+
+    @pytest.mark.parametrize("same_run", [True, False], ids=["other_stream", "other_run"])
+    def test_nothing_lost_at_close_still_resolves_across_streams(
+            self, tmp_path: Path, same_run: bool) -> None:
+        directory = self._close_two_streams(tmp_path, same_run=same_run, lose=None)
+        spool = Spool(SpoolConfig(directory=directory))
+        accepting = _Accepting()
+        spool.drain(accepting)
+        sent = _received(accepting)
+        assert "capture.gap" not in [e["type"] for e in sent]
+        assert spool.status.resolved == 2
+
+    def test_rejected_batch_of_another_stream_keeps_the_gap(self, spool) -> None:
+        # The server holds none of a rejected batch, so the drain resolves no
+        # gap after it, in any stream, as it does for a corrupt record.
+        other_run, other_stream = uuid7(), uuid7()
+        spool.store({**event(other_run, stream_id=other_stream), "sequence": 3})
+        events, marker, later = TestDrainResolvesGaps()._outage(spool)
+        accepting = _RejectsFirst()
+        spool.drain(accepting, project_id=uuid7())
+        assert marker["event_id"] in [e["event_id"] for e in _received(accepting)]
+        assert (spool.status.rejected, spool.status.resolved) == (1, 0)

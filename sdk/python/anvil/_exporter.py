@@ -213,25 +213,27 @@ class Exporter:
 
     def _reset_resolution(self) -> None:
         # A spooled gap marker is stored unresolvable; once close() has
-        # spooled everything, those of streams that lost nothing else are
-        # marked resolvable. A marker that cannot be marked, say on a full
-        # disk, is sent: every failure leaves the gap (issue #514).
+        # spooled everything, and only if the spool kept every event this
+        # exporter handed it, each one is marked resolvable. A marker that
+        # cannot be marked, say on a full disk, is sent: every failure leaves
+        # the gap (issue #514).
         self._resolution = threading.Lock()
-        # Streams with an event the spool did not keep and no gap counts.
-        self._unkept: set[tuple[str, str]] = set()
+        # The spool did not keep an event, of any run or stream, that no gap
+        # counts. The drain renumbers each stream over a resolved gap, so
+        # nothing would show that loss; like Spool._revoke for a corrupt or
+        # expired record, it makes every marker this exporter spools stay.
+        self._unkept = False
         # Spooled markers with covers, not yet marked resolvable.
-        self._unmarked: list[tuple[str, tuple[str, str], tuple[str, ...]]] = []
+        self._unmarked: list[tuple[str, tuple[str, ...]]] = []
         self._close_spooled = False
 
     def _mark_resolvable(self) -> None:
-        """Once close() has spooled everything, let a drain resolve each marker whose stream lost nothing else."""
+        """Once close() has spooled everything, let a drain resolve each marker, unless any event was lost."""
         with self._resolution:
-            if not self._close_spooled or self._spool is None:
+            if not self._close_spooled or self._spool is None or self._unkept:
                 return
             unmarked, self._unmarked = self._unmarked, []
-            for event_id, key, covers in unmarked:
-                if key in self._unkept:
-                    continue
+            for event_id, covers in unmarked:
                 try:
                     self._spool.mark_resolvable(event_id, covers)
                 except (SpoolError, OSError):
@@ -386,20 +388,19 @@ class Exporter:
         """
         if self._spool is None:
             return False
-        key = (event["run_id"], event["stream_id"])
         try:
-            # Stored unresolvable: only _mark_resolvable, after every later
-            # event of the stream was spooled, lets a drain resolve it.
+            # Stored unresolvable: only _mark_resolvable, once close() has
+            # spooled everything and nothing was lost, lets a drain resolve it.
             kept = self._spool.store(event)
         except (SpoolError, OSError):
             kept = False
         with self._resolution:
             if not kept:
-                # Lost with no gap that names it, so no marker of its stream
-                # may be resolved: nothing would show the loss.
-                self._unkept.add(key)
+                # Lost with no gap that names it, so no marker, of any run or
+                # stream, may be resolved: nothing would show the loss.
+                self._unkept = True
             elif event["type"] == "capture.gap" and covers:
-                self._unmarked.append((event["event_id"], key, covers))
+                self._unmarked.append((event["event_id"], covers))
         return kept
 
     def _send(self, entries: list[_Entry]) -> None:

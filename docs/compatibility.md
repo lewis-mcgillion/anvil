@@ -831,9 +831,9 @@ A `Spool.drain` that delivers every event a spooled `exporter_failure` gap
 marker counts now deletes the marker instead of sending it, so an outage the
 spool fully recovers no longer leaves the run incomplete (#514). The marker
 is sent as before whenever any counted event is missing, rejected, or was
-never spooled, or when any event of its stream was lost without a gap of
-its own (not spooled at close, or a record dropped as corrupt, expired or
-rejected). The spool record gains an optional `resolves` list of event ids
+never spooled, or when any event, of any run or stream, was lost without a
+gap of its own (not spooled at close, or a record dropped as corrupt, expired
+or rejected). The spool record gains an optional `resolves` list of event ids
 beside `event`, outside the event's digest, and a `resolves_sha256` binding
 the list to that digest; `SPOOL_VERSION` stays `1`. An older SDK reading a
 new spool ignores both fields and sends the marker, and a new SDK reading an

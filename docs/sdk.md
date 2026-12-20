@@ -355,15 +355,16 @@ reached the server is spooled too, so a drained run reports the loss unless
 the drain resolves it.
 
 A spooled gap counts as **resolved** when the drain proves that nothing it
-counts is lost and that no other event of its stream was lost (#514). When
+counts is lost and that no other event was lost (#514). When
 the exporter spools an event whose batch failed, the stream's pending
 `exporter_failure` marker records that event's id. The marker is spooled
 without them; only once `close()` has spooled everything does the exporter
 add those ids (`resolves`, beside the event in the record and bound to its
-digest by `resolves_sha256`), and only to markers of streams where every
-event it handed to the spool was kept. An event `close()` or the worker fails
-to spool (a full disk, say) leaves its stream's markers unresolvable, and so
-does a failure to add the ids, so every failure errs towards sending the gap.
+digest by `resolves_sha256`), and only if every event it handed to the
+spool, in any run or stream, was kept. An event `close()` or the worker fails
+to spool (a full disk, say) leaves every marker the exporter spools
+unresolvable, and a failure to add the ids leaves that marker unresolvable,
+so every failure errs towards sending the gap.
 The drain resolves a marker, deleting it unsent and counting it in
 `SpoolStatus.resolved`, only if all of these hold:
 
@@ -374,8 +375,8 @@ The drain resolves a marker, deleting it unsent and counting it in
   batch does not count), before the drain reached the marker;
 - no record has since been lost without delivery. Before the spool deletes a
   record it did not deliver (corrupt, expired, or rejected by the server), it
-  strips `resolves` from every marker that record could belong to: all of
-  them for a corrupt or expired record, the stream's for a rejected one. If
+  strips `resolves` from every marker on disk, whatever run or stream the
+  record belongs to. If
   that cannot be written, the record is kept rather than deleted, so a later
   reader finds the loss again.
 

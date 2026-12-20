@@ -186,7 +186,7 @@ class Spool:
 
         ``resolves`` names, for a ``capture.gap`` marker, the event ids of the
         lost events it counts that are already in the spool. Give it only if
-        no other event of the marker's stream was lost without a gap; the
+        no other event, of any run or stream, was lost without a gap; the
         exporter stores markers without it and calls :meth:`mark_resolvable`
         once it knows that.
 
@@ -232,8 +232,8 @@ class Spool:
         """Let a drain resolve the gap marker ``event_id`` this spool stored once it delivers ``resolves``.
 
         The caller asserts that ``resolves`` are the spooled events the marker
-        counts and that no other event of its stream was lost. Written last,
-        after every event of the stream, so a failure here (a full disk, say)
+        counts and that no other event was lost. Written last, after every
+        event close() spooled, so a failure here (a full disk, say)
         leaves the marker to be sent. ``False`` means it was not marked.
         """
         path = self._stored_gaps.get(event_id)
@@ -345,9 +345,8 @@ class Spool:
         self._expired += len(expired)
         return len(expired)
 
-    def _revoke(self, *, exclude: frozenset[Path] = frozenset(),
-                stream: tuple[object, object] | None = None) -> bool:
-        """Strip ``resolves`` from every marker (of ``stream``) on disk; ``False`` if one stays."""
+    def _revoke(self, *, exclude: frozenset[Path] = frozenset()) -> bool:
+        """Strip ``resolves`` from every marker on disk; ``False`` if one stays."""
         revoked = True
         for path in self._records():
             if path in exclude:
@@ -355,10 +354,7 @@ class Spool:
             read = self._read(path)
             if read is None or not read[1]:
                 continue
-            event = read[0]
-            if stream is not None and (event.get("run_id"), event.get("stream_id")) != stream:
-                continue
-            revoked = self._rewrite(path, event, frozenset()) and revoked
+            revoked = self._rewrite(path, read[0], frozenset()) and revoked
         return revoked
 
     def recover(self) -> Iterator[tuple[Path, dict]]:
@@ -510,13 +506,12 @@ class Spool:
             except CaptureError:
                 return False
             if rejected:
-                # The server holds none of these events, so no marker of
-                # their stream may be resolved, in this drain or a later one.
-                if not self._revoke(stream=stream):
+                # The server holds none of these events, so no marker may be
+                # resolved, in any run or stream, in this drain or a later
+                # one, as for a corrupt or expired record.
+                if not self._revoke():
                     return False
-                revoked.add(stream)
-                for path in [path for path, key in keys.items() if key == stream]:
-                    resolves.pop(path, None)
+                resolves.clear()
             for path, _, _ in batch:
                 self.release(path)
             if rejected:
@@ -531,8 +526,6 @@ class Spool:
 
         recovered = list(self._recovered())
         resolves = {path: ids for path, _, ids in recovered if ids}
-        keys = {path: (event.get("run_id"), event.get("stream_id")) for path, event, _ in recovered}
-        revoked: set[tuple[object, object] | None] = set()
         records = self._renumber([(path, event) for path, event, _ in recovered], resolves)
         if records is None:
             return 0
@@ -542,7 +535,7 @@ class Spool:
             position += 1
             key = (event.get("run_id"), event.get("stream_id"))
             covered = resolves.get(path)
-            if covered and key not in revoked and _resolvable(event, covered):
+            if covered and _resolvable(event, covered):
                 # Learn the fate of the events it counts before deciding.
                 if not flush():
                     return accepted

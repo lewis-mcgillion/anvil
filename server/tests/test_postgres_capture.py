@@ -487,19 +487,21 @@ async def test_spool_drain_sends_each_stream_of_a_run_in_its_own_batch(
                  ("message.created", f"{name} 1"), ("run.completed", None)]
         for stream, name in ((first, "first"), (second, "second"))}
     assert all(numbers == list(range(len(numbers))) for numbers in sequences.values())
-    # Every event a gap marker counts was spooled, so a stream whose events
-    # the drain delivered has its gaps resolved rather than stored (#514).
-    assert gaps == {}
     if second_stream_known:
+        # Every event a gap marker counts was spooled, so a stream whose events
+        # the drain delivered has its gaps resolved rather than stored (#514).
+        assert gaps == {}
         assert (accepted, status.drained, status.rejected) == (8, 8, 0)
         assert status.resolved == spooled - 8
         assert stored == expected
     else:
-        assert (accepted, status.drained) == (len(rows), len(rows)) == (4, 4)
-        # Only the first stream's markers are resolved. The server rejects the
-        # unknown second stream's events, which makes its markers unresolvable,
-        # so they are sent and rejected too (#514).
-        assert status.resolved == markers[first]
+        # The server rejects the unknown second stream's events, which makes
+        # every marker the drain has not yet resolved unresolvable, in any
+        # stream: the second stream's are sent and rejected, and the first
+        # stream's that follow the rejection are stored (#514 re-review).
+        assert set(gaps) == {first}
+        assert status.resolved + gaps[first] == markers[first]
+        assert (accepted, status.drained) == (len(rows), len(rows)) == (4 + gaps[first],) * 2
         assert status.rejected == 4 + markers[second]
         assert stored == {first: expected[first]}
     assert status.records == 0
@@ -695,6 +697,94 @@ async def test_an_event_close_fails_to_spool_leaves_the_outage_gap_stored(
         capture_status = (await connection.execute(text(
             "SELECT capture_status FROM runs WHERE project_id = :project AND id = :run"),
             {"project": PROJECT, "run": UUID(run_id)})).scalar_one()
+    assert capture_status != "sealed_complete"
+    assert capture_status == "sealed_incomplete"
+
+
+@pytest.mark.asyncio
+async def test_an_event_another_stream_loses_at_close_leaves_the_outage_gap_stored(
+        engine, monkeypatch, tmp_path):
+    # Re-review of #514: close() failed to spool an event of stream T while
+    # stream S's outage gap was spooled. The drain resolved S's gap and
+    # renumbered T over its hole, so the run sealed complete without it.
+    capture = await _key(engine, ["capture:write"])
+    reader = await _key(engine, ["runs:read"])
+    monkeypatch.setenv("ANVIL_DATABASE_URL", os.environ["ANVIL_TEST_DATABASE_URL"])
+    monkeypatch.setenv("ANVIL_CURSOR_SECRET", CURSOR_SECRET.decode())
+    run_id, first = await create_run(engine, PROJECT, agent_name="gap-agent", adapter="x",
+                                     adapter_version="1", trace_id="0" * 32)
+    second = new_uuid7()
+    async with project_connection(engine, PROJECT) as connection:
+        await connection.execute(text("""
+            INSERT INTO run_streams(id, run_id, project_id, name)
+            VALUES (:stream, :run, :project, 'second')
+        """), {"stream": second, "run": run_id, "project": PROJECT})
+    directory = tmp_path / "spool"
+
+    def capture_and_close(endpoint):
+        transport = _OutageThenHold(HTTPTransport(endpoint, capture))
+        sdk = AnvilClient(project_id=str(PROJECT), transport=transport,
+                          redaction=RedactionPolicy(allow=("/content",)),
+                          exporter=ExporterConfig(request_timeout=60.0, max_attempts=1,
+                                                  max_retry_delay=0.05),
+                          spool=SpoolConfig(directory=directory))
+        original = sdk.spool.store
+
+        def store(event, **options):
+            if event["payload"].get("content") == "t-lost":
+                raise OSError(28, "No space left on device")
+            return original(event, **options)
+
+        sdk.spool.store = store
+        with sdk.run("gap-agent", run_id=str(run_id), stream_id=str(first)) as one, \
+                sdk.run("gap-agent", run_id=str(run_id), stream_id=str(second)) as two:
+            sdk.flush(timeout=10)
+            one.message("user", "outage")
+            deadline = time.monotonic() + 10
+            while sdk.spool.status.records < 2:
+                assert time.monotonic() < deadline, "outage and its gap marker not spooled"
+                time.sleep(0.005)
+            one.message("user", "hold")
+            assert transport.entered.wait(10)
+            for content in ("t-before", "t-lost", "t-after"):
+                two.message("user", content)
+        with pytest.raises(CaptureIncomplete):
+            sdk.close(timeout=0.3)
+        transport.release.set()
+        sdk._exporter._thread.join(10)
+
+    def drain(endpoint):
+        spool = Spool(SpoolConfig(directory=directory))
+        return spool.drain(HTTPTransport(endpoint, capture), project_id=str(PROJECT)), spool.status
+
+    with LiveServer(app) as endpoint:
+        await asyncio.to_thread(capture_and_close, endpoint)
+        accepted, status = await asyncio.to_thread(drain, endpoint)
+    assert (status.resolved, status.rejected, status.records) == (0, 0, 0)
+    app.state.engine = engine
+    app.state.cursor_secret = CURSOR_SECRET
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/v1/runs/{run_id}/events",
+                                    params={"project_id": str(PROJECT), "limit": 500},
+                                    headers={"Authorization": f"Bearer {reader}"})
+        assert response.status_code == 200, response.text
+        sealed = await client.post(f"/v1/projects/{PROJECT}/runs/{run_id}:seal",
+                                   params={"acknowledge_incomplete": "true"},
+                                   headers={"Authorization": f"Bearer {capture}"})
+    stored = response.json()["items"]
+    assert "t-lost" not in [item["payload"].get("content") for item in stored]
+    for stream in (first, second):
+        numbers = [item["sequence"] for item in stored if UUID(item["stream_id"]) == stream]
+        assert numbers == list(range(len(numbers)))
+    gaps = [item for item in stored if item["type"] == "capture.gap"]
+    assert gaps and all(gap["payload"]["reason"] == "exporter_failure" for gap in gaps)
+    assert first in {UUID(gap["stream_id"]) for gap in gaps}
+    assert sealed.status_code == 202, sealed.text
+    assert await process_seal(engine, PROJECT, UUID(sealed.json()["job_id"]))
+    async with project_connection(engine, PROJECT) as connection:
+        capture_status = (await connection.execute(text(
+            "SELECT capture_status FROM runs WHERE project_id = :project AND id = :run"),
+            {"project": PROJECT, "run": run_id})).scalar_one()
     assert capture_status != "sealed_complete"
     assert capture_status == "sealed_incomplete"
 
