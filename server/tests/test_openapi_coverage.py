@@ -239,3 +239,89 @@ def test_run_lists_take_the_published_checkpoint_label_filter():
     for path in ("/v1/runs", "/v1/projects/{project_id}/runs"):
         names = {p["name"] for p in runtime[path]["get"]["parameters"]}
         assert "checkpoint_label" in names, path
+
+
+#: Operations served without touching the database, so they never answer the
+#: database-timeout 503. ``liveness`` answers from the process alone;
+#: ``createProject`` only checks that a bearer credential is present, then
+#: answers 401 or 501 without opening a connection.
+SERVED_WITHOUT_DATABASE = frozenset({"liveness", "createProject"})
+
+#: Operations that already document their own, more specific 503: readiness
+#: answers ``not_ready`` for configuration and migration faults as well.
+OWN_NOT_READY = frozenset({"readiness"})
+
+
+def resolved_response(response):
+    if "$ref" in response:
+        return contract()["components"]["responses"][response["$ref"].rsplit("/", 1)[1]]
+    return response
+
+
+def test_the_database_timeout_response_is_one_shared_not_ready_problem():
+    shared = contract()["components"]["responses"]["DatabaseUnavailable"]
+    assert set(shared["content"]) == {"application/problem+json"}
+    problem = shared["content"]["application/problem+json"]
+    assert problem["schema"] == {"$ref": "#/components/schemas/Problem"}
+    assert problem["example"]["status"] == 503
+    assert problem["example"]["code"] == "not_ready"
+    assert problem["example"]["detail"] == "Database did not answer in time"
+    assert schema_errors("Problem", problem["example"]) == []
+
+
+def test_every_operation_that_reaches_the_database_declares_the_503():
+    names = {name for name, _, _, _ in operations()}
+    assert SERVED_WITHOUT_DATABASE | OWN_NOT_READY <= names  # the exemptions name real operations
+    undeclared = []
+    for name, _, method, operation in operations():
+        if name in SERVED_WITHOUT_DATABASE:
+            assert "503" not in operation["responses"], name
+            continue
+        declared = operation["responses"].get("503")
+        if name not in OWN_NOT_READY:
+            if declared != {"$ref": "#/components/responses/DatabaseUnavailable"}:
+                undeclared.append(name)
+            continue
+        content = resolved_response(declared)["content"]
+        assert content["application/problem+json"]["schema"] == {"$ref": "#/components/schemas/Problem"}
+    assert undeclared == []
+
+
+def test_the_served_database_timeout_body_matches_the_published_problem(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from fastapi.testclient import TestClient
+    from sqlalchemy.exc import OperationalError
+
+    class Canceled(Exception):
+        sqlstate = "57014"
+
+    def timed_out(*_args, **_kwargs):
+        raise OperationalError("SELECT", {}, Canceled("canceling statement due to statement timeout"))
+
+    class Engine:
+        @asynccontextmanager
+        async def connect(self):
+            timed_out()
+            yield
+
+        @asynccontextmanager
+        async def begin(self):
+            timed_out()
+            yield
+
+        async def dispose(self):
+            pass
+
+    monkeypatch.delenv("ANVIL_DATABASE_URL", raising=False)
+    project = "0199b167-0000-7000-8000-000000000011"
+    with TestClient(app, raise_server_exceptions=False) as client:
+        monkeypatch.setattr(app.state, "engine", Engine(), raising=False)
+        response = client.get("/v1/runs/0199b167-0000-7000-8000-000000000012",
+                              params={"project_id": project},
+                              headers={"Authorization": "Bearer anv_test_key"})
+    assert response.status_code == 503, response.text
+    assert response.headers["content-type"] == "application/problem+json"
+    body = response.json()
+    assert (body["code"], body["detail"]) == ("not_ready", "Database did not answer in time")
+    assert schema_errors("Problem", body) == []

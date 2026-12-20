@@ -746,6 +746,19 @@ answers at it even while the probe's connection is still closing. A
 deployment that needs the old unbounded behaviour sets the API settings to
 `0`. No wire format, schema or migration changes.
 
+## Declared database-timeout response
+
+`api/openapi.yaml` now declares the `503 not_ready` that the server has sent
+since #502 when the database cannot be reached or a statement runs past its
+time limit (#504). It is one shared response, `DatabaseUnavailable`, with the
+existing `Problem` schema, referenced by every operation that reaches the
+database. `liveness` and `createProject` never open a connection and do not
+declare it; `readiness` keeps its own `503 not_ready` declaration. This is
+additive: a newly declared response, with no new status or error code and no
+change to any status the server already sends. Clients generated from the
+contract, including the dashboard's types, now see the 503 as a declared
+`Problem` instead of an undeclared response.
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one
