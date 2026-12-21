@@ -34,7 +34,15 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
 from ..canonical import NormalizationPolicy, canonical_hash
-from .alignment import Alignment, InvocationGraph, align, build_graph
+from .alignment import (
+    Alignment,
+    InvocationGraph,
+    align,
+    build_graph,
+    by_path,
+    path_order,
+    rebase_descendants,
+)
 
 __all__ = [
     "DETECTION_VERSION",
@@ -259,7 +267,7 @@ def compare_graphs(
     findings: list[Finding] = []
 
     renames = _renames(alignment)
-    for identity, (left, right) in sorted(renames.items()):
+    for identity, (left, right) in by_path(renames):
         category = "changed_model" if left.kind == "model" else "changed_tool_name"
         findings.append(
             Finding(
@@ -275,9 +283,9 @@ def compare_graphs(
     # A rename moves the whole subtree, so every descendant arrives as missing
     # and extra too. Re-basing them under the recovered pair is an exact prefix
     # substitution, so the report shows the one change rather than the churn.
-    rebased, rebased_identities = _rebase_descendants(renames, baseline, candidate)
+    rebased, rebased_identities = rebase_descendants(renames, baseline, candidate)
     renamed |= rebased_identities
-    for identity, (left, right) in sorted(rebased.items()):
+    for identity, (left, right) in by_path(rebased):
         findings.extend(_pair_findings(policy, identity, left, right))
 
     for pair in alignment.pairs:
@@ -357,38 +365,6 @@ def _renames(alignment: Alignment) -> dict[tuple[str, ...], tuple[Any, Any]]:
             continue
         renames[left.identity] = (left, right)
     return renames
-
-
-def _rebase_descendants(
-    renames: Mapping[tuple[str, ...], tuple[Any, Any]],
-    baseline: InvocationGraph,
-    candidate: InvocationGraph,
-) -> tuple[dict[tuple[str, ...], tuple[Any, Any]], set[tuple[str, ...]]]:
-    """Pair the descendants of a renamed invocation with their counterparts.
-
-    Only exact matches are paired: the candidate must have an invocation whose
-    identity is the baseline identity with the old prefix replaced by the new
-    one. A descendant that also changed stays missing or extra, so a rename
-    cannot hide a second change underneath it.
-    """
-    by_identity = candidate.by_identity
-    paired: dict[tuple[str, ...], tuple[Any, Any]] = {}
-    consumed: set[tuple[str, ...]] = set()
-
-    for old_prefix, (_, new_invocation) in renames.items():
-        new_prefix = new_invocation.identity
-        for invocation in baseline.invocations:
-            identity = invocation.identity
-            if len(identity) <= len(old_prefix) or identity[: len(old_prefix)] != old_prefix:
-                continue
-            rebased_identity = new_prefix + identity[len(old_prefix) :]
-            counterpart = by_identity.get(rebased_identity)
-            if counterpart is None:
-                continue
-            paired[identity] = (invocation, counterpart)
-            consumed.add(identity)
-            consumed.add(rebased_identity)
-    return paired, consumed
 
 
 def _pair_findings(
@@ -606,12 +582,13 @@ def _ordered(findings: Iterable[Finding]) -> tuple[Finding, ...]:
         seen.add(key)
         deduplicated.append(finding)
 
+    rank = path_order(finding.identity for finding in deduplicated)
     return tuple(
         sorted(
             deduplicated,
             key=lambda finding: (
                 len(finding.identity),
-                finding.identity,
+                rank[finding.identity],
                 CATEGORIES.index(finding.category),
                 finding.detail,
             ),

@@ -436,13 +436,49 @@ class TestConfidence:
             assert not result.is_complete
 
 
-def chained_run(calls: int) -> list[dict]:
+def chained_run(calls: int, first: str = "step") -> list[dict]:
     """Sequential tool calls, each caused by the previous call's result."""
     run = Run()
     last = run.start()
     for number in range(calls):
-        last = run.tool("step", parents=(last,), arguments={"n": number}, result={"n": number})
+        name = first if number == 0 else "step"
+        last = run.tool(name, parents=(last,), arguments={"n": number}, result={"n": number})
     run.event("z", "run.completed", parents=(last,))
+    return run.events
+
+
+def agent_run(calls: int, model: str) -> list[dict]:
+    """A chain that alternates a model call and the tool call it asked for."""
+    run = Run()
+    last = run.start()
+    for number in range(calls):
+        if number % 2:
+            last = run.tool("lookup", parents=(last,), result={"n": number})
+            continue
+        invocation = f"model-{number}"
+        request = run.event(f"{invocation}-requested", "model.requested", parents=(last,),
+                            invocation=invocation, payload={"model": model, "request": {"n": number}})
+        last = run.event(f"{invocation}-completed", "model.completed", parents=(request,),
+                         invocation=invocation, payload={"model": model, "response": "call"})
+    run.event("z", "run.completed", parents=(last,))
+    return run.events
+
+
+def parallel_chains_run(chains: int, calls: int, root: str | None = None) -> list[dict]:
+    """Chains of calls that run side by side, with a different tool each.
+
+    The chains start at the run's start, or under one call named `root`, and
+    their calls interleave.
+    """
+    run = Run()
+    start = run.start()
+    if root is not None:
+        start = run.tool(root, parents=(start,))
+    last = [start] * chains
+    for number in range(calls):
+        for chain in range(chains):
+            last[chain] = run.tool(f"chain-{chain}", parents=(last[chain],), result={"n": number})
+    run.event("z", "run.completed", parents=tuple(last))
     return run.events
 
 
@@ -493,6 +529,66 @@ class TestChainDepth:
         # the larger chain is 4,000 calls deep.
         assert_linear_time(lambda runs: detect.compare(*runs),
                            lambda length: (chained_run(length // 250), chained_run(length // 250)))
+
+    def test_a_chain_renamed_near_its_root_is_compared_in_linear_time(self) -> None:
+        import sys
+        from pathlib import Path
+
+        from anvil_server.divergence import detect
+
+        sys.path.append(str(Path(__file__).resolve().parents[2] / "sdk" / "python" / "tests"))
+        from linear_time import assert_linear_time
+
+        # Renaming the first call moves the whole chain under a new path, so
+        # every call below it is paired by rebasing its path onto the new one.
+        assert_linear_time(lambda runs: detect.compare(*runs),
+                           lambda length: (chained_run(length // 250),
+                                           chained_run(length // 250, first="renamed")))
+
+    @pytest.mark.parametrize(
+        "runs",
+        [
+            pytest.param(lambda calls: (chained_run(calls), chained_run(calls, first="renamed")),
+                         id="a call near the root renamed"),
+            pytest.param(lambda calls: (agent_run(calls, "model-a"), agent_run(calls, "model-b")),
+                         id="every model call renamed"),
+            pytest.param(lambda calls: (parallel_chains_run(2, calls // 2),
+                                        parallel_chains_run(2, calls // 2)),
+                         id="two parallel chains"),
+            pytest.param(lambda calls: (parallel_chains_run(2, calls // 2, root="plan"),
+                                        parallel_chains_run(2, calls // 2, root="replan")),
+                         id="a renamed call above two parallel chains"),
+        ],
+    )
+    def test_paths_are_aligned_rebased_and_ordered_in_linear_time(self, runs) -> None:
+        import sys
+        from pathlib import Path
+
+        from anvil_server.divergence import detect
+
+        sys.path.append(str(Path(__file__).resolve().parents[2] / "sdk" / "python" / "tests"))
+        from linear_time import assert_linear_time
+
+        # Where every model call is renamed, the report holds a finding per call,
+        # each citing its whole path, so the report itself grows with the square
+        # of the depth. This times the work on paths alone: aligning, rebasing
+        # and ordering them.
+        def align_and_rebase(graphs: tuple[al.InvocationGraph, al.InvocationGraph]) -> None:
+            renames = detect._renames(al.align(*graphs))
+            rebased, _ = al.rebase_descendants(renames, *graphs)
+            al.by_path(renames), al.by_path(rebased)
+
+        # About 500 calls, then about 8,000.
+        assert_linear_time(align_and_rebase,
+                           lambda length: tuple(graph_of(run) for run in runs(length // 125)))
+
+    def test_paths_are_ranked_in_the_order_their_tuples_sort_in(self) -> None:
+        runs = [parallel_chains_run(3, 4, root="plan"), parallel_chains_run(2, 3), chained_run(5),
+                agent_run(5, "m"), baseline_run()]
+        identities = {invocation.identity for run in runs for invocation in graph_of(run).invocations}
+        identities |= {("tool:plan#0",), ("tool:zz#0", "tool:a#0"), ()}
+        rank = al.path_order(identities)
+        assert sorted(identities, key=lambda identity: rank[identity]) == sorted(identities, key=tuple)
 
     def test_an_identity_reads_compares_and_hashes_like_its_tuple(self) -> None:
         graph = graph_of(chained_run(3))

@@ -53,7 +53,10 @@ __all__ = [
     "Alignment",
     "build_graph",
     "align",
+    "by_path",
     "digest",
+    "path_order",
+    "rebase_descendants",
 ]
 
 ALIGNMENT_VERSION = "1"
@@ -111,29 +114,27 @@ class CausalPath:
     parent pointer plus one label, and each path is interned, so extending a
     path, hashing it and testing two paths for equality cost O(1) however deep
     the chain is. A tuple would copy and rehash the whole path at every level.
+    The tuple of labels is built only when something reads it, such as a
+    report listing the path, and is then kept.
     """
 
-    __slots__ = ("parent", "label", "_length", "_state", "_hash", "__weakref__")
+    __slots__ = ("parent", "label", "_length", "_state", "_hash", "_labels", "__weakref__")
 
     parent: CausalPath | None
     label: str | None
     _length: int
     _state: int
     _hash: int
+    _labels: tuple[str, ...] | None
 
     def __len__(self) -> int:
         return self._length
 
     def __iter__(self) -> Any:
-        labels: list[str] = []
-        node: CausalPath = self
-        while node.parent is not None:
-            labels.append(node.label)
-            node = node.parent
-        return reversed(labels)
+        return iter(self._tuple())
 
     def __getitem__(self, index: Any) -> Any:
-        return tuple(self)[index]
+        return self._tuple()[index]
 
     def __add__(self, labels: Any) -> CausalPath:
         if not isinstance(labels, (tuple, CausalPath)):
@@ -150,7 +151,7 @@ class CausalPath:
         if isinstance(other, CausalPath):
             return self is other
         if isinstance(other, tuple):
-            return len(other) == self._length and tuple(self) == other
+            return len(other) == self._length and self._tuple() == other
         return NotImplemented
 
     def __lt__(self, other: object) -> bool:
@@ -166,17 +167,17 @@ class CausalPath:
         return self._order(other) >= 0
 
     def __repr__(self) -> str:
-        return repr(tuple(self))
+        return repr(self._tuple())
 
     def __reduce__(self) -> tuple[Any, ...]:
-        return (_path_of, (tuple(self),))
+        return (_path_of, (self._tuple(),))
 
     def _order(self, other: object) -> int:
         """Compare as tuples do, walking up only to the common ancestor."""
         if not isinstance(other, CausalPath):
             if not isinstance(other, tuple):
                 raise TypeError(f"cannot order CausalPath and {type(other).__name__}")
-            mine = tuple(self)
+            mine = self._tuple()
             return (mine > other) - (mine < other)
         if self is other:
             return 0
@@ -190,6 +191,23 @@ class CausalPath:
         while left.parent is not right.parent:
             left, right = left.parent, right.parent
         return -1 if left.label < right.label else 1
+
+    def _tuple(self) -> tuple[str, ...]:
+        """The labels as a tuple, kept once read.
+
+        Reports list a path's labels, often for a path whose parent they have
+        just listed, so it extends the nearest ancestor already read.
+        """
+        labels = self._labels
+        if labels is None:
+            suffix: list[str] = []
+            node: CausalPath = self
+            while node._labels is None:
+                suffix.append(node.label)
+                node = node.parent
+            suffix.reverse()
+            labels = self._labels = node._labels + tuple(suffix)
+        return labels
 
     def _child(self, label: str) -> CausalPath:
         key = (self, label)
@@ -205,6 +223,7 @@ def _new_path(parent: CausalPath | None, label: str | None) -> CausalPath:
     path = object.__new__(CausalPath)
     path.parent = parent
     path.label = label
+    path._labels = () if parent is None else None
     if parent is None:
         path._length, path._state = 0, _PRIME_5
     else:
@@ -229,6 +248,89 @@ _INTERNED: weakref.WeakValueDictionary[tuple[CausalPath, str], CausalPath] = (
     weakref.WeakValueDictionary()
 )
 _ROOT = _new_path(None, None)
+
+
+def _as_path(identity: CausalPath | tuple[str, ...]) -> CausalPath:
+    return identity if isinstance(identity, CausalPath) else _path_of(tuple(identity))
+
+
+def path_order(identities: Iterable[CausalPath | tuple[str, ...]]) -> dict[CausalPath, int]:
+    """Rank paths in the order their tuples sort in.
+
+    Ordering two paths that split near the root would walk both up from their
+    leaves, so sorting deep parallel branches by path is quadratic. This ranks
+    every path in one preorder walk of the paths and their ancestors instead,
+    with siblings in label order, which is tuple order: a prefix comes before
+    its extensions, and paths that split compare by the labels where they do.
+    """
+    children: defaultdict[CausalPath, list[CausalPath]] = defaultdict(list)
+    seen = {_ROOT}
+    for identity in identities:
+        node = _as_path(identity)
+        while node not in seen:
+            seen.add(node)
+            children[node.parent].append(node)
+            node = node.parent
+    rank: dict[CausalPath, int] = {}
+    stack = [_ROOT]
+    while stack:
+        node = stack.pop()
+        rank[node] = len(rank)
+        stack.extend(sorted(children.get(node, ()), key=lambda child: child.label, reverse=True))
+    return rank
+
+
+def by_path(pairs: Mapping[Any, Any]) -> list[tuple[Any, Any]]:
+    """The items of a map keyed by identity, in identity order."""
+    rank = path_order(pairs)
+    return sorted(pairs.items(), key=lambda item: rank[item[0]])
+
+
+def rebase_descendants(
+    renames: Mapping[Any, tuple[Any, Any]],
+    baseline: InvocationGraph,
+    candidate: InvocationGraph,
+) -> tuple[dict[Any, tuple[Any, Any]], set[Any]]:
+    """Pair the descendants of a renamed invocation with their counterparts.
+
+    Only exact matches are paired: the candidate must have an invocation whose
+    identity is the baseline identity with the old prefix replaced by the new
+    one. A descendant that also changed stays missing or extra, so a rename
+    cannot hide a second change underneath it.
+
+    A descendant's rebased path is its parent's rebased path plus its own
+    label, so each baseline path is rebased once, from its parent's result.
+    """
+    by_identity = candidate.by_identity
+    # Each path's rebased path, or None where no renamed call is above it.
+    rebased: dict[CausalPath, CausalPath | None] = {_ROOT: None}
+    for old, (_, new_invocation) in renames.items():
+        rebased[_as_path(old)] = _as_path(new_invocation.identity)
+    paired: dict[Any, tuple[Any, Any]] = {}
+    consumed: set[Any] = set()
+
+    for invocation in baseline.invocations:
+        identity = invocation.identity
+        if identity in renames:
+            continue
+        unresolved: list[CausalPath] = []
+        node = _as_path(identity)
+        while node not in rebased:
+            unresolved.append(node)
+            node = node.parent
+        target = rebased[node]
+        for node in reversed(unresolved):
+            target = None if target is None else target._child(node.label)
+            rebased[node] = target
+        if target is None:
+            continue
+        counterpart = by_identity.get(target)
+        if counterpart is None:
+            continue
+        paired[identity] = (invocation, counterpart)
+        consumed.add(identity)
+        consumed.add(target)
+    return paired, consumed
 
 
 @dataclass(frozen=True)
@@ -646,10 +748,9 @@ def align(baseline: InvocationGraph, candidate: InvocationGraph) -> Alignment:
     candidate_by_identity = candidate.by_identity
 
     pairs: list[AlignedPair] = []
-    identities = sorted(
-        set(baseline_by_identity) | set(candidate_by_identity),
-        key=lambda identity: (len(identity), identity),
-    )
+    identities = set(baseline_by_identity) | set(candidate_by_identity)
+    rank = path_order(identities)
+    identities = sorted(identities, key=lambda identity: (len(identity), rank[identity]))
 
     for identity in identities:
         left = baseline_by_identity.get(identity)
