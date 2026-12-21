@@ -9,8 +9,8 @@ must be supplied as an independent infrastructure status, not converted to pass.
 
 ## Dependencies and scope
 
-This package depends on the shared `anvil_server.canonical` implementation from
-commit `e188862` and on the existing local `anvil-schema` package in `sdk/python`.
+This package depends on the shared `anvil_server.canonical` implementation
+(`server/anvil_server/canonical.py`) and on the existing local `anvil-schema` package in `sdk/python`.
 No third-party canonicalization library is needed. The server package declares that dependency, and repository CI installs the
 local SDK distribution before the server so its frozen schemas are available.
 
@@ -134,10 +134,11 @@ suite. Invalid/refused judge responses must be mapped by the judge adapter to
 
 ## Checks
 
-From `server/`, with the shared canonical dependency available:
+`scripts/verify.sh` runs these tests with the rest of the suite. To run only
+them from the repository root, after `verify.sh` has created `.venv`:
 
 ```sh
-PYTHONPATH=.:../sdk/python /tmp/anvilvenv/bin/python -m pytest -q tests/test_divergence.py
+PYTHONPATH=sdk/python .venv/bin/python -m pytest -q server/tests/test_divergence*.py
 ```
 
 The tests cover single-mutation categories, IDs/timestamps/order invariance,

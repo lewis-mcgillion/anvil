@@ -6,6 +6,7 @@ import secrets
 import time
 import threading
 import uuid
+import weakref
 from datetime import datetime, timezone
 from typing import Literal, TypedDict, Union
 
@@ -33,11 +34,16 @@ class Event(TypedDict):
     payload: dict[str, JSON]
 
 
+#: Every live sequence, so a forked child can replace a lock another thread held at the fork.
+_SEQUENCES: weakref.WeakSet[Sequence] = weakref.WeakSet()
+
+
 class Sequence:
     def __init__(self) -> None:
         self._value = 0
         self._export_value = 0
         self._lock = threading.Lock()
+        _SEQUENCES.add(self)
 
     def next(self) -> int:
         with self._lock:

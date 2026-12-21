@@ -8,13 +8,19 @@ secret itself appearing somewhere, which is the failure that actually matters.
 from __future__ import annotations
 
 import json
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
 from uuid import UUID
 
 import pytest
 
 from anvil_server.events import Event, apply_policy
 from anvil_server.policy import MARKER, PolicyError, enforce
+
+# The linear-time guard is shared with the SDK's copy of these tests.
+sys.path.append(str(Path(__file__).resolve().parents[2] / "sdk" / "python" / "tests"))
+from linear_time import assert_linear_time, repeated  # noqa: E402
 
 CANARY = "sk-canary0123456789abcdefghij"
 RUN = UUID("0199b167-0000-7000-8000-000000000021")
@@ -26,6 +32,10 @@ def event(payload, *, event_type="tool.requested", replay_safe=True):
                  run_id=RUN, stream_id=STREAM, sequence=0, type=event_type,
                  occurred_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
                  payload=payload, replay_safe=replay_safe)
+
+
+def scan(text):
+    enforce("tool.requested", {"text": text})
 
 
 class TestCredentialKeys:
@@ -268,12 +278,12 @@ class TestPrivateKeyBlocks:
     HEADER = "-----BEGIN PRIVATE KEY-----"
 
     def test_repeated_unterminated_headers_are_scanned_in_linear_time(self):
-        import time
+        def scan_content(text):
+            enforce("message.created", {"role": "user", "content": text})
 
+        assert_linear_time(scan_content, repeated("", self.HEADER))
         content = self.HEADER * (200 * 1024 // len(self.HEADER))
-        started = time.perf_counter()
         result, redacted = enforce("message.created", {"role": "user", "content": content})
-        assert time.perf_counter() - started < 1.0
         assert result["content"] == content and redacted == []
 
     def test_a_complete_block_inside_prose_is_redacted(self):
@@ -371,20 +381,18 @@ class TestDocumentedCredentialShapes:
         result, redacted = enforce("tool.requested", payload)
         assert result == payload and redacted == []
 
-    @pytest.mark.parametrize("value", [
-        "a_secret_" * 100_000,
-        "https://" + "a" * 100_000,
-        "x" + ":" * 100_000,
-        '"' + 'password"' * 50_000,
-        "a=" * 100_000,
-        "/" * 100_000 + "a",
+    @pytest.mark.parametrize("prefix, unit, suffix", [
+        ("", "a_secret_", ""),
+        ("https://", "a", ""),
+        ("x", ":", ""),
+        ('"', 'password"', ""),
+        ("", "a=", ""),
+        ("", "/", "a"),
     ])
-    def test_adversarial_strings_are_scanned_in_linear_time(self, value):
-        import time
-
-        started = time.perf_counter()
+    def test_adversarial_strings_are_scanned_in_linear_time(self, prefix, unit, suffix):
+        assert_linear_time(scan, repeated(prefix, unit, suffix))
+        value = prefix + unit * 50_000 + suffix
         result, _ = enforce("tool.requested", {"text": value})
-        assert time.perf_counter() - started < 2.0
         if "=" not in value and ":" not in value:
             assert result["text"] == value
 
@@ -490,30 +498,26 @@ class TestMoreCredentialShapes:
         result, redacted = enforce("tool.requested", {"config": text})
         assert result["config"] == text and redacted == []
 
-    @pytest.mark.parametrize("value", [
-        'a="' * 70_000,
-        "a='" * 70_000,
-        'password="' + "a" * 200_000,
-        'password="' * 20_000,
-        "x" + "a" * 200_000 + "password=",
-        "password: |\n" * 20_000,
-        "password: |\n" + "  a\n" * 50_000,
-        "  password: |\n" * 15_000,
-        "".join(" " * (i % 60) + "password: |\n" for i in range(5_000)),
-        ("password: |\n" + "\n" * 50) * 3_000,
-        "a=\" a=' " * 25_000,
-        'password="\\' * 20_000,
-        " " * 200_000 + "password: |",
-        "authorization: Basic " * 10_000,
-        "Authorization: Basic " + "A" * 200_000,
-        "a" * 200_000 + "token=abcdefgh",
+    @pytest.mark.parametrize("prefix, unit, suffix", [
+        ("", 'a="', ""),
+        ("", "a='", ""),
+        ('password="', "a", ""),
+        ("", 'password="', ""),
+        ("x", "a", "password="),
+        ("", "password: |\n", ""),
+        ("password: |\n", "  a\n", ""),
+        ("", "  password: |\n", ""),
+        ("", "".join(" " * (i % 60) + "password: |\n" for i in range(60)), ""),
+        ("", "password: |\n" + "\n" * 50, ""),
+        ("", "a=\" a=' ", ""),
+        ("", 'password="\\', ""),
+        ("", " ", "password: |"),
+        ("", "authorization: Basic ", ""),
+        ("Authorization: Basic ", "A", ""),
+        ("", "a", "token=abcdefgh"),
     ])
-    def test_new_shapes_are_scanned_in_linear_time(self, value):
-        import time
-
-        started = time.perf_counter()
-        enforce("tool.requested", {"text": value})
-        assert time.perf_counter() - started < 2.0
+    def test_new_shapes_are_scanned_in_linear_time(self, prefix, unit, suffix):
+        assert_linear_time(scan, repeated(prefix, unit, suffix))
 
 
 class TestCredentialShapeBoundaries:
@@ -597,19 +601,15 @@ class TestCredentialShapeBoundaries:
         result, _ = enforce("tool.requested", {"log": "Authorization: Basic\tdXNlcjpwYXNz\nX: y"})
         assert result["log"] == f"Authorization: Basic\t{MARKER}\nX: y"
 
-    @pytest.mark.parametrize("value", [
-        "  - password: |\n" * 15_000,
-        "- password: |\n" + "    a\n" * 50_000,
-        "".join(" " * (i % 60) + "- password: |\n" for i in range(5_000)),
-        "authorization: Basic\n" * 10_000,
-        "password: |\n" + "  " + " " * 60 + "a\n" * 50_000,
+    @pytest.mark.parametrize("prefix, unit, suffix", [
+        ("", "  - password: |\n", ""),
+        ("- password: |\n", "    a\n", ""),
+        ("", "".join(" " * (i % 60) + "- password: |\n" for i in range(60)), ""),
+        ("", "authorization: Basic\n", ""),
+        ("password: |\n" + "  " + " " * 60, "a\n", ""),
     ])
-    def test_boundary_shapes_are_scanned_in_linear_time(self, value):
-        import time
-
-        started = time.perf_counter()
-        enforce("tool.requested", {"text": value})
-        assert time.perf_counter() - started < 2.0
+    def test_boundary_shapes_are_scanned_in_linear_time(self, prefix, unit, suffix):
+        assert_linear_time(scan, repeated(prefix, unit, suffix))
 
 
 class TestShieldedCredentials:
@@ -683,50 +683,32 @@ class TestShieldedCredentials:
         result, _ = enforce("tool.requested", {"url": text})
         assert result["url"] == f"https://oauth2accesstoken:{MARKER}@gcr.io/v2/x"
 
-    @pytest.mark.parametrize("value", [
-        "https://h/p?" + "a=b&" * 100_000,
-        "?" + "access_token=SECRETVALUE123&" * 20_000,
-        "x=" + "y=" * 100_000 + "z",
-        "x=y=" * 50_000,
-        "a:" * 100_000,
-        "https://h/p?" + "abcdefgh=" * 50_000,
-        "password=" + "a&" * 100_000,
-        "password=" + ("&" + "a" * 127) * 2_000,
-        "password=abcdefgh" + "&" * 200_000,
-        "token=" + "&a" * 100_000 + "=",
-        "x=" + "&" + "a" * 200_000 + "=",
-        "a=" + "/b=" * 70_000,
-        "a=b " * 50_000,
-        "e:?token=ab&" * 50_000,
-        "://token:ab@" * 50_000,
-        "x:#password=" * 50_000,
+    @pytest.mark.parametrize("prefix, unit, suffix", [
+        ("https://h/p?", "a=b&", ""),
+        ("?", "access_token=SECRETVALUE123&", ""),
+        ("x=", "y=", "z"),
+        ("", "x=y=", ""),
+        ("", "a:", ""),
+        ("https://h/p?", "abcdefgh=", ""),
+        ("password=", "a&", ""),
+        ("password=", "&" + "a" * 127, ""),
+        ("password=abcdefgh", "&", ""),
+        ("token=", "&a", "="),
+        ("x=" + "&", "a", "="),
+        ("a=", "/b=", ""),
+        ("", "a=b ", ""),
+        ("", "e:?token=ab&", ""),
+        ("", "://token:ab@", ""),
+        ("", "x:#password=", ""),
     ])
-    def test_query_strings_and_chains_are_scanned_in_linear_time(self, value):
-        import time
-
-        started = time.perf_counter()
-        enforce("tool.requested", {"text": value})
-        assert time.perf_counter() - started < 2.0
+    def test_query_strings_and_chains_are_scanned_in_linear_time(self, prefix, unit, suffix):
+        assert_linear_time(scan, repeated(prefix, unit, suffix))
 
     @pytest.mark.parametrize("unit", [
         "a=b&", "x=y=", "access_token=SECRETVALUE123&", "q=tokenizer&", "e:p=",
     ])
     def test_scan_time_scales_linearly_with_input_length(self, unit):
-        import time
-
-        def best_of_three(repeats):
-            text = unit * repeats
-            timings = []
-            for _ in range(3):
-                started = time.perf_counter()
-                enforce("tool.requested", {"text": text})
-                timings.append(time.perf_counter() - started)
-            return min(timings)
-
-        small, large = best_of_three(5_000), best_of_three(40_000)
-        # Eight times the input; quadratic work would take about 64 times as
-        # long. The slack absorbs timer noise on a busy machine.
-        assert large < small * 24 + 0.05
+        assert_linear_time(scan, repeated("", unit))
 
 
 class TestRedactionKeepsEverythingMainRedacted:
@@ -845,31 +827,27 @@ class TestCommandAndReprCredentials:
         result, redacted = enforce("message.created", {"role": "user", "content": text})
         assert result["content"] == text and redacted == []
 
-    @pytest.mark.parametrize("value", [
-        "curl -u " * 125_000,
-        "curl " * 200_000,
-        "curl -u a:" + "b" * 1_000_000,
-        "curl -u 'a:" + "b" * 1_000_000,
-        "curl " + "-u " * 330_000,
-        "curl \\\n" * 140_000,
-        "curl " + "x " * 500_000 + "-u a:bcdefgh",
-        "MYSQL_PWD=" * 100_000,
-        "'password': '" * 75_000,
-        "'a': '" * 170_000,
-        "'password': '" + "a" * 1_000_000,
-        '\\"password\\": \\"' * 55_000,
-        '\\"a\\": \\"' * 100_000,
-        '\\"password\\": \\"' + "\\x" * 500_000,
-        'headers["Authorization"] = "Basic ' * 28_000,
-        '["authorization"]' * 60_000,
-        '["Authorization"] = "Basic ' + "A" * 1_000_000,
+    @pytest.mark.parametrize("prefix, unit, suffix", [
+        ("", "curl -u ", ""),
+        ("", "curl ", ""),
+        ("curl -u a:", "b", ""),
+        ("curl -u 'a:", "b", ""),
+        ("curl ", "-u ", ""),
+        ("", "curl \\\n", ""),
+        ("curl ", "x ", "-u a:bcdefgh"),
+        ("", "MYSQL_PWD=", ""),
+        ("", "'password': '", ""),
+        ("", "'a': '", ""),
+        ("'password': '", "a", ""),
+        ("", '\\"password\\": \\"', ""),
+        ("", '\\"a\\": \\"', ""),
+        ('\\"password\\": \\"', "\\x", ""),
+        ("", 'headers["Authorization"] = "Basic ', ""),
+        ("", '["authorization"]', ""),
+        ('["Authorization"] = "Basic ', "A", ""),
     ])
-    def test_new_rules_are_scanned_in_linear_time(self, value):
-        import time
-
-        started = time.perf_counter()
-        enforce("tool.requested", {"text": value})
-        assert time.perf_counter() - started < 2.0
+    def test_new_rules_are_scanned_in_linear_time(self, prefix, unit, suffix):
+        assert_linear_time(scan, repeated(prefix, unit, suffix))
 
 
 class TestCurlCommandScope:
@@ -1086,36 +1064,35 @@ class TestCurlCommandScope:
         result, _ = enforce("message.created", {"role": "user", "content": text})
         assert result["content"] == "curl -u 'admin:" + MARKER + "b" * 904 + f" -u admin:{MARKER}"
 
-    @pytest.mark.parametrize("value", [
-        "curl '" * 170_000,
-        'curl "' * 170_000,
-        "curl " * 200_000,
-        "curl -u '" * 110_000,
-        "curl -sSu " * 100_000,
-        "curl " + "\\\n" * 330_000,
-        "curl " + "'a b' " * 170_000 + "-u a:bcdefgh",
-        "curl -u a:'" + "b" * 1_000_000,
-        "curl ." + " " * 1_000_000,
-        "curl " + ". " * 500_000,
-        "curl " + "\\" * 1_000_000,
-        "curl\n" * 200_000,
-        "curl \\\n" * 140_000,
-        "curl " + "-u " * 330_000,
-        "curl " + "-u '" * 250_000,
-        "curl -u " + "\\\n " * 330_000,
-        "curl -u " + "'a'" * 330_000,
-        "curl -u 'a:" + "b" * 1_000_000 + "\n" + "-u a:b " * 100_000,
-        "curl -u \"" + "\\\"" * 500_000,
-        "-u a:bcdefgh " * 70_000,
-        "curl -" + "s" * 1_000_000,
-        "curl " + "-u a:bcdefgh " * 70_000,
+    @pytest.mark.parametrize("prefix, unit, suffix", [
+        ("", "curl '", ""),
+        ("", 'curl "', ""),
+        ("", "curl ", ""),
+        ("", "curl -u '", ""),
+        ("", "curl -sSu ", ""),
+        ("curl ", "\\\n", ""),
+        ("curl ", "'a b' ", "-u a:bcdefgh"),
+        ("curl -u a:'", "b", ""),
+        ("curl .", " ", ""),
+        ("curl ", ". ", ""),
+        ("curl ", "\\", ""),
+        ("", "curl\n", ""),
+        ("", "curl \\\n", ""),
+        ("curl ", "-u ", ""),
+        ("curl ", "-u '", ""),
+        ("curl -u ", "\\\n ", ""),
+        ("curl -u ", "'a'", ""),
+        ("curl -u \"", "\\\"", ""),
+        ("", "-u a:bcdefgh ", ""),
+        ("curl -", "s", ""),
+        ("curl ", "-u a:bcdefgh ", ""),
     ])
-    def test_the_command_scan_is_linear(self, value):
-        import time
+    def test_the_command_scan_is_linear(self, prefix, unit, suffix):
+        assert_linear_time(scan, repeated(prefix, unit, suffix))
 
-        started = time.perf_counter()
-        enforce("tool.requested", {"text": value})
-        assert time.perf_counter() - started < 2.0
+    def test_an_unclosed_quote_before_many_user_flags_is_scanned_in_linear_time(self):
+        assert_linear_time(scan, lambda length: ("curl -u 'a:" + "b" * (length // 2) + "\n"
+                                                 + "-u a:b " * (length // 14)))
 
 
 class TestDoubledQuotesAndNestedAssignments:
@@ -1174,50 +1151,32 @@ class TestDoubledQuotesAndNestedAssignments:
         result, redacted = enforce("message.created", {"role": "user", "content": text})
         assert result["content"] == text and redacted == []
 
-    @pytest.mark.parametrize("value", [
-        "password: '" + "''" * 500_000,
-        "password: '" + "''" * 500_000 + "'",
-        "''" * 500_000,
-        "'''" * 340_000,
-        "'password': '" + "''" * 500_000,
-        "password: 'x''" * 75_000,
-        "a: 'x''y: '''" * 80_000,
-        "a='b: c='" * 110_000,
-        "a='api_key: c='" * 70_000,
-        "api_key: " + "c=" * 500_000 + "'",
-        "api_key: c='" * 85_000,
-        "api_key: token: '" * 60_000,
-        "password: 'abcdefg" * 60_000,
-        "curl -u " + "\\" * 1_000_000,
-        "curl " + ("-u " + "\\" * 40) * 23_000,
-        "curl -u " + "\\" * 1_000_000 + "n a:bcdefgh",
+    @pytest.mark.parametrize("prefix, unit, suffix", [
+        ("password: '", "''", ""),
+        ("password: '", "''", "'"),
+        ("", "''", ""),
+        ("", "'''", ""),
+        ("'password': '", "''", ""),
+        ("", "password: 'x''", ""),
+        ("", "a: 'x''y: '''", ""),
+        ("", "a='b: c='", ""),
+        ("", "a='api_key: c='", ""),
+        ("api_key: ", "c=", "'"),
+        ("", "api_key: c='", ""),
+        ("", "api_key: token: '", ""),
+        ("", "password: 'abcdefg", ""),
+        ("curl -u ", "\\", ""),
+        ("curl ", "-u " + "\\" * 40, ""),
+        ("curl -u ", "\\", "n a:bcdefgh"),
     ])
-    def test_the_changed_rules_are_scanned_in_linear_time(self, value):
-        import time
-
-        started = time.perf_counter()
-        enforce("tool.requested", {"text": value})
-        assert time.perf_counter() - started < 2.0
+    def test_the_changed_rules_are_scanned_in_linear_time(self, prefix, unit, suffix):
+        assert_linear_time(scan, repeated(prefix, unit, suffix))
 
     @pytest.mark.parametrize("unit", [
         "''", "a='b: c='", "a: 'x''y: '''", "api_key: c='", "password: 'x''", "-u \\\\\\",
     ])
     def test_scan_time_scales_linearly_with_input_length(self, unit):
-        import time
-
-        def best_of_three(length):
-            text = "curl " + unit * (length // len(unit))
-            timings = []
-            for _ in range(3):
-                started = time.perf_counter()
-                enforce("tool.requested", {"text": text})
-                timings.append(time.perf_counter() - started)
-            return min(timings)
-
-        small, large = best_of_three(125_000), best_of_three(1_000_000)
-        # Eight times the input; quadratic work would take about 64 times as
-        # long. The slack absorbs timer noise on a busy machine.
-        assert large < small * 24 + 0.05
+        assert_linear_time(scan, repeated("curl ", unit))
 
 
 class TestDoubledQuotesKeepEverythingMainRedacted:
@@ -1400,37 +1359,11 @@ class TestTheSecondStageOnlyAddsRedactions:
         "a='api_key: token='abcdef' ", "[REDACTED]'x", "api_key: token='a''b",
     ])
     def test_the_second_stage_is_linear(self, unit):
-        import time
-
-        def best_of_two(length):
-            text = unit * (length // len(unit))
-            timings = []
-            for _ in range(2):
-                started = time.perf_counter()
-                enforce("tool.requested", {"text": text})
-                timings.append(time.perf_counter() - started)
-            return min(timings)
-
-        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
-        # Twice the input; quadratic work would take about 4 times as long.
-        assert one < 2.0 and two < one * 3 + 0.05
+        assert_linear_time(scan, repeated("", unit))
 
     @pytest.mark.parametrize("unit", ["'n': 'abcdef'', ", "'n': '''", "'n': 'abcdefgh', "])
     def test_the_dict_repr_scan_is_linear(self, unit):
-        import time
-
-        def best_of_two(length):
-            text = unit * (length // len(unit))
-            timings = []
-            for _ in range(2):
-                started = time.perf_counter()
-                enforce("tool.requested", {"text": text})
-                timings.append(time.perf_counter() - started)
-            return min(timings)
-
-        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
-        # Twice the input; quadratic work would take about 4 times as long.
-        assert one < 2.0 and two < one * 3 + 0.05
+        assert_linear_time(scan, repeated("", unit))
 
 
 class TestNestedValuesAreFollowedThroughTheOtherRules:
@@ -1511,20 +1444,7 @@ class TestNestedValuesAreFollowedThroughTheOtherRules:
         "api_key: c=c=c='",
     ])
     def test_finding_and_following_nested_values_is_linear(self, unit):
-        import time
-
-        def best_of_two(length):
-            text = unit * (length // len(unit))
-            timings = []
-            for _ in range(2):
-                started = time.perf_counter()
-                enforce("tool.requested", {"text": text})
-                timings.append(time.perf_counter() - started)
-            return min(timings)
-
-        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
-        # Twice the input; quadratic work would take about 4 times as long.
-        assert one < 2.0 and two < one * 3 + 0.05
+        assert_linear_time(scan, repeated("", unit))
 
 
 class TestEscapedQuotesEncodedBreaksAndArgvLists:
@@ -1617,30 +1537,26 @@ class TestEscapedQuotesEncodedBreaksAndArgvLists:
         result, redacted = enforce("message.created", {"role": "user", "content": text})
         assert result["content"] == text and redacted == []
 
-    @pytest.mark.parametrize("value", [
-        'password: "' + '\\"' * 500_000,
-        'password: "' + '\\"' * 500_000 + '"',
-        "password: '" + "a'" * 500_000,
-        "password: 'it's " + "x'" * 500_000,
-        "password: 'ab'" * 100_000,
-        "\x1b[32mcurl " * 140_000,
-        "\x1b[32m" * 200_000 + "curl -u a:bcdefgh",
-        "\\u000acurl -u " * 80_000,
-        "\\u000a" * 170_000 + "password=abcdefgh",
-        '["curl",\n' * 120_000,
-        '["curl",\n "-u",\n "' * 60_000,
-        "- curl\n" * 120_000,
-        "- curl\n- -u\n- " * 80_000,
-        '{"a": "token=x=", ' * 60_000,
-        "\\napi_key=" * 100_000,
-        "\\ntokenizer: x " * 70_000,
+    @pytest.mark.parametrize("prefix, unit, suffix", [
+        ('password: "', '\\"', ""),
+        ('password: "', '\\"', '"'),
+        ("password: '", "a'", ""),
+        ("password: 'it's ", "x'", ""),
+        ("", "password: 'ab'", ""),
+        ("", "\x1b[32mcurl ", ""),
+        ("", "\x1b[32m", "curl -u a:bcdefgh"),
+        ("", "\\u000acurl -u ", ""),
+        ("", "\\u000a", "password=abcdefgh"),
+        ("", '["curl",\n', ""),
+        ("", '["curl",\n "-u",\n "', ""),
+        ("", "- curl\n", ""),
+        ("", "- curl\n- -u\n- ", ""),
+        ("", '{"a": "token=x=", ', ""),
+        ("", "\\napi_key=", ""),
+        ("", "\\ntokenizer: x ", ""),
     ])
-    def test_the_new_readings_are_scanned_in_linear_time(self, value):
-        import time
-
-        started = time.perf_counter()
-        enforce("tool.requested", {"text": value})
-        assert time.perf_counter() - started < 2.0
+    def test_the_new_readings_are_scanned_in_linear_time(self, prefix, unit, suffix):
+        assert_linear_time(scan, repeated(prefix, unit, suffix))
 
     @pytest.mark.parametrize("unit", [
         '\\"', "password: \"a\\\"b", "'", "password: 'it's ", "password='ab'c ",
@@ -1648,20 +1564,7 @@ class TestEscapedQuotesEncodedBreaksAndArgvLists:
         "- curl\n- -u\n", '{"a": "token=x=", ', "\\napi_key=",
     ])
     def test_scan_time_scales_linearly_with_input_length(self, unit):
-        import time
-
-        def best_of_two(length):
-            text = "password: " + unit * (length // len(unit))
-            timings = []
-            for _ in range(2):
-                started = time.perf_counter()
-                enforce("tool.requested", {"text": text})
-                timings.append(time.perf_counter() - started)
-            return min(timings)
-
-        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
-        # Twice the input; quadratic work would take about 4 times as long.
-        assert one < 2.0 and two < one * 3 + 0.05
+        assert_linear_time(scan, repeated("password: ", unit))
 
 
 ARGV_LIST_CLOSING_CASES = [
@@ -1704,20 +1607,7 @@ class TestAJsonArgvListRunsToTheBracketThatClosesIt:
     ], ids=["bracket-strings", "short-args-open", "short-args-closed", "bare-brackets",
             "failed-scans", "escaped-brackets"])
     def test_the_closing_bracket_is_found_in_linear_time(self, prefix, unit, suffix):
-        import time
-
-        def best_of_two(length):
-            text = prefix + unit * (length // len(unit)) + suffix
-            timings = []
-            for _ in range(2):
-                started = time.perf_counter()
-                enforce("tool.requested", {"text": text})
-                timings.append(time.perf_counter() - started)
-            return min(timings)
-
-        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
-        # Twice the input; quadratic work would take about 4 times as long.
-        assert one < 2.0 and two < one * 3 + 0.05
+        assert_linear_time(scan, repeated(prefix, unit, suffix))
 
 
 class TestFlowListsAndEscapedQuotesInReprs:
@@ -1793,20 +1683,7 @@ class TestFlowListsAndEscapedQuotesInReprs:
             "flow-single-quoted", "flow-escaped-quotes", "flow-curl-items", "repr-escaped-dq",
             "repr-values", "repr-innocent"])
     def test_scan_time_scales_linearly_with_input_length(self, prefix, unit, suffix):
-        import time
-
-        def best_of_two(length):
-            text = prefix + unit * (length // len(unit)) + suffix
-            timings = []
-            for _ in range(2):
-                started = time.perf_counter()
-                enforce("tool.requested", {"text": text})
-                timings.append(time.perf_counter() - started)
-            return min(timings)
-
-        one, two = best_of_two(1_000_000), best_of_two(2_000_000)
-        # Twice the input; quadratic work would take about 4 times as long.
-        assert one < 2.0 and two < one * 3 + 0.05
+        assert_linear_time(scan, repeated(prefix, unit, suffix))
 
 
 class TestAMarkerDoesNotMoveWhereAJsonArgvListEnds:
@@ -1921,17 +1798,4 @@ class TestPrefixedStringLiterals:
             "json-escaped-pairs", "encoded-break", "ansi-code", "encoded-open",
             "escaped-value-holds-a-credential", "escaped-long-open"])
     def test_scan_time_scales_linearly_with_input_length(self, unit):
-        import time
-
-        def best_of_two(length):
-            text = unit * (length // len(unit))
-            timings = []
-            for _ in range(2):
-                started = time.perf_counter()
-                enforce("tool.result", {"text": text})
-                timings.append(time.perf_counter() - started)
-            return min(timings)
-
-        one, two = best_of_two(512_000), best_of_two(1_024_000)
-        # Twice the input; quadratic work would take about 4 times as long.
-        assert one < 2.0 and two < one * 3 + 0.05
+        assert_linear_time(lambda text: enforce("tool.result", {"text": text}), repeated("", unit))

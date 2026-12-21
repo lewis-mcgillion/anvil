@@ -430,8 +430,9 @@ gaps, cleanup deadlines and loopback HTTP without production credentials.
 the real exporter to the real API over PostgreSQL and reads the same event
 identities back through the events API.
 
-OTLP ingestion or export, release publication and a CI Python-version matrix
-are **not implemented** here. The opt-in crash-recovery spool is described in
+CI runs the SDK tests on Python 3.11, 3.12 and 3.13. OTLP ingestion or export
+and release publication are **not implemented** here. The opt-in
+crash-recovery spool is described in
 [Optional crash-recovery spool](#optional-crash-recovery-spool).
 
 ## OpenTelemetry correlation
