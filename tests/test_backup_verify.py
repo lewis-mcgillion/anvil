@@ -5,7 +5,7 @@ import unittest
 from scripts.backup_verify import recording_hashes, verify_restore
 from scripts.backup_restore_evidence import (ORG_ID, PROJECT_ID, compare_evidence,
                                              database_name, disposable_refusal, postgres_url,
-                                             suite_hash)
+                                             restore_server_refusal, suite_hash)
 
 
 class BackupVerifyTests(unittest.TestCase):
@@ -44,10 +44,10 @@ class BackupVerifyTests(unittest.TestCase):
             compare_evidence(baseline, {**baseline, "suite_hash": "d" * 64})
 
     def test_only_a_database_without_foreign_rows_is_disposable(self):
-        self.assertIsNone(disposable_refusal({}, []))
-        self.assertIsNone(disposable_refusal({"runs": [], "organizations": []}, []))
+        self.assertIsNone(disposable_refusal({}, [], "source"))
+        self.assertIsNone(disposable_refusal({"runs": [], "organizations": []}, [], "source"))
         refusal = disposable_refusal({"runs": ["project_id"], "organizations": ["id"],
-                                      "suites": []}, [])
+                                      "suites": []}, [], "source")
         self.assertIn("not disposable", refusal)
         self.assertIn("organizations.id", refusal)
         self.assertIn("runs.project_id", refusal)
@@ -56,9 +56,31 @@ class BackupVerifyTests(unittest.TestCase):
         self.assertIn(ORG_ID, refusal)
 
     def test_rows_hidden_by_row_level_security_make_the_database_unverifiable(self):
-        refusal = disposable_refusal({"runs": []}, ["runs"])
+        refusal = disposable_refusal({"runs": []}, ["runs"], "source")
         self.assertIn("row-level security", refusal)
         self.assertIn("runs", refusal)
+
+    def test_the_refusal_names_the_database_and_its_variable(self):
+        refusal = disposable_refusal({"organizations": ["id"]}, [], "restore")
+        self.assertIn("restore database is not disposable", refusal)
+        self.assertIn("ANVIL_RESTORE_DATABASE_URL", refusal)
+
+    def test_a_restore_database_on_another_server_is_refused(self):
+        scheme = "postgres" + "ql://"
+        source = scheme + "postgres@db-a:5432/postgres"
+        self.assertIsNone(restore_server_refusal(source, scheme + "postgres@db-a:5432/anvil_restore"))
+        self.assertIsNone(restore_server_refusal(
+            "postgresql+asyncpg" + "://postgres@db-a:5432/postgres",
+            scheme + "other@DB-A:5432/anvil_restore"))
+        for restore in (scheme + "postgres@db-b:5432/anvil_restore",
+                        scheme + "postgres@db-a:5433/anvil_restore",
+                        scheme + "postgres@db-a/anvil_restore"):
+            refusal = restore_server_refusal(source, restore)
+            self.assertIn("ANVIL_RESTORE_DATABASE_URL", refusal)
+            self.assertIn("ANVIL_SOURCE_DATABASE_URL", refusal)
+        socket = scheme + "/postgres?host=/run/a"
+        self.assertIsNone(restore_server_refusal(socket, scheme + "/anvil_restore?host=/run/a"))
+        self.assertIsNotNone(restore_server_refusal(socket, scheme + "/anvil_restore?host=/run/b"))
 
     def test_restored_archive_hashes_match_byte_for_byte(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -73,11 +73,17 @@ class _Shared:
         pass
 
 
-@pytest.mark.asyncio
-async def test_a_foreign_row_refuses_before_any_migration_or_insert(monkeypatch):
+async def _main_against_a_foreign_row(monkeypatch, source_name: str, restore_name: str):
+    """Run the script with one database holding a foreign organization.
+
+    The URL whose name is ``source_name`` or ``restore_name`` and equals the test
+    database reaches it; the other names a database that does not exist. Returns
+    the error the script raised and what it touched before raising.
+    """
     import asyncpg
 
     url = evidence_script.postgres_url(os.environ["ANVIL_TEST_DATABASE_URL"])
+    server, test_name = url.rsplit("/", 1)
     connection = await asyncpg.connect(url)
     touched = []
 
@@ -87,19 +93,21 @@ async def test_a_foreign_row_refuses_before_any_migration_or_insert(monkeypatch)
     async def in_scope(*args):
         touched.append("in_scope")
 
-    def run(*args):
-        touched.append("run")
+    def run(command):
+        touched.append(command[0])
         return 0.0
 
-    async def connect(*args, **kwargs):
-        return _Shared(connection)
+    async def connect(target, *args, **kwargs):
+        if evidence_script.database_name(target) == test_name:
+            return _Shared(connection)
+        raise asyncpg.InvalidCatalogNameError("database does not exist")
 
     monkeypatch.setattr(evidence_script, "migrate", migrate)
     monkeypatch.setattr(evidence_script, "in_scope", in_scope)
     monkeypatch.setattr(evidence_script, "run", run)
     monkeypatch.setattr(asyncpg, "connect", connect)
-    monkeypatch.setenv("ANVIL_SOURCE_DATABASE_URL", url)
-    monkeypatch.setenv("ANVIL_RESTORE_DATABASE_URL", url.rsplit("/", 1)[0] + "/anvil_never_created")
+    monkeypatch.setenv("ANVIL_SOURCE_DATABASE_URL", f"{server}/{source_name or test_name}")
+    monkeypatch.setenv("ANVIL_RESTORE_DATABASE_URL", f"{server}/{restore_name or test_name}")
     try:
         transaction = connection.transaction()
         await transaction.start()
@@ -108,12 +116,31 @@ async def test_a_foreign_row_refuses_before_any_migration_or_insert(monkeypatch)
                 "INSERT INTO organizations(id, slug, name) VALUES($1, 'operator-data', 'Operator')",
                 FOREIGN_ORG_ID,
             )
-            with pytest.raises(RuntimeError, match="not disposable.*organizations.id"):
+            with pytest.raises(RuntimeError) as refused:
                 await evidence_script.main()
-            assert touched == []
+            assert await connection.fetchval(
+                "SELECT count(*) FROM organizations WHERE id = $1", FOREIGN_ORG_ID) == 1
             assert await connection.fetchval(
                 "SELECT count(*) FROM organizations WHERE id = $1", evidence_script.ORG_ID) == 0
         finally:
             await transaction.rollback()
     finally:
         await connection.close()
+    return str(refused.value), touched
+
+
+@pytest.mark.asyncio
+async def test_a_foreign_row_refuses_before_any_migration_or_insert(monkeypatch):
+    error, touched = await _main_against_a_foreign_row(monkeypatch, "", "anvil_never_created")
+    assert "source database is not disposable" in error
+    assert "organizations.id" in error
+    assert touched == []
+
+
+@pytest.mark.asyncio
+async def test_a_restore_database_with_a_foreign_row_is_never_dropped(monkeypatch):
+    error, touched = await _main_against_a_foreign_row(monkeypatch, "anvil_never_created", "")
+    assert "restore database is not disposable" in error
+    assert "organizations.id" in error
+    assert "ANVIL_RESTORE_DATABASE_URL" in error
+    assert touched == []

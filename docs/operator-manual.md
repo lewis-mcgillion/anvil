@@ -69,6 +69,13 @@ against the disposable environment inventory; do not infer safety from a
 variable named `ANVIL_RESTORE_DATABASE_URL`. The restore operator must verify
 the target is empty and has no production application clients. Stop rather
 than overwrite or use `--clean` when the database is populated.
+`scripts/backup_restore_evidence.py` drops and recreates the database that
+`ANVIL_RESTORE_DATABASE_URL` names, on the server `ANVIL_SOURCE_DATABASE_URL`
+names. Unset or change that variable after a real restore before you run the
+script from the same shell or environment file. The script refuses a restore
+database that holds an organization or project other than its own evidence ids,
+or that names another host or port than the source, but do not rely on the
+refusal to protect restored data.
 Verify project RLS and authorization before pointing an API at restored data.
 Do not downgrade schema versions in place; use a verified backup/restore
 procedure. Run recorded fixture tests and compare immutable projection hashes
