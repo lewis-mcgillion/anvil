@@ -97,9 +97,14 @@ def test_record_masks_every_password_form(tmp_path, monkeypatch, name, value, se
     ("ANVIL_TEST_DATABASE_URL", "postgresql+asyncpg://u:Zx9+/Kq2w==@db:5432/anvil",
      "postgresql+asyncpg://u:***@db:5432/anvil"),
     ("ANVIL_TEST_DATABASE_URL", "postgres://u:ab/c@d@h/db", "postgres://u:***@h/db"),
+    ("ANVIL_TEST_DATABASE_URL", "postgresql://u:pw@db/anvil?sslmode=verify-full&sslpassword=k3y@Passphrase",
+     "postgresql://u:***@db/anvil?sslmode=verify-full&sslpassword=***"),
+    ("ANVIL_TEST_DATABASE_URL", "postgres://u:pw@db:5432/anvil;PGPASSWORD=n3w@Pass",
+     "postgres://u:***@db:5432/anvil;PGPASSWORD=***"),
     ("ANVIL_DRILL_DATABASE_START", "psql postgresql://postgres:s3@cretS@localhost/postgres -c 'select 1'",
      "psql postgresql://postgres:***@localhost/postgres -c 'select 1'"),
-], ids=["at-sign", "empty-user", "slash-in-password", "slash-and-at-in-password", "command"])
+], ids=["at-sign", "empty-user", "slash-in-password", "slash-and-at-in-password", "query-keyword-after-userinfo",
+    "assignment-after-userinfo", "command"])
 def test_a_url_password_is_masked_to_the_last_at_sign_before_the_host(tmp_path, monkeypatch, name, value,
                                                                      expected):
     monkeypatch.setenv("ANVIL_DRILL_EVIDENCE_DIR", str(tmp_path))
