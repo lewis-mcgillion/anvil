@@ -8,9 +8,7 @@ secret itself appearing somewhere, which is the failure that actually matters.
 from __future__ import annotations
 
 import json
-import sys
 from datetime import datetime, timezone
-from pathlib import Path
 from uuid import UUID
 
 import pytest
@@ -19,8 +17,7 @@ from anvil_server.events import Event, apply_policy
 from anvil_server.policy import MARKER, PolicyError, enforce
 
 # The linear-time guard is shared with the SDK's copy of these tests.
-sys.path.append(str(Path(__file__).resolve().parents[2] / "sdk" / "python" / "tests"))
-from linear_time import assert_linear_time, repeated  # noqa: E402
+from linear_time import assert_linear_time, repeated
 
 CANARY = "sk-canary0123456789abcdefghij"
 RUN = UUID("0199b167-0000-7000-8000-000000000021")

@@ -10,6 +10,7 @@ from __future__ import annotations
 import random
 
 import pytest
+from linear_time import assert_linear_time
 
 from anvil_server import playback
 from anvil_server.divergence import alignment as al
@@ -486,11 +487,27 @@ class TestScale:
 
         baseline, candidate = chained_run(4999), chained_run(4999)
         assert len(baseline) == 10_000
-        started = time.perf_counter()
+        # CPU time, so a busy machine does not count against the target.
+        started = time.process_time()
         comparison = detect.compare(baseline, candidate)
-        elapsed = time.perf_counter() - started
+        elapsed = time.process_time() - started
         assert comparison.alignment.partial is False
         assert {pair.status for pair in comparison.alignment.pairs} == {"matched"}
         assert comparison.findings == ()
         assert len(comparison.alignment.pairs) == 4999
         assert elapsed < 5, elapsed
+
+    def test_sibling_calls_are_compared_in_linear_time(self) -> None:
+        from anvil_server.divergence import detect
+
+        def sibling_run(calls: int) -> list[dict]:
+            run = Run()
+            start = run.start()
+            for number in range(calls):
+                last = run.tool("step", parents=(start,), arguments={"n": number}, result={"n": number})
+            run.event("z", "run.completed", parents=(last,))
+            return run.events
+
+        # About 300 calls, then about 5,000: a pair of 10k-event runs.
+        assert_linear_time(lambda runs: detect.compare(*runs),
+                           lambda length: (sibling_run(length // 205), sibling_run(length // 205)))

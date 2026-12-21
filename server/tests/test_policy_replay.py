@@ -446,14 +446,16 @@ class TestStrictBody:
             _strict_json(b'{"a": NaN}')
 
     def test_the_duplicate_key_check_is_linear(self):
-        import time
-
         from anvil_server.policy_replay_routes import _strict_json
+        from linear_time import assert_linear_time
 
-        wide = ("{" + ",".join(f'"k{index}":0' for index in range(100_000)) + "}").encode()
-        started = time.perf_counter()
-        assert len(_strict_json(wide)) == 100_000
-        assert time.perf_counter() - started < 5
+        def wide(length):
+            # Each value is an object of its own, as a policy's rules are.
+            return ("{" + ",".join(f'"k{index}":[]' for index in range(length // 10)) + "}").encode()
+
+        assert len(_strict_json(wide(1_000_000))) == 100_000
+        # Parsing alone grows the same dicts, so it cancels the cache's share of the ratio.
+        assert_linear_time(_strict_json, wide, reference=json.loads)
 
     def test_deep_nesting_is_a_policy_error_not_a_crash(self):
         from anvil_server.policy_replay_routes import _strict_json

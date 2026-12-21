@@ -19,6 +19,14 @@ counts the time of one run as the mean. A busy machine adds stalls of about a
 millisecond to CPU time now and then. On a run that takes under a millisecond,
 two stalled turns can make quadratic work read as linear, but repeated runs
 spread the stall over 20 milliseconds of work.
+
+Work that grows a hash table does not read 16 even when it is linear. Each
+key lands at a random place in the table, and a table of 100,000 keys does not
+fit in a cache that holds one of 6,400, so each key costs two to three times as
+much. A dict built from 6,400 and then 102,400 keys reads 38 to 50 on a 2 MiB
+per-core cache. For such work pass a `reference`, a run known to be linear that
+grows the same tables from the same inputs. The guard then scales the run's
+ratio by 16 over the reference's ratio, so the cache's share cancels out.
 """
 
 from __future__ import annotations
@@ -39,30 +47,45 @@ def repeated(prefix: str, unit: str, suffix: str = "") -> Callable[[int], str]:
     return lambda length: prefix + unit * (length // len(unit)) + suffix
 
 
-def assert_linear_time(run: Callable[[str], object], text: Callable[[int], str]) -> None:
+def assert_linear_time(run: Callable[[str], object], text: Callable[[int], str],
+                       reference: Callable[[str], object] | None = None) -> None:
     """Fail when `run` takes more than `LIMIT` times as long on `text(FACTOR * LENGTH)`
-    as on `text(LENGTH)`.
+    as on `text(LENGTH)`, or, with a `reference`, more than `LIMIT / FACTOR` times
+    the reference's ratio.
 
     Every turn runs both inputs. The guard passes once two turns or more show
     a ratio within the limit, so it runs more turns only when the first ones
     were slow.
     """
     inputs = (text(LENGTH), text(FACTOR * LENGTH))
-    least = [float("inf"), float("inf")]
+    timed = [run] if reference is None else [run, reference]
+    least = [[float("inf"), float("inf")] for _ in timed]
     collecting = gc.isenabled()
     gc.disable()
     try:
         for turn in range(1, TURNS + 1):
-            for index, value in enumerate(inputs):
-                least[index] = min(least[index], _cpu_time_per_run(run, value))
-            if turn >= 2 and least[1] <= LIMIT * least[0]:
+            for function, times in zip(timed, least):
+                for index, value in enumerate(inputs):
+                    times[index] = min(times[index], _cpu_time_per_run(function, value))
+            if turn >= 2 and _scaled_ratio(least) <= LIMIT:
                 return
     finally:
         if collecting:
             gc.enable()
-    small, large = least
+    (small, large), *compared = least
+    scaled = "".join(f"; the reference took {after / before:.1f} times, so it scales to {_scaled_ratio(least):.1f}"
+                     for before, after in compared)
     raise AssertionError(f"{FACTOR} times the input took {large / small:.1f} times the CPU time "
-                         f"({small:.4f}s, then {large:.4f}s); the limit is {LIMIT}")
+                         f"({small:.4f}s, then {large:.4f}s){scaled}; the limit is {LIMIT}")
+
+
+def _scaled_ratio(least: list[list[float]]) -> float:
+    """The run's ratio, scaled by `FACTOR` over the reference's ratio when there is one."""
+    (small, large), *compared = least
+    if not compared:
+        return large / small
+    [(before, after)] = compared
+    return large / small * FACTOR * before / after
 
 
 def _cpu_time_per_run(run: Callable[[str], object], value: str) -> float:
