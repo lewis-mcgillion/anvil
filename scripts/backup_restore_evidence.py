@@ -1,7 +1,9 @@
 """Exercise a populated PostgreSQL logical backup and restore.
 
-Run it only against a disposable database: it refuses, before migrating or
-seeding, a source that holds any organization or project but its own.
+Run it only against disposable databases: it refuses, before migrating or
+seeding, a source that holds any organization or project but its own, and a
+restore database, which it drops and recreates, that holds one or sits on
+another server than the source.
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 # asyncpg and anvil_server are imported inside the functions that need them so
 # the URL helpers stay importable from the SDK-only unit test environment.
@@ -92,8 +94,9 @@ def own_id(table: str, column: str) -> str:
     return OWN_IDS[column]
 
 
-def disposable_refusal(foreign: dict[str, list[str]], hidden: list[str]) -> str | None:
-    """Why the source database must not be migrated or seeded, or None if it may.
+def disposable_refusal(foreign: dict[str, list[str]], hidden: list[str],
+                       database: str) -> str | None:
+    """Why the ``database`` ("source" or "restore") must not be written, or None if it may.
 
     ``foreign`` maps each checked table to the columns holding an id that is not
     the evidence's own; ``hidden`` lists tables whose rows row-level security
@@ -102,17 +105,17 @@ def disposable_refusal(foreign: dict[str, list[str]], hidden: list[str]) -> str 
     found = [f"{table}.{column}" for table, columns in sorted(foreign.items())
              for column in columns]
     if found:
-        return (f"source database is not disposable: {', '.join(found)} hold rows that are not "
+        return (f"{database} database is not disposable: {', '.join(found)} hold rows that are not "
                 f"the evidence's own (organization {ORG_ID}, project {PROJECT_ID}); "
-                "point ANVIL_SOURCE_DATABASE_URL at an empty database")
+                f"point ANVIL_{database.upper()}_DATABASE_URL at an empty database")
     if hidden:
-        return (f"cannot prove the source database is disposable: row-level security hides rows "
+        return (f"cannot prove the {database} database is disposable: row-level security hides rows "
                 f"of {', '.join(sorted(hidden))} from this role; connect as a role that "
                 "bypasses row-level security")
     return None
 
 
-async def require_disposable(connection) -> None:
+async def require_disposable(connection, database: str) -> None:
     """Refuse a database holding any organization or project but the evidence's own."""
     foreign: dict[str, list[str]] = {}
     hidden = []
@@ -125,9 +128,45 @@ async def require_disposable(connection) -> None:
                 f'SELECT EXISTS (SELECT 1 FROM public.{name} WHERE "{column}" IS DISTINCT FROM $1)',
                 own_id(table, column)):
             columns.append(column)
-    refusal = disposable_refusal(foreign, hidden)
+    refusal = disposable_refusal(foreign, hidden, database)
     if refusal:
         raise RuntimeError(refusal)
+
+
+def server(url: str) -> tuple[str | None, int | None]:
+    """The host and port a libpq URL names, from its authority or its query."""
+    parts = urlsplit(postgres_url(url))
+    query = parse_qs(parts.query)
+    port = parts.port or query.get("port", [None])[-1]
+    return parts.hostname or query.get("host", [None])[-1], port and int(port)
+
+
+def restore_server_refusal(source: str, restore: str) -> str | None:
+    """Why the restore database is out of reach of the source's dropdb, or None if it is not.
+
+    dropdb and createdb run on the source's server with the restore database's
+    name, so a restore URL naming another server would drop a database there
+    that the disposability check never saw.
+    """
+    if server(source) == server(restore):
+        return None
+    return ("ANVIL_RESTORE_DATABASE_URL must name the same host and port as "
+            "ANVIL_SOURCE_DATABASE_URL: the restore database is dropped and recreated on the "
+            "source's server")
+
+
+async def require_disposable_restore(url: str) -> None:
+    """Refuse a restore database that exists and holds rows not the evidence's own."""
+    import asyncpg
+
+    try:
+        connection = await asyncpg.connect(url)
+    except asyncpg.InvalidCatalogNameError:
+        return
+    try:
+        await require_disposable(connection, "restore")
+    finally:
+        await connection.close()
 
 
 def run(command: list[str]) -> float:
@@ -428,13 +467,17 @@ async def main() -> None:
         "postgres" + chr(113) + chr(108) + chr(58) + chr(47) * 2
         + "postgres:anvil_test@localhost:5432/anvil_restore",
     ))
+    refusal = restore_server_refusal(source, restore)
+    if refusal:
+        raise RuntimeError(refusal)
     events = fixture_events()
     manifest = recording_manifest(events)
     import asyncpg
 
+    await require_disposable_restore(restore)
     connection = await asyncpg.connect(source)
     try:
-        await require_disposable(connection)
+        await require_disposable(connection, "source")
     finally:
         await connection.close()
     await migrate(source)

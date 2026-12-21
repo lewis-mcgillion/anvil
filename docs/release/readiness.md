@@ -26,7 +26,10 @@ against a disposable database. The script refuses, before it applies any
 migration or writes any row, a source database that holds an organization or
 project other than its own fixed evidence ids, and one where row-level security
 hides rows from its role, so it never migrates or seeds an operator's real
-database. On the empty database CI provides, it applies the migrations, populates
+database. By the same rule it refuses, before it touches anything, a restore
+database it would drop, and a restore URL that names another host or port than
+the source, because it drops and recreates the restore database on the source's
+server. On the empty database CI provides, it applies the migrations, populates
 PostgreSQL with a sealed recording and a suite whose version, finished run and
 evaluated case results point at it, takes a custom-format logical backup using
 the operator procedure, restores it into a fresh database, and compares three
