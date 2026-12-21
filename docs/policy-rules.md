@@ -177,8 +177,10 @@ both policies over the project's sealed runs.
 - Each request writes one audit row of kind `replay` (reason
   `policy_replayed`) naming the evaluated runs, in the transaction that read
   their events. See [audit-and-deletion.md](audit-and-deletion.md).
-- Malformed or ambiguous policies are `400`, with the parser's message in
-  `detail`. A listed run that is not a sealed run of the project is `404`.
+- Malformed or ambiguous policies are `400`. `detail` names the policy, then
+  gives the parser's message, as in `proposed: rules[0].id: ...` or
+  `baseline: duplicate key 'default' in a JSON object`. A listed run that is
+  not a sealed run of the project is `404`.
 - Nothing is scheduled and nothing executes.
 
 ```bash
@@ -189,14 +191,20 @@ anvil policy replay --baseline current.json --proposed proposed.json \
 ```
 
 `--runs` takes `all` (every sealed run) or comma-separated run ids. The CLI
-follows every page. `--recording` evaluates local recording files with no
-server at all. `--format` is `json` (default) or `markdown`. The token comes
-from `ANVIL_TOKEN` or `--token`.
+follows up to 1,000 pages of 50 runs, so `--runs all` covers at most 50,000
+runs. For a larger run set it exits 3 without a report. Select fewer runs with
+`--execution-state` or run ids. `--recording` evaluates local recording files
+with no server at all. A recording file whose events cannot be read, such as
+an event with no `event_id`, exits 2 with one `error:` line and no report.
+`--format` is `json` (default) or `markdown`. The Markdown report puts every
+recorded value (run ids, tool names, event ids and messages) in a code span
+that the value cannot close, on one line. A lone surrogate is written as its
+escape, such as `\ud800`. The token comes from `ANVIL_TOKEN` or `--token`.
 
 | Exit | Meaning |
 |---|---|
 | 0 | The gate did not trip. |
 | 1 | Bad input: an invalid or ambiguous policy, a bad option, an unreadable file, or a run the server does not know. |
-| 2 | A recording could not be projected, or its decisions are unknown (`incomplete_runs`): it holds tool activity that could not be evaluated, it has no terminal run event, or the run was sealed `sealed_incomplete`. The report is still printed. This takes precedence over 4. |
-| 3 | The API could not be reached or refused the request. |
+| 2 | A recording could not be projected, or its decisions are unknown (`incomplete_runs`): it holds tool activity that could not be evaluated, it has no terminal run event, or the run was sealed `sealed_incomplete`. The report is still printed. This takes precedence over 4. A recording file with an event that cannot be read also exits 2, with no report. |
+| 3 | The API could not be reached or refused the request, or `--runs all` selected more than 1,000 pages of runs. |
 | 4 | The gate tripped. By default (`--fail-on blocked-success`) that means the proposed policy newly blocks a call in a run that succeeded. `--fail-on any-block` counts any newly blocked call, and `--fail-on never` turns the gate off. |

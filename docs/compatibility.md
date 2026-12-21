@@ -1051,3 +1051,24 @@ longer produces them.
 Each policy-replay request also writes one `replay` audit row (reason
 `policy_replayed`) naming the runs it evaluated. Response bodies are otherwise
 unchanged.
+
+## Closed ToolPolicy contract
+
+`ToolPolicy` in `api/openapi.yaml` is now closed and mirrors
+`schemas/policy/v1/policy.schema.json`. It sets `additionalProperties: false`
+and describes rules, matches and argument conditions as the new schemas
+`ToolPolicyRule`, `ToolPolicyMatch`, `ToolPolicyArgument`, `ToolPolicyGlob` and
+`ToolPolicyEffect`. Each rule used to be an open `{ type: object }`. The
+contract now documents what the server already enforced: the server has
+refused unknown keys, missing fields and malformed globs, pointers and rule
+ids with `400` since the route was added. No request that succeeded before
+fails now. A client generated from the older contract accepted policies that
+the server refused. A regenerated client refuses them before it sends the
+request. `server/tests/test_policy_rules.py` fails if `ToolPolicy` and the
+policy schema drift apart.
+
+A `400` for an invalid policy now names the policy at the start of `detail`,
+as in `proposed: rules[0].id: ...`. A duplicate key inside a policy is
+reported the same way, as in `baseline: duplicate key 'default' in a JSON
+object`. The status and `code` (`invalid_request`) are unchanged. `detail` is
+text for people, so clients must not parse it.
