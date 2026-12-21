@@ -17,6 +17,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 CONFORMANCE = ROOT / "fixtures/conformance/v1"
 GOLDEN = ROOT / "fixtures/policy-replay/v1"
+REPORTS = ROOT / "fixtures/policy-replay/v2"      # golden reports of the current evaluator version
 SUCCEEDED = CONFORMANCE / "parallel-calls.json"   # inventory.lookup twice, run succeeded
 FAILED = CONFORMANCE / "errors.json"               # payments.charge, run failed
 UNPROJECTABLE = CONFORMANCE / "missing-events.json"
@@ -107,12 +108,12 @@ class TestGate:
 
 class TestReports:
     def test_json_matches_the_golden_report(self):
-        result = anvil("--baseline", str(GOLDEN / "baseline.json"), "--proposed", str(GOLDEN / "proposed.json"),
+        result = anvil("--baseline", str(REPORTS / "baseline.json"), "--proposed", str(REPORTS / "proposed.json"),
                        "--recording", str(CONFORMANCE / "retries.json"))
         assert result.returncode == 0, result.stderr
         [run] = json.loads(result.stdout)["runs"]
-        assert run["report"] == json.loads((GOLDEN / "reports/retries.json").read_text())
-        index = json.loads((GOLDEN / "index.json").read_text())
+        assert run["report"] == json.loads((REPORTS / "reports/retries.json").read_text())
+        index = json.loads((REPORTS / "index.json").read_text())
         assert run["report_hash"] == next(entry["sha256"] for entry in index["reports"]
                                           if entry["fixture"] == "retries")
 
@@ -163,6 +164,23 @@ class TestFailures:
         assert output["incomplete_runs"] == [str(incomplete)]
         assert output["unprojectable_runs"] == []
         assert output["summary"]["unevaluated"] == 1
+
+    def test_a_recording_without_a_terminal_event_exits_2(self, policies, tmp_path):
+        events = [event for event in json.loads(SUCCEEDED.read_text())["events"] if event["type"] != "run.completed"]
+        tail_lost = tmp_path / "tail-lost.json"
+        tail_lost.write_text(json.dumps({"events": events}))
+        result = replay(policies, "allow", tail_lost)
+        assert result.returncode == 2, result.stderr
+        assert json.loads(result.stdout)["incomplete_runs"] == [str(tail_lost)]
+
+    def test_a_sealed_incomplete_recording_exits_2(self, policies, tmp_path):
+        document = json.loads(SUCCEEDED.read_text())
+        document["run"]["capture_completeness"] = "sealed_incomplete"
+        sealed = tmp_path / "sealed-incomplete.json"
+        sealed.write_text(json.dumps(document))
+        result = replay(policies, "allow", sealed)
+        assert result.returncode == 2, result.stderr
+        assert json.loads(result.stdout)["incomplete_runs"] == [document["run"]["run_id"]]
 
     def test_an_incomplete_recording_is_not_hidden_by_never(self, policies):
         result = replay(policies, "allow", GOLDEN / "recordings/capture-gap.json", extra=("--fail-on", "never"))
@@ -330,6 +348,13 @@ class TestApi:
         with StubApi([(200, {"items": [item], "next_cursor": None})]) as base:
             result = self.call(policies, base, "--runs", "all", "--fail-on", "never")
         assert result.returncode == 2
+        assert json.loads(result.stdout)["incomplete_runs"] == [RUN_A]
+
+    def test_a_sealed_incomplete_run_from_the_api_exits_2(self, policies):
+        item = _item(RUN_A, False) | {"capture_state": "sealed_incomplete"}
+        with StubApi([(200, {"items": [item], "next_cursor": None})]) as base:
+            result = self.call(policies, base, "--runs", "all", "--fail-on", "never")
+        assert result.returncode == 2, result.stderr
         assert json.loads(result.stdout)["incomplete_runs"] == [RUN_A]
 
     @pytest.mark.parametrize(("status", "code"), [(400, 1), (404, 1), (401, 3), (403, 3), (500, 3)])

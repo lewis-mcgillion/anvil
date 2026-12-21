@@ -42,7 +42,9 @@ condition is required.
 Globs match the whole string, case-sensitively. `*` matches any run of
 characters, including none, `/` and newlines. `?` matches exactly one
 character. A backslash makes the next `*`, `?` or `\` literal, and before any
-other character it is an error. Every other character matches itself.
+other character it is an error. Every other character matches itself. A parsed
+policy compiles each glob once, the first time a call is checked against it,
+and reuses it for every later call.
 
 ## What the parser refuses
 
@@ -94,7 +96,11 @@ How recorded calls are read:
   Agent SDK name MCP tools `mcp__<server>__<tool>`, so for those names
   `mcp_server` is `<server>` and `tool` is `<tool>`. Every other name is a tool
   from no MCP server.
-- Argument pointers resolve against the recorded `arguments`.
+- Argument pointers resolve against the recorded `arguments`, exactly as
+  recorded. A falsy value such as `""`, `0`, `false`, `[]` or `{}` is
+  matched as itself and never replaced by another field. Evaluation folds the
+  recording with playback projection version 2, which keeps those values;
+  version 1 replaced them, so a rule on a recorded `""` could fail open.
 
 Evaluation fails closed:
 
@@ -127,6 +133,10 @@ Evaluation fails closed:
   `<type> for an already resolved request` or
   `<type> names a different tool from its request`, and the `tool_name` it
   records, and the report has `complete: false`.
+- A recording with no terminal run event (`run.completed`, `run.failed` or
+  `run.cancelled`) may have lost calls after its last recorded event. Its
+  report has `complete: false`, though nothing is listed under
+  `unevaluated`. The calls it did record are still decided.
 
 The report records the evaluator version, the projection version and hash, and
 the canonical hash of each policy, `complete`, a summary, one entry per
@@ -135,9 +145,10 @@ change, the invocations with an `indeterminate` decision under either policy,
 and the `unevaluated` events. Read a report with `complete: false` as unknown,
 not as "no change". Its canonical hash (`report_hash`) is repeatable for a
 pinned recording, pair of policies and evaluator version.
-`fixtures/policy-replay/v1` holds the golden reports for the conformance
-corpus, and for recordings of each fail-closed path (`cases` in its
-`index.json`).
+`fixtures/policy-replay/v2` holds the golden reports of evaluator version 2
+for the conformance corpus, and for recordings of each fail-closed path
+(`cases` in its `index.json`). `fixtures/policy-replay/v1` keeps the reports
+of evaluator version 1 unchanged.
 
 A corpus of real recorded sessions for policy replay (#354) is built with
 `anvil corpus review` and `anvil corpus add`: every run is reviewed and
@@ -159,6 +170,13 @@ both policies over the project's sealed runs.
   calls. It also carries the report and its hash, or an `error` when the
   recording cannot be projected or has no canonical hash. A report with `complete: false` lists what
   it could not evaluate.
+- An item whose `capture_state` is `sealed_incomplete` is incomplete even
+  when its report says `complete: true`: the seal knew of lost events, such
+  as a capture gap or a stream with no terminal event, that the recording
+  may not show.
+- Each request writes one audit row of kind `replay` (reason
+  `policy_replayed`) naming the evaluated runs, in the transaction that read
+  their events. See [audit-and-deletion.md](audit-and-deletion.md).
 - Malformed or ambiguous policies are `400`, with the parser's message in
   `detail`. A listed run that is not a sealed run of the project is `404`.
 - Nothing is scheduled and nothing executes.
@@ -179,6 +197,6 @@ from `ANVIL_TOKEN` or `--token`.
 |---|---|
 | 0 | The gate did not trip. |
 | 1 | Bad input: an invalid or ambiguous policy, a bad option, an unreadable file, or a run the server does not know. |
-| 2 | A recording could not be projected, or it holds tool activity that could not be evaluated (`incomplete_runs`). The report is still printed. This takes precedence over 4. |
+| 2 | A recording could not be projected, or its decisions are unknown (`incomplete_runs`): it holds tool activity that could not be evaluated, it has no terminal run event, or the run was sealed `sealed_incomplete`. The report is still printed. This takes precedence over 4. |
 | 3 | The API could not be reached or refused the request. |
 | 4 | The gate tripped. By default (`--fail-on blocked-success`) that means the proposed policy newly blocks a call in a run that succeeded. `--fail-on any-block` counts any newly blocked call, and `--fail-on never` turns the gate off. |
