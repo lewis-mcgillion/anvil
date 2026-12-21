@@ -220,7 +220,13 @@ export function apiResource(url: string): ApiResource {
     return { noun: "live updates", scope: "runs:read" };
   }
   if (/^\/runs\/[^/]+\/events$/.test(path)) return { noun: "run events", scope: "runs:read" };
+  if (/^(?:\/projects\/[^/]+)?\/runs\/[^/]+\/capture-gaps$/.test(path)) {
+    return { noun: "capture gap list", scope: "runs:read" };
+  }
   if (path === "/runs") return { noun: "run list", scope: "runs:read" };
+  // The dashboard reads only export jobs, which need runs:read like their archive.
+  if (/^\/projects\/[^/]+\/jobs\/[^/]+$/.test(path)) return { noun: "export job", scope: "runs:read" };
+  if (/^\/projects\/[^/]+\/exports\/[^/]+\/archive$/.test(path)) return { noun: "export archive", scope: "runs:read" };
   if (/^\/comparisons\/[^/]+\/divergences$/.test(path)) return { noun: "comparison findings", scope: "runs:read" };
   if (path.startsWith("/comparisons/")) return { noun: "comparison", scope: "runs:read" };
   if (path.startsWith("/deletions/")) return { noun: "deletion status", scope: "admin" };

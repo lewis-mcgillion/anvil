@@ -851,6 +851,53 @@ test("a watch frame keeps every loaded page of runs", async ({ page }) => {
   await expect(inspectButtons).toHaveCount(116);
 });
 
+// Issue #539: a failed refresh leaves the event stream open, so the alert
+// must not say live updates stopped, and a later refresh clears it.
+test("a failed refresh during a watch says live updates continue until a refresh succeeds", async ({ page }) => {
+  // An event stream that stays open and sends a frame when the test asks.
+  await page.addInitScript(() => {
+    const original = window.fetch.bind(window);
+    const streams = new Set<ReadableStreamDefaultController<Uint8Array>>();
+    Object.assign(window, {
+      watchStreams: () => streams.size,
+      watchFrame: () => streams.forEach((stream) => stream.enqueue(new TextEncoder().encode('data: {}\n\n'))),
+    });
+    window.fetch = (input, init) => {
+      if (!String(input).endsWith("/watch")) return original(input, init);
+      let opened: ReadableStreamDefaultController<Uint8Array>;
+      const body = new ReadableStream<Uint8Array>({
+        start: (controller) => { opened = controller; streams.add(controller); },
+        cancel: () => { streams.delete(opened); },
+      });
+      return Promise.resolve(new Response(body, { headers: { "Content-Type": "text/event-stream" } }));
+    };
+  });
+  const state = { failRefresh: false };
+  await projects(page, [first]);
+  await page.route("**/v1/runs?*", (route) => state.failRefresh
+    ? route.fulfill({ status: 503, json: {} })
+    : route.fulfill({ json: { items: [runRow(0)], next_cursor: null } }));
+  await page.goto("/");
+  await signIn(page);
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await page.getByRole("button", { name: "Watch agent-0" }).click();
+  await page.waitForFunction(() => (window as unknown as { watchStreams: () => number }).watchStreams() > 0);
+  const frame = () => page.evaluate(() => (window as unknown as { watchFrame: () => void }).watchFrame());
+
+  state.failRefresh = true;
+  await frame();
+  const alert = page.getByRole("alert").filter({ hasText: "run list" });
+  await expect(alert).toHaveText("Live updates continue, but the run list could not be refreshed: " +
+    "The API is not ready. Check persistence and authentication configuration.");
+  await expect(page.getByText("Live updates stopped")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Stop live updates" })).toBeVisible();
+
+  state.failRefresh = false;
+  await frame();
+  await expect(alert).toHaveCount(0, { timeout: 3000 });
+  await expect(page.getByRole("button", { name: "Stop live updates" })).toBeVisible();
+});
+
 async function openTimeline(page: Page) {
   const run = runRow(0);
   await projects(page, [first]);
