@@ -202,13 +202,21 @@ async def test_invalid_requests_say_what_is_wrong(engine, api):
     ambiguous = {**PROPOSED, "rules": PROPOSED["rules"] * 2}
     response = await api.post(url, headers=headers, json={"baseline": BASELINE, "proposed": ambiguous})
     assert response.status_code == 400
-    assert response.json()["detail"] == "rules[1].id: duplicate rule id 'no-shell' (first at rules[0])"
-    duplicate_key = ('{"baseline": {"schema_version": "1", "default": "allow", "default": "deny", "rules": []},'
-                     ' "proposed": {"schema_version": "1", "default": "allow", "rules": []}}')
-    response = await api.post(url, headers={**headers, "Content-Type": "application/json"},
-                              content=duplicate_key)
+    assert response.json()["detail"] == "proposed: rules[1].id: duplicate rule id 'no-shell' (first at rules[0])"
+    response = await api.post(url, headers=headers, json={"baseline": {**BASELINE, "mode": 1}, "proposed": PROPOSED})
     assert response.status_code == 400
-    assert response.json()["detail"] == "duplicate key 'default' in a JSON object"
+    assert response.json()["detail"] == "baseline: mode: Extra inputs are not permitted"
+    empty = '{"schema_version": "1", "default": "allow", "rules": []}'
+    for body, detail in (
+            ('{"baseline": {"schema_version": "1", "default": "allow", "default": "deny", "rules": []}, '
+             '"proposed": ' + empty + '}', "baseline: duplicate key 'default' in a JSON object"),
+            ('{"baseline": ' + empty + ', "proposed": {"schema_version": "1", "default": "allow", '
+             '"rules": [{"id": "a", "id": "b"}]}}', "proposed: duplicate key 'id' in a JSON object"),
+            ('{"baseline": ' + empty + ', "proposed": ' + empty + ', "limit": 1, "limit": 2}',
+             "duplicate key 'limit' in a JSON object")):
+        response = await api.post(url, headers={**headers, "Content-Type": "application/json"}, content=body)
+        assert response.status_code == 400, body
+        assert response.json()["detail"] == detail, body
     for body in ({"baseline": BASELINE}, {"baseline": BASELINE, "proposed": PROPOSED, "limit": 51},
                  {"baseline": BASELINE, "proposed": PROPOSED, "run_ids": []},
                  {"baseline": BASELINE, "proposed": PROPOSED, "execution_state": "done"},
