@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 import anvil_server.policy_replay as policy_replay
+import anvil_server.policy_rules as policy_rules
 from anvil_server.playback import PlaybackError
 from anvil_server.policy_replay import (CHANGES, EVALUATOR_VERSION, Call, Decision, argument_redactions,
                                         call_identity, change, decide, evaluate, matches, report_hash,
@@ -20,7 +21,9 @@ from openapi_schema import published_validator
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFORMANCE = ROOT / "fixtures/conformance/v1"
-GOLDEN = ROOT / "fixtures/policy-replay/v1"
+GOLDEN = ROOT / "fixtures/policy-replay/v2"
+V1_GOLDEN = ROOT / "fixtures/policy-replay/v1"
+RECORDINGS = V1_GOLDEN / "recordings"   # inputs shared by every evaluator version
 INDEX = json.loads((GOLDEN / "index.json").read_text())
 BASELINE = parse_policy((GOLDEN / INDEX["baseline"]).read_bytes())
 PROPOSED = parse_policy((GOLDEN / INDEX["proposed"]).read_bytes())
@@ -71,6 +74,18 @@ class TestGoldenReports:
         report = json.loads((GOLDEN / file).read_text())
         assert [error.message for error in published_validator("PolicyReport").iter_errors(report)] == []
 
+    @pytest.mark.parametrize("file", sorted(path.name for path in (V1_GOLDEN / "reports").iterdir()))
+    def test_an_evaluator_version_1_report_still_matches_the_published_schema(self, file: str):
+        report = json.loads((V1_GOLDEN / "reports" / file).read_text())
+        assert report["evaluator_version"] == "1"
+        assert [error.message for error in published_validator("PolicyReport").iter_errors(report)] == []
+
+    @pytest.mark.parametrize("version", ["1", EVALUATOR_VERSION])
+    def test_a_page_of_any_published_evaluator_version_matches_the_published_schema(self, version: str):
+        page = {"evaluator_version": version, "baseline_policy_hash": "a" * 64, "proposed_policy_hash": "b" * 64,
+                "items": [], "next_cursor": None}
+        assert [error.message for error in published_validator("PolicyReplayPage").iter_errors(page)] == []
+
     def test_an_unevaluated_entry_may_name_no_tool(self):
         report = json.loads((GOLDEN / "reports/ambiguous-resolution.json").read_text())
         report["unevaluated"][0]["tool_name"] = None
@@ -87,7 +102,11 @@ class TestGoldenReports:
         assert reasons == {"capture gap", "tool.completed without a matching request",
                            "tool.completed for an already resolved request",
                            "tool.completed names a different tool from its request"}
-        assert all(report["complete"] is not bool(report["unevaluated"]) for report in reports.values())
+        ended = {case: report for case, report in reports.items() if case != "missing-terminal"}
+        assert all(report["complete"] is not bool(report["unevaluated"]) for report in ended.values())
+        assert reports["missing-terminal"]["complete"] is False and reports["missing-terminal"]["unevaluated"] == []
+        [empty] = reports["empty-argument"]["invocations"]
+        assert empty["proposed"] == {"effect": "deny", "rule_id": "no-raw-shell", "indeterminate": False}
 
     def test_the_goldens_cover_every_kind_of_change(self):
         seen = set()
@@ -303,7 +322,7 @@ class TestRunsAndRendering:
         items = [policy_replay.run_item(name, "succeeded", None, recording(name), BASELINE, PROPOSED)
                  for name in ("errors", "parallel-calls", "missing-events", "retries")]
         result = policy_replay.combine(items, BASELINE, PROPOSED)
-        assert result == {"evaluator_version": "1",
+        assert result == {"evaluator_version": "2",
                           "baseline_policy_hash": policy_replay.policy_hash(BASELINE),
                           "proposed_policy_hash": policy_replay.policy_hash(PROPOSED),
                           "summary": {"unchanged": 1, "newly_blocked": 1, "newly_allowed": 2,
@@ -316,7 +335,8 @@ class TestRunsAndRendering:
                                         json.loads((GOLDEN / entry["recording"]).read_text())["events"],
                                         BASELINE, PROPOSED) for entry in INDEX["cases"]]
         result = policy_replay.combine(items, BASELINE, PROPOSED)
-        assert result["incomplete_runs"] == ["unmatched-completion", "capture-gap", "ambiguous-resolution"]
+        assert result["incomplete_runs"] == ["unmatched-completion", "capture-gap", "ambiguous-resolution",
+                                             "missing-terminal"]
         assert result["summary"]["unevaluated"] == 4
         assert result["summary"]["indeterminate"] == 3
 
@@ -327,7 +347,7 @@ class TestRunsAndRendering:
         baseline, proposed = policy_replay.policy_hash(BASELINE), policy_replay.policy_hash(PROPOSED)
         assert markdown == "\n".join([
             "# Policy replay", "",
-            f"Evaluator version 1. Baseline `{baseline[:12]}`, proposed `{proposed[:12]}`.", "",
+            f"Evaluator version 2. Baseline `{baseline[:12]}`, proposed `{proposed[:12]}`.", "",
             "| Change | Calls |", "|---|---|",
             "| unchanged | 0 |", "| newly_blocked | 1 |", "| newly_allowed | 0 |", "| newly_needs_approval | 0 |",
             "| indeterminate | 0 |", "| unevaluated | 0 |", "",
@@ -341,7 +361,7 @@ class TestRunsAndRendering:
             "## Run `streaming` (succeeded)", "", "No decision changes.", ""])
 
     def test_markdown_says_what_could_not_be_evaluated(self):
-        events = json.loads((GOLDEN / "recordings/unmatched-completion.json").read_text())["events"]
+        events = json.loads((RECORDINGS / "unmatched-completion.json").read_text())["events"]
         item = policy_replay.run_item("gap", "succeeded", None, events, BASELINE, PROPOSED)
         lines = policy_replay.render_markdown(policy_replay.combine([item], BASELINE, PROPOSED)).splitlines()
         assert "**Incomplete recordings, decisions unknown:** `gap`" in lines
@@ -350,7 +370,7 @@ class TestRunsAndRendering:
         assert "No decision changes." not in lines
 
     def test_markdown_names_the_tool_an_ambiguous_resolution_recorded(self):
-        events = json.loads((GOLDEN / "recordings/ambiguous-resolution.json").read_text())["events"]
+        events = json.loads((RECORDINGS / "ambiguous-resolution.json").read_text())["events"]
         item = policy_replay.run_item("twice", "succeeded", None, events, BASELINE, PROPOSED)
         item["report"]["unevaluated"].append({"event_id": "e|1", "reason": "tool.failed for an already resolved "
                                               "request", "tool_name": None})
@@ -657,3 +677,80 @@ class TestToolIdentitySource:
         assert item["tool"] is None
         assert item["proposed"] == {"effect": "deny", "rule_id": None, "indeterminate": True}
         assert item["baseline"] == {"effect": "deny", "rule_id": None, "indeterminate": True}
+
+
+def _one_call(payload: dict, *, terminal: str | None = "run.completed") -> list[dict]:
+    events = [_event(1, "run.started", {}),
+              _event(2, "tool.requested", payload, invocation_id="i1"),
+              _event(3, "tool.completed", {"result": {}}, invocation_id="i1")]
+    return events + ([_event(4, terminal, {})] if terminal else [])
+
+
+class TestRecordedArguments:
+    """Arguments are matched as recorded: a falsy value is a value, and no other field stands in for it."""
+
+    def test_an_empty_string_argument_is_matched(self):
+        deny = policy(rule("deny-empty", "deny", arguments=[{"pointer": "", "glob": "*"}]), default="allow")
+        [item] = evaluate(_one_call({"tool_name": "search", "arguments": ""}), ALLOW_ALL, deny)["invocations"]
+        assert item["proposed"] == {"effect": "deny", "rule_id": "deny-empty", "indeterminate": False}
+        assert item["change"] == "newly_blocked"
+
+    @pytest.mark.parametrize("arguments", ["", 0, False, [], {}],
+                             ids=["empty-string", "zero", "false", "empty-list", "empty-object"])
+    def test_a_falsy_argument_is_not_replaced_by_another_field(self, arguments):
+        allow_ls = policy(rule("allow-ls", "allow", arguments=[{"pointer": "", "glob": "ls"}]), default="deny")
+        events = _one_call({"tool_name": "Bash", "arguments": arguments, "request": "ls"})
+        [item] = evaluate(events, ALLOW_ALL, allow_ls)["invocations"]
+        assert item["proposed"] == {"effect": "deny", "rule_id": None, "indeterminate": False}
+
+
+class TestIncompleteCapture:
+    """A recording that does not show how the run ended may be missing calls, so its report is incomplete."""
+
+    MCP_TOOL = RECORDINGS / "mcp-tool.json"
+
+    @pytest.mark.parametrize("terminal", ["run.completed", "run.failed", "run.cancelled"])
+    def test_a_recording_that_ends_is_complete(self, terminal):
+        report = evaluate(_one_call({"tool_name": "Read", "arguments": {}}, terminal=terminal), ALLOW_ALL, NO_REFUNDS)
+        assert report["complete"] is True
+
+    def test_a_recording_without_a_terminal_event_is_incomplete(self):
+        events = [event for event in json.loads(self.MCP_TOOL.read_text())["events"] if event["type"] != "run.completed"]
+        report = evaluate(events, BASELINE, PROPOSED)
+        assert report["complete"] is False
+        assert report["unevaluated"] == []
+        assert len(report["invocations"]) == 1
+
+    def test_a_recording_of_only_a_start_is_incomplete(self):
+        [started] = [event for event in json.loads(self.MCP_TOOL.read_text())["events"] if event["type"] == "run.started"]
+        assert evaluate([started], BASELINE, PROPOSED)["complete"] is False
+
+    def test_a_sealed_incomplete_run_is_listed_even_when_its_events_end(self):
+        sealed_incomplete = policy_replay.run_item("lost", "succeeded", "sealed_incomplete",
+                                                   recording("parallel-calls"), BASELINE, PROPOSED)
+        sealed_complete = policy_replay.run_item("kept", "succeeded", "sealed_complete",
+                                                 recording("parallel-calls"), BASELINE, PROPOSED)
+        result = policy_replay.combine([sealed_incomplete, sealed_complete], BASELINE, PROPOSED)
+        assert result["incomplete_runs"] == ["lost"]
+
+
+class TestLargePolicies:
+    def test_a_1000_rule_policy_compiles_each_glob_once_for_1000_calls(self, monkeypatch):
+        rules = [rule(f"r{index}", "deny", tool=f"tool-{index}.*",
+                      arguments=[{"pointer": "/path", "glob": f"/srv/{index}/*"}]) for index in range(1000)]
+        large = policy(*rules, default="allow")
+        events = [_event(0, "run.started", {})]
+        for index in range(1000):
+            path = f"/srv/{index}/data" if index % 2 else "/home/data"
+            events += [_event(1 + 2 * index, "tool.requested", {"tool_name": f"tool-{index}.run",
+                                                                 "arguments": {"path": path}},
+                              invocation_id=f"i{index}"),
+                       _event(2 + 2 * index, "tool.completed", {"result": {}}, invocation_id=f"i{index}")]
+        events.append(_event(2001, "run.completed", {}))
+        compiled = []
+        compile_glob = policy_rules.compile_glob
+        monkeypatch.setattr(policy_rules, "compile_glob", lambda glob: compiled.append(glob) or compile_glob(glob))
+        report = evaluate(events, ALLOW_ALL, large)
+        assert report["summary"]["newly_blocked"] == 500 and report["summary"]["unchanged"] == 500
+        # 2,000 globs, each compiled at most once; recompiling per call would be about 1,000,000.
+        assert len(compiled) <= 2000, len(compiled)

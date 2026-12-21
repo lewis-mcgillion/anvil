@@ -464,7 +464,8 @@ operation, so adding it is compatible. Its request and response schemas
 `PolicyReport`, `PolicyDecision`, `ToolPolicy`) are closed. Reports carry
 `evaluator_version: "1"`. A change to evaluation that alters any decision
 needs a new evaluator version, because report hashes are pinned to it
-(`fixtures/policy-replay/v1`). A report states whether it is `complete` and
+(`fixtures/policy-replay/v1`). The server now emits version 2; see
+[Policy replay evaluator version 2](#policy-replay-evaluator-version-2). A report states whether it is `complete` and
 lists the tool activity it could not evaluate under `unevaluated` (each entry
 has `event_id` and `reason`; an ambiguous resolution also carries the
 `tool_name` it recorded, which may be null); a client must read an incomplete
@@ -1016,3 +1017,37 @@ contract typed these fields as non-null strings and could already receive
 `null`; regenerated clients must handle it. The dashboard shows such a run as
 "Unknown agent" instead of rejecting the whole run page. `RunCreate` is
 unchanged: creating a run still requires all three.
+
+## Policy replay evaluator version 2
+
+The server now emits `evaluator_version: "2"` in policy replay reports and
+pages. `"2"` is appended to the `evaluator_version` enums of `PolicyReport`
+and `PolicyReplayPage`, which become `["1", "2"]`. Appending an enum value is
+compatible. `"1"` stays a valid value of the contract, so a report stored
+under version 1 still validates. Clients must already treat an enum value they
+do not know as unknown and fail closed, so a client generated from the older
+contract reads a version 2 report as unknown rather than misreading it; a
+regenerated client knows both values. The version changed because decisions
+changed, and report hashes are pinned to the evaluator version. The evaluator
+version 1 reports in `fixtures/policy-replay/v1` stay unchanged. The server no
+longer produces them.
+
+- Reports fold the recording with playback projection version 2, so
+  `projection_version` is `"2"` and `projection_hash` is that projection's
+  hash. Arguments are matched as recorded: a recorded `""`, `0`, `false`, `[]`
+  or `{}` is no longer replaced by `null` or by the payload's `request` field.
+  A rule that matches a recorded `""` now applies, so a call that version 1
+  wrongly allowed is denied.
+- A recording with no terminal run event now has `complete: false`, with
+  nothing listed under `unevaluated`. The CLI lists such a run, and any item
+  whose `capture_state` is `sealed_incomplete`, under `incomplete_runs` and
+  exits 2 rather than 0 or 4. A gate that passed on a run that lost its tail
+  now fails.
+- Every recording in `fixtures/policy-replay/v1`, evaluated under the same
+  policies, gets the same decisions, summary and `unevaluated` list under both
+  versions. Only `evaluator_version`, `projection_version` and
+  `projection_hash` differ.
+
+Each policy-replay request also writes one `replay` audit row (reason
+`policy_replayed`) naming the runs it evaluated. Response bodies are otherwise
+unchanged.
