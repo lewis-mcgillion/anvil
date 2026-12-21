@@ -450,10 +450,12 @@ class TestStrictBody:
         from linear_time import assert_linear_time
 
         def wide(length):
-            return ("{" + ",".join(f'"k{index}":0' for index in range(length // 10)) + "}").encode()
+            # Each value is an object of its own, as a policy's rules are.
+            return ("{" + ",".join(f'"k{index}":[]' for index in range(length // 10)) + "}").encode()
 
         assert len(_strict_json(wide(1_000_000))) == 100_000
-        assert_linear_time(_strict_json, wide)
+        # Parsing alone grows the same dicts, so it cancels the cache's share of the ratio.
+        assert_linear_time(_strict_json, wide, reference=json.loads)
 
     def test_deep_nesting_is_a_policy_error_not_a_crash(self):
         from anvil_server.policy_replay_routes import _strict_json

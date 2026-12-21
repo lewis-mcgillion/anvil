@@ -170,6 +170,7 @@ def _central_directory_archive(entries: int, declared: int | None = None, zip64:
 
 
 def test_a_central_directory_of_a_million_entries_is_refused_before_parsing():
+    import time
     from unittest import mock
 
     def refuse(archive):
@@ -179,7 +180,13 @@ def test_a_central_directory_of_a_million_entries_is_refused_before_parsing():
     with mock.patch("zipfile.ZipFile", side_effect=AssertionError("parsed the directory")):
         # A record is 47 bytes, so the archives hold 1,361 and 21,787 records.
         assert_linear_time(refuse, lambda length: _central_directory_archive(length // 47))
-        refuse(_central_directory_archive(1_000_000))
+        # A scan of every 64th record is too sparse for the guard to see at 21,787
+        # records, but it takes minutes at a million. The refusal reads only the
+        # end of the archive, so it takes well under a millisecond of CPU time.
+        archive = _central_directory_archive(1_000_000)
+        started = time.process_time()
+        refuse(archive)
+        assert time.process_time() - started < 1.0
 
 
 @pytest.mark.parametrize("entries,declared", [(MAX_FILES + 1, None), (20_000, 1)])

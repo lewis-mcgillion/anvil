@@ -402,9 +402,10 @@ def test_a_sealed_fan_out_run_is_projected_in_linear_time(client, monkeypatch):
         assert response.status_code == 200
         return response
 
-    # 640 requests and their results, then 10,240. Fixed costs of a request
-    # weigh on the smaller run, so a quadratic fold shows only at this size.
-    assert_linear_time(project, lambda length: fan_out(length // 100))
+    # 2,560 requests and their results, then 40,960. An HTTP request costs about
+    # 4 ms however few events it folds, half the time at 640 tool requests,
+    # which hides quadratic work from the guard; at 2,560 it is a fifth.
+    assert_linear_time(project, lambda length: fan_out(length // 25))
     body = project(fan_out(4999)).json()
     assert body["projection"]["replay_eligible"] is True
     assert {item["status"] for item in body["projection"]["invocations"]} == {"completed"}
