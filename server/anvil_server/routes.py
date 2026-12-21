@@ -409,7 +409,11 @@ async def open_run(request: Request, project_id: UUID, payload: RunCreate):
                                              **payload.model_dump())
     except CaptureConflict:
         return failure(request, 409, "conflict")
-    return run_resource(await RunRepository(engine).get(project_id, run_id), stream_id)
+    run = await RunRepository(engine).get(project_id, run_id)
+    if run is None:
+        # A keyed retry for a run deleted since: the key outlives the run.
+        return failure(request, 409, "conflict")
+    return run_resource(run, stream_id)
 
 
 @router.post("/projects/{project_id}/runs/{run_id}/events:batch")

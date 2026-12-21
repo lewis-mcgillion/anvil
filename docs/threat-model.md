@@ -316,10 +316,11 @@ ADR-0006):
   identifiers (`application/problem+json`); overload yields `Retry-After`;
   asynchronous work returns `202` and terminal job state. No silent
   coercion of invalid input, and no failed capture may claim completeness.
-- **Cancellation.** Jobs are cancellable (`POST /jobs/{id}:cancel`, CLI
-  `anvil jobs cancel`); cancellation propagates to runners and broker
-  reservations, targets termination within 10 seconds, and reports
-  `infrastructure: cancelled` with evidence sealed up to that point.
+- **Cancellation.** Jobs are cancellable through the API
+  (`POST /v1/jobs/{id}:cancel?project_id={project_id}`); cancellation
+  propagates to runners and broker reservations, targets termination
+  within 10 seconds, and reports `infrastructure: cancelled` with evidence
+  sealed up to that point.
   A running attempt polls for a cancel request every second rather than
   waiting for its 10-second lease heartbeat. Only a poll that reports a
   cancel stops the attempt: a poll that fails (a database error) is logged

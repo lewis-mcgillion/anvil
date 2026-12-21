@@ -938,7 +938,7 @@ class TestStringRules:
 
     @pytest.mark.parametrize("text, expected", [
         ("https://u:p@h", f"https://u:{MARKER}@h"),
-        ("postgresql+psycopg://user:pa ss@h", "postgresql+psycopg://user:pa ss@h"),
+        ("postgresql+psycopg://user:pa ss@h", f"postgresql+psycopg://user:{MARKER}@h"),
         ("git+ssh://u:secretvalue@h/r", f"git+ssh://u:{MARKER}@h/r"),
         ("1https://u:pw@h", "1https://u:pw@h"),
         ("https://:pw@h", f"https://:{MARKER}@h"),
@@ -3002,3 +3002,40 @@ class TestTheEscapedPrefixedReadingOnlyAdds:
             "{'password': 'abcdefgh'}")
         assert policy._third_stage('\\"password\\": b\\"abcdefgh\\"', False, None) == (
             '\\"password\\": b\\"abcdefgh\\"')
+
+
+class TestUserinfoToTheLastAtSignAndNestedYamlLists:
+    """#540: the server's cases, run against the package, and each bound."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("postgres://admin:P@ssw0rd!@db:5432/app", f"postgres://admin:{MARKER}@db:5432/app"),
+        ("redis://:My@Secret#Pass@cache:6379", f"redis://:{MARKER}@cache:6379"),
+        ("https://bob:correct horse battery@host/", f"https://bob:{MARKER}@host/"),
+        ("https://bob:my p@ss word@host/x", f"https://bob:{MARKER}@host/x"),
+        ("postgres://u:it's@me@db/app", f"postgres://u:{MARKER}@db/app"),
+        ("postgres://app:pw@db:5432 user=bob@example.com", f"postgres://app:{MARKER}@example.com"),
+        ("https://bob:123 horse@host/", "https://bob:123 horse@host/"),
+        ("see http://localhost:3000 or mail admin@example.com",
+         "see http://localhost:3000 or mail admin@example.com"),
+        ("http://h:8080\nmail admin@example.com", "http://h:8080\nmail admin@example.com"),
+        ('{"url": "http://h:80", "to": "a@b.c"}', '{"url": "http://h:80", "to": "a@b.c"}'),
+        ("https://u:" + "a b" * 85 + "c@h", f"https://u:{MARKER}@h"),
+        ("https://u:" + "a b" * 85 + "cd@h", "https://u:" + "a b" * 85 + "cd@h"),
+    ], ids=["at-sign", "empty-user", "blanks", "blanks-and-at", "quote-and-at", "later-at-sign",
+            "port-like-start", "port", "line-break", "quote", "256-characters", "257-characters"])
+    def test_url_userinfo(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("- - password: |\n      s3cr3tvalue\n", f"- - password: |\n      {MARKER}\n"),
+        ("- - password: >\n      s3cr3tvalue\n", f"- - password: >\n      {MARKER}\n"),
+        ("- - - token: |-\n        abcdefghijkl\n      role: admin\n",
+         f"- - - token: |-\n        {MARKER}\n      role: admin\n"),
+        ("- - password: |\n    s3cr3tvalue\n", "- - password: |\n    s3cr3tvalue\n"),
+        (" " * 64 + "- " * 64 + "password: |\n" + " " * 200 + "s3cr3tvalue\n",
+         " " * 64 + "- " * 64 + "password: |\n" + " " * 200 + MARKER + "\n"),
+        ("- " * 65 + "password: |\n" + " " * 200 + "s3cr3tvalue\n",
+         "- " * 65 + "password: |\n" + " " * 200 + "s3cr3tvalue\n"),
+    ], ids=["literal", "folded", "three-deep", "not-past-the-key", "64-markers", "65-markers"])
+    def test_a_yaml_block_under_nested_list_items(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected

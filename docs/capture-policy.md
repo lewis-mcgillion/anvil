@@ -205,6 +205,8 @@ The rules run in stages:
       reading 1, so `{'password': "abc\"defghij"}` becomes
       `{'password': "[REDACTED]"}`.
    6. Prefixed string literals (#524), described below.
+   7. URL passwords read to the last `@` before the host (#540), described
+      below. This reading runs last, over the output of every other rule.
 
 - YAML block scalars: under `password: |` (or `>`, `|-`, `>+` and other
   indicators, optionally followed by a `#` comment), every following line
@@ -212,7 +214,8 @@ The rules run in stages:
   value, and the block is replaced by one indented `[REDACTED]` line. For a
   list item, `- password: |`, the name starts after the dash, so the item's
   sibling keys (`  role: admin` under `- password: |`) end the block and are
-  kept. The header and the lines after the block are kept.
+  kept. In a nested list item, `- - password: |`, the name starts after the
+  last dash (#540). The header and the lines after the block are kept.
 - JSON-encoded pairs inside a string value, such as a tool's `arguments`
   string: `"password": "…"` becomes `"password": "[REDACTED]"`. The value
   stays a string; it is not parsed. A JSON document escaped inside a string
@@ -279,6 +282,21 @@ The rules run in stages:
   Authorization's `Basic` form.
 - The password in URL userinfo: `https://admin:…@db.internal/x` becomes
   `https://admin:[REDACTED]@db.internal/x`. A URL with no password is kept.
+  The password runs to the last `@` before the host, as drivers read it
+  (#540), so `postgres://admin:P@ss…!@db:5432/app` and
+  `redis://:My@Secret#…@cache:6379` lose the whole password and keep the
+  host. A password may hold blanks (`https://bob:correct horse …@host/`).
+  It never crosses a `/` or a line break, and one that holds a blank never
+  crosses a quote or backtick, so the end of the string a URL is written in
+  ends it. What follows `host:` and reads as a port (up to 5 digits and
+  then a character that is not a letter, digit or `@`) does not start a
+  password with blanks, so `see http://localhost:3000 or mail admin@example.com`
+  is kept. This reading runs last, over the output of every other rule,
+  because a longer password could take in a later credential's name whose
+  value runs past the `@`. On the safe side, a later `@` on the same line,
+  within 256 characters and with no `/` or quote before it, ends the
+  password instead: `postgres://app:…@db:5432 user=bob@example.com` becomes
+  `postgres://app:[REDACTED]@example.com`.
 
 **curl's user flag.** In a curl command, the password in `-u user:password`
 is replaced and the user kept: `curl -u admin:… https://x` becomes
@@ -413,7 +431,8 @@ Some forms have no floor, because the context leaves no innocent reading:
 - A JSON-encoded pair (`"password": "x"`) and an escaped JSON pair
   (`\"password\": \"x\"`) have any non-empty value removed.
 - A URL userinfo password and a curl `-u` password are removed at any length,
-  up to the 4096-character bound below.
+  up to 256 characters for the URL password and up to the 4096-character
+  bound below for curl.
 - `Basic` credentials after `Authorization`: any value of 4 or more base64
   characters on the same line is removed. Only spaces and tabs may follow
   `Basic`, so a bare `Authorization: Basic` at the end of a line leaves the
@@ -432,9 +451,15 @@ and a value beyond a bound is not fully removed:
   argument removes at most 4096 characters after the `:`.
 - A name longer than 128 characters, or more than 16 spaces or tabs on either
   side of the `=` or `:`, is not recognised as a named assignment.
-- A YAML block header indented more than 64 columns (before any list dash), or
-  with a quoted name such as `"db_password": |`, is not recognised, and its
-  block is kept.
+- A YAML block header indented more than 64 columns (before any list dash),
+  after more than 64 list dashes, or with a quoted name such as
+  `"db_password": |`, is not recognised, and its block is kept.
+- A URL password longer than 256 characters is kept, and so is one that
+  holds a blank and starts like a port (`https://bob:123 horse…@host/`).
+- A URL password that holds a blank and follows a credential assignment
+  across a JSON-encoded line break (`PGPASSWORD=…\nDATABASE_URL=postgres://bob:correct horse@db`)
+  keeps the part after the blank: the assignment's value takes in the URL's
+  scheme and user first.
 - An escaped JSON value ends at its first `\"`, so a password holding an
   escaped quote (`\"password\": \"hunter2\\\"secret\"`) keeps the part
   after it. JSON escaped twice (`\\\"password\\\": …`) is not recognised.
@@ -540,7 +565,9 @@ values with escaped quotes, glued text and innocent names, and (#524)
 512 KB and 1 MB runs of prefixed literals: open, short, glued to more
 text, with innocent names, long quoted names, contractions, escaped quotes
 and `Basic` credentials, JSON-escaped pairs, open and closed, and names
-glued to an encoded break or ANSI code. Stage 0 is one
+glued to an encoded break or ANSI code, and (#540) 512 KB and 1 MB runs of
+URL passwords that are long, blank, empty, short, all `@` or start like a
+port, and of YAML headers and blocks under 40 list dashes. Stage 0 is one
 pass over the input: it reads each run of bare characters once however many
 names start in it, consumes each nested value it finds, and finds the line
 end it needs once per line. Following the nested values through stage 1 walks
@@ -563,7 +590,10 @@ separator once, reads the name before it in at most 146 characters, and
 consumes a value it replaces. The escaped prefixed pair reading, which
 needs a `\"` in text that may hold a credential assignment, resumes after
 an innocent name at its value's quote, and a value holds no `\"`, so it
-reads each value at most twice and consumes one it replaces.
+reads each value at most twice and consumes one it replaces. The URL
+password read to its last `@` starts only at a scheme, reads at most 256
+characters of user and 256 of password, and resumes after each password it
+replaces.
 
 Nesting is walked to a bounded depth. A payload too deep to inspect is
 rejected rather than stored unexamined — the policy never stores what it could

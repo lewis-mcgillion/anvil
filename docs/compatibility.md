@@ -201,6 +201,13 @@ already documented in `docs/api-contract.md`:
 - **`Run.stream_id`.** `createRun` already returned the stream registered for
   the run; the schema now declares it. The Python SDK records on that stream
   and sends `project_id` on every batch, which it previously omitted.
+- **`client.run(run_id=...)` requires `stream_id` (breaking, Python SDK).**
+  Since #410, `client.run(..., run_id=...)` without `stream_id`, or
+  `stream_id` without `run_id`, raises `ValueError` before any request. Older
+  SDKs accepted `run_id` alone and recorded on a stream of their own, which
+  the server refuses because it accepts events only on streams it
+  registered. A caller attaching to a run created through the API passes
+  both `id` and `stream_id` from the `createRun` response.
 - **Capture quotas (`429 throttled`, `Retry-After`).** Event batches and
   artifact uploads are bounded per project by bytes held by open runs and by
   concurrent capture requests. Both are optional operator configuration with
@@ -989,6 +996,31 @@ exported before this change that holds one of these forms, such as
 published fixture or canonical hash changes. See
 [capture-policy.md](capture-policy.md#what-it-removes).
 
+## Server redaction of URL passwords holding `@` or blanks, and nested YAML list blocks
+
+The server's mandatory capture policy used to end a URL userinfo password at
+its first `@` and skip one holding a blank, so `postgres://admin:P@ss…!@db/app`
+kept `ss…!` and `https://bob:correct horse …@host/` was kept whole. A
+password now runs to the last `@` before the host, and may hold blanks, as
+described in [capture-policy.md](capture-policy.md#what-it-removes). This
+reading runs after every other rule and only adds redactions. It may also
+replace innocent text: on a line where a URL with a password and no path is
+followed by an `@`, the text up to that `@` goes too
+(`postgres://app:[REDACTED]@example.com`). A YAML block scalar under a
+nested list item (`- - password: |`) is now redacted as one under a plain
+list item is. The failure-drill evidence writer (`server/tests/failure_drills.py`)
+masks a URL password to its last `@` too.
+
+This changes default redaction behavior, which this policy lists as
+breaking, and is made deliberately because a stored credential is a defect,
+not a contract. Events captured from now on that hold these forms are stored
+with `[REDACTED]` and lose replay eligibility. Stored events are not
+rewritten. Local recorder mode applies the same policy, so its recordings
+change the same way. Verified import refuses with `400 invalid_request` any
+archive that it would redact, so an archive exported before this change that
+holds one of these forms can no longer be imported. No published fixture or
+canonical hash changes.
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one
@@ -1051,6 +1083,15 @@ longer produces them.
 Each policy-replay request also writes one `replay` audit row (reason
 `policy_replayed`) naming the runs it evaluated. Response bodies are otherwise
 unchanged.
+
+## Keyed `createRun` retries
+
+`docs/api-contract.md` said a keyed `createRun` retry replays the stored
+response. The server stores only the run and stream ids and re-reads the run,
+so a retry returns `201` with the run's current state. The contract now says
+so; no success response changed. A retry after the run was deleted used to
+fail with `500 internal` and now returns `409 conflict`, a code `createRun`
+already declares.
 
 ## Closed ToolPolicy contract
 
