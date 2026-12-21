@@ -309,7 +309,7 @@ class TestRunsAndRendering:
         assert result["unprojectable_runs"] == ["huge"]
         assert result["blocked_successful_runs"] == ["errors"]
         assert result["incomplete_runs"] == []
-        assert "Not evaluated: recording cannot be projected: " + NO_CANONICAL_FORM in \
+        assert f"Not evaluated: `recording cannot be projected: {NO_CANONICAL_FORM}`" in \
             policy_replay.render_markdown(result)
 
     def test_a_string_with_no_canonical_form_is_unprojectable_too(self):
@@ -352,13 +352,13 @@ class TestRunsAndRendering:
             "| unchanged | 0 |", "| newly_blocked | 1 |", "| newly_allowed | 0 |", "| newly_needs_approval | 0 |",
             "| indeterminate | 0 |", "| unevaluated | 0 |", "",
             "**Would block previously successful runs:** `errors`", "",
-            "## Run `errors` (succeeded)", "",
+            "## Run `errors` (`succeeded`)", "",
             "| Tool | MCP server | Baseline | Proposed | Change |", "|---|---|---|---|---|",
-            "| payments.charge | — | allow (default) | deny (no-payments) | newly_blocked |", "",
+            "| `payments.charge` | — | allow (default) | deny (no-payments) | newly_blocked |", "",
             "## Run `missing-events` (—)", "",
-            "Not evaluated: recording cannot be projected: Stream 00000000-0000-7000-8000-000000000402 has a "
-            "sequence gap", "",
-            "## Run `streaming` (succeeded)", "", "No decision changes.", ""])
+            "Not evaluated: `recording cannot be projected: Stream 00000000-0000-7000-8000-000000000402 has a "
+            "sequence gap`", "",
+            "## Run `streaming` (`succeeded`)", "", "No decision changes.", ""])
 
     def test_markdown_says_what_could_not_be_evaluated(self):
         events = json.loads((RECORDINGS / "unmatched-completion.json").read_text())["events"]
@@ -366,7 +366,7 @@ class TestRunsAndRendering:
         lines = policy_replay.render_markdown(policy_replay.combine([item], BASELINE, PROPOSED)).splitlines()
         assert "**Incomplete recordings, decisions unknown:** `gap`" in lines
         assert "Incomplete: 1 tool event could not be evaluated." in lines
-        assert f"- `{events[1]['event_id']}`: tool.completed without a matching request" in lines
+        assert f"- `{events[1]['event_id']}`: `tool.completed without a matching request`" in lines
         assert "No decision changes." not in lines
 
     def test_markdown_names_the_tool_an_ambiguous_resolution_recorded(self):
@@ -375,11 +375,11 @@ class TestRunsAndRendering:
         item["report"]["unevaluated"].append({"event_id": "e|1", "reason": "tool.failed for an already resolved "
                                               "request", "tool_name": None})
         lines = policy_replay.render_markdown(policy_replay.combine([item], BASELINE, PROPOSED)).splitlines()
-        assert ("- `00000000-0000-7000-8000-000000003604`: tool.completed for an already resolved request "
+        assert ("- `00000000-0000-7000-8000-000000003604`: `tool.completed for an already resolved request` "
                 "(recorded tool `payments.refund`)") in lines
-        assert ("- `00000000-0000-7000-8000-000000003606`: tool.completed names a different tool from its "
-                "request (recorded tool `payments.refund`)") in lines
-        assert "- `e\\|1`: tool.failed for an already resolved request" in lines
+        assert ("- `00000000-0000-7000-8000-000000003606`: `tool.completed names a different tool from its "
+                "request` (recorded tool `payments.refund`)") in lines
+        assert "- `e|1`: `tool.failed for an already resolved request`" in lines
 
     def test_markdown_marks_indeterminate_decisions_and_escapes_cells(self):
         report = {"invocations": [{"tool": "a|b\\c\nd", "mcp_server": "srv", "change": "newly_blocked",
@@ -389,8 +389,45 @@ class TestRunsAndRendering:
                   "summary": {}, "blocked_successful_runs": [], "runs": [
                       {"run_id": "x", "execution_state": "failed", "error": None, "report": report}]}
         lines = policy_replay.render_markdown(result).splitlines()
-        assert "| a\\|b\\\\c d | srv | allow (default) | deny (r) indeterminate | newly_blocked |" in lines
+        assert "| `a\\|b\\c d` | `srv` | allow (default) | deny (r) indeterminate | newly_blocked |" in lines
+        report["invocations"][0]["tool"] = ""
+        assert "| ` ` | `srv` | allow (default) | deny (r) indeterminate | newly_blocked |" in \
+            policy_replay.render_markdown(result).splitlines()
         assert not any(line.startswith("**Would block") for line in lines)
+
+    @pytest.mark.parametrize(("value", "span"), [
+        ("x` [click](https://evil) `y\r| z", "``x` [click](https://evil) `y | z``"),
+        ("a`b\\c", "``a`b\\c``"),
+        ("``", "``` `` ```"),
+        ("` ", "`` `  ``"),
+        (" a ", "`  a  `"),
+        ("a\r\nb\x0bc\x0cd\x1ce\x85f\u2028g\u2029h", "`a  b c d e f g h`"),
+        ("\ud800", "`\\ud800`"),
+        ("*a* <b> &amp; [c]: d", "`*a* <b> &amp; [c]: d`"),
+    ], ids=["issue-cell", "issue-tool", "backtick-run", "edge-backtick", "edge-spaces", "line-breaks",
+            "lone-surrogate", "punctuation"])
+    def test_markdown_renders_recorded_text_inertly(self, value, span):
+        """Recorded text sits in a code span it cannot close, on a line it cannot break, in a cell it cannot split."""
+        report = {"invocations": [{"tool": value, "mcp_server": value, "change": "newly_blocked",
+                                   "baseline": {"effect": "allow", "rule_id": None, "indeterminate": False},
+                                   "proposed": {"effect": "deny", "rule_id": "r", "indeterminate": False}}],
+                  "unevaluated": [{"event_id": value, "reason": value, "tool_name": value}]}
+        result = {"evaluator_version": "2", "baseline_policy_hash": "a" * 64, "proposed_policy_hash": "b" * 64,
+                  "summary": {}, "blocked_successful_runs": [value], "incomplete_runs": [value], "runs": [
+                      {"run_id": value, "execution_state": value, "error": None, "report": report},
+                      {"run_id": value, "execution_state": None, "error": value, "report": None}]}
+        markdown = policy_replay.render_markdown(result)
+        markdown.encode()
+        cell = span.replace("|", "\\|")
+        assert markdown.split("\n")[7:] == [
+            f"**Would block previously successful runs:** {span}", "",
+            f"**Incomplete recordings, decisions unknown:** {span}", "",
+            f"## Run {span} ({span})", "",
+            "Incomplete: 1 tool event could not be evaluated.", "",
+            f"- {span}: {span} (recorded tool {span})", "",
+            "| Tool | MCP server | Baseline | Proposed | Change |", "|---|---|---|---|---|",
+            f"| {cell} | {cell} | allow (default) | deny (r) | newly_blocked |", "",
+            f"## Run {span} (—)", "", f"Not evaluated: {span}", ""]
 
 
 class TestStrictBody:
@@ -399,8 +436,12 @@ class TestStrictBody:
         from anvil_server.policy_rules import PolicyError
 
         assert _strict_json(b'{"a": {"b": [1, {"c": 2}]}}') == {"a": {"b": [1, {"c": 2}]}}
-        with pytest.raises(PolicyError, match="^duplicate key 'c' in a JSON object$"):
+        with pytest.raises(PolicyError, match="^a: duplicate key 'c' in a JSON object$"):
             _strict_json(b'{"a": {"c": 1, "b": 0, "c": 2}}')
+        with pytest.raises(PolicyError, match="^proposed: duplicate key 'id' in a JSON object$"):
+            _strict_json(b'{"baseline": {"rules": [{"id": 1}]}, "proposed": {"rules": [[{"id": 1, "id": 2}]]}}')
+        with pytest.raises(PolicyError, match="^duplicate key 'a' in a JSON object$"):
+            _strict_json(b'{"a": {"c": 1, "c": 2}, "a": 0}')
         with pytest.raises(PolicyError, match="^NaN is not valid JSON$"):
             _strict_json(b'{"a": NaN}')
 

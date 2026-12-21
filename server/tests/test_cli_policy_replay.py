@@ -122,7 +122,7 @@ class TestReports:
         assert result.returncode == 4
         assert result.stdout.startswith("# Policy replay\n")
         assert "| newly_blocked | 2 |" in result.stdout
-        assert ("| inventory.lookup | — | allow (default) | deny (no-inventory) | newly_blocked |"
+        assert ("| `inventory.lookup` | — | allow (default) | deny (no-inventory) | newly_blocked |"
                 in result.stdout)
         assert "**Would block previously successful runs:** `00000000-0000-7000-8000-000000000101`" in result.stdout
 
@@ -154,7 +154,7 @@ class TestFailures:
         assert markdown.returncode == 2, markdown.stderr
         assert "Traceback" not in markdown.stderr
         assert [line for line in markdown.stdout.splitlines() if NO_CANONICAL_FORM in line] == [
-            "Not evaluated: recording cannot be projected: " + NO_CANONICAL_FORM]
+            f"Not evaluated: `recording cannot be projected: {NO_CANONICAL_FORM}`"]
 
     def test_an_incomplete_recording_exits_2_after_reporting(self, policies):
         incomplete = GOLDEN / "recordings/unmatched-completion.json"
@@ -399,7 +399,9 @@ class TestApi:
         monkeypatch.setattr(cli, "MAX_REPLAY_PAGES", 2)
         with StubApi([(200, {"items": [], "next_cursor": "a"}), (200, {"items": [], "next_cursor": "b"})]) as base:
             result = self.call(policies, base, "--runs", "all")
-        assert result.returncode == 3 and "Run set exceeds 2 pages" in result.stderr
+        assert result.returncode == 3
+        assert result.stderr == ("error: Run set exceeds 2 pages of 50 runs; select fewer runs with "
+                                 "--execution-state or run ids\n")
 
 
 class TestLocalRecordings:
@@ -418,6 +420,37 @@ class TestLocalRecordings:
             (str(bare), "succeeded", None), ("r-1", "failed", None), (str(broken), None, None)]
         assert [run["blocks_successful_run"] for run in runs] == [True, False, False]
         assert json.loads(result.stdout)["blocked_successful_runs"] == [str(bare)]
+
+    @pytest.mark.parametrize(("events", "problem"), [
+        ([{"event_type": 5}], "event 1 has no event_id"),
+        ([{"event_id": "e", "stream_id": "s", "sequence": "0", "type": "run.started"}],
+         "event e has no integer sequence"),
+        ([{"event_id": "e", "stream_id": "s", "sequence": 0, "type": "run.started", "payload": [1]}],
+         "event e has a payload that is not an object"),
+        ([{"event_id": "e", "stream_id": "s", "sequence": 0, "type": "run.started", "parent_event_ids": "p"}],
+         "event e has parent_event_ids that is not an array"),
+    ], ids=["no-event-id", "string-sequence", "list-payload", "string-parents"])
+    def test_a_malformed_recording_exits_2_with_one_error_line(self, policies, tmp_path, events, problem):
+        malformed = tmp_path / "malformed.json"
+        malformed.write_text(json.dumps({"events": events}))
+        result = replay(policies, "allow", SUCCEEDED, malformed)
+        assert result.returncode == 2
+        assert result.stdout == ""
+        assert result.stderr == f"error: {malformed}: Recording cannot be projected: {problem}\n"
+
+    def test_markdown_writes_a_lone_surrogate_as_its_escape(self, policies, tmp_path):
+        document = json.loads(SUCCEEDED.read_text())
+        document["run"]["run_id"], document["run"]["outcome"] = "\ud800", "\udfff"
+        surrogate = tmp_path / "surrogate.json"
+        surrogate.write_text(json.dumps(document))
+        environment = {**os.environ, "PYTHONIOENCODING": "utf-8",
+                       "PYTHONPATH": os.pathsep.join([str(ROOT / "server"), str(ROOT / "sdk/python")])}
+        result = subprocess.run([sys.executable, "-m", "anvil_server.cli", "policy", "replay",
+                                 "--baseline", str(policies["allow"]), "--proposed", str(policies["allow"]),
+                                 "--recording", str(surrogate), "--format", "markdown"],
+                                capture_output=True, env=environment, timeout=60)
+        assert (result.returncode, result.stderr) == (0, b"")
+        assert b"## Run `\\ud800` (`\\udfff`)\n" in result.stdout
 
     def test_the_conformance_capture_state_is_reported(self, policies):
         [run] = json.loads(replay(policies, "allow", SUCCEEDED).stdout)["runs"]

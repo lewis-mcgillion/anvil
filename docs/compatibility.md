@@ -201,6 +201,13 @@ already documented in `docs/api-contract.md`:
 - **`Run.stream_id`.** `createRun` already returned the stream registered for
   the run; the schema now declares it. The Python SDK records on that stream
   and sends `project_id` on every batch, which it previously omitted.
+- **`client.run(run_id=...)` requires `stream_id` (breaking, Python SDK).**
+  Since #410, `client.run(..., run_id=...)` without `stream_id`, or
+  `stream_id` without `run_id`, raises `ValueError` before any request. Older
+  SDKs accepted `run_id` alone and recorded on a stream of their own, which
+  the server refuses because it accepts events only on streams it
+  registered. A caller attaching to a run created through the API passes
+  both `id` and `stream_id` from the `createRun` response.
 - **Capture quotas (`429 throttled`, `Retry-After`).** Event batches and
   artifact uploads are bounded per project by bytes held by open runs and by
   concurrent capture requests. Both are optional operator configuration with
@@ -1076,3 +1083,33 @@ longer produces them.
 Each policy-replay request also writes one `replay` audit row (reason
 `policy_replayed`) naming the runs it evaluated. Response bodies are otherwise
 unchanged.
+
+## Keyed `createRun` retries
+
+`docs/api-contract.md` said a keyed `createRun` retry replays the stored
+response. The server stores only the run and stream ids and re-reads the run,
+so a retry returns `201` with the run's current state. The contract now says
+so; no success response changed. A retry after the run was deleted used to
+fail with `500 internal` and now returns `409 conflict`, a code `createRun`
+already declares.
+
+## Closed ToolPolicy contract
+
+`ToolPolicy` in `api/openapi.yaml` is now closed and mirrors
+`schemas/policy/v1/policy.schema.json`. It sets `additionalProperties: false`
+and describes rules, matches and argument conditions as the new schemas
+`ToolPolicyRule`, `ToolPolicyMatch`, `ToolPolicyArgument`, `ToolPolicyGlob` and
+`ToolPolicyEffect`. Each rule used to be an open `{ type: object }`. The
+contract now documents what the server already enforced: the server has
+refused unknown keys, missing fields and malformed globs, pointers and rule
+ids with `400` since the route was added. No request that succeeded before
+fails now. A client generated from the older contract accepted policies that
+the server refused. A regenerated client refuses them before it sends the
+request. `server/tests/test_policy_rules.py` fails if `ToolPolicy` and the
+policy schema drift apart.
+
+A `400` for an invalid policy now names the policy at the start of `detail`,
+as in `proposed: rules[0].id: ...`. A duplicate key inside a policy is
+reported the same way, as in `baseline: duplicate key 'default' in a JSON
+object`. The status and `code` (`invalid_request`) are unchanged. `detail` is
+text for people, so clients must not parse it.

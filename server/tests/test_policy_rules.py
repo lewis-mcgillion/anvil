@@ -15,9 +15,12 @@ from pathlib import Path
 
 import jsonschema
 import pytest
+import yaml
 
 from anvil_server.policy_rules import (MAX_POLICY_BYTES, Policy, PolicyError, compile_glob,
                                        parse_policy)
+
+from openapi_schema import published_validator
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "fixtures/policy/v1"
@@ -30,12 +33,42 @@ def fixtures(kind: str) -> list[Path]:
     return sorted(FIXTURES.glob(f"*.{kind}.json"))
 
 
+PUBLISHED = published_validator("ToolPolicy")
+
+
 def schema_accepts(document: object) -> bool:
-    return VALIDATOR.is_valid(document)
+    """The policy schema and the API's ToolPolicy agree on every document they are shown."""
+    accepted = VALIDATOR.is_valid(document)
+    assert PUBLISHED.is_valid(document) == accepted, document
+    return accepted
 
 
 def test_the_published_schema_is_well_formed():
     jsonschema.Draft202012Validator.check_schema(SCHEMA)
+
+
+def _inlined(node: object, definitions: dict, prefix: str) -> object:
+    """The schema with every $ref inlined, as a comparable shape: no prose, `const` as a one-value enum,
+    and a string enum typed as string."""
+    if isinstance(node, list):
+        return [_inlined(item, definitions, prefix) for item in node]
+    if not isinstance(node, dict):
+        return node
+    if "$ref" in node:
+        return _inlined(definitions[node["$ref"].removeprefix(prefix)], definitions, prefix)
+    shape = {key: _inlined(value, definitions, prefix) for key, value in node.items()
+             if key not in {"description", "title", "$schema", "$id", "$defs"}}
+    if "const" in shape:
+        shape["enum"] = [shape.pop("const")]
+    if all(isinstance(value, str) for value in shape.get("enum", [None])):
+        shape["type"] = "string"
+    return shape
+
+
+def test_the_api_tool_policy_is_the_policy_schema():
+    components = yaml.safe_load((ROOT / "api/openapi.yaml").read_text())["components"]["schemas"]
+    published = _inlined(components["ToolPolicy"], components, "#/components/schemas/")
+    assert published == _inlined(SCHEMA, SCHEMA["$defs"], "#/$defs/")
 
 
 def test_every_fixture_has_a_known_kind():

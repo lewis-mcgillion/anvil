@@ -22,6 +22,7 @@ from anvil_schema.canonical import CanonicalizationError, canonicalize
 @pytest.fixture(autouse=True)
 def empty_cache(monkeypatch):
     monkeypatch.setattr(shared, "_MEMBER_ORDERS", {})
+    monkeypatch.setattr(shared, "_UNCACHEABLE_SHAPES", set())
 
 
 def rendered(key: str) -> str:
@@ -84,21 +85,49 @@ def test_the_bound_counts_every_part_of_an_entry(over):
     assert tuple(keys) not in shared._MEMBER_ORDERS
 
 
-def test_a_shape_too_large_to_cache_is_rejected_without_measuring_all_of_it(monkeypatch):
-    """Shapes that never fit are measured on every object, so stop at the bound (#489 review)."""
-    calls = []
+def counting_getsizeof(monkeypatch) -> list:
+    calls: list = []
 
-    def counting_getsizeof(value):
+    def count(value):
         calls.append(value)
         return sys.getsizeof(value)
 
-    monkeypatch.setattr(shared, "sys", types.SimpleNamespace(getsizeof=counting_getsizeof))
-    keys = [f"member-{index:02d}-".ljust(30, "x") for index in range(64)]
+    monkeypatch.setattr(shared, "sys", types.SimpleNamespace(getsizeof=count))
+    return calls
+
+
+def test_a_shape_too_large_to_cache_is_rejected_without_measuring_all_of_it(monkeypatch):
+    """Measuring a shape that does not fit stops at the bound (#489 review)."""
+    calls = counting_getsizeof(monkeypatch)
+    keys = [f"member-{index:02d}-".ljust(100, "x") for index in range(64)]
     assert canonicalize(dict.fromkeys(keys, 0)) == expected_text(keys)
     assert shared._MEMBER_ORDERS == {}
-    # A pair, a 30-character key and its rendering take at least 56 + 71 + 74
-    # bytes, so the bound is passed within 40 of the 64 members.
-    assert 0 < len(calls) <= 2 + 3 * 45
+    # A pair, a 100-character key and its rendering take at least 56 + 141 + 144
+    # bytes, so the 16 KiB bound is passed within 49 of the 64 members.
+    assert 0 < len(calls) <= 2 + 3 * 49
+
+
+@pytest.mark.parametrize("members", [1, 64, 1000])
+def test_a_shape_too_large_to_cache_is_measured_only_once(monkeypatch, members):
+    """A shape that never fits is not measured again on every object (#546)."""
+    calls = counting_getsizeof(monkeypatch)
+    keys = [f"member-{index:04d}-".ljust(20_000 // members, "x") for index in range(members)]
+    assert canonicalize(dict.fromkeys(keys, 0)) == expected_text(keys)
+    assert calls
+    calls.clear()
+    for _ in range(2):
+        assert canonicalize(dict.fromkeys(keys, 0)) == expected_text(keys)
+    assert calls == []
+    assert shared._MEMBER_ORDERS == {}
+
+
+@pytest.mark.parametrize("members", [41, 45, 64])
+def test_ordinary_shapes_of_up_to_64_twenty_character_ascii_keys_are_cached(members):
+    """Since #490 shapes of 41 or more such keys were sorted again for every object (#546)."""
+    keys = [f"key_{index:02d}_abcdefghijklm" for index in range(members)]
+    document = dict.fromkeys(keys, 0)
+    assert canonicalize(document) == expected_text(keys)
+    assert shared._MEMBER_ORDERS[tuple(keys)] == tuple((key, rendered(key)) for key in sorted(keys))
 
 
 def test_ordinary_and_empty_shapes_are_cached():
