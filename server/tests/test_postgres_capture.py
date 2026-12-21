@@ -805,6 +805,33 @@ async def test_capture_write_status_distinguishes_missing_and_closed_runs(
 
 
 @pytest.mark.asyncio
+async def test_keyed_create_run_retry_returns_current_state_then_conflict_once_deleted(engine, api):
+    """A keyed retry re-reads the run, and a run deleted since is 409, not 500 (issue #543)."""
+    from anvil_server.repositories import RunRepository
+
+    project, headers = await _project(engine)
+    request = {"headers": {**headers, "Idempotency-Key": str(new_uuid7())},
+               "json": {"agent_name": "agent", "adapter": "manual", "adapter_version": "1"}}
+    first = await api.post(f"/v1/projects/{project}/runs", **request)
+    assert first.status_code == 201, first.text
+    run_id = first.json()["id"]
+    async with project_connection(engine, project) as connection:
+        await connection.execute(text("""
+            UPDATE runs SET capture_status = 'sealing' WHERE project_id = :project AND id = :run
+        """), {"project": project, "run": run_id})
+
+    retry = await api.post(f"/v1/projects/{project}/runs", **request)
+    assert retry.status_code == 201, retry.text
+    assert (retry.json()["id"], retry.json()["stream_id"]) == (run_id, first.json()["stream_id"])
+    assert retry.json()["capture_state"] == "sealing"
+
+    assert await RunRepository(engine).delete(project, UUID(run_id))
+    after_deletion = await api.post(f"/v1/projects/{project}/runs", **request)
+    assert after_deletion.status_code == 409, after_deletion.text
+    assert after_deletion.json()["code"] == "conflict"
+
+
+@pytest.mark.asyncio
 async def test_oversized_event_is_413_without_partial_write(engine, api):
     project, headers = await _project(engine)
     run_id, stream_id = await _open_run(api, project, headers)

@@ -637,3 +637,33 @@ class TestUnresponsiveDatabase:
         from anvil_server.database import CONNECT_TIMEOUT_SECONDS
 
         assert CONNECT_TIMEOUT_SECONDS <= READY_TIMEOUT_SECONDS < 5
+
+
+def test_keyed_create_run_retry_for_a_deleted_run_is_conflict(monkeypatch):
+    """A retry whose stored run no longer exists is 409, not 500 (issue #543)."""
+    import uuid
+
+    import anvil_server.routes as routes
+    from anvil_server.repositories import RunRepository
+
+    class Engine:
+        async def dispose(self):
+            pass
+
+    async def allowed(*_args, **_kwargs):
+        return None
+
+    async def stored(*_args, **_kwargs):
+        return uuid.UUID(RUN), uuid.UUID(RUN)
+
+    async def deleted(*_args, **_kwargs):
+        return None
+
+    monkeypatch.delenv("ANVIL_DATABASE_URL", raising=False)
+    monkeypatch.setattr(routes, "authorize", allowed)
+    monkeypatch.setattr(routes, "create_run", stored)
+    monkeypatch.setattr(RunRepository, "get", deleted)
+    with TestClient(app, raise_server_exceptions=False) as test_client:
+        monkeypatch.setattr(app.state, "engine", Engine())
+        response = create_run(test_client)
+    assert_hardened_problem(response, 409, "conflict")

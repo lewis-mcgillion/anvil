@@ -332,14 +332,34 @@ def combine(items: list[dict[str, Any]], baseline: Policy, proposed: Policy) -> 
             "runs": items}
 
 
-def _cell(value: object) -> str:
-    text = "—" if value is None else str(value)
-    return text.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
+_LINE_BREAKS = re.compile("[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+def _code(value: object, *, table: bool = False) -> str:
+    """Recorded text as an inert Markdown code span: "—" for None.
+
+    The fence is longer than any backtick run inside, so the text cannot close it,
+    and nothing inside a code span renders as Markdown. Line breaks become spaces, so
+    the text cannot end its line or table row, and a lone surrogate is written as its
+    escape, so the output encodes. In a table cell ``|`` is escaped, which GFM unescapes
+    inside the span.
+    """
+    if value is None:
+        return "—"
+    text = _LINE_BREAKS.sub(" ", str(value).encode("utf-8", "backslashreplace").decode())
+    if table:
+        text = text.replace("|", "\\|")
+    if not text:
+        return "` `"
+    fence = "`" * (max(map(len, re.findall("`+", text)), default=0) + 1)
+    if text[0] == "`" or text[-1] == "`" or (text[0] == text[-1] == " " and text.strip(" ")):
+        text = f" {text} "
+    return f"{fence}{text}{fence}"
 
 
 def _recorded_tool(entry: Mapping[str, Any]) -> str:
     """The tool an ambiguous resolution names, for the entries that record one."""
-    return "" if entry.get("tool_name") is None else f" (recorded tool `{_cell(entry['tool_name'])}`)"
+    return "" if entry.get("tool_name") is None else f" (recorded tool {_code(entry['tool_name'])})"
 
 
 def render_markdown(result: Mapping[str, Any]) -> str:
@@ -352,23 +372,23 @@ def render_markdown(result: Mapping[str, Any]) -> str:
     lines.append("")
     if result["blocked_successful_runs"]:
         lines.append("**Would block previously successful runs:** "
-                     + ", ".join(f"`{run}`" for run in result["blocked_successful_runs"]))
+                     + ", ".join(map(_code, result["blocked_successful_runs"])))
         lines.append("")
     if result.get("incomplete_runs"):
         lines.append("**Incomplete recordings, decisions unknown:** "
-                     + ", ".join(f"`{run}`" for run in result["incomplete_runs"]))
+                     + ", ".join(map(_code, result["incomplete_runs"])))
         lines.append("")
     for item in result["runs"]:
-        lines.append(f"## Run `{item['run_id']}` ({_cell(item['execution_state'])})")
+        lines.append(f"## Run {_code(item['run_id'])} ({_code(item['execution_state'])})")
         lines.append("")
         if item["error"]:
-            lines += [f"Not evaluated: {_cell(item['error'])}", ""]
+            lines += [f"Not evaluated: {_code(item['error'])}", ""]
             continue
         missed = item["report"].get("unevaluated") or []
         if missed:
             noun = "event" if len(missed) == 1 else "events"
             lines += [f"Incomplete: {len(missed)} tool {noun} could not be evaluated.", ""]
-            lines += [f"- `{_cell(entry['event_id'])}`: {_cell(entry['reason'])}{_recorded_tool(entry)}"
+            lines += [f"- {_code(entry['event_id'])}: {_code(entry['reason'])}{_recorded_tool(entry)}"
                       for entry in missed]
             lines.append("")
         changed = [call for call in item["report"]["invocations"] if call["change"] != "unchanged"]
@@ -380,9 +400,9 @@ def render_markdown(result: Mapping[str, Any]) -> str:
         lines += ["| Tool | MCP server | Baseline | Proposed | Change |", "|---|---|---|---|---|"]
         for call in changed:
             before, after = call["baseline"], call["proposed"]
-            lines.append(f"| {_cell(call['tool'])} | {_cell(call['mcp_server'])} "
-                         f"| {before['effect']} ({_cell(before['rule_id'] or 'default')}) "
-                         f"| {after['effect']} ({_cell(after['rule_id'] or 'default')})"
+            lines.append(f"| {_code(call['tool'], table=True)} | {_code(call['mcp_server'], table=True)} "
+                         f"| {before['effect']} ({before['rule_id'] or 'default'}) "
+                         f"| {after['effect']} ({after['rule_id'] or 'default'})"
                          f"{' indeterminate' if after['indeterminate'] else ''} | {call['change']} |")
         lines.append("")
     return "\n".join(lines)

@@ -26,7 +26,7 @@ from .database import project_connection
 from .events import stored_event
 from .pagination import CursorCodec
 from .policy_replay import EVALUATOR_VERSION, policy_hash, run_item
-from .policy_rules import MAX_POLICY_BYTES, Policy, PolicyError, _non_finite, _unique_keys, parse_policy
+from .policy_rules import MAX_POLICY_BYTES, Policy, PolicyError, _non_finite, parse_policy
 from .routes import failure, scoped
 
 router = APIRouter(prefix="/v1")
@@ -54,12 +54,24 @@ def _strict_json(body: bytes) -> Any:
     """Parse a request body, refusing anything ambiguous; every refusal is a PolicyError.
 
     Duplicate keys are found in linear time (the policy parser's check), and the
-    failures json.loads reports other than as JSONDecodeError (nesting past the
-    recursion limit, integer literals past the digit limit, undecodable bytes) are
-    refused like malformed JSON rather than escaping as a server error.
+    refusal names the top-level member that holds them (``baseline: duplicate key
+    ...``), so a caller can tell which policy to fix. The failures json.loads reports
+    other than as JSONDecodeError (nesting past the recursion limit, integer literals
+    past the digit limit, undecodable bytes) are refused like malformed JSON rather
+    than escaping as a server error.
     """
+    duplicated: list[tuple[str, dict]] = []
+
+    def pairs(items: list[tuple[str, Any]]) -> dict:
+        result: dict = {}
+        for key, value in items:
+            if key in result:
+                duplicated.append((key, result))
+            result[key] = value
+        return result
+
     try:
-        return json.loads(body, object_pairs_hook=_unique_keys, parse_constant=_non_finite)
+        document = json.loads(body, object_pairs_hook=pairs, parse_constant=_non_finite)
     except RecursionError as error:
         raise PolicyError("request nests JSON too deeply") from error
     except PolicyError:
@@ -68,6 +80,34 @@ def _strict_json(body: bytes) -> Any:
         raise PolicyError("request is not UTF-8") from error
     except ValueError as error:
         raise PolicyError(f"invalid JSON: {error}") from error
+    if duplicated:
+        key, holder = next(((key, holder) for key, holder in duplicated if holder is document), duplicated[0])
+        raise PolicyError(f"{_member_holding(document, holder)}duplicate key {key!r} in a JSON object")
+    return document
+
+
+def _member_holding(document: Any, holder: dict) -> str:
+    """``name: `` for the top-level member that contains ``holder``, else nothing."""
+    if not isinstance(document, dict) or holder is document:
+        return ""
+    for name, value in document.items():
+        pending = [value]
+        while pending:
+            node = pending.pop()
+            if node is holder:
+                return f"{name}: "
+            if isinstance(node, dict):
+                pending.extend(node.values())
+            elif isinstance(node, list):
+                pending.extend(node)
+    return ""
+
+
+def _policy(name: str, document: dict[str, Any]) -> Policy:
+    try:
+        return parse_policy(json.dumps(document))
+    except PolicyError as error:
+        raise PolicyError(f"{name}: {error}") from error
 
 
 def _evaluate_run(run: Any, rows: list[Any], baseline: Policy, proposed: Policy) -> dict[str, Any]:
@@ -85,8 +125,7 @@ async def replay_policy(request: Request, project_id: UUID):
         return failure(request, 413, "payload_too_large")
     try:
         payload = _ReplayRequest.model_validate_json(json.dumps(_strict_json(body)))
-        baseline = parse_policy(json.dumps(payload.baseline))
-        proposed = parse_policy(json.dumps(payload.proposed))
+        baseline, proposed = _policy("baseline", payload.baseline), _policy("proposed", payload.proposed)
     except PolicyError as problem:
         return _explained(request, problem)
     except (ValidationError, ValueError, UnicodeError):

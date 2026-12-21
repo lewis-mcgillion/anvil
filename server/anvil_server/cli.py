@@ -209,6 +209,16 @@ def _event_problem(event: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _check_events(events: Iterable[Mapping[str, Any]], source: str = "") -> None:
+    """Refuse a recording whose events projection cannot read, naming the first such event."""
+    for position, event in enumerate(events, start=1):
+        problem = _event_problem(event)
+        if problem is not None:
+            name = position if event.get("event_id") is None else event["event_id"]
+            raise CliError(f"{source}Recording cannot be projected: event {name} {problem}",
+                           EXIT_UNPROJECTABLE)
+
+
 def _http_url(value: str) -> bool:
     try:
         return urllib.parse.urlparse(value).scheme in {"http", "https"}
@@ -314,12 +324,7 @@ def _index(
             f"Projection version {version!r} is not supported (have: {supported})",
             EXIT_USAGE,
         )
-    for position, event in enumerate(events, start=1):
-        problem = _event_problem(event)
-        if problem is not None:
-            name = position if event.get("event_id") is None else event["event_id"]
-            raise CliError(f"Recording cannot be projected: event {name} {problem}",
-                           EXIT_UNPROJECTABLE)
+    _check_events(events)
     try:
         return ProjectionIndex(events, version=version, run_id=run_id)
     except PlaybackError as error:
@@ -714,6 +719,7 @@ def _local_items(recordings: list[pathlib.Path], baseline, proposed) -> list[dic
     for path in recordings:
         document = _read_file(path)
         events = _events_from(document, str(path))
+        _check_events(events, f"{path}: ")
         run = document.get("run") if isinstance(document.get("run"), dict) else {}
         state = run.get("outcome") or document.get("execution_state")
         if state is None:
@@ -756,7 +762,8 @@ def _api_items(api: str, project: str, runs: str, execution_state: str | None, b
             raise CliError("API returned a repeated or invalid pagination cursor", EXIT_API)
         seen.add(cursor)
         body["cursor"] = cursor
-    raise CliError(f"Run set exceeds {MAX_REPLAY_PAGES} pages", EXIT_API)
+    raise CliError(f"Run set exceeds {MAX_REPLAY_PAGES} pages of {body['limit']} runs; select fewer runs with "
+                   "--execution-state or run ids", EXIT_API)
 
 
 @policy_app.command("replay")
