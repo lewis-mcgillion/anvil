@@ -1799,3 +1799,78 @@ class TestPrefixedStringLiterals:
             "escaped-value-holds-a-credential", "escaped-long-open"])
     def test_scan_time_scales_linearly_with_input_length(self, unit):
         assert_linear_time(lambda text: enforce("tool.result", {"text": text}), repeated("", unit))
+
+
+class TestUserinfoToTheLastAtSignAndNestedYamlLists:
+    """#540: a URL password holding `@` or a blank, and a YAML block scalar
+    under a nested list item, were stored partly or wholly in clear text."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("postgres://admin:P@ssw0rd!@db:5432/app", f"postgres://admin:{MARKER}@db:5432/app"),
+        ("DATABASE_URL=postgres://admin:P@ssw0rd!@db:5432/app",
+         f"DATABASE_URL=postgres://admin:{MARKER}@db:5432/app"),
+        ("redis://:My@Secret#Pass@cache:6379", f"redis://:{MARKER}@cache:6379"),
+        ("https://bob:correct horse battery@host/", f"https://bob:{MARKER}@host/"),
+        ("https://bob:my p@ss word@host/x", f"https://bob:{MARKER}@host/x"),
+        ("postgres://u:it's@me@db/app", f"postgres://u:{MARKER}@db/app"),
+        ('engine("postgresql://bob:correct horse@db/app")', f'engine("postgresql://bob:{MARKER}@db/app")'),
+        ("a://u:p@q@h1/x b://u:r@s@h2/y", f"a://u:{MARKER}@h1/x b://u:{MARKER}@h2/y"),
+        ("https://token:P@ssw0rd@x@host", f"https://token:{MARKER}@host"),
+        ("https://bob:1234!@host", f"https://bob:{MARKER}@host"),
+    ], ids=["at-sign", "assignment", "empty-user", "blanks", "blanks-and-at", "quote-and-at",
+            "quoted-url", "two-urls", "credential-user", "digits"])
+    def test_the_password_runs_to_the_last_at_sign_before_the_host(self, text, expected):
+        result, redacted = enforce("tool.requested", {"url": text})
+        assert result["url"] == expected and redacted == ["/url"]
+
+    @pytest.mark.parametrize("text", [
+        "https://admin@db.internal/x",
+        "http://h:8080\nmail admin@example.com",
+        '{"url": "http://h:8080", "email": "admin@example.com"}',
+        "http://h:8080/ping and mail admin@example.com",
+        "see http://localhost:3000 or mail admin@example.com",
+        "(http://localhost:3000), cc admin@example.com",
+    ], ids=["no-password", "line-break", "quote", "path", "port", "port-punctuation"])
+    def test_the_password_does_not_cross_a_line_quote_path_or_port(self, text):
+        result, redacted = enforce("tool.requested", {"text": text})
+        assert result["text"] == text and redacted == []
+
+    @pytest.mark.parametrize("text, expected", [
+        # Safe side: a password may hold blanks, so an `@` later on the line
+        # of a URL with a password and no path takes the text before it too.
+        ("postgres://app:pw@db:5432 user=bob@example.com", f"postgres://app:{MARKER}@example.com"),
+        # The limit: a password with a blank that starts like a port is kept.
+        ("https://bob:123 horse@host/", "https://bob:123 horse@host/"),
+    ], ids=["later-at-sign", "port-like-start"])
+    def test_the_documented_edges(self, text, expected):
+        assert enforce("tool.requested", {"text": text})[0]["text"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("- - password: |\n      s3cr3tvalue\n", f"- - password: |\n      {MARKER}\n"),
+        ("- - password: >\n      s3cr3tvalue\n", f"- - password: >\n      {MARKER}\n"),
+        ("- - - token: |-\n        abcdefghijkl\n      role: admin\n",
+         f"- - - token: |-\n        {MARKER}\n      role: admin\n"),
+        ("matrix:\n  -\t- client_secret: >\n        abcdefghijkl\n      user: bob\n",
+         f"matrix:\n  -\t- client_secret: >\n        {MARKER}\n      user: bob\n"),
+    ], ids=["literal", "folded", "three-deep", "tab-under-a-key"])
+    def test_a_yaml_block_under_nested_list_items_is_redacted(self, text, expected):
+        result, redacted = enforce("tool.requested", {"config": text})
+        assert result["config"] == expected and redacted == ["/config"]
+
+    @pytest.mark.parametrize("unit", [
+        "a://b:" + "c" * 300 + "@",
+        "a://b:" + "c " * 150 + "@\n",
+        "a://b:@",
+        "a://b:x@",
+        "a://b:" + "@" * 300 + " ",
+        "a://b:c d@",
+        "a://b:1234 x@",
+        "a://b:p@q@",
+        "- " * 40 + "password: |\n",
+        "- " * 40 + "password: |\n" + " " * 90 + "a\n",
+        "- - " * 30 + "\n",
+    ], ids=["long-password", "blanks", "empty-passwords", "short-passwords", "at-signs",
+            "blank-passwords", "ports", "two-at-signs", "nested-headers", "nested-blocks",
+            "list-markers"])
+    def test_scan_time_scales_linearly_with_input_length(self, unit):
+        assert_linear_time(lambda text: enforce("tool.result", {"text": text}), repeated("", unit))
