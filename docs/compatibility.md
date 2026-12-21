@@ -1020,11 +1020,18 @@ The server's mandatory capture policy used to end a URL userinfo password at
 its first `/`, so `postgresql+asyncpg://u:Zx9+/…==@db:5432/anvil`, a DSN
 libpq and SQLAlchemy accept, was stored whole. A password may now hold a
 `/`, as described in [capture-policy.md](capture-policy.md#what-it-removes):
-it is replaced and the host kept. A URL whose authority has no `:`, or
-whose `:` is followed by a port and a path, query or fragment, is kept.
-This reading runs after every other rule and only adds redactions. It may
-replace innocent text in a URL with a non-numeric port and an `@` later in
-its path (`ws://host:port/a@b` becomes `ws://host:[REDACTED]@b`).
+it is replaced and the host kept. The password may start with one `/`.
+The reading starts at the first `:` after `://` with no `/`, blank or `@`
+before it, so a URL with no such `:`, or whose `:` is followed by a numeric
+port and a path, query or fragment, is kept. A `:` in a query or fragment
+before any `/` does start it (`https://x.com?u=mailto:a/b@c.com` becomes
+`https://x.com?u=mailto:[REDACTED]@c.com`). This reading runs after every
+other rule and only adds redactions. It may replace innocent text in a URL
+with an empty or non-numeric port and an `@` later in its path:
+`ws://host:port/a@b` becomes `ws://host:[REDACTED]@b`, and templated ports
+(`http://host:{port}/api/@me`), scp-style `git+ssh://host:org/repo.git@v1.0`,
+`docker://registry:latest/image@sha256:…` and `s3://bucket:prefix/key@v2`
+are read the same way.
 
 This changes default redaction behavior, which this policy lists as
 breaking, and is made deliberately because a stored credential is a defect,

@@ -205,11 +205,14 @@ _URL_PASSWORD_TO_THE_LAST_AT = re.compile(
 # replaced is not read again, and it runs from there to the last `@` before
 # the next `/` after its first `@`, so `pa/ss@db/users/@alice` keeps the host.
 # It holds no blank, quote, backtick or `]` (an IPv6 host), and may not start
-# like a port and path (`host:8080/x@y`), query or fragment. It runs after
+# like a port and path (`host:8080/x@y`), query or fragment. It may start with
+# one `/` (`u:/Kq2w==@db`), but not two, which start a URL in a query
+# (`?next=https://foo/@user`), and not after a drive letter in a file URL
+# (`file://C:/node_modules/@babel`). It runs after
 # `_URL_PASSWORD_TO_THE_LAST_AT`, so it only replaces text in that output.
 _URL_PASSWORD_HOLDING_A_SLASH = re.compile(
-    _URL_USERINFO + r"(?![0-9]{0,5}[/?#])[^\s\"'`@\]/]{0,256}/[^\s\"'`@\]]{0,256}"
-    r"(?:@[^\s\"'`\]/]{0,256})?@")
+    _URL_USERINFO + r"(?![0-9]{1,5}[/?#]|[?#]|//)(?<![Ff][Ii][Ll][Ee]://[A-Za-z]:)"
+    r"[^\s\"'`@\]/]{0,256}/[^\s\"'`@\]]{0,256}(?:@[^\s\"'`\]/]{0,256})?@")
 # `Authorization: Basic <base64>`. `Basic` is an ordinary English word, so
 # unlike `Bearer` it is only a credential straight after an Authorization
 # name (which also covers `Proxy-Authorization`). The name may be a quoted

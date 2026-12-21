@@ -3055,7 +3055,20 @@ class TestUserinfoPasswordHoldingASlash:
         ("http://host/x?u=a@b", "http://host/x?u=a@b"),
         ("http://host:8080/users/@alice", "http://host:8080/users/@alice"),
         ("http://[::1]:8080/a@b", "http://[::1]:8080/a@b"),
+        ("postgres://u:/Kq2w==@db/app", f"postgres://u:{MARKER}@db/app"),
+        ("postgres://u://Kq2w==@db/app", "postgres://u://Kq2w==@db/app"),
+        ("https://example.com?next=https://foo.com/@user", "https://example.com?next=https://foo.com/@user"),
+        ("file://C:/proj/node_modules/@babel/core", "file://C:/proj/node_modules/@babel/core"),
+        ("http://host:?q=a/b@c", "http://host:?q=a/b@c"),
+        ("postgres://u:ab/cd@ef/gh@db/app", f"postgres://u:{MARKER}@ef/gh@db/app"),
+        ("https://x.com?u=mailto:a/b@c.com", f"https://x.com?u=mailto:{MARKER}@c.com"),
+        ("http://host:/a@b", f"http://host:{MARKER}@b"),
+        ("http://host:{port}/api/@me", f"http://host:{MARKER}@me"),
+        ("git+ssh://host:org/repo.git@v1.0", f"git+ssh://host:{MARKER}@v1.0"),
+        ("docker://registry:latest/image@sha256:abc", f"docker://registry:{MARKER}@sha256:abc"),
     ], ids=["issue", "empty-user", "slash-then-at", "at-in-path", "port-and-path", "at-in-path-only",
-            "at-in-query", "port-then-at", "ipv6"])
+            "at-in-query", "port-then-at", "ipv6", "slash-first", "double-slash-first", "url-in-query",
+            "windows-file", "empty-port-query", "at-after-a-second-slash", "colon-in-query", "empty-port",
+            "templated-port", "scp-style-git", "registry-tag"])
     def test_url_userinfo(self, text, expected):
         assert enforce("x", {"v": text})[0]["v"] == expected

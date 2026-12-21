@@ -1892,8 +1892,13 @@ class TestUserinfoPasswordHoldingASlash:
         ('{\\"dsn\\": \\"scheme://user:pa/ss@host\\"}', f'{{\\"dsn\\": \\"scheme://user:{MARKER}@host\\"}}'),
         ("scheme://user:pa\\/ss@host", f"scheme://user:{MARKER}@host"),
         ("https://u:8080x/y@h", f"https://u:{MARKER}@h"),
+        ("postgres://u:/Kq2w==@db/app", f"postgres://u:{MARKER}@db/app"),
+        ("redis://:/a/b+c==@cache:6379/0", f"redis://:{MARKER}@cache:6379/0"),
+        ('{"dsn": "postgres://u:/Kq2w==@db/app"}', f'{{"dsn": "postgres://u:{MARKER}@db/app"}}'),
+        ("postgres://u:\\/Kq2w==@db/app", f"postgres://u:{MARKER}@db/app"),
     ], ids=["issue", "user", "empty-user", "slashes", "slash-then-at", "at-in-path", "json",
-            "json-escaped", "escaped-slash", "digits-then-letters"])
+            "json-escaped", "escaped-slash", "digits-then-letters", "slash-first",
+            "slash-first-empty-user", "slash-first-json", "escaped-slash-first"])
     def test_the_password_is_removed_and_the_host_kept(self, text, expected):
         result, redacted = enforce("tool.requested", {"url": text})
         assert result["url"] == expected and redacted == ["/url"]
@@ -1905,13 +1910,24 @@ class TestUserinfoPasswordHoldingASlash:
         "https://example.com/a:b@c",
         "http://host:8080/users/@alice",
         "http://host:8080?next=/a@b",
-        "http://host:/a@b",
         "http://[::1]:8080/a@b",
         "http://[2001:db8::1]/a@b",
         "see http://h:8080/x and mail a/b@example.com",
         '"http://h:8080/x", "a/b@example.com"',
+        "https://example.com?next=https://foo.com/@user",
+        "http://proxy/?u=http://x/a@b",
+        "file://C:/proj/node_modules/@babel/core/lib/index.js",
+        "FILE://c:/Users/me/icon@2x.png",
+        "http://host:?q=a/b@c",
+        "http://host:#a/b@c",
+        "http://localhost:3000/@me",
+        "https://registry.npmjs.org:443/@types/node",
+        "ssh://git@github.com:org/repo.git@v1.0",
+        "https://h/u/@alice and mailto:a/b@c.com",
     ], ids=["port-and-path", "at-in-path", "at-in-query", "colon-in-path", "port-then-at",
-            "port-then-query", "empty-port", "ipv6-port", "ipv6", "blank", "quote"])
+            "port-then-query", "ipv6-port", "ipv6", "blank", "quote", "url-in-query",
+            "url-in-query-no-colon", "windows-file", "windows-file-upper", "empty-port-query",
+            "empty-port-fragment", "numeric-port", "npm-scope", "git-user", "mailto"])
     def test_a_url_with_a_path_is_kept(self, text):
         result, redacted = enforce("tool.requested", {"text": text})
         assert result["text"] == text and redacted == []
@@ -1931,9 +1947,30 @@ class TestUserinfoPasswordHoldingASlash:
         ("a://u:c/" + "d" * 257 + "@h", "a://u:c/" + "d" * 257 + "@h"),
         ("a://u:c/d@" + "e" * 256 + "@h", f"a://u:{MARKER}@h"),
         ("a://u:c/d@" + "e" * 257 + "@h", f"a://u:{MARKER}@" + "e" * 257 + "@h"),
+        # A second `@` after a second `/` ends the password at the first `@`,
+        # so a host followed by a path holding `@` is kept.
+        ("postgres://u:ab/cd@ef/gh@db/app", f"postgres://u:{MARKER}@ef/gh@db/app"),
+        # The reading starts at the first `:` after `://` with no `/`, blank
+        # or `@` before it, wherever that `:` is.
+        ("https://x.com?u=mailto:a/b@c.com", f"https://x.com?u=mailto:{MARKER}@c.com"),
+        ("https://example.com#sec:foo/bar@baz", f"https://example.com#sec:{MARKER}@baz"),
+        # Safe side: an empty port, or one that is not a number, reads as a
+        # password.
+        ("http://host:/a@b", f"http://host:{MARKER}@b"),
+        ("http://host:{port}/api/@me", f"http://host:{MARKER}@me"),
+        ("http://${HOST}:${PORT}/a@b", f"http://${{HOST}}:{MARKER}@b"),
+        ("http://host:PORT/path/to/file@2x.png", f"http://host:{MARKER}@2x.png"),
+        ("git+ssh://host:org/repo.git@v1.0", f"git+ssh://host:{MARKER}@v1.0"),
+        ("docker://registry:latest/image@sha256:abc", f"docker://registry:{MARKER}@sha256:abc"),
+        ("s3://bucket:prefix/key@v2", f"s3://bucket:{MARKER}@v2"),
+        # A password starting with `//` is kept.
+        ("postgres://u://Kq2w==@db/app", "postgres://u://Kq2w==@db/app"),
     ], ids=["word-port", "port-and-path", "blank", "at-sign-first", "256-before-the-slash",
             "257-before-the-slash", "256-after-the-slash", "257-after-the-slash",
-            "256-after-the-at-sign", "257-after-the-at-sign"])
+            "256-after-the-at-sign", "257-after-the-at-sign", "at-after-a-second-slash",
+            "colon-in-query", "colon-in-fragment", "empty-port", "templated-port",
+            "templated-host-and-port", "word-port-file", "scp-style-git", "registry-tag",
+            "bucket-prefix", "double-slash-first"])
     def test_the_documented_edges(self, text, expected):
         assert enforce("tool.requested", {"text": text})[0]["text"] == expected
 
@@ -1946,8 +1983,13 @@ class TestUserinfoPasswordHoldingASlash:
         "a://b:c/d@" + "e" * 300 + "@",
         "a://b:8080/c@",
         "a://b:c/d",
+        "a://b:/" + "c/" * 150 + "@",
+        "a://b://" + "c" * 300 + "@",
+        "file://C:/" + "c" * 300 + "@",
+        "a://b:/c",
     ], ids=["long-password", "short-passwords", "long-before-the-slash", "long-after-the-slash",
-            "at-signs", "long-after-the-at-sign", "ports", "no-at-sign-after"])
+            "at-signs", "long-after-the-at-sign", "ports", "no-at-sign-after", "slash-first",
+            "double-slash-first", "windows-file", "slash-first-no-at-sign-after"])
     def test_scan_time_scales_linearly_with_input_length(self, unit):
         # The leading `@` lets the reading run on text with no `@` after it.
         assert_linear_time(lambda text: enforce("tool.result", {"text": text}), repeated("@ ", unit))

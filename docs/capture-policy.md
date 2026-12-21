@@ -304,14 +304,29 @@ The rules run in stages:
   `postgresql+asyncpg://u:[REDACTED]@db:5432/anvil`. Such a password holds
   no blank, quote, backtick or `]`, and no `@` before its first `/`. From
   its first `@` after that `/` it runs to the last `@` before the next `/`,
-  so `postgres://u:pa/ss@db/users/@alice` keeps `db/users/@alice`. What
-  follows `host:` and reads as a port and then a path, query or fragment
-  (up to 5 digits and then `/`, `?` or `#`) does not start it, so
-  `http://host:8080/users/@alice` is kept. A URL whose authority has no
-  `:` is kept too, so an `@` in a path (`https://example.com/a@b`,
-  `https://example.com/a:b@c`) or query (`http://host/x?u=a@b`) is not
-  read as userinfo. This reading runs last, over the output of the
-  reading to the last `@`, so it only replaces more text.
+  so `postgres://u:pa/ss@db/users/@alice` keeps `db/users/@alice`. It may
+  start with one `/` (`postgres://u:/Kq2w==@db/app`), but not with two,
+  which start a URL in a query (`https://a.com?next=https://b.com/@user`),
+  and not after a drive letter in a file URL
+  (`file://C:/app/node_modules/@babel/core`). What follows `host:` and
+  reads as a port and then a path, query or fragment (1 to 5 digits and
+  then `/`, `?` or `#`), or an empty port and then a query or fragment,
+  does not start it, so `http://host:8080/users/@alice` is kept. The
+  reading starts at the first `:` after `://` with no `/`, blank or `@`
+  before it, so a URL with no such `:` is kept: an `@` in a path
+  (`https://example.com/a@b`, `https://example.com/a:b@c`) or query
+  (`http://host/x?u=a@b`) is not read as userinfo. A `:` in a query or
+  fragment that comes before any `/` does start it, so
+  `https://x.com?u=mailto:a/b@c.com` becomes
+  `https://x.com?u=mailto:[REDACTED]@c.com`. On the safe side, an empty
+  port or one that is not a number reads as a password too, and so does
+  any word between `host:` and a `/` in a URL with an `@` after it:
+  `http://host:/a@b`, `http://host:{port}/api/@me`,
+  `http://${HOST}:${PORT}/a@b`, `http://host:PORT/img/logo@2x.png`,
+  `git+ssh://host:org/repo.git@v1.0`,
+  `docker://registry:latest/image@sha256:…` and `s3://bucket:prefix/key@v2`
+  each lose the text from the `:` to the `@`. This reading runs last, over
+  the output of the reading to the last `@`, so it only replaces more text.
 
 **curl's user flag.** In a curl command, the password in `-u user:password`
 is replaced and the user kept: `curl -u admin:… https://x` becomes
@@ -474,9 +489,14 @@ and a value beyond a bound is not fully removed:
   A password holding a `/` is kept when it starts like a port and a path
   (`https://bob:1234/x…@host/`), holds a blank, quote, backtick or `]`, or
   has more than 256 characters before its first `/` or between that `/`
-  and the next `@`. One with more than 256 characters after that `@`, or
-  with an `@` before its first `/` (`postgres://u:P@ss/word@db`), keeps the
-  part after that `@`.
+  and the next `@`, or starts with `//` (one random base64 password in
+  4096). One with more than 256 characters after that `@`, or with an
+  `@` before its first `/` (`postgres://u:P@ss/word@db`), keeps the part
+  after that `@`. So does one with an `@` and then another `/` before the
+  host (`postgres://u:ab/cd@ef/gh@db/app` keeps `ef/gh@db/app`). Read to
+  the last `@`, it could not keep the host of
+  `postgres://u:pa/ss@db/users/@alice`, and SQLAlchemy's `make_url` reads
+  the first URL's password as `ab/cd` and its host as `ef`.
 - A URL password that holds a blank and follows a credential assignment
   across a JSON-encoded line break (`PGPASSWORD=…\nDATABASE_URL=postgres://bob:correct horse@db`)
   keeps the part after the blank: the assignment's value takes in the URL's
@@ -590,7 +610,8 @@ glued to an encoded break or ANSI code, and (#540) 512 KB and 1 MB runs of
 URL passwords that are long, blank, empty, short, all `@` or start like a
 port, and of YAML headers and blocks under 40 list dashes, and (#558) 64 KB
 and 1 MB runs of URL passwords holding `/`: long, short, long on either side
-of the `/` or the `@`, all `@`, port-like and without an `@`. Stage 0 is one
+of the `/` or the `@`, all `@`, port-like, without an `@`, starting with one
+or two `/`, and after a drive letter in a file URL. Stage 0 is one
 pass over the input: it reads each run of bare characters once however many
 names start in it, consumes each nested value it finds, and finds the line
 end it needs once per line. Following the nested values through stage 1 walks
