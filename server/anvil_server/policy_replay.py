@@ -14,7 +14,9 @@ marked indeterminate. Tool activity the projection could not tie to a request (a
 resolution with no request, a capture gap, an unknown event type) cannot be decided at
 all, so the report lists it under ``unevaluated`` and is marked incomplete. So is a
 resolution the projection folds into a request it cannot be tied to unambiguously: a
-second resolution of a request already resolved, or one naming a different tool.
+second resolution of a request already resolved, or one naming a different tool. A
+recording with no terminal run event is marked incomplete too: the run may have made
+calls after its last recorded event.
 """
 
 from __future__ import annotations
@@ -25,9 +27,12 @@ from typing import Any, Iterable, Mapping
 
 from .canonical import NO_CANONICAL_FORM, CanonicalizationError, canonical_hash
 from .playback import PlaybackError, order_events, project, projection_hash
-from .policy_rules import ArgumentMatch, Match, Policy, compile_glob
+from .policy_rules import ArgumentMatch, Match, Policy
 
-EVALUATOR_VERSION = "1"
+EVALUATOR_VERSION = "2"
+# Version 2 of the projection keeps a recorded falsy argument (``""``, ``0``, ``[]``)
+# instead of replacing it with another field or ``None``.
+_PROJECTION_VERSION = "2"
 CHANGES = ("unchanged", "newly_blocked", "newly_allowed", "newly_needs_approval")
 SUMMARY_KEYS = (*CHANGES, "indeterminate", "unevaluated")
 REDACTION_MARKER = "[REDACTED]"
@@ -141,17 +146,17 @@ def _condition(call: Call, condition: ArgumentMatch) -> bool | None:
     if any(_overlaps(condition.pointer, redacted) for redacted in call.redactions):
         return None
     value = resolve(call.arguments, condition.pointer)
-    return isinstance(value, str) and compile_glob(condition.glob).fullmatch(value) is not None
+    return isinstance(value, str) and condition.pattern.fullmatch(value) is not None
 
 
 def matches(call: Call, match: Match) -> bool | None:
     """Whether ``match`` holds for ``call``: True, False, or None when redaction hides it."""
     results: list[bool | None] = []
-    if match.tool is not None:
-        results.append(call.tool is not None and compile_glob(match.tool).fullmatch(call.tool) is not None)
-    if match.mcp_server is not None:
+    if match.tool_pattern is not None:
+        results.append(call.tool is not None and match.tool_pattern.fullmatch(call.tool) is not None)
+    if match.mcp_server_pattern is not None:
         results.append(call.mcp_server is not None
-                       and compile_glob(match.mcp_server).fullmatch(call.mcp_server) is not None)
+                       and match.mcp_server_pattern.fullmatch(call.mcp_server) is not None)
     results.extend(_condition(call, condition) for condition in match.arguments or ())
     if False in results:
         return False
@@ -234,7 +239,7 @@ def evaluate(events: Iterable[Mapping[str, Any]], baseline: Policy, proposed: Po
     Raises PlaybackError, or CanonicalizationError when the recording has no canonical hash.
     """
     events = list(events)
-    projection = project(events)
+    projection = project(events, version=_PROJECTION_VERSION)
     requests = {str(event["event_id"]): event.get("payload") or {}
                 for event in events if event.get("type") == "tool.requested"}
     invocations = []
@@ -269,7 +274,7 @@ def evaluate(events: Iterable[Mapping[str, Any]], baseline: Policy, proposed: Po
             "projection_hash": projection_hash(projection),
             "baseline_policy_hash": policy_hash(baseline),
             "proposed_policy_hash": policy_hash(proposed),
-            "complete": not missed,
+            "complete": not missed and projection["status"] != "running",
             "summary": summary,
             "invocations": invocations,
             "unevaluated": missed}
@@ -306,7 +311,12 @@ def run_item(run_id: str, execution_state: str | None, capture_state: str | None
 
 
 def combine(items: list[dict[str, Any]], baseline: Policy, proposed: Policy) -> dict[str, Any]:
-    """One result over many runs, as the CLI prints it."""
+    """One result over many runs, as the CLI prints it.
+
+    A run sealed incomplete is listed as incomplete even when its report is complete:
+    the seal knows of lost events (a gap, a stream with no terminal) that the recording
+    itself may not show.
+    """
     summary = dict.fromkeys(SUMMARY_KEYS, 0)
     for item in items:
         for key, count in (item["report"] or {}).get("summary", {}).items():
@@ -316,8 +326,9 @@ def combine(items: list[dict[str, Any]], baseline: Policy, proposed: Policy) -> 
             "summary": summary,
             "blocked_successful_runs": [item["run_id"] for item in items if item["blocks_successful_run"]],
             "unprojectable_runs": [item["run_id"] for item in items if item["error"]],
-            "incomplete_runs": [item["run_id"] for item in items
-                                if item["report"] is not None and item["report"].get("complete") is not True],
+            "incomplete_runs": [item["run_id"] for item in items if item["report"] is not None
+                                and (item["report"].get("complete") is not True
+                                     or item.get("capture_state") == "sealed_incomplete")],
             "runs": items}
 
 

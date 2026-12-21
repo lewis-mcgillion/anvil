@@ -2576,7 +2576,7 @@ components:
       required: [evaluator_version, projection_version, run_id, projection_hash, baseline_policy_hash,
                  proposed_policy_hash, complete, summary, invocations, unevaluated]
       properties:
-        evaluator_version: { type: string, enum: ['1'] }
+        evaluator_version: { type: string, enum: ['1', '2'] }
         projection_version: { type: string }
         run_id: { type: string, nullable: true }
         projection_hash: { type: string, pattern: '^[0-9a-f]{64}$' }
@@ -2586,7 +2586,8 @@ components:
           type: boolean
           description: >-
             False when the recording holds tool activity that could not be evaluated (listed in
-            `unevaluated`). The decisions are then unknown, not unchanged.
+            `unevaluated`), or has no terminal run event. The decisions are then unknown, not
+            unchanged.
         summary:
           type: object
           additionalProperties: false
@@ -2662,7 +2663,7 @@ components:
       additionalProperties: false
       required: [evaluator_version, baseline_policy_hash, proposed_policy_hash, items, next_cursor]
       properties:
-        evaluator_version: { type: string, enum: ['1'] }
+        evaluator_version: { type: string, enum: ['1', '2'] }
         baseline_policy_hash: { type: string, pattern: '^[0-9a-f]{64}$' }
         proposed_policy_hash: { type: string, pattern: '^[0-9a-f]{64}$' }
         items:

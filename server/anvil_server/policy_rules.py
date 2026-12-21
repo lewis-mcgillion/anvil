@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+from functools import cached_property
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -52,6 +53,10 @@ class ArgumentMatch(_Strict):
     pointer: Pointer
     glob: Glob
 
+    @cached_property
+    def pattern(self) -> re.Pattern[str]:
+        return compile_glob(self.glob)
+
 
 class Match(_Strict):
     tool: Glob | None = None
@@ -59,6 +64,15 @@ class Match(_Strict):
     arguments: tuple[ArgumentMatch, ...] | None = Field(default=None, min_length=1, max_length=32)
 
     _no_null = field_validator("tool", "mcp_server", "arguments")(_not_null)
+
+    # Compiled once per parsed policy, so evaluation never recompiles a glob per call.
+    @cached_property
+    def tool_pattern(self) -> re.Pattern[str] | None:
+        return None if self.tool is None else compile_glob(self.tool)
+
+    @cached_property
+    def mcp_server_pattern(self) -> re.Pattern[str] | None:
+        return None if self.mcp_server is None else compile_glob(self.mcp_server)
 
     @model_validator(mode="after")
     def _constrains_something(self) -> Match:
