@@ -14,12 +14,15 @@ Implementation: `server/anvil_server/audit.py` and
 | --- | --- |
 | `read` | authenticated access to a stored recording |
 | `export` | queueing an archive export, and downloading an archive |
-| `replay` | building a playback projection, and queueing a comparison |
+| `replay` | building a playback projection, evaluating a policy replay, and queueing a comparison |
 | `delete` | carrying out a deletion request |
 
 `replay` covers re-derivation from a recording. A comparison is audited as
 replay even though it executes no production tool: it reconstructs what an
-agent did, and that is the thing worth knowing someone asked for.
+agent did, and that is the thing worth knowing someone asked for. A policy
+replay reconstructs every tool call of each run it evaluates, so each request
+writes one `replay` row (reason `policy_replayed`) whose `root_ids` name those
+runs.
 
 Verified recording imports also run the mandatory capture policy on every
 event. If an event would be redacted, the import is rejected with `400` rather

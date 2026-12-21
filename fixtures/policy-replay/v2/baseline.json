@@ -1,0 +1,9 @@
+{
+  "schema_version": "1",
+  "default": "allow",
+  "rules": [
+    { "id": "no-refunds", "effect": "deny", "match": { "tool": "payments.refund" } },
+    { "id": "weather-asks", "effect": "ask", "match": { "tool": "weather.*" } },
+    { "id": "lookups", "effect": "allow", "match": { "tool": "*.lookup" } }
+  ]
+}

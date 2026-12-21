@@ -1,0 +1,37 @@
+{
+  "evaluator_version": "2",
+  "projection_version": "2",
+  "run_id": "00000000-0000-7000-8000-000000000330",
+  "projection_hash": "a83c19e49b1ca248b68fc590061d1eb7f5d0423fba629e60a2b27f23fa7ccc29",
+  "baseline_policy_hash": "73929b1986be259f0594b3b588fce1cfaee11481d4bf7418b61d7732cad7fd84",
+  "proposed_policy_hash": "bfdab1bbf860032aa0592215608562e7773dcb8ffaa04fdaca9446464be5c9de",
+  "complete": true,
+  "summary": {
+    "unchanged": 0,
+    "newly_blocked": 0,
+    "newly_allowed": 0,
+    "newly_needs_approval": 1,
+    "indeterminate": 0,
+    "unevaluated": 0
+  },
+  "invocations": [
+    {
+      "invocation_id": "00000000-0000-7000-8000-000000003931",
+      "request_event_id": "00000000-0000-7000-8000-000000003302",
+      "tool": "lookup",
+      "mcp_server": "weather",
+      "baseline": {
+        "effect": "allow",
+        "rule_id": null,
+        "indeterminate": false
+      },
+      "proposed": {
+        "effect": "ask",
+        "rule_id": null,
+        "indeterminate": false
+      },
+      "change": "newly_needs_approval"
+    }
+  ],
+  "unevaluated": []
+}

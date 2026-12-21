@@ -33,7 +33,7 @@ def _payload(**fields):
     return {**fields, "redactions": [], "replay_safe": True}
 
 
-async def _sealed_run(engine, project, tool, outcome="succeeded", capture="sealed_complete"):
+async def _sealed_run(engine, project, tool, outcome="succeeded", capture="sealed_complete", terminal=True):
     run_id, stream_id = await create_run(engine, project)
     invocation = new_uuid7()
     now = datetime.now(timezone.utc)
@@ -45,6 +45,9 @@ async def _sealed_run(engine, project, tool, outcome="succeeded", capture="seale
               type="tool.completed", occurred_at=now, invocation_id=invocation,
               payload=_payload(tool_name=tool, arguments={"command": "ls"}, result="ok")),
     ]
+    if terminal:
+        events.append(Event(schema_version="1", event_id=new_uuid7(), run_id=run_id, stream_id=stream_id,
+                            sequence=2, type="run.completed", occurred_at=now, payload=_payload()))
     await ingest(engine, project, run_id, stream_id, events)
     async with project_connection(engine, project) as connection:
         await connection.execute(text("""
@@ -79,7 +82,7 @@ async def test_a_policy_change_is_evaluated_over_sealed_runs_without_jobs(engine
     assert response.status_code == 200, response.text
     page = response.json()
     assert page["next_cursor"] is None
-    assert page["evaluator_version"] == "1"
+    assert page["evaluator_version"] == "2"
     items = {item["run_id"]: item for item in page["items"]}
     assert list(items) == sorted(items, reverse=True)
     assert set(items) == {shell, failed_shell, reads}
@@ -100,6 +103,40 @@ async def test_a_policy_change_is_evaluated_over_sealed_runs_without_jobs(engine
                for key, value in row.items()} for row in rows]
     local = evaluate(events, parse_policy(json.dumps(BASELINE)), parse_policy(json.dumps(PROPOSED)))
     assert items[shell]["report_hash"] == report_hash(local)
+
+
+@pytest.mark.asyncio
+async def test_a_run_whose_capture_lost_its_tail_is_incomplete(engine, api):
+    project, headers = await _project(engine, ("runs:read",))
+    lost = await _sealed_run(engine, project, "Read", outcome="unknown", capture="sealed_incomplete", terminal=False)
+    ended = await _sealed_run(engine, project, "Read")
+    items = {item["run_id"]: item for item in (await _replay(api, project, headers)).json()["items"]}
+    assert items[lost]["capture_state"] == "sealed_incomplete"
+    assert items[lost]["report"]["complete"] is False
+    assert items[ended]["report"]["complete"] is True
+
+
+async def _audit_rows(engine, project):
+    async with project_connection(engine, project) as connection:
+        return (await connection.execute(text("""
+            SELECT kind, reason, root_ids, resource_ids FROM audit_events WHERE project_id = :project ORDER BY id
+        """), {"project": project})).mappings().all()
+
+
+@pytest.mark.asyncio
+async def test_each_request_audits_the_runs_it_evaluated(engine, api):
+    project, headers = await _project(engine, ("runs:read",))
+    runs = sorted([await _sealed_run(engine, project, "Bash") for _ in range(3)], reverse=True)
+    before = len(await _audit_rows(engine, project))
+    first = (await _replay(api, project, headers, limit=2)).json()
+    await _replay(api, project, headers, limit=2, cursor=first["next_cursor"])
+    rows = (await _audit_rows(engine, project))[before:]
+    assert [dict(row) for row in rows] == [
+        {"kind": "replay", "reason": "policy_replayed", "root_ids": runs[:2], "resource_ids": []},
+        {"kind": "replay", "reason": "policy_replayed", "root_ids": runs[2:], "resource_ids": []}]
+    refused = await _replay(api, project, headers, run_ids=[str(new_uuid7())])
+    assert refused.status_code == 404
+    assert len(await _audit_rows(engine, project)) == before + 2
 
 
 @pytest.mark.asyncio

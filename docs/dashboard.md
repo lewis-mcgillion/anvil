@@ -63,8 +63,9 @@ Loading, no visible projects, unavailable project, forbidden access, expired key
 missing API, throttling and backend-not-ready states are distinct. HTTP errors
 display safe local descriptions and available request IDs / `Retry-After`
 metadata, not untrusted HTML response bodies. A 403 or 404 names the resource
-that failed (run list, run events, comparison, deletion status, recording, live
-updates) and, for 403, the scope its route needs; deletion status needs `admin`.
+that failed (run list, run events, capture gap list, comparison, deletion
+status, recording, export job, export archive, live updates) and, for 403, the
+scope its route needs; deletion status needs `admin`.
 A 401 from any request, including the live-update stream, discards the session
 and returns to sign-in. Other failures allow manual retry; apart from the recording
 export's reads (below), there is no automatic retry loop. Network and malformed-response errors remain explicit. Project
@@ -120,9 +121,11 @@ says so, instead of retrying early. A 401 ends the session like any other
 dashboard request.
 
 Watching a run refreshes the first page of the run list at most once a second,
-however many frames arrive, and merges it into the runs already loaded. When the
-stream ends the Watch control returns to idle and a status says live updates
-ended.
+however many frames arrive, and merges it into the runs already loaded. A
+refresh that fails leaves the stream open: an alert says the run list could not
+be refreshed and live updates continue, and the next successful refresh clears
+it. When the stream ends the Watch control returns to idle and a status says
+live updates ended.
 
 The run explorer (#74) and read-only event inspector (#75) are implemented.
 The inspector loads event pages explicitly and renders only a bounded window of
@@ -133,15 +136,18 @@ absent evidence never appears complete or successful. Seeking happens in the
 browser over loaded events; the dashboard does not call the projection API.
 The dashboard has no execution controls and makes no execution requests.
 
-The inspector's "Capture gaps" section (`web/src/capture-gaps.ts`) lists each
-stored gap. An `exporter_failure` gap whose stream had events delivered later
-from a spool reads as an outage with recovery evidence (when that count
-reaches the summed `expected_count` of every loaded `exporter_failure` gap of
-the stream, because the server reports one shared count per stream, not per
-gap) or with partial recovery evidence; any other gap reads as an unrecovered
-loss, and its label still states the stream's spool count. Every one also says the capture is
-still incomplete: the count is evidence of recovery, not proof, because a
-drain renumbers events and the server cannot tell which were lost.
+The inspector's "Capture gaps" section (`web/src/capture-gaps.ts`) lists the
+first 500 stored gaps, in stream and sequence order, and says when more exist.
+The last stream listed may then have gaps on the next page, so its outages read
+as partial at best and say so. An `exporter_failure` gap whose stream had
+events delivered later from a spool reads as an outage with recovery evidence
+(when that count reaches the summed `expected_count` of every loaded
+`exporter_failure` gap of the stream, because the server reports one shared
+count per stream, not per gap) or with partial recovery evidence; any other gap
+reads as an unrecovered loss, and its label still states the stream's spool
+count. Every one also says the capture is still incomplete: the count is
+evidence of recovery, not proof, because a drain renumbers events and the
+server cannot tell which were lost.
 
 ## Browser checks
 

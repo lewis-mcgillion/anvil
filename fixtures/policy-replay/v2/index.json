@@ -1,0 +1,91 @@
+{
+  "evaluator_version": "2",
+  "baseline": "baseline.json",
+  "proposed": "proposed.json",
+  "reports": [
+    {
+      "fixture": "streaming",
+      "file": "reports/streaming.json",
+      "sha256": "cc87828ee7bc4ab0507561b0ceda827366268159b8d3f6bbeb4775e1f50959f4"
+    },
+    {
+      "fixture": "parallel-calls",
+      "file": "reports/parallel-calls.json",
+      "sha256": "70474dc88fbb1a1053fcd71f4f43415217a7d8bf85b9f49f76e98ea694625489"
+    },
+    {
+      "fixture": "errors",
+      "file": "reports/errors.json",
+      "sha256": "5b2bdfe196998e7bc5a41230aab8d4c11f92999c9cff655cd349dfe18f0ea74e"
+    },
+    {
+      "fixture": "redaction",
+      "file": "reports/redaction.json",
+      "sha256": "ea2bc4c4bbf54ea168f7bc7f25ad0848cfd3ee562bcaf994d7d01e2175282dcb"
+    },
+    {
+      "fixture": "missing-events",
+      "error": "SequenceError"
+    },
+    {
+      "fixture": "retries",
+      "file": "reports/retries.json",
+      "sha256": "fd69980e681283dce7a9dc3d02a419f51a8aec2a79b4e7547d76b23cfba428c6"
+    },
+    {
+      "fixture": "cancellation",
+      "file": "reports/cancellation.json",
+      "sha256": "71d3c5e04f55b9934dc16046f0f1fe7bb5773b8bcdce6aeade888c98c87c4ebd"
+    }
+  ],
+  "cases": [
+    {
+      "case": "redacted-tool-name",
+      "recording": "../v1/recordings/redacted-tool-name.json",
+      "file": "reports/redacted-tool-name.json",
+      "sha256": "fad46a9a39f8380307629f93e15ba9577a3d1d18c65734ae46757d82fc6ad09e"
+    },
+    {
+      "case": "redacted-argument",
+      "recording": "../v1/recordings/redacted-argument.json",
+      "file": "reports/redacted-argument.json",
+      "sha256": "e4be23503ce28b5a6f41d4d50ee943418a910829d8d41e79f903939e6b58409f"
+    },
+    {
+      "case": "mcp-tool",
+      "recording": "../v1/recordings/mcp-tool.json",
+      "file": "reports/mcp-tool.json",
+      "sha256": "a2fd6a8709b83c7f366139ee1dfe9e0094a9cfa2fe375323e903e6728e59a3ea"
+    },
+    {
+      "case": "unmatched-completion",
+      "recording": "../v1/recordings/unmatched-completion.json",
+      "file": "reports/unmatched-completion.json",
+      "sha256": "c7d86f42870e91df81444a3acc096d6357e47dfc2928677066b4283424f61c81"
+    },
+    {
+      "case": "capture-gap",
+      "recording": "../v1/recordings/capture-gap.json",
+      "file": "reports/capture-gap.json",
+      "sha256": "cbbc6fa84642ed8f7da3bf717f8e0488550edee259adfaa0d32d2346fd35b89e"
+    },
+    {
+      "case": "ambiguous-resolution",
+      "recording": "../v1/recordings/ambiguous-resolution.json",
+      "file": "reports/ambiguous-resolution.json",
+      "sha256": "c9e3f11d236761ea23774530b6ebf55b88c3634f485379cbebffabb725da0ed6"
+    },
+    {
+      "case": "empty-argument",
+      "recording": "recordings/empty-argument.json",
+      "file": "reports/empty-argument.json",
+      "sha256": "99f4fe220c8b8d4555557df0bae14a3b20daca1c327493f445bc0c9113cb722b"
+    },
+    {
+      "case": "missing-terminal",
+      "recording": "recordings/missing-terminal.json",
+      "file": "reports/missing-terminal.json",
+      "sha256": "e41220cb79116a137e7c3c90c137291e2a3bee60bfe34bf43e7ba2e1bea29670"
+    }
+  ]
+}

@@ -25,28 +25,37 @@ function streamLoss(gap: GapEvidence, gaps: readonly GapEvidence[]): number | un
   return total;
 }
 
+// `more` says the API has gaps after `gaps`. It lists them in stream and
+// sequence order, so only the stream of the last loaded gap can have more on
+// a page not loaded, and its loss total may be larger than the one loaded.
+function streamUnloaded(gap: GapEvidence, gaps: readonly GapEvidence[], more: boolean): boolean {
+  return more && gap.stream_id === gaps[gaps.length - 1]?.stream_id;
+}
+
 // Only an exporter outage spools the events it loses, so only its gap can
 // show recovery evidence. Every gap keeps the run incomplete: the evidence
 // counts events a drain stored, not the events that were lost.
-export function gapRecovery(gap: GapEvidence, gaps: readonly GapEvidence[] = [gap]): GapRecovery {
+export function gapRecovery(gap: GapEvidence, gaps: readonly GapEvidence[] = [gap], more = false): GapRecovery {
   const delivered = count(gap.recovery_evidence_events) ?? 0;
   if (gap.reason !== "exporter_failure" || delivered <= 0) return "unrecovered";
   const expected = streamLoss(gap, gaps);
-  return expected !== undefined && delivered >= expected ? "recovered" : "partial";
+  return expected !== undefined && delivered >= expected && !streamUnloaded(gap, gaps, more)
+    ? "recovered" : "partial";
 }
 
-export function gapRecoveryLabel(gap: GapEvidence, gaps: readonly GapEvidence[] = [gap]): string {
+export function gapRecoveryLabel(gap: GapEvidence, gaps: readonly GapEvidence[] = [gap], more = false): string {
   const lost = typeof gap.expected_count === "number" ? `${gap.expected_count} reported lost` : "loss count unknown";
   const shared = streamLoss(gap, gaps);
   const outages = gaps.filter((peer) => peer.reason === "exporter_failure" && peer.stream_id === gap.stream_id &&
     peer !== gap).length + 1;
-  const streamLost = outages > 1 ? (shared !== undefined ? `; ${shared} reported lost on this stream` :
-    "; loss count of this stream unknown") : "";
+  const streamLost = (outages > 1 ? (shared !== undefined ? `; ${shared} reported lost on this stream` :
+    "; loss count of this stream unknown") : "") +
+    (streamUnloaded(gap, gaps, more) ? "; more gaps of this stream may be on a page not loaded" : "");
   const delivered = count(gap.recovery_evidence_events) ?? 0;
   const evidence = delivered > 0
     ? `${delivered} events of this stream delivered from a spool, a count shared by every gap of this stream`
     : "no events of this stream delivered from a spool";
-  switch (gapRecovery(gap, gaps)) {
+  switch (gapRecovery(gap, gaps, more)) {
     case "recovered":
       return `Outage with recovery evidence (${lost}${streamLost}; ${evidence}). ` +
         "Still incomplete: the server cannot confirm the lost events are among them.";
