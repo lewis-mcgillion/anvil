@@ -11,6 +11,7 @@ import uuid
 
 import pytest
 from fastapi.testclient import TestClient
+from linear_time import assert_linear_time
 
 from anvil_server import app as app_module
 from anvil_server import jobs as jobs_module
@@ -390,23 +391,23 @@ def fan_out(requests):
     return events
 
 
-def test_a_sealed_fan_out_run_is_projected_within_the_seek_target(client, monkeypatch):
-    import time
-
+def test_a_sealed_fan_out_run_is_projected_in_linear_time(client, monkeypatch):
     StubRunRepository.capture_status = "sealed_complete"
-    StubEventRepository.events = fan_out(4999)
-    monkeypatch.setattr(app_module, "sealed_indexes", app_module.SealedIndexCache(max_events=200_000))
-    assert len(StubEventRepository.events) == 10_000
-    timings = []
-    for _ in range(20):
-        started = time.perf_counter()
+    # Cache nothing, so every request orders and folds the whole run.
+    monkeypatch.setattr(app_module, "sealed_indexes", app_module.SealedIndexCache(max_events=0))
+
+    def project(events):
+        StubEventRepository.events = events
         response = client.get(projection_url(), headers=AUTH)
-        timings.append(time.perf_counter() - started)
         assert response.status_code == 200
-    body = response.json()
+        return response
+
+    # 640 requests and their results, then 10,240. Fixed costs of a request
+    # weigh on the smaller run, so a quadratic fold shows only at this size.
+    assert_linear_time(project, lambda length: fan_out(length // 100))
+    body = project(fan_out(4999)).json()
     assert body["projection"]["replay_eligible"] is True
     assert {item["status"] for item in body["projection"]["invocations"]} == {"completed"}
-    assert sorted(timings)[18] < 0.25, timings
 
 
 @pytest.mark.asyncio

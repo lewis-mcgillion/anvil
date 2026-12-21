@@ -7,11 +7,16 @@ and value. Without the variable nothing is recorded.
 With ANVIL_TEST_DATABASE_URL set, seed the tenants the Postgres tests share before any test
 runs. The seed is idempotent, so a migrated database is enough, and it matches the rows
 tests/tenant-isolation.sql and CI insert.
+
+Put the SDK's test directory on the path, so tests here import the linear-time
+guard from sdk/python/tests/linear_time.py.
 """
 
 import asyncio
 import json
 import os
+import sys
+from pathlib import Path
 
 import httpx
 import pytest
@@ -19,6 +24,8 @@ import pytest
 import anvil_server.auth
 
 CANARY_FILE = os.environ.get("ANVIL_CANARY_FILE")
+
+sys.path.append(str(Path(__file__).resolve().parents[2] / "sdk" / "python" / "tests"))
 
 
 def plant(value: str, kind: str = "secret") -> str:

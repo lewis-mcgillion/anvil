@@ -5,6 +5,7 @@ import zipfile
 from datetime import datetime, timezone
 
 import pytest
+from linear_time import assert_linear_time
 
 from anvil_server.bundles import (MAX_ARTIFACT, MAX_BUNDLE, MAX_FILES, export_bundle, import_bundle,
                                   sealed_summary, validate_recording_archive)
@@ -169,12 +170,16 @@ def _central_directory_archive(entries: int, declared: int | None = None, zip64:
 
 
 def test_a_central_directory_of_a_million_entries_is_refused_before_parsing():
-    import time
-    archive = _central_directory_archive(1_000_000)
-    started = time.monotonic()
-    with pytest.raises(ValueError):
-        validate_recording_archive(archive)
-    assert time.monotonic() - started < 1.0
+    from unittest import mock
+
+    def refuse(archive):
+        with pytest.raises(ValueError, match="^ZIP64 archives are not supported$"):
+            validate_recording_archive(archive)
+
+    with mock.patch("zipfile.ZipFile", side_effect=AssertionError("parsed the directory")):
+        # A record is 47 bytes, so the archives hold 1,361 and 21,787 records.
+        assert_linear_time(refuse, lambda length: _central_directory_archive(length // 47))
+        refuse(_central_directory_archive(1_000_000))
 
 
 @pytest.mark.parametrize("entries,declared", [(MAX_FILES + 1, None), (20_000, 1)])

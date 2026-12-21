@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import random
 import re
-import time
 from pathlib import Path
 
 import jsonschema
@@ -216,13 +215,17 @@ class TestInput:
             parse_policy(source)
 
     def test_many_keys_are_checked_in_linear_time(self):
-        keys = ", ".join(f'"k{index}": 0' for index in range(60_000))
-        source = policy().replace('"rules": []', '"rules": [], ' + keys)
-        started = time.perf_counter()
-        with pytest.raises(PolicyError, match="^k0: Extra inputs are not permitted$"):
-            parse_policy(source)
-        # Quadratic checking took tens of seconds here; linear takes well under one.
-        assert time.perf_counter() - started < 10
+        from linear_time import assert_linear_time
+
+        def many_keys(length):
+            keys = ", ".join(f'"k{index}": 0' for index in range(length // 16))
+            return policy().replace('"rules": []', '"rules": [], ' + keys)
+
+        def check(source):
+            with pytest.raises(PolicyError, match="^k0: Extra inputs are not permitted$"):
+                parse_policy(source)
+
+        assert_linear_time(check, many_keys)
 
     def test_a_duplicate_among_many_keys_is_found(self):
         keys = ", ".join(f'"k{index}": 0' for index in range(5_000))
