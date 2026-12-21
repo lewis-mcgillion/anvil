@@ -128,34 +128,58 @@ def _sort_key(key: str) -> bytes:
 #: Member order of each object shape seen, as ``(key, '"key":')`` pairs. A
 #: projection holds thousands of objects with the same members, and sorting and
 #: escaping their keys again for each one was most of the cost of hashing it
-#: (#477). Bounded so recorded keys cannot pin memory: a shape is cached only
-#: when everything its entry holds, measured with ``sys.getsizeof``, fits in
-#: ``_MAX_CACHED_ENTRY_BYTES`` (#489). That counts the rendered keys as well as
-#: the raw ones, since a control character renders as six characters and one
-#: non-ASCII character makes CPython store a whole string at up to 4 bytes per
-#: character. A shape over the bound is sorted each time instead, and a full
-#: cache is emptied so a long-running process keeps caching new shapes.
+#: (#477). Bounded so recorded keys cannot pin memory (#489): an entry's size is
+#: everything it holds, measured with ``sys.getsizeof``, rendered keys included,
+#: since a control character renders as six characters and one non-ASCII
+#: character makes CPython store a whole string at up to 4 bytes per character.
 #:
-#: Worst case: 4096 entries of at most 8000 bytes each is 31.25 MiB, plus about
-#: 0.3 MiB for the dict's own table, so a full cache stays under 32 MiB.
-#: Before #489, keys bounded only by raw length let it reach about 126 MiB.
-#: The byte bound also limits the members: even one-character keys take over
-#: 150 bytes each, so no shape of more than about 50 members fits.
+#: The bound is on the whole cache: when an entry would take it past
+#: ``_MAX_MEMBER_ORDER_BYTES`` (31.25 MiB) or ``_MAX_MEMBER_ORDERS`` entries, it
+#: is emptied first, so a long-running process keeps caching new shapes. With
+#: about 0.3 MiB for the dict's own table, a full cache stays under 32 MiB. One
+#: entry may take up to ``_MAX_CACHED_ENTRY_BYTES``, so 64 members of 20-character
+#: ASCII keys (about 12.4 KiB) are cached (#546). A shape over that is sorted each
+#: time instead, and the hash of its keys goes into ``_UNCACHEABLE_SHAPES`` so it
+#: is not measured again: at most 4096 hashes, about 0.3 MiB. A colliding hash
+#: only leaves a shape uncached, and string hashes are randomized per process,
+#: so recorded keys cannot aim one.
 _MEMBER_ORDERS: dict[tuple[str, ...], tuple[tuple[str, str], ...]] = {}
 _MAX_MEMBER_ORDERS = 4096
-_MAX_CACHED_ENTRY_BYTES = 8000
+_MAX_MEMBER_ORDER_BYTES = 4096 * 8000
+_MAX_CACHED_ENTRY_BYTES = 16 * 1024
+_member_order_bytes = 0
+_UNCACHEABLE_SHAPES: set[int] = set()
 
 
-def _entry_fits(keys: tuple[str, ...], order: tuple[tuple[str, str], ...]) -> bool:
-    """Whether a cache entry fits in ``_MAX_CACHED_ENTRY_BYTES``: both tuples,
-    each pair, each key and each ``"key":``. Stops counting once it is over,
-    since a shape that never fits is measured again on every object."""
+def _entry_size(keys: tuple[str, ...], order: tuple[tuple[str, str], ...]) -> int | None:
+    """The bytes a cache entry holds: both tuples, each pair, each key and each
+    ``"key":``. ``None`` once it is over ``_MAX_CACHED_ENTRY_BYTES``."""
     size = sys.getsizeof(keys) + sys.getsizeof(order)
     for pair in order:
         size += sys.getsizeof(pair) + sys.getsizeof(pair[0]) + sys.getsizeof(pair[1])
         if size > _MAX_CACHED_ENTRY_BYTES:
-            return False
-    return True
+            return None
+    return size
+
+
+def _remember(keys: tuple[str, ...], order: tuple[tuple[str, str], ...]) -> None:
+    global _member_order_bytes
+    shape = hash(keys)
+    if shape in _UNCACHEABLE_SHAPES:
+        return
+    size = _entry_size(keys, order)
+    if size is None:
+        if len(_UNCACHEABLE_SHAPES) >= _MAX_MEMBER_ORDERS:
+            _UNCACHEABLE_SHAPES.clear()
+        _UNCACHEABLE_SHAPES.add(shape)
+        return
+    if (len(_MEMBER_ORDERS) >= _MAX_MEMBER_ORDERS
+            or _member_order_bytes + size > _MAX_MEMBER_ORDER_BYTES):
+        _MEMBER_ORDERS.clear()
+    if not _MEMBER_ORDERS:
+        _member_order_bytes = 0
+    _MEMBER_ORDERS[keys] = order
+    _member_order_bytes += size
 
 
 def _members(value: dict) -> tuple[tuple[str, str], ...]:
@@ -169,10 +193,7 @@ def _members(value: dict) -> tuple[tuple[str, str], ...]:
     order = _MEMBER_ORDERS.get(keys)
     if order is None:
         order = tuple((key, _format_string(key) + ":") for key in sorted(keys, key=_sort_key))
-        if _entry_fits(keys, order):
-            if len(_MEMBER_ORDERS) >= _MAX_MEMBER_ORDERS:
-                _MEMBER_ORDERS.clear()
-            _MEMBER_ORDERS[keys] = order
+        _remember(keys, order)
     return order
 
 
