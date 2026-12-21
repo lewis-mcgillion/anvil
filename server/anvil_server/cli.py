@@ -98,6 +98,22 @@ class CliError(Exception):
         self.code = code
 
 
+def _plain_help_off_a_terminal() -> None:
+    """Typer styles help as if for a terminal whenever GITHUB_ACTIONS is set, even into a pipe.
+
+    A script reading the help then finds escapes inside option names. Styling is
+    left to what the stream is, unless the user asked for it by name.
+    """
+    try:
+        from typer import rich_utils
+    except ImportError:
+        return
+    if rich_utils.FORCE_TERMINAL and not (os.getenv("FORCE_COLOR") or os.getenv("PY_COLORS")):
+        rich_utils.FORCE_TERMINAL = None
+
+
+_plain_help_off_a_terminal()
+
 app = typer.Typer(
     name="anvil",
     help="Anvil recorded playback. Reading a recording never executes it.",
