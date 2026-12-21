@@ -245,10 +245,15 @@ def _command() -> str:
     return shlex.join(arguments)
 
 
-# A password in URL user info (scheme://user:secret@host), and any
-# password, secret or token given as name=value: a libpq DSN keyword, a URL
-# query parameter or an environment assignment such as PGPASSWORD=... .
-_URL_PASSWORD = re.compile(r"(://[^\s:/@]*:)[^\s@]*@")
+# A password in URL user info (scheme://user:secret@host), and any password,
+# secret or token given as name=value: a libpq DSN keyword, a URL query
+# parameter or an environment assignment such as PGPASSWORD=... . The user
+# info is masked in two passes around the keywords (#540): first to the first
+# @, so a keyword later in the same token keeps its own name and is masked
+# whole; then, once keyword values are masked, to the last @ in the
+# blank-delimited token, so p@ss and Zx9+/Kq2w== are masked whole.
+_URL_PASSWORD_TO_FIRST_AT = re.compile(r"(://[^\s:/@]*:)[^\s@]*@")
+_URL_PASSWORD_TO_LAST_AT = re.compile(r"(://[^\s:/@]*:)\S*@")
 _KEYWORD_PASSWORD = re.compile(
     r"(?i)((?:^|[\s?&;'\"])[a-z_]*(?:password|passwd|pwd|secret|token)=)"
     r"('[^']*'|\"[^\"]*\"|[^\s&;'\"]*)")
@@ -256,8 +261,9 @@ _KEYWORD_PASSWORD = re.compile(
 
 def _redact(value: str) -> str:
     """Mask every password form a drill setting can carry; never raise."""
-    value = _URL_PASSWORD.sub(r"\1***@", value)
-    return _KEYWORD_PASSWORD.sub(r"\1***", value)
+    value = _URL_PASSWORD_TO_FIRST_AT.sub(r"\1***@", value)
+    value = _KEYWORD_PASSWORD.sub(r"\1***", value)
+    return _URL_PASSWORD_TO_LAST_AT.sub(r"\1***@", value)
 
 
 def _settings() -> dict:
