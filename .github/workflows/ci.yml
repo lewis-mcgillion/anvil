@@ -234,7 +234,7 @@ jobs:
   # failure, and is skipped only when the run was cancelled.
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 20
     needs:
       - python
       - python-server
