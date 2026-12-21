@@ -10,6 +10,12 @@ is three times the linear ratio. So it catches quadratic work once that work
 costs about 15% of the linear work at `LENGTH` characters. A larger `FACTOR`
 catches a smaller quadratic term for the same work than a larger `LENGTH`
 does.
+
+Each turn repeats the run on an input until it has taken `LEAST_CPU_TIME` and
+counts the time of one run as the mean. A busy machine adds stalls of about a
+millisecond to CPU time now and then. On a run that takes under a millisecond,
+two stalled turns can make quadratic work read as linear, but repeated runs
+spread the stall over 20 milliseconds of work.
 """
 
 from __future__ import annotations
@@ -22,6 +28,7 @@ LENGTH = 64_000
 FACTOR = 16
 LIMIT = 3 * FACTOR
 TURNS = 5
+LEAST_CPU_TIME = 0.02
 
 
 def repeated(prefix: str, unit: str, suffix: str = "") -> Callable[[int], str]:
@@ -44,9 +51,7 @@ def assert_linear_time(run: Callable[[str], object], text: Callable[[int], str])
     try:
         for turn in range(1, TURNS + 1):
             for index, value in enumerate(inputs):
-                started = time.process_time()
-                run(value)
-                least[index] = min(least[index], time.process_time() - started)
+                least[index] = min(least[index], _cpu_time_per_run(run, value))
             if turn >= 2 and least[1] <= LIMIT * least[0]:
                 return
     finally:
@@ -55,3 +60,12 @@ def assert_linear_time(run: Callable[[str], object], text: Callable[[int], str])
     small, large = least
     raise AssertionError(f"{FACTOR} times the input took {large / small:.1f} times the CPU time "
                          f"({small:.4f}s, then {large:.4f}s); the limit is {LIMIT}")
+
+
+def _cpu_time_per_run(run: Callable[[str], object], value: str) -> float:
+    runs = 0
+    started = time.process_time()
+    while (spent := time.process_time() - started) < LEAST_CPU_TIME:
+        run(value)
+        runs += 1
+    return spent / runs
