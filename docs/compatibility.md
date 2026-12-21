@@ -179,22 +179,6 @@ prevents capture keys from being combined with read or replay access.
 5. Contract changes ship with fixtures or conformance coverage (ANVIL-006)
    before dependent features land.
 
-The PostgreSQL job lease store is introduced by the additive
-`migrations/0002_jobs.sql` migration. It records attempts and interrupted
-worker outcomes without rewriting existing event or recording data.
-
-Migration `0003_run_metadata.sql` adds nullable columns for capture agent,
-adapter, adapter version and trace identifiers. Old runs remain readable;
-new capture requests persist these fields. Apply migrations in order:
-`0001_core`, `0002_authorization`, `0002_jobs`,
-`0002_administration`, then `0003_run_metadata`.
-Apply `0004_seal_jobs` afterwards to enable durable asynchronous sealing.
-Apply `0005_agent_versions` next to register digest-pinned OCI agent images.
-Agent versions are project-scoped and enforce the immutable SHA-256 image
-reference format in PostgreSQL. The registration endpoint does not execute
-images or grant execution permissions. Any future replay runner must enforce
-isolation and fixture requirements independently before launching a workload.
-
 ## Capture contract corrections and quotas
 
 These changes are additive or correct the server to match the contract
@@ -252,6 +236,27 @@ already documented in `docs/api-contract.md`:
   identical upload to one run still returns the existing artifact. This
   only relaxes a rule: every request that succeeded before succeeds the
   same way.
+
+## Schema migrations
+
+The PostgreSQL job lease store is introduced by the additive
+`migrations/0002_jobs.sql` migration. It records attempts and interrupted
+worker outcomes without rewriting existing event or recording data.
+
+Migration `0003_run_metadata.sql` adds nullable columns for capture agent,
+adapter, adapter version and trace identifiers. Old runs remain readable;
+new capture requests persist these fields. `0004_seal_jobs` enables durable
+asynchronous sealing. `0005_agent_versions` registers digest-pinned OCI agent
+images. Agent versions are project-scoped and enforce the immutable SHA-256
+image reference format in PostgreSQL. The registration endpoint does not
+execute images or grant execution permissions. The re-execution runner must
+enforce isolation and fixture requirements independently before launching a
+workload.
+
+`scripts/apply_migrations.py` applies the migrations that `schema_migrations`
+does not record, in this order. It refuses to run if `migrations/` and its own
+list differ, or if the list below or the loop in `deploy/compose/README.md`
+differs from its own.
 
 Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
 `0002_administration`, `0003_run_metadata`, `0004_seal_jobs`,
