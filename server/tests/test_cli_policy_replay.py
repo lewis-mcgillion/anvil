@@ -224,6 +224,20 @@ class TestFailures:
         result = anvil("--help")
         assert result.returncode == 0 and "--fail-on" in result.stdout
 
+    @pytest.mark.parametrize("arguments, option", [
+        (("policy", "replay", "--help"), "--fail-on"), (("--help",), "policy"),
+    ])
+    def test_piped_help_is_plain_text_under_github_actions(self, arguments, option):
+        env = {k: v for k, v in os.environ.items() if k not in ("FORCE_COLOR", "PY_COLORS")}
+        env["GITHUB_ACTIONS"] = "true"
+        env["PYTHONPATH"] = os.pathsep.join([str(ROOT / "server"), str(ROOT / "sdk/python")])
+        result = subprocess.run(
+            [sys.executable, "-m", "anvil_server.cli", *arguments],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        assert result.returncode == 0
+        assert option in result.stdout and "\x1b" not in result.stdout
+
 
 class StubApi:
     """A canned policy-replays endpoint that records what the CLI sends."""
