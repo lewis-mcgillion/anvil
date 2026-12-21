@@ -67,3 +67,22 @@ test('gaps of one stream share its spool count, so two outages need both losses 
   assert.match(callWith('gapRecoveryLabel', first, gaps), /shared by every gap of this stream/);
   assert.match(callWith('gapRecoveryLabel', first, gaps), /6 reported lost on this stream/);
 });
+
+// Issue #539: the API lists gaps in stream and sequence order, 500 to a page.
+// Two outages of one stream, 10 lost each, share a spool count of 15; when
+// the second is on the next page, the first must not read as recovered.
+test('a stream that may have gaps on an unloaded page never reads as recovered', () => {
+  const stream = '0199b167-0000-7000-8000-000000000031';
+  const earlier = '0199b167-0000-7000-8000-000000000030';
+  const first = { stream_id: stream, reason: 'exporter_failure', expected_count: 10, recovery_evidence_events: 15 };
+  const second = { ...first };
+  assert.equal(callWith('gapRecovery', first, [first, second], false), 'partial');
+  assert.equal(callWith('gapRecovery', first, [first], true), 'partial');
+  assert.match(callWith('gapRecoveryLabel', first, [first], true),
+    /^Outage with partial recovery evidence \(10 reported lost; more gaps of this stream may be on a page not loaded;/);
+  assert.equal(callWith('gapRecovery', first, [first], false), 'recovered');
+  // Only the last loaded stream can continue on the next page.
+  const done = { ...first, stream_id: earlier };
+  assert.equal(callWith('gapRecovery', done, [done, first], true), 'recovered');
+  assert.doesNotMatch(callWith('gapRecoveryLabel', done, [done, first], true), /not loaded/);
+});

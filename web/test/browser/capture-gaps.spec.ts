@@ -97,3 +97,45 @@ test("two outages sharing one stream's spool count need both losses covered", as
   await expect(items.nth(2)).not.toContainText("no events");
   await expect(items.nth(2)).toContainText("Still incomplete");
 });
+
+// Issue #539: gaps come in stream and sequence order, so when more pages
+// exist the last stream listed may have outages on them and cannot read as
+// recovered. Streams listed before it are complete.
+test("the last stream on a page with more gaps never reads as recovered", async ({ page }) => {
+  const project = { id: "0199b167-0000-7000-8000-000000000011", name: "Alpha",
+    retention_days: 30, created_at: "2026-01-01T12:00:00Z" };
+  const runId = "0199b167-0000-7000-8000-000000000021";
+  const done = "0199b167-0000-7000-8000-000000000031";
+  const open = "0199b167-0000-7000-8000-000000000032";
+  await page.route("**/v1/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/projects")) return route.fulfill({ json: { items: [project], next_cursor: null } });
+    if (url.pathname.match(/\/runs$/)) return route.fulfill({ json: { items: [], next_cursor: null } });
+    if (url.pathname.endsWith(`/runs/${runId}/events`)) return route.fulfill({ json: { items: [], next_cursor: null } });
+    if (url.pathname.endsWith(`/runs/${runId}/capture-gaps`)) {
+      return route.fulfill({ json: { items: [
+        { event_id: "0199b167-0000-7000-8000-000000000041", stream_id: done, sequence: 2,
+          reason: "exporter_failure", after_sequence: 1, expected_count: 3, recovery_evidence_events: 4 },
+        { event_id: "0199b167-0000-7000-8000-000000000042", stream_id: open, sequence: 5,
+          reason: "exporter_failure", after_sequence: 4, expected_count: 10, recovery_evidence_events: 15 },
+      ], next_cursor: "more-gaps" } });
+    }
+    return route.abort();
+  });
+  await page.goto("/");
+  await page.getByLabel("API key", { exact: true }).fill("test-read-key");
+  await page.getByLabel("Project ID", { exact: true }).fill(project.id);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.getByRole("link", { name: "Alpha", exact: true }).click();
+  await page.getByLabel("Run ID").fill(runId);
+  await page.getByRole("button", { name: "Inspect run" }).click();
+
+  const gaps = page.getByRole("region", { name: "Capture gaps" });
+  await expect(gaps.getByRole("listitem")).toHaveCount(2);
+  await expect(gaps.getByRole("listitem").filter({ hasText: done })).toHaveAttribute("data-recovery", "recovered");
+  const last = gaps.getByRole("listitem").filter({ hasText: open });
+  await expect(last).toHaveAttribute("data-recovery", "partial");
+  await expect(last).toContainText("more gaps of this stream may be on a page not loaded");
+  await expect(last).toContainText("Still incomplete");
+  await expect(gaps).toContainText("More capture gaps exist than are shown.");
+});
