@@ -6,8 +6,11 @@ Waiting for a CPU adds to elapsed time but not to CPU time, and the least of
 several turns drops a turn that another process slowed down. Sixteen times the
 input takes about 16 times as long when the work is linear and about 256 times
 as long when it is quadratic. The guard fails above `LIMIT`, 48 times, which
-is three times the linear ratio. So it catches quadratic work once that work
-costs about 15% of the linear work at `LENGTH` characters. A larger `FACTOR`
+is three times the linear ratio. So it can catch quadratic work once that work
+costs about 15% of the linear work at `LENGTH` characters. A busy machine can
+slow a run by half for tens of milliseconds, so the guard catches quadratic
+work every time once it costs about half the linear work, a ratio of 96, twice
+the limit. A larger `FACTOR`
 catches a smaller quadratic term for the same work than a larger `LENGTH`
 does.
 

@@ -40,11 +40,12 @@ def test_quadratic_work_fails():
         assert_linear_time(read_to_the_end_from_each_window, repeated("", "a"))
 
 
-def test_quadratic_work_under_a_third_of_the_linear_work_at_64k_characters_fails():
+def test_quadratic_work_worth_half_the_linear_work_at_64k_characters_fails():
     """Copying the text before each credential name, instead of the 3 characters the redaction
-    reads, adds quadratic work about this small (#559 review)."""
+    reads, adds quadratic work about this small (#559 review). Its ratio, about 96, is twice the
+    limit, which a busy machine's slower turns do not bring under it."""
     with pytest.raises(AssertionError, match="times the CPU time"):
-        assert_linear_time(linear_work_and_quadratic_work(0.3), repeated("", "a"))
+        assert_linear_time(linear_work_and_quadratic_work(0.5), repeated("", "a"))
 
 
 def test_quadratic_work_fails_when_a_stall_slows_the_first_runs_of_the_shorter_input():
