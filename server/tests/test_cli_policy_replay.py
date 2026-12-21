@@ -17,6 +17,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 CONFORMANCE = ROOT / "fixtures/conformance/v1"
 GOLDEN = ROOT / "fixtures/policy-replay/v1"
+REPORTS = ROOT / "fixtures/policy-replay/v2"      # golden reports of the current evaluator version
 SUCCEEDED = CONFORMANCE / "parallel-calls.json"   # inventory.lookup twice, run succeeded
 FAILED = CONFORMANCE / "errors.json"               # payments.charge, run failed
 UNPROJECTABLE = CONFORMANCE / "missing-events.json"
@@ -107,12 +108,12 @@ class TestGate:
 
 class TestReports:
     def test_json_matches_the_golden_report(self):
-        result = anvil("--baseline", str(GOLDEN / "baseline.json"), "--proposed", str(GOLDEN / "proposed.json"),
+        result = anvil("--baseline", str(REPORTS / "baseline.json"), "--proposed", str(REPORTS / "proposed.json"),
                        "--recording", str(CONFORMANCE / "retries.json"))
         assert result.returncode == 0, result.stderr
         [run] = json.loads(result.stdout)["runs"]
-        assert run["report"] == json.loads((GOLDEN / "reports/retries.json").read_text())
-        index = json.loads((GOLDEN / "index.json").read_text())
+        assert run["report"] == json.loads((REPORTS / "reports/retries.json").read_text())
+        index = json.loads((REPORTS / "index.json").read_text())
         assert run["report_hash"] == next(entry["sha256"] for entry in index["reports"]
                                           if entry["fixture"] == "retries")
 
@@ -163,6 +164,23 @@ class TestFailures:
         assert output["incomplete_runs"] == [str(incomplete)]
         assert output["unprojectable_runs"] == []
         assert output["summary"]["unevaluated"] == 1
+
+    def test_a_recording_without_a_terminal_event_exits_2(self, policies, tmp_path):
+        events = [event for event in json.loads(SUCCEEDED.read_text())["events"] if event["type"] != "run.completed"]
+        tail_lost = tmp_path / "tail-lost.json"
+        tail_lost.write_text(json.dumps({"events": events}))
+        result = replay(policies, "allow", tail_lost)
+        assert result.returncode == 2, result.stderr
+        assert json.loads(result.stdout)["incomplete_runs"] == [str(tail_lost)]
+
+    def test_a_sealed_incomplete_recording_exits_2(self, policies, tmp_path):
+        document = json.loads(SUCCEEDED.read_text())
+        document["run"]["capture_completeness"] = "sealed_incomplete"
+        sealed = tmp_path / "sealed-incomplete.json"
+        sealed.write_text(json.dumps(document))
+        result = replay(policies, "allow", sealed)
+        assert result.returncode == 2, result.stderr
+        assert json.loads(result.stdout)["incomplete_runs"] == [document["run"]["run_id"]]
 
     def test_an_incomplete_recording_is_not_hidden_by_never(self, policies):
         result = replay(policies, "allow", GOLDEN / "recordings/capture-gap.json", extra=("--fail-on", "never"))
@@ -223,6 +241,20 @@ class TestFailures:
     def test_help_exits_0(self):
         result = anvil("--help")
         assert result.returncode == 0 and "--fail-on" in result.stdout
+
+    @pytest.mark.parametrize("arguments, option", [
+        (("policy", "replay", "--help"), "--fail-on"), (("--help",), "policy"),
+    ])
+    def test_piped_help_is_plain_text_under_github_actions(self, arguments, option):
+        env = {k: v for k, v in os.environ.items() if k not in ("FORCE_COLOR", "PY_COLORS")}
+        env["GITHUB_ACTIONS"] = "true"
+        env["PYTHONPATH"] = os.pathsep.join([str(ROOT / "server"), str(ROOT / "sdk/python")])
+        result = subprocess.run(
+            [sys.executable, "-m", "anvil_server.cli", *arguments],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        assert result.returncode == 0
+        assert option in result.stdout and "\x1b" not in result.stdout
 
 
 class StubApi:
@@ -332,6 +364,13 @@ class TestApi:
         assert result.returncode == 2
         assert json.loads(result.stdout)["incomplete_runs"] == [RUN_A]
 
+    def test_a_sealed_incomplete_run_from_the_api_exits_2(self, policies):
+        item = _item(RUN_A, False) | {"capture_state": "sealed_incomplete"}
+        with StubApi([(200, {"items": [item], "next_cursor": None})]) as base:
+            result = self.call(policies, base, "--runs", "all", "--fail-on", "never")
+        assert result.returncode == 2, result.stderr
+        assert json.loads(result.stdout)["incomplete_runs"] == [RUN_A]
+
     @pytest.mark.parametrize(("status", "code"), [(400, 1), (404, 1), (401, 3), (403, 3), (500, 3)])
     def test_refusals_map_to_exit_codes(self, policies, status, code):
         problem = {"code": "x", "detail": f"detail {status}"}
@@ -383,3 +422,24 @@ class TestLocalRecordings:
     def test_the_conformance_capture_state_is_reported(self, policies):
         [run] = json.loads(replay(policies, "allow", SUCCEEDED).stdout)["runs"]
         assert run["capture_state"] == json.loads(SUCCEEDED.read_text())["run"]["capture_completeness"]
+
+
+@pytest.mark.parametrize("forced, environment, expected", [
+    (True, {}, None),                      # GITHUB_ACTIONS alone: follow the stream
+    (True, {"FORCE_COLOR": "1"}, True),    # asked for by name: keep it
+    (True, {"PY_COLORS": "1"}, True),
+    (False, {}, False),                    # typer's own off switch is left alone
+    (None, {}, None),
+])
+def test_help_styling_is_forced_only_when_asked_for_by_name(monkeypatch, forced, environment, expected):
+    from typer import rich_utils
+
+    from anvil_server.cli import _plain_help_off_a_terminal
+
+    for name in ("FORCE_COLOR", "PY_COLORS"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(rich_utils, "FORCE_TERMINAL", forced)
+    _plain_help_off_a_terminal()
+    assert rich_utils.FORCE_TERMINAL is expected

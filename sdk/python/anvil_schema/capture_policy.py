@@ -188,9 +188,18 @@ _BARE_VALUE = re.compile(r"[^\s,;\"']{6,4096}")
 _QUERY_VALUE = re.compile(rf"(?:[^\s,;\"'&]|&(?!{_NAME}=)){{6,4096}}")
 _USERINFO_VALUE = re.compile(r"[^\s,;\"'@]{6,4096}")
 # The password in URL userinfo: `scheme://user:password@host`.
-_URL_PASSWORD = re.compile(
-    r"(?<![A-Za-z0-9+.-])(?P<prefix>[A-Za-z][A-Za-z0-9+.-]{0,31}://[^/\s:@]{0,256}:)"
-    r"(?P<password>[^/\s@]{1,256})@")
+_URL_USERINFO = r"(?<![A-Za-z0-9+.-])(?P<prefix>[A-Za-z][A-Za-z0-9+.-]{0,31}://[^/\s:@]{0,256}:)"
+_URL_PASSWORD = re.compile(_URL_USERINFO + r"(?P<password>[^/\s@]{1,256})@")
+# The same password read to the last `@` before the host (#540), as drivers
+# read it, so `P@ssw0rd!@db` is removed whole. It may hold blanks, but then
+# no quote or backtick, so it never runs past the string the URL is written
+# in, and it may not start with what reads as a port (`localhost:3000 or mail
+# a@b`). Neither reading crosses a `/` or a line break. It runs last, over
+# the output of every other rule (`_third_stage`): a longer password could
+# take in a credential's name whose value runs past the `@`, and run earlier
+# it would hide that name from the rules after it.
+_URL_PASSWORD_TO_THE_LAST_AT = re.compile(
+    _URL_USERINFO + r"(?:(?![0-9]{1,5}(?![0-9A-Za-z@]))[^/\r\n\"'`]{1,256}|[^/\s]{1,256})@")
 # `Authorization: Basic <base64>`. `Basic` is an ordinary English word, so
 # unlike `Bearer` it is only a credential straight after an Authorization
 # name (which also covers `Proxy-Authorization`). The name may be a quoted
@@ -272,11 +281,12 @@ _CURL_PASSWORD_LIMIT = 4096
 _ENCODED_BLANK = re.compile(r"\\++[nrt]")
 # The header line of a YAML block scalar, `name: |` or `name: >-`, whose value
 # is the lines below it indented past the name's column. For a list item
-# (`- name: |`) that column is after the dash, not before it. The header is
+# (`- name: |`) that column is after the dash, not before it, and after the
+# last dash of a nested list item (`- - name: |`, #540). The header is
 # matched here and the lines are walked in `_yaml_block_edits`, without a
 # regex.
 _YAML_BLOCK_HEADER = re.compile(
-    rf"(?m)^(?P<indent>[ \t]{{0,64}}(?:-[ \t]{{1,16}})?)(?P<name>{_NAME})[ \t]{{0,16}}:[ \t]{{0,16}}"
+    rf"(?m)^(?P<indent>[ \t]{{0,64}}(?:-[ \t]{{1,16}}){{0,64}})(?P<name>{_NAME})[ \t]{{0,16}}:[ \t]{{0,16}}"
     r"[|>][1-9+-]{0,2}[ \t]{0,64}(?:#[^\r\n]{0,1024})?\r?$\n?")
 
 
@@ -1655,9 +1665,11 @@ def _third_stage(value: str, may_match: bool, heads: list[int] | None = None) ->
     reading of dict-repr values (`_redact_strict_repr_values`, #498), then
     prefixed string literals (`_redact_prefixed_literals`, #524), then
     JSON-escaped pairs with a prefixed value (`_escaped_prefixed_edits`,
-    #524). Each only replaces more text. The two #498 parts run after the
-    parts before them, and the #524 parts last, so each part reads what it
-    read before, and no #524 marker hides text from another rule.
+    #524), then URL passwords read to the last `@` before the host
+    (`_URL_PASSWORD_TO_THE_LAST_AT`, #540). Each only replaces more text. The
+    two #498 parts run after the parts before them, and the #524 and #540
+    parts last, so each part reads what it read before, and no #524 or #540
+    marker hides text from another rule.
 
     A curl password needs a `curl` word and a `:`, and a flow list a `[` and
     a `curl` item with a `,` after it. The strict reading can only find what
@@ -1667,8 +1679,8 @@ def _third_stage(value: str, may_match: bool, heads: list[int] | None = None) ->
     `_redact_doubled_quote_hidden_assignments` does. A dict-repr value needs
     a `'` around its name and a `"` before its value, and a prefixed
     literal a quote, with a `:` or `=` before its prefix
-    (`_PREFIXED_LITERAL`), and an escaped pair a `\\"`. Text without them
-    skips each part.
+    (`_PREFIXED_LITERAL`), an escaped pair a `\\"`, and a URL password `://`
+    and `@`. Text without them skips each part.
     """
     if (may_match and (heads is None or heads)
             and ("'" in value or '"' in value or "\\" in value or "\x1b" in value)):
@@ -1684,6 +1696,8 @@ def _third_stage(value: str, may_match: bool, heads: list[int] | None = None) ->
         value = _redact_prefixed_literals(value)
     if may_match and '\\"' in value:
         value = _apply_edits(value, _escaped_prefixed_edits(value))
+    if "://" in value and "@" in value:
+        value = _URL_PASSWORD_TO_THE_LAST_AT.sub(lambda match: f"{match['prefix']}{MARKER}@", value)
     return value
 
 
@@ -1703,8 +1717,8 @@ def _redact_values(value: str) -> str:
     reads credential values more strictly, names glued to an encoded break,
     curl commands glued to one or written as an argv list, and (#498) curl
     commands written as a YAML flow list and dict-repr values, and (#524)
-    credentials written as prefixed string literals (`b'…'`), and only
-    replaces more text too.
+    credentials written as prefixed string literals (`b'…'`), and (#540)
+    URL passwords holding `@` or blanks, and only replaces more text too.
 
     Each rule of stage 1 is skipped on text that lacks what every text it
     changes holds (`_FIRST_STAGE_GATES`, #500), and the scans for credential

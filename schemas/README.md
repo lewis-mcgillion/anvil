@@ -2,11 +2,11 @@
 
 This directory contains the frozen, versioned JSON Schemas for Anvil's event and
 recording contract, as required by `docs/architecture.md` ("Storage and
-versioning", "Replay, comparison and fault design"). The Go API/worker
-(`internal/events`), the Python capture SDK (`sdk/python/anvil_schema`) and the
-TypeScript web code (`web/schemas`) all validate against these exact documents;
-the shared fixture corpus in `fixtures/schema/v1/` proves the three validators
-agree on positive and negative cases.
+versioning", "Replay, comparison and fault design"). Two validators read the
+`v1/` documents: the Python package `anvil_schema` (`sdk/python/anvil_schema`)
+and the TypeScript package `@anvil/schemas` (`web/schemas`). The shared fixture
+corpus in `fixtures/schema/v1/` proves the two agree on positive and negative
+cases. No validator loads `v2/`.
 
 ## Layout
 
@@ -67,19 +67,35 @@ production tools.
 
 ## Consumption
 
-- **Go**: `internal/events` embeds these documents (copied to
-  `internal/events/schemas/v1` for `go:embed`; a test enforces the copies are
-  byte-identical) and exposes `Validate(schema, data)` with an explicit
-  `*ValidationError`.
-- **Python**: `sdk/python/anvil_schema` loads them from the repository and
-  raises `ValidationError`.
-- **TypeScript**: `web/schemas` (`@anvil/schemas`) loads them from the
-  repository and throws `ValidationError`.
+- **Python**: `anvil_schema.validate(schema, data)` (distribution
+  `anvil-schema`, `sdk/python`) validates with `jsonschema`'s draft 2020-12
+  validator, with format checking on, and raises
+  `anvil_schema.ValidationError`. It reads the copies that
+  `sdk/python/_build.py` puts into wheels and sdists, or `schemas/v1/` in a
+  checkout. The capture SDK (`sdk/python/anvil/_client.py`) checks each event
+  against `event` and raises `CaptureError` on failure; the server's
+  divergence comparison (`server/anvil_server/divergence/comparison.py`)
+  validates every recording event against `event`.
+- **TypeScript**: `validate(schema, data)` in `web/schemas/src/index.ts`
+  reads every `*.schema.json` in `schemas/v1/` on first use and compiles them
+  with Ajv's draft 2020-12 build (`strict: true`) plus `ajv-formats`. It throws
+  `ValidationError`.
+- **Server ingest** does not load these files. `server/anvil_server/events.py`
+  checks the event envelope with a Pydantic model (`extra="forbid"`,
+  `schema_version` `^1$`, the event-type enum, UUIDv7 IDs).
+
+Both validators accept the seven names `event`, `run`, `stream`, `artifact`,
+`seal`, `capture-gap` and `manifest`; `defs` is reference-only. Each suite
+asserts that list matches the `v1/` documents on disk.
 
 ## Validation errors
 
-Each language validator raises/returns an explicit error naming the schema id
-and the failing instance location; fixtures ending in `.invalid.json` are the
-negative contract and must fail in all three languages. Resource cleanup is
-trivial by design: validation is pure and in-memory, and compiled schemas are
-immutable and safe to cache and share.
+Each validator raises or throws an explicit `ValidationError` whose message
+names the schema and version (`anvil schema <name> v1: validation failed: ...`)
+and the failing instance location. Malformed JSON and unknown schema names are
+`ValidationError`s too. Fixtures ending in `.invalid.json` are the negative
+contract and must fail in both validators: `sdk/python/tests/test_schema.py`
+and `web/schemas/test/schema.test.ts` iterate the same corpus, and the
+`Schema contract` workflow runs both. Resource cleanup is trivial by design:
+validation is pure and in-memory, and compiled schemas are immutable and safe
+to cache and share.

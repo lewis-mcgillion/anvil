@@ -79,9 +79,9 @@ function CaptureGaps({ client, projectId, runId }: { client: ReturnType<typeof d
       stream, so it is weighed against all of the stream's outages shown here. A run with any gap stays incomplete.</p>
     {error && <p>Capture gaps unavailable: {error}</p>}
     {gaps && gaps.length === 0 && <p>No capture gaps are stored for this run.</p>}
-    {gaps && gaps.length > 0 && <ul>{gaps.map((gap) => <li key={gap.event_id} data-recovery={gapRecovery(gap, gaps)}
-      className={`capture-gap capture-gap-${gapRecovery(gap, gaps)}`}>
-      Stream {gap.stream_id}, sequence {gap.sequence}, {gap.reason ?? "unknown reason"}: {gapRecoveryLabel(gap, gaps)}
+    {gaps && gaps.length > 0 && <ul>{gaps.map((gap) => <li key={gap.event_id} data-recovery={gapRecovery(gap, gaps, more)}
+      className={`capture-gap capture-gap-${gapRecovery(gap, gaps, more)}`}>
+      Stream {gap.stream_id}, sequence {gap.sequence}, {gap.reason ?? "unknown reason"}: {gapRecoveryLabel(gap, gaps, more)}
     </li>)}</ul>}
     {more && <p>More capture gaps exist than are shown.</p>}
   </section>;
@@ -441,6 +441,7 @@ function ProjectOverviewContent({ projectId, projects, client, token, onSignOut 
   const captureState = captureFilter === "all" ? undefined : captureFilter;
   const [watchedRun, setWatchedRun] = useState<string>();
   const [watchError, setWatchError] = useState<string>();
+  const [refreshError, setRefreshError] = useState<string>();
   const [watchStatus, setWatchStatus] = useState<string>();
   const [verifiedRecording, setVerifiedRecording] = useState<string>();
   const [recordingEligibility, setRecordingEligibility] = useState<string>();
@@ -466,6 +467,7 @@ function ProjectOverviewContent({ projectId, projects, client, token, onSignOut 
     if (!project || !watchedRun) return;
     const controller = new AbortController();
     setWatchError(undefined);
+    setRefreshError(undefined);
     setWatchStatus(undefined);
     let timer: number | undefined;
     let lastRefresh = 0;
@@ -520,13 +522,14 @@ function ProjectOverviewContent({ projectId, projects, client, token, onSignOut 
     const controller = new AbortController();
     listProjectRuns(client, controller.signal, project.id, undefined, captureState).then((page) => {
       if (controller.signal.aborted) return;
+      setRefreshError(undefined);
       setRuns((previous) => {
         const fresh = new Map(page.items.map((run) => [run.id, run]));
         const known = new Set(previous.map((run) => run.id));
         return [...page.items.filter((run) => !known.has(run.id)), ...previous.map((run) => fresh.get(run.id) ?? run)];
       });
     }).catch((failure: unknown) => {
-      if (!controller.signal.aborted) setWatchError(failure instanceof Error ? failure.message : "Unable to refresh runs");
+      if (!controller.signal.aborted) setRefreshError(failure instanceof Error ? failure.message : "Unable to refresh runs");
     });
     return () => controller.abort();
     // captureState is left out of the dependencies: changing the filter
@@ -565,6 +568,8 @@ function ProjectOverviewContent({ projectId, projects, client, token, onSignOut 
       ? "No loaded runs match this filter. More runs exist: Load more runs to search them."
       : "No runs match these filters."}</p>}
     {watchError && <p role="alert">Live updates stopped: {watchError}</p>}
+    {watchedRun && !watchError && refreshError &&
+      <p role="alert">Live updates continue, but the run list could not be refreshed: {refreshError}</p>}
     {watchStatus && <p role="status">{watchStatus}</p>}
     <ul>{visibleRuns.map((run) => <li key={run.id}><strong>{runAgentLabel(run)}</strong> <code>{run.id}</code>
       <span> — {run.capture_state}; {run.execution_state}; {captureQualityLabel({

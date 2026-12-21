@@ -23,7 +23,13 @@ import pytest
 from anvil_schema.capture_policy import (CREDENTIAL_PAIRS, CREDENTIAL_SUFFIXES, CREDENTIAL_WORDS,
                                          MARKER, MAX_DEPTH, PolicyError, enforce, is_credential_key)
 
+from linear_time import assert_linear_time, repeated
+
 CANARY = "sk-canary0123456789abcdefghij"
+
+
+def scan(text):
+    enforce("tool.requested", {"text": text})
 
 
 class TestCredentialKeys:
@@ -932,7 +938,7 @@ class TestStringRules:
 
     @pytest.mark.parametrize("text, expected", [
         ("https://u:p@h", f"https://u:{MARKER}@h"),
-        ("postgresql+psycopg://user:pa ss@h", "postgresql+psycopg://user:pa ss@h"),
+        ("postgresql+psycopg://user:pa ss@h", f"postgresql+psycopg://user:{MARKER}@h"),
         ("git+ssh://u:secretvalue@h/r", f"git+ssh://u:{MARKER}@h/r"),
         ("1https://u:pw@h", "1https://u:pw@h"),
         ("https://:pw@h", f"https://:{MARKER}@h"),
@@ -1290,25 +1296,7 @@ class TestTheSecondStageOnlyAddsRedactions:
         "a='api_key: token='abcdef' ", "[REDACTED]'x", "api_key: token='a''b",
     ])
     def test_the_second_stage_is_linear(self, unit):
-        import time
-
-        def best_of_two(length):
-            text = unit * (length // len(unit))
-            timings = []
-            for _ in range(2):
-                started = time.perf_counter()
-                enforce("tool.requested", {"text": text})
-                timings.append(time.perf_counter() - started)
-            return min(timings)
-
-        # The server suite runs this at 1 MB and 2 MB. Here the sizes are
-        # smaller, so mutation testing, which runs this test for every mutant
-        # of the second stage, stays within its time budget. Eight times the
-        # input; linear work takes about 8 times as long and quadratic work
-        # about 64 times. The bounds keep the server's: half a second per MB,
-        # and 1.5 times the linear ratio.
-        small, large = best_of_two(64_000), best_of_two(512_000)
-        assert large < 1.0 and large < small * 12 + 0.05
+        assert_linear_time(scan, repeated("", unit))
 
 
 class TestNestedValuesAreFollowedThroughTheOtherRules:
@@ -1812,21 +1800,7 @@ class TestEscapedQuotesEncodedBreaksAndArgvLists:
     ], ids=["escaped-dq", "apostrophes", "contractions", "glued", "ansi-curl", "encoded-curl",
             "json-argv", "yaml-argv", "base64", "encoded-name", "unclosed-dq"])
     def test_the_third_stage_is_linear(self, unit):
-        import time
-
-        def best_of_two(length):
-            text = "password: " + unit * (length // len(unit))
-            timings = []
-            for _ in range(2):
-                started = time.perf_counter()
-                enforce("tool.requested", {"text": text})
-                timings.append(time.perf_counter() - started)
-            return min(timings)
-
-        # The server suite runs these at 1 MB and 2 MB. Eight times the
-        # input; quadratic work would take about 64 times as long.
-        small, large = best_of_two(64_000), best_of_two(512_000)
-        assert large < 1.0 and large < small * 12 + 0.05
+        assert_linear_time(scan, repeated("password: ", unit))
 
 
 class TestTheThirdStageHelpersPinned:
@@ -2182,21 +2156,7 @@ class TestAJsonArgvListRunsToTheBracketThatClosesIt:
     ], ids=["bracket-strings", "short-args-open", "short-args-closed", "bare-brackets",
             "failed-scans", "escaped-brackets"])
     def test_the_closing_bracket_is_found_in_linear_time(self, prefix, unit, suffix):
-        import time
-
-        def best_of_two(length):
-            text = prefix + unit * (length // len(unit)) + suffix
-            timings = []
-            for _ in range(2):
-                started = time.perf_counter()
-                enforce("tool.requested", {"text": text})
-                timings.append(time.perf_counter() - started)
-            return min(timings)
-
-        # The server suite runs these at 1 MB and 2 MB. Eight times the
-        # input; quadratic work would take about 64 times as long.
-        small, large = best_of_two(64_000), best_of_two(512_000)
-        assert large < 1.0 and large < small * 12 + 0.05
+        assert_linear_time(scan, repeated(prefix, unit, suffix))
 
 
 ISSUE_498_CASES = [
@@ -2290,21 +2250,7 @@ class TestFlowListsAndEscapedQuotesInReprs:
             "flow-single-quoted", "flow-escaped-quotes", "flow-curl-items", "repr-escaped-dq",
             "repr-values", "repr-innocent"])
     def test_the_new_readings_are_linear(self, prefix, unit, suffix):
-        import time
-
-        def best_of_two(length):
-            text = prefix + unit * (length // len(unit)) + suffix
-            timings = []
-            for _ in range(2):
-                started = time.perf_counter()
-                enforce("tool.requested", {"text": text})
-                timings.append(time.perf_counter() - started)
-            return min(timings)
-
-        # The server suite runs these at 1 MB and 2 MB. Eight times the
-        # input; quadratic work would take about 64 times as long.
-        small, large = best_of_two(64_000), best_of_two(512_000)
-        assert large < 1.0 and large < small * 12 + 0.05
+        assert_linear_time(scan, repeated(prefix, unit, suffix))
 
 
 class TestTheFlowListAndReprHelpersPinned:
@@ -3056,3 +3002,40 @@ class TestTheEscapedPrefixedReadingOnlyAdds:
             "{'password': 'abcdefgh'}")
         assert policy._third_stage('\\"password\\": b\\"abcdefgh\\"', False, None) == (
             '\\"password\\": b\\"abcdefgh\\"')
+
+
+class TestUserinfoToTheLastAtSignAndNestedYamlLists:
+    """#540: the server's cases, run against the package, and each bound."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("postgres://admin:P@ssw0rd!@db:5432/app", f"postgres://admin:{MARKER}@db:5432/app"),
+        ("redis://:My@Secret#Pass@cache:6379", f"redis://:{MARKER}@cache:6379"),
+        ("https://bob:correct horse battery@host/", f"https://bob:{MARKER}@host/"),
+        ("https://bob:my p@ss word@host/x", f"https://bob:{MARKER}@host/x"),
+        ("postgres://u:it's@me@db/app", f"postgres://u:{MARKER}@db/app"),
+        ("postgres://app:pw@db:5432 user=bob@example.com", f"postgres://app:{MARKER}@example.com"),
+        ("https://bob:123 horse@host/", "https://bob:123 horse@host/"),
+        ("see http://localhost:3000 or mail admin@example.com",
+         "see http://localhost:3000 or mail admin@example.com"),
+        ("http://h:8080\nmail admin@example.com", "http://h:8080\nmail admin@example.com"),
+        ('{"url": "http://h:80", "to": "a@b.c"}', '{"url": "http://h:80", "to": "a@b.c"}'),
+        ("https://u:" + "a b" * 85 + "c@h", f"https://u:{MARKER}@h"),
+        ("https://u:" + "a b" * 85 + "cd@h", "https://u:" + "a b" * 85 + "cd@h"),
+    ], ids=["at-sign", "empty-user", "blanks", "blanks-and-at", "quote-and-at", "later-at-sign",
+            "port-like-start", "port", "line-break", "quote", "256-characters", "257-characters"])
+    def test_url_userinfo(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("- - password: |\n      s3cr3tvalue\n", f"- - password: |\n      {MARKER}\n"),
+        ("- - password: >\n      s3cr3tvalue\n", f"- - password: >\n      {MARKER}\n"),
+        ("- - - token: |-\n        abcdefghijkl\n      role: admin\n",
+         f"- - - token: |-\n        {MARKER}\n      role: admin\n"),
+        ("- - password: |\n    s3cr3tvalue\n", "- - password: |\n    s3cr3tvalue\n"),
+        (" " * 64 + "- " * 64 + "password: |\n" + " " * 200 + "s3cr3tvalue\n",
+         " " * 64 + "- " * 64 + "password: |\n" + " " * 200 + MARKER + "\n"),
+        ("- " * 65 + "password: |\n" + " " * 200 + "s3cr3tvalue\n",
+         "- " * 65 + "password: |\n" + " " * 200 + "s3cr3tvalue\n"),
+    ], ids=["literal", "folded", "three-deep", "not-past-the-key", "64-markers", "65-markers"])
+    def test_a_yaml_block_under_nested_list_items(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected

@@ -66,12 +66,6 @@ client = TestClient(app)
 PUBLISHED = Path(__file__).parents[2] / "api/openapi.yaml"
 
 
-@pytest.fixture(autouse=True)
-def restore_app_engine(monkeypatch):
-    """Undo any engine a test's lifespan leaves on the shared app, so no test inherits one."""
-    monkeypatch.setattr(app.state, "engine", getattr(app.state, "engine", None), raising=False)
-
-
 def test_live_health():
     response = client.get("/v1/health/live")
     assert response.status_code == 200

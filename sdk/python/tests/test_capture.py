@@ -995,6 +995,67 @@ def test_every_exporter_lock_is_held_across_a_fork() -> None:
         sdk.close()
 
 
+class _PausingLock:
+    """A sequence lock that, once armed, keeps its next holder inside until resumed."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.armed = False
+        self.held = threading.Event()
+        self.resume = threading.Event()
+
+    def __enter__(self) -> None:
+        self._lock.acquire()
+        if self.armed:
+            self.armed = False
+            self.held.set()
+            self.resume.wait(10)
+
+    def __exit__(self, *exc) -> None:
+        self._lock.release()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork is POSIX only")
+def test_a_child_forked_while_the_worker_releases_a_refused_batch_still_captures() -> None:
+    import signal
+    import warnings
+
+    transport = RecordingTransport()
+    transport.responses = [Response(503, {}, b"")]
+    transport.release.clear()
+    sdk = client(transport, exporter=ExporterConfig(max_attempts=1, request_timeout=5.0),
+                 redaction=RedactionPolicy(allow=("/content",)))
+    capture = sdk.run("agent", run_id=uuid7(), stream_id=uuid7())
+    lock = capture._sequence._lock = _PausingLock()
+    with capture as run:
+        # The worker is posting run.started. Once the server refuses it, the
+        # next time the worker takes the stream's lock is in release_export.
+        assert transport.entered.wait(5)
+        lock.armed = True
+        transport.release.set()
+        try:
+            assert lock.held.wait(5)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                child = os.fork()
+            if child == 0:  # pragma: no cover - runs in the forked child
+                # A child that inherited the lock held never returns from emit.
+                signal.signal(signal.SIGALRM, signal.SIG_DFL)
+                signal.alarm(5)
+                try:
+                    sent = run.message("user", "after the fork")
+                    sdk.flush(2)
+                    os._exit(0 if sent in {e["event_id"] for e in transport.events} else 1)
+                finally:
+                    os._exit(2)
+        finally:
+            lock.resume.set()
+        _, status = os.waitpid(child, 0)
+    with pytest.raises(CaptureIncomplete):
+        sdk.close()
+    assert os.waitstatus_to_exitcode(status) == 0, "-14: emit hung; 1: event not sent; 2: emit raised"
+
+
 def test_redaction_keeps_token_counts_in_model_usage() -> None:
     transport = RecordingTransport()
     with client(transport, redaction=RedactionPolicy(allow=("/response", "/usage"))) as sdk:

@@ -179,22 +179,6 @@ prevents capture keys from being combined with read or replay access.
 5. Contract changes ship with fixtures or conformance coverage (ANVIL-006)
    before dependent features land.
 
-The PostgreSQL job lease store is introduced by the additive
-`migrations/0002_jobs.sql` migration. It records attempts and interrupted
-worker outcomes without rewriting existing event or recording data.
-
-Migration `0003_run_metadata.sql` adds nullable columns for capture agent,
-adapter, adapter version and trace identifiers. Old runs remain readable;
-new capture requests persist these fields. Apply migrations in order:
-`0001_core`, `0002_authorization`, `0002_jobs`,
-`0002_administration`, then `0003_run_metadata`.
-Apply `0004_seal_jobs` afterwards to enable durable asynchronous sealing.
-Apply `0005_agent_versions` next to register digest-pinned OCI agent images.
-Agent versions are project-scoped and enforce the immutable SHA-256 image
-reference format in PostgreSQL. The registration endpoint does not execute
-images or grant execution permissions. Any future replay runner must enforce
-isolation and fixture requirements independently before launching a workload.
-
 ## Capture contract corrections and quotas
 
 These changes are additive or correct the server to match the contract
@@ -252,6 +236,27 @@ already documented in `docs/api-contract.md`:
   identical upload to one run still returns the existing artifact. This
   only relaxes a rule: every request that succeeded before succeeds the
   same way.
+
+## Schema migrations
+
+The PostgreSQL job lease store is introduced by the additive
+`migrations/0002_jobs.sql` migration. It records attempts and interrupted
+worker outcomes without rewriting existing event or recording data.
+
+Migration `0003_run_metadata.sql` adds nullable columns for capture agent,
+adapter, adapter version and trace identifiers. Old runs remain readable;
+new capture requests persist these fields. `0004_seal_jobs` enables durable
+asynchronous sealing. `0005_agent_versions` registers digest-pinned OCI agent
+images. Agent versions are project-scoped and enforce the immutable SHA-256
+image reference format in PostgreSQL. The registration endpoint does not
+execute images or grant execution permissions. The re-execution runner must
+enforce isolation and fixture requirements independently before launching a
+workload.
+
+`scripts/apply_migrations.py` applies the migrations that `schema_migrations`
+does not record, in this order. It refuses to run if `migrations/` and its own
+list differ, or if the list below or the loop in `deploy/compose/README.md`
+differs from its own.
 
 Apply migrations in order: `0001_core`, `0002_authorization`, `0002_jobs`,
 `0002_administration`, `0003_run_metadata`, `0004_seal_jobs`,
@@ -459,7 +464,8 @@ operation, so adding it is compatible. Its request and response schemas
 `PolicyReport`, `PolicyDecision`, `ToolPolicy`) are closed. Reports carry
 `evaluator_version: "1"`. A change to evaluation that alters any decision
 needs a new evaluator version, because report hashes are pinned to it
-(`fixtures/policy-replay/v1`). A report states whether it is `complete` and
+(`fixtures/policy-replay/v1`). The server now emits version 2; see
+[Policy replay evaluator version 2](#policy-replay-evaluator-version-2). A report states whether it is `complete` and
 lists the tool activity it could not evaluate under `unevaluated` (each entry
 has `event_id` and `reason`; an ambiguous resolution also carries the
 `tool_name` it recorded, which may be null); a client must read an incomplete
@@ -983,6 +989,31 @@ exported before this change that holds one of these forms, such as
 published fixture or canonical hash changes. See
 [capture-policy.md](capture-policy.md#what-it-removes).
 
+## Server redaction of URL passwords holding `@` or blanks, and nested YAML list blocks
+
+The server's mandatory capture policy used to end a URL userinfo password at
+its first `@` and skip one holding a blank, so `postgres://admin:P@ss…!@db/app`
+kept `ss…!` and `https://bob:correct horse …@host/` was kept whole. A
+password now runs to the last `@` before the host, and may hold blanks, as
+described in [capture-policy.md](capture-policy.md#what-it-removes). This
+reading runs after every other rule and only adds redactions. It may also
+replace innocent text: on a line where a URL with a password and no path is
+followed by an `@`, the text up to that `@` goes too
+(`postgres://app:[REDACTED]@example.com`). A YAML block scalar under a
+nested list item (`- - password: |`) is now redacted as one under a plain
+list item is. The failure-drill evidence writer (`server/tests/failure_drills.py`)
+masks a URL password to its last `@` too.
+
+This changes default redaction behavior, which this policy lists as
+breaking, and is made deliberately because a stored credential is a defect,
+not a contract. Events captured from now on that hold these forms are stored
+with `[REDACTED]` and lose replay eligibility. Stored events are not
+rewritten. Local recorder mode applies the same policy, so its recordings
+change the same way. Verified import refuses with `400 invalid_request` any
+archive that it would redact, so an archive exported before this change that
+holds one of these forms can no longer be imported. No published fixture or
+canonical hash changes.
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one
@@ -1011,3 +1042,37 @@ contract typed these fields as non-null strings and could already receive
 `null`; regenerated clients must handle it. The dashboard shows such a run as
 "Unknown agent" instead of rejecting the whole run page. `RunCreate` is
 unchanged: creating a run still requires all three.
+
+## Policy replay evaluator version 2
+
+The server now emits `evaluator_version: "2"` in policy replay reports and
+pages. `"2"` is appended to the `evaluator_version` enums of `PolicyReport`
+and `PolicyReplayPage`, which become `["1", "2"]`. Appending an enum value is
+compatible. `"1"` stays a valid value of the contract, so a report stored
+under version 1 still validates. Clients must already treat an enum value they
+do not know as unknown and fail closed, so a client generated from the older
+contract reads a version 2 report as unknown rather than misreading it; a
+regenerated client knows both values. The version changed because decisions
+changed, and report hashes are pinned to the evaluator version. The evaluator
+version 1 reports in `fixtures/policy-replay/v1` stay unchanged. The server no
+longer produces them.
+
+- Reports fold the recording with playback projection version 2, so
+  `projection_version` is `"2"` and `projection_hash` is that projection's
+  hash. Arguments are matched as recorded: a recorded `""`, `0`, `false`, `[]`
+  or `{}` is no longer replaced by `null` or by the payload's `request` field.
+  A rule that matches a recorded `""` now applies, so a call that version 1
+  wrongly allowed is denied.
+- A recording with no terminal run event now has `complete: false`, with
+  nothing listed under `unevaluated`. The CLI lists such a run, and any item
+  whose `capture_state` is `sealed_incomplete`, under `incomplete_runs` and
+  exits 2 rather than 0 or 4. A gate that passed on a run that lost its tail
+  now fails.
+- Every recording in `fixtures/policy-replay/v1`, evaluated under the same
+  policies, gets the same decisions, summary and `unevaluated` list under both
+  versions. Only `evaluator_version`, `projection_version` and
+  `projection_hash` differ.
+
+Each policy-replay request also writes one `replay` audit row (reason
+`policy_replayed`) naming the runs it evaluated. Response bodies are otherwise
+unchanged.

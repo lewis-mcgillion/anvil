@@ -5,7 +5,8 @@ of the selected runs synchronously and offers a cursor for the next. Evaluation 
 recorded playback only (anvil_server.policy_replay): no job is created, the broker is
 never called, and nothing executes. Policies are parsed strictly from the raw body, so
 duplicate keys are refused rather than silently collapsed. Recordings are folded in a
-worker thread, so a long one does not hold up the event loop.
+worker thread, so a long one does not hold up the event loop. Each evaluated page is
+audited as replay, in the transaction that read its events.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import text
 
+from . import audit
 from .database import project_connection
 from .events import stored_event
 from .pagination import CursorCodec
@@ -127,6 +129,8 @@ async def replay_policy(request: Request, project_id: UUID):
                 FROM events WHERE project_id = :project AND run_id = :run
             """), {"project": project_id, "run": run["id"]})).mappings().all()
             items.append(await asyncio.to_thread(_evaluate_run, run, rows, baseline, proposed))
+        await audit.record(connection, project_id, kind="replay", reason="policy_replayed",
+                           root_ids=[run["id"] for run in runs[:payload.limit]])
     next_cursor = codec.encode("policy-replays", str(project_id), str(runs[payload.limit - 1]["id"]),
                                filters) if len(runs) > payload.limit else None
     return {"evaluator_version": EVALUATOR_VERSION,
