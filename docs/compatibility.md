@@ -201,6 +201,13 @@ already documented in `docs/api-contract.md`:
 - **`Run.stream_id`.** `createRun` already returned the stream registered for
   the run; the schema now declares it. The Python SDK records on that stream
   and sends `project_id` on every batch, which it previously omitted.
+- **`client.run(run_id=...)` requires `stream_id` (breaking, Python SDK).**
+  Since #410, `client.run(..., run_id=...)` without `stream_id`, or
+  `stream_id` without `run_id`, raises `ValueError` before any request. Older
+  SDKs accepted `run_id` alone and recorded on a stream of their own, which
+  the server refuses because it accepts events only on streams it
+  registered. A caller attaching to a run created through the API passes
+  both `id` and `stream_id` from the `createRun` response.
 - **Capture quotas (`429 throttled`, `Retry-After`).** Event batches and
   artifact uploads are bounded per project by bytes held by open runs and by
   concurrent capture requests. Both are optional operator configuration with
@@ -1016,3 +1023,12 @@ contract typed these fields as non-null strings and could already receive
 `null`; regenerated clients must handle it. The dashboard shows such a run as
 "Unknown agent" instead of rejecting the whole run page. `RunCreate` is
 unchanged: creating a run still requires all three.
+
+## Keyed `createRun` retries
+
+`docs/api-contract.md` said a keyed `createRun` retry replays the stored
+response. The server stores only the run and stream ids and re-reads the run,
+so a retry returns `201` with the run's current state. The contract now says
+so; no success response changed. A retry after the run was deleted used to
+fail with `500 internal` and now returns `409 conflict`, a code `createRun`
+already declares.
