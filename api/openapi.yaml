@@ -1398,8 +1398,12 @@ components:
       required: true
       description: |
         Unique client-generated key (UUIDv7 recommended). Retrying with the
-        same key and an identical payload returns the original response;
-        reusing the key with a different payload returns `409`.
+        same key and an identical payload does not repeat the operation.
+        Most operations return the stored first response. `createApiKey`
+        returns it without `secret`. `createRun` returns the same `id` and
+        `stream_id` with the run's current state, so `capture_state` may
+        have moved on, and returns `409` if the run was deleted. Reusing
+        the key with a different payload returns `409`.
       schema:
         type: string
         minLength: 8
