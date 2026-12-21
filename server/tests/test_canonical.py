@@ -247,7 +247,7 @@ def test_long_keys_are_not_kept_in_the_member_order_cache(monkeypatch):
 
     monkeypatch.setattr(shared, "_MEMBER_ORDERS", {}, raising=False)
     canonicalize({"k" * 100_000: 1})
-    canonicalize({("k%d" % index) * 200: index for index in range(10)})
+    canonicalize({("k%d" % index) * 2000: index for index in range(10)})
     assert shared._MEMBER_ORDERS == {}
     canonicalize({"short": 1})
     assert list(shared._MEMBER_ORDERS) == [("short",)]
@@ -356,15 +356,23 @@ def test_a_full_member_order_cache_of_adversarial_keys_stays_within_32_mib(
     """Bound the cache by what it holds, not by raw key length (#489).
 
     Before #489 the worst of these shapes filled the 4096-entry cache to about
-    126 MiB; the bound is now about 32 MiB.
+    126 MiB; the bound is now about 32 MiB. The cache is largest just before it
+    is emptied, so it is measured then as well as at the end (#546).
     """
     import anvil_schema.canonical as shared
 
-    monkeypatch.setattr(shared, "_MEMBER_ORDERS", {}, raising=False)
+    peaks: list[int] = []
+
+    class Cache(dict):
+        def clear(self) -> None:
+            peaks.append(_member_order_cache_bytes(self))
+            super().clear()
+
+    monkeypatch.setattr(shared, "_MEMBER_ORDERS", Cache(), raising=False)
     for index in range(shared._MAX_MEMBER_ORDERS):
         canonicalize(_adversarial_shape(index, members, chars_per_key))
     assert len(shared._MEMBER_ORDERS) <= shared._MAX_MEMBER_ORDERS
-    assert _member_order_cache_bytes(shared._MEMBER_ORDERS) <= 32 * 2**20
+    assert max([*peaks, _member_order_cache_bytes(shared._MEMBER_ORDERS)]) <= 32 * 2**20
 
 
 def test_a_shape_over_the_rendered_bound_is_not_cached_but_still_canonical(monkeypatch):
