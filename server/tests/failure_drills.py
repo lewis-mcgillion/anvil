@@ -246,10 +246,11 @@ def _command() -> str:
 
 
 # A password in URL user info (scheme://user:secret@host), which runs to the
-# last @ before the host, so p@ss is masked whole (#540), and any
+# last @ in the blank-delimited token, so p@ss and Zx9+/Kq2w== are masked whole
+# (#540); a later @ in the path or query masks more, never less. And any
 # password, secret or token given as name=value: a libpq DSN keyword, a URL
 # query parameter or an environment assignment such as PGPASSWORD=... .
-_URL_PASSWORD = re.compile(r"(://[^\s:/@]*:)[^\s/]*@")
+_URL_PASSWORD = re.compile(r"(://[^\s:/@]*:)\S*@")
 _KEYWORD_PASSWORD = re.compile(
     r"(?i)((?:^|[\s?&;'\"])[a-z_]*(?:password|passwd|pwd|secret|token)=)"
     r"('[^']*'|\"[^\"]*\"|[^\s&;'\"]*)")
