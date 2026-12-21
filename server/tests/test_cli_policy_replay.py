@@ -224,6 +224,20 @@ class TestFailures:
         result = anvil("--help")
         assert result.returncode == 0 and "--fail-on" in result.stdout
 
+    @pytest.mark.parametrize("arguments, option", [
+        (("policy", "replay", "--help"), "--fail-on"), (("--help",), "policy"),
+    ])
+    def test_piped_help_is_plain_text_under_github_actions(self, arguments, option):
+        env = {k: v for k, v in os.environ.items() if k not in ("FORCE_COLOR", "PY_COLORS")}
+        env["GITHUB_ACTIONS"] = "true"
+        env["PYTHONPATH"] = os.pathsep.join([str(ROOT / "server"), str(ROOT / "sdk/python")])
+        result = subprocess.run(
+            [sys.executable, "-m", "anvil_server.cli", *arguments],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        assert result.returncode == 0
+        assert option in result.stdout and "\x1b" not in result.stdout
+
 
 class StubApi:
     """A canned policy-replays endpoint that records what the CLI sends."""
@@ -383,3 +397,24 @@ class TestLocalRecordings:
     def test_the_conformance_capture_state_is_reported(self, policies):
         [run] = json.loads(replay(policies, "allow", SUCCEEDED).stdout)["runs"]
         assert run["capture_state"] == json.loads(SUCCEEDED.read_text())["run"]["capture_completeness"]
+
+
+@pytest.mark.parametrize("forced, environment, expected", [
+    (True, {}, None),                      # GITHUB_ACTIONS alone: follow the stream
+    (True, {"FORCE_COLOR": "1"}, True),    # asked for by name: keep it
+    (True, {"PY_COLORS": "1"}, True),
+    (False, {}, False),                    # typer's own off switch is left alone
+    (None, {}, None),
+])
+def test_help_styling_is_forced_only_when_asked_for_by_name(monkeypatch, forced, environment, expected):
+    from typer import rich_utils
+
+    from anvil_server.cli import _plain_help_off_a_terminal
+
+    for name in ("FORCE_COLOR", "PY_COLORS"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(rich_utils, "FORCE_TERMINAL", forced)
+    _plain_help_off_a_terminal()
+    assert rich_utils.FORCE_TERMINAL is expected

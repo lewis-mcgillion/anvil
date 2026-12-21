@@ -2,8 +2,8 @@
  * Validators for Anvil's frozen v1 event and recording JSON Schemas.
  *
  * This is the TypeScript implementation of the cross-language contract:
- * the fixtures in `fixtures/schema/v1` are validated by Go, Python and
- * TypeScript and all three must agree.
+ * the fixtures in `fixtures/schema/v1` are validated by Python and
+ * TypeScript and both must agree.
  *
  * Validation is pure and in-memory; there is nothing to cancel and no
  * resource to clean up. Compiled validators are immutable and safe to reuse.

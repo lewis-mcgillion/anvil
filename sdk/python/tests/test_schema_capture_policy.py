@@ -23,7 +23,13 @@ import pytest
 from anvil_schema.capture_policy import (CREDENTIAL_PAIRS, CREDENTIAL_SUFFIXES, CREDENTIAL_WORDS,
                                          MARKER, MAX_DEPTH, PolicyError, enforce, is_credential_key)
 
+from linear_time import assert_linear_time, repeated
+
 CANARY = "sk-canary0123456789abcdefghij"
+
+
+def scan(text):
+    enforce("tool.requested", {"text": text})
 
 
 class TestCredentialKeys:
@@ -1290,25 +1296,7 @@ class TestTheSecondStageOnlyAddsRedactions:
         "a='api_key: token='abcdef' ", "[REDACTED]'x", "api_key: token='a''b",
     ])
     def test_the_second_stage_is_linear(self, unit):
-        import time
-
-        def best_of_two(length):
-            text = unit * (length // len(unit))
-            timings = []
-            for _ in range(2):
-                started = time.perf_counter()
-                enforce("tool.requested", {"text": text})
-                timings.append(time.perf_counter() - started)
-            return min(timings)
-
-        # The server suite runs this at 1 MB and 2 MB. Here the sizes are
-        # smaller, so mutation testing, which runs this test for every mutant
-        # of the second stage, stays within its time budget. Eight times the
-        # input; linear work takes about 8 times as long and quadratic work
-        # about 64 times. The bounds keep the server's: half a second per MB,
-        # and 1.5 times the linear ratio.
-        small, large = best_of_two(64_000), best_of_two(512_000)
-        assert large < 1.0 and large < small * 12 + 0.05
+        assert_linear_time(scan, repeated("", unit))
 
 
 class TestNestedValuesAreFollowedThroughTheOtherRules:
@@ -1812,21 +1800,7 @@ class TestEscapedQuotesEncodedBreaksAndArgvLists:
     ], ids=["escaped-dq", "apostrophes", "contractions", "glued", "ansi-curl", "encoded-curl",
             "json-argv", "yaml-argv", "base64", "encoded-name", "unclosed-dq"])
     def test_the_third_stage_is_linear(self, unit):
-        import time
-
-        def best_of_two(length):
-            text = "password: " + unit * (length // len(unit))
-            timings = []
-            for _ in range(2):
-                started = time.perf_counter()
-                enforce("tool.requested", {"text": text})
-                timings.append(time.perf_counter() - started)
-            return min(timings)
-
-        # The server suite runs these at 1 MB and 2 MB. Eight times the
-        # input; quadratic work would take about 64 times as long.
-        small, large = best_of_two(64_000), best_of_two(512_000)
-        assert large < 1.0 and large < small * 12 + 0.05
+        assert_linear_time(scan, repeated("password: ", unit))
 
 
 class TestTheThirdStageHelpersPinned:
@@ -2182,21 +2156,7 @@ class TestAJsonArgvListRunsToTheBracketThatClosesIt:
     ], ids=["bracket-strings", "short-args-open", "short-args-closed", "bare-brackets",
             "failed-scans", "escaped-brackets"])
     def test_the_closing_bracket_is_found_in_linear_time(self, prefix, unit, suffix):
-        import time
-
-        def best_of_two(length):
-            text = prefix + unit * (length // len(unit)) + suffix
-            timings = []
-            for _ in range(2):
-                started = time.perf_counter()
-                enforce("tool.requested", {"text": text})
-                timings.append(time.perf_counter() - started)
-            return min(timings)
-
-        # The server suite runs these at 1 MB and 2 MB. Eight times the
-        # input; quadratic work would take about 64 times as long.
-        small, large = best_of_two(64_000), best_of_two(512_000)
-        assert large < 1.0 and large < small * 12 + 0.05
+        assert_linear_time(scan, repeated(prefix, unit, suffix))
 
 
 ISSUE_498_CASES = [
@@ -2290,21 +2250,7 @@ class TestFlowListsAndEscapedQuotesInReprs:
             "flow-single-quoted", "flow-escaped-quotes", "flow-curl-items", "repr-escaped-dq",
             "repr-values", "repr-innocent"])
     def test_the_new_readings_are_linear(self, prefix, unit, suffix):
-        import time
-
-        def best_of_two(length):
-            text = prefix + unit * (length // len(unit)) + suffix
-            timings = []
-            for _ in range(2):
-                started = time.perf_counter()
-                enforce("tool.requested", {"text": text})
-                timings.append(time.perf_counter() - started)
-            return min(timings)
-
-        # The server suite runs these at 1 MB and 2 MB. Eight times the
-        # input; quadratic work would take about 64 times as long.
-        small, large = best_of_two(64_000), best_of_two(512_000)
-        assert large < 1.0 and large < small * 12 + 0.05
+        assert_linear_time(scan, repeated(prefix, unit, suffix))
 
 
 class TestTheFlowListAndReprHelpersPinned:
