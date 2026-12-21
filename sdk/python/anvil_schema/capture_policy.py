@@ -200,6 +200,19 @@ _URL_PASSWORD = re.compile(_URL_USERINFO + r"(?P<password>[^/\s@]{1,256})@")
 # it would hide that name from the rules after it.
 _URL_PASSWORD_TO_THE_LAST_AT = re.compile(
     _URL_USERINFO + r"(?:(?![0-9]{1,5}(?![0-9A-Za-z@]))[^/\r\n\"'`]{1,256}|[^/\s]{1,256})@")
+# The same password holding a `/` (#558), as base64 secrets often do. It
+# holds no `@` before its first `/`, so a password the readings above already
+# replaced is not read again, and it runs from there to the last `@` before
+# the next `/` after its first `@`, so `pa/ss@db/users/@alice` keeps the host.
+# It holds no blank, quote, backtick or `]` (an IPv6 host), and may not start
+# like a port and path (`host:8080/x@y`), query or fragment. It may start with
+# one `/` (`u:/Kq2w==@db`), but not two, which start a URL in a query
+# (`?next=https://foo/@user`), and not after a drive letter in a file URL
+# (`file://C:/node_modules/@babel`). It runs after
+# `_URL_PASSWORD_TO_THE_LAST_AT`, so it only replaces text in that output.
+_URL_PASSWORD_HOLDING_A_SLASH = re.compile(
+    _URL_USERINFO + r"(?![0-9]{1,5}[/?#]|[?#]|//)(?<![Ff][Ii][Ll][Ee]://[A-Za-z]:)"
+    r"[^\s\"'`@\]/]{0,256}/[^\s\"'`@\]]{0,256}(?:@[^\s\"'`\]/]{0,256})?@")
 # `Authorization: Basic <base64>`. `Basic` is an ordinary English word, so
 # unlike `Bearer` it is only a credential straight after an Authorization
 # name (which also covers `Proxy-Authorization`). The name may be a quoted
@@ -1666,10 +1679,11 @@ def _third_stage(value: str, may_match: bool, heads: list[int] | None = None) ->
     prefixed string literals (`_redact_prefixed_literals`, #524), then
     JSON-escaped pairs with a prefixed value (`_escaped_prefixed_edits`,
     #524), then URL passwords read to the last `@` before the host
-    (`_URL_PASSWORD_TO_THE_LAST_AT`, #540). Each only replaces more text. The
-    two #498 parts run after the parts before them, and the #524 and #540
-    parts last, so each part reads what it read before, and no #524 or #540
-    marker hides text from another rule.
+    (`_URL_PASSWORD_TO_THE_LAST_AT`, #540), then URL passwords holding a `/`
+    (`_URL_PASSWORD_HOLDING_A_SLASH`, #558). Each only replaces more text.
+    The two #498 parts run after the parts before them, and the #524, #540
+    and #558 parts last, so each part reads what it read before, and no
+    #524, #540 or #558 marker hides text from another rule.
 
     A curl password needs a `curl` word and a `:`, and a flow list a `[` and
     a `curl` item with a `,` after it. The strict reading can only find what
@@ -1698,6 +1712,7 @@ def _third_stage(value: str, may_match: bool, heads: list[int] | None = None) ->
         value = _apply_edits(value, _escaped_prefixed_edits(value))
     if "://" in value and "@" in value:
         value = _URL_PASSWORD_TO_THE_LAST_AT.sub(lambda match: f"{match['prefix']}{MARKER}@", value)
+        value = _URL_PASSWORD_HOLDING_A_SLASH.sub(lambda match: f"{match['prefix']}{MARKER}@", value)
     return value
 
 
@@ -1718,7 +1733,8 @@ def _redact_values(value: str) -> str:
     curl commands glued to one or written as an argv list, and (#498) curl
     commands written as a YAML flow list and dict-repr values, and (#524)
     credentials written as prefixed string literals (`b'…'`), and (#540)
-    URL passwords holding `@` or blanks, and only replaces more text too.
+    URL passwords holding `@` or blanks, and (#558) URL passwords holding
+    `/`, and only replaces more text too.
 
     Each rule of stage 1 is skipped on text that lacks what every text it
     changes holds (`_FIRST_STAGE_GATES`, #500), and the scans for credential
