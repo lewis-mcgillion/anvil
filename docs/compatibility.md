@@ -459,7 +459,7 @@ operation, so adding it is compatible. Its request and response schemas
 `PolicyReport`, `PolicyDecision`, `ToolPolicy`) are closed. Reports carry
 `evaluator_version: "1"`. A change to evaluation that alters any decision
 needs a new evaluator version, because report hashes are pinned to it
-(`fixtures/policy-replay/v1`). Version 2 replaced it; see
+(`fixtures/policy-replay/v1`). The server now emits version 2; see
 [Policy replay evaluator version 2](#policy-replay-evaluator-version-2). A report states whether it is `complete` and
 lists the tool activity it could not evaluate under `unevaluated` (each entry
 has `event_id` and `reason`; an ambiguous resolution also carries the
@@ -1015,13 +1015,17 @@ unchanged: creating a run still requires all three.
 
 ## Policy replay evaluator version 2
 
-Policy replay reports now carry `evaluator_version: "2"`, and the
-`evaluator_version` enums of `PolicyReport` and `PolicyReplayPage` allow only
-`"2"`. A client generated from the older contract rejects the new value and
-must be regenerated. The version changed because decisions changed, and report
-hashes are pinned to the evaluator version. The evaluator version 1 reports in
-`fixtures/policy-replay/v1` stay unchanged, and the server no longer produces
-them.
+The server now emits `evaluator_version: "2"` in policy replay reports and
+pages. `"2"` is appended to the `evaluator_version` enums of `PolicyReport`
+and `PolicyReplayPage`, which become `["1", "2"]`. Appending an enum value is
+compatible. `"1"` stays a valid value of the contract, so a report stored
+under version 1 still validates. Clients must already treat an enum value they
+do not know as unknown and fail closed, so a client generated from the older
+contract reads a version 2 report as unknown rather than misreading it; a
+regenerated client knows both values. The version changed because decisions
+changed, and report hashes are pinned to the evaluator version. The evaluator
+version 1 reports in `fixtures/policy-replay/v1` stay unchanged. The server no
+longer produces them.
 
 - Reports fold the recording with playback projection version 2, so
   `projection_version` is `"2"` and `projection_hash` is that projection's

@@ -6,12 +6,12 @@ import ast
 import itertools
 import json
 import random
-import time
 from pathlib import Path
 
 import pytest
 
 import anvil_server.policy_replay as policy_replay
+import anvil_server.policy_rules as policy_rules
 from anvil_server.playback import PlaybackError
 from anvil_server.policy_replay import (CHANGES, EVALUATOR_VERSION, Call, Decision, argument_redactions,
                                         call_identity, change, decide, evaluate, matches, report_hash,
@@ -22,7 +22,8 @@ from openapi_schema import published_validator
 ROOT = Path(__file__).resolve().parents[2]
 CONFORMANCE = ROOT / "fixtures/conformance/v1"
 GOLDEN = ROOT / "fixtures/policy-replay/v2"
-RECORDINGS = ROOT / "fixtures/policy-replay/v1/recordings"   # inputs shared by every evaluator version
+V1_GOLDEN = ROOT / "fixtures/policy-replay/v1"
+RECORDINGS = V1_GOLDEN / "recordings"   # inputs shared by every evaluator version
 INDEX = json.loads((GOLDEN / "index.json").read_text())
 BASELINE = parse_policy((GOLDEN / INDEX["baseline"]).read_bytes())
 PROPOSED = parse_policy((GOLDEN / INDEX["proposed"]).read_bytes())
@@ -72,6 +73,18 @@ class TestGoldenReports:
     def test_every_golden_report_matches_the_published_schema(self, file: str):
         report = json.loads((GOLDEN / file).read_text())
         assert [error.message for error in published_validator("PolicyReport").iter_errors(report)] == []
+
+    @pytest.mark.parametrize("file", sorted(path.name for path in (V1_GOLDEN / "reports").iterdir()))
+    def test_an_evaluator_version_1_report_still_matches_the_published_schema(self, file: str):
+        report = json.loads((V1_GOLDEN / "reports" / file).read_text())
+        assert report["evaluator_version"] == "1"
+        assert [error.message for error in published_validator("PolicyReport").iter_errors(report)] == []
+
+    @pytest.mark.parametrize("version", ["1", EVALUATOR_VERSION])
+    def test_a_page_of_any_published_evaluator_version_matches_the_published_schema(self, version: str):
+        page = {"evaluator_version": version, "baseline_policy_hash": "a" * 64, "proposed_policy_hash": "b" * 64,
+                "items": [], "next_cursor": None}
+        assert [error.message for error in published_validator("PolicyReplayPage").iter_errors(page)] == []
 
     def test_an_unevaluated_entry_may_name_no_tool(self):
         report = json.loads((GOLDEN / "reports/ambiguous-resolution.json").read_text())
@@ -721,12 +734,8 @@ class TestIncompleteCapture:
         assert result["incomplete_runs"] == ["lost"]
 
 
-# About 1.5 s with each glob compiled once per policy, and about 50 s when every call recompiled them.
-LARGE_POLICY_BOUND_SECONDS = 10.0
-
-
 class TestLargePolicies:
-    def test_a_1000_rule_policy_decides_1000_calls_within_the_bound(self):
+    def test_a_1000_rule_policy_compiles_each_glob_once_for_1000_calls(self, monkeypatch):
         rules = [rule(f"r{index}", "deny", tool=f"tool-{index}.*",
                       arguments=[{"pointer": "/path", "glob": f"/srv/{index}/*"}]) for index in range(1000)]
         large = policy(*rules, default="allow")
@@ -738,8 +747,10 @@ class TestLargePolicies:
                               invocation_id=f"i{index}"),
                        _event(2 + 2 * index, "tool.completed", {"result": {}}, invocation_id=f"i{index}")]
         events.append(_event(2001, "run.completed", {}))
-        start = time.perf_counter()
+        compiled = []
+        compile_glob = policy_rules.compile_glob
+        monkeypatch.setattr(policy_rules, "compile_glob", lambda glob: compiled.append(glob) or compile_glob(glob))
         report = evaluate(events, ALLOW_ALL, large)
-        elapsed = time.perf_counter() - start
         assert report["summary"]["newly_blocked"] == 500 and report["summary"]["unchanged"] == 500
-        assert elapsed < LARGE_POLICY_BOUND_SECONDS, f"{elapsed:.1f}s"
+        # 2,000 globs, each compiled at most once; recompiling per call would be about 1,000,000.
+        assert len(compiled) <= 2000, len(compiled)
