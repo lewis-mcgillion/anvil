@@ -31,7 +31,7 @@ jobs:
           python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: sdk/python/requirements.lock
-      - run: python -m pip install -e './sdk/python[test]'
+      - run: python -m pip install -e './sdk/python[test]' -e './server[test]'
       - run: PYTHONPATH=sdk/python python -m pytest -q sdk/python/tests tests/
       - run: python -m compileall -q sdk/python/anvil
 
@@ -105,7 +105,7 @@ jobs:
       - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
         with:
           python-version: '3.12'
-      - run: python -m pip install -e './server[test]'
+      - run: python -m pip install -e './sdk/python' -e './server[test]'
       - run: |
           set -o pipefail
           PYTHONPATH=server python scripts/backup_restore_evidence.py | tee backup-restore-evidence.json
@@ -135,7 +135,7 @@ jobs:
       - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install -e './server[test]'
+      - run: python -m pip install -e './sdk/python' -e './server[test]'
       - run: python -m pytest -q server/tests/test_playback_conformance.py server/tests/test_cli.py
       - run: python fixtures/conformance/v1/verify.py
 
@@ -234,7 +234,7 @@ jobs:
   # failure, and is skipped only when the run was cancelled.
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 20
     needs:
       - python
       - python-server
