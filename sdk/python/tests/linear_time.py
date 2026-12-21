@@ -3,12 +3,13 @@
 The guard runs the function on an input of `LENGTH` characters and on one
 `FACTOR` times as long, in turns, and compares the least CPU time each took.
 Waiting for a CPU adds to elapsed time but not to CPU time, and the least of
-several turns drops a turn that another process slowed down. Eight times the
-input takes about 8 times as long when the work is linear and about 64 times
-as long when it is quadratic. The guard fails above `LIMIT`, 24 times, which
-is three times the linear ratio and well below the quadratic one. So it
-catches quadratic work once that work costs about 40% of the linear work at
-`LENGTH` characters, and a larger `LENGTH` catches smaller quadratic terms.
+several turns drops a turn that another process slowed down. Sixteen times the
+input takes about 16 times as long when the work is linear and about 256 times
+as long when it is quadratic. The guard fails above `LIMIT`, 48 times, which
+is three times the linear ratio. So it catches quadratic work once that work
+costs about 15% of the linear work at `LENGTH` characters. A larger `FACTOR`
+catches a smaller quadratic term for the same work than a larger `LENGTH`
+does.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import time
 from collections.abc import Callable
 
 LENGTH = 64_000
-FACTOR = 8
+FACTOR = 16
 LIMIT = 3 * FACTOR
 TURNS = 5
 
