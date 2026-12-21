@@ -3039,3 +3039,23 @@ class TestUserinfoToTheLastAtSignAndNestedYamlLists:
     ], ids=["literal", "folded", "three-deep", "not-past-the-key", "64-markers", "65-markers"])
     def test_a_yaml_block_under_nested_list_items(self, text, expected):
         assert enforce("x", {"v": text})[0]["v"] == expected
+
+
+class TestUserinfoPasswordHoldingASlash:
+    """#558: the server's cases, run against the package."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("postgresql+asyncpg://u:Zx9+/Kq2w==@db:5432/anvil",
+         f"postgresql+asyncpg://u:{MARKER}@db:5432/anvil"),
+        ("scheme://:pa/ss@host", f"scheme://:{MARKER}@host"),
+        ("postgres://u:pa/ss@word@db/app", f"postgres://u:{MARKER}@db/app"),
+        ("postgres://u:pa/ss@db/users/@alice", f"postgres://u:{MARKER}@db/users/@alice"),
+        ("http://host:8080/path", "http://host:8080/path"),
+        ("https://example.com/a@b", "https://example.com/a@b"),
+        ("http://host/x?u=a@b", "http://host/x?u=a@b"),
+        ("http://host:8080/users/@alice", "http://host:8080/users/@alice"),
+        ("http://[::1]:8080/a@b", "http://[::1]:8080/a@b"),
+    ], ids=["issue", "empty-user", "slash-then-at", "at-in-path", "port-and-path", "at-in-path-only",
+            "at-in-query", "port-then-at", "ipv6"])
+    def test_url_userinfo(self, text, expected):
+        assert enforce("x", {"v": text})[0]["v"] == expected

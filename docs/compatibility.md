@@ -1014,6 +1014,28 @@ archive that it would redact, so an archive exported before this change that
 holds one of these forms can no longer be imported. No published fixture or
 canonical hash changes.
 
+## Server redaction of URL passwords holding `/`
+
+The server's mandatory capture policy used to end a URL userinfo password at
+its first `/`, so `postgresql+asyncpg://u:Zx9+/…==@db:5432/anvil`, a DSN
+libpq and SQLAlchemy accept, was stored whole. A password may now hold a
+`/`, as described in [capture-policy.md](capture-policy.md#what-it-removes):
+it is replaced and the host kept. A URL whose authority has no `:`, or
+whose `:` is followed by a port and a path, query or fragment, is kept.
+This reading runs after every other rule and only adds redactions. It may
+replace innocent text in a URL with a non-numeric port and an `@` later in
+its path (`ws://host:port/a@b` becomes `ws://host:[REDACTED]@b`).
+
+This changes default redaction behavior, which this policy lists as
+breaking, and is made deliberately because a stored credential is a defect,
+not a contract. Events captured from now on that hold this form are stored
+with `[REDACTED]` and lose replay eligibility. Stored events are not
+rewritten. Local recorder mode applies the same policy, so its recordings
+change the same way. Verified import refuses with `400 invalid_request` any
+archive that it would redact, so an archive exported before this change that
+holds this form can no longer be imported. No published fixture or
+canonical hash changes.
+
 ## Sunset and migration
 
 When a `/v2` line is introduced, `/v1` remains available for at least one

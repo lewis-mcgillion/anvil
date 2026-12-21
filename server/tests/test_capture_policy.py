@@ -1874,3 +1874,80 @@ class TestUserinfoToTheLastAtSignAndNestedYamlLists:
             "list-markers"])
     def test_scan_time_scales_linearly_with_input_length(self, unit):
         assert_linear_time(lambda text: enforce("tool.result", {"text": text}), repeated("", unit))
+
+
+class TestUserinfoPasswordHoldingASlash:
+    """#558: a URL password holding `/`, as base64 secrets often do, was stored
+    in clear text."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("postgresql+asyncpg://u:Zx9+/Kq2w==@db:5432/anvil",
+         f"postgresql+asyncpg://u:{MARKER}@db:5432/anvil"),
+        ("scheme://user:pa/ss@host", f"scheme://user:{MARKER}@host"),
+        ("scheme://:pa/ss@host", f"scheme://:{MARKER}@host"),
+        ("redis://:a/b/c+d==@cache:6379/0", f"redis://:{MARKER}@cache:6379/0"),
+        ("postgres://u:pa/ss@word@db/app", f"postgres://u:{MARKER}@db/app"),
+        ("postgres://u:pa/ss@db/users/@alice", f"postgres://u:{MARKER}@db/users/@alice"),
+        ('{"dsn": "scheme://user:pa/ss@host/x"}', f'{{"dsn": "scheme://user:{MARKER}@host/x"}}'),
+        ('{\\"dsn\\": \\"scheme://user:pa/ss@host\\"}', f'{{\\"dsn\\": \\"scheme://user:{MARKER}@host\\"}}'),
+        ("scheme://user:pa\\/ss@host", f"scheme://user:{MARKER}@host"),
+        ("https://u:8080x/y@h", f"https://u:{MARKER}@h"),
+    ], ids=["issue", "user", "empty-user", "slashes", "slash-then-at", "at-in-path", "json",
+            "json-escaped", "escaped-slash", "digits-then-letters"])
+    def test_the_password_is_removed_and_the_host_kept(self, text, expected):
+        result, redacted = enforce("tool.requested", {"url": text})
+        assert result["url"] == expected and redacted == ["/url"]
+
+    @pytest.mark.parametrize("text", [
+        "http://host:8080/path",
+        "https://example.com/a@b",
+        "http://host/x?u=a@b",
+        "https://example.com/a:b@c",
+        "http://host:8080/users/@alice",
+        "http://host:8080?next=/a@b",
+        "http://host:/a@b",
+        "http://[::1]:8080/a@b",
+        "http://[2001:db8::1]/a@b",
+        "see http://h:8080/x and mail a/b@example.com",
+        '"http://h:8080/x", "a/b@example.com"',
+    ], ids=["port-and-path", "at-in-path", "at-in-query", "colon-in-path", "port-then-at",
+            "port-then-query", "empty-port", "ipv6-port", "ipv6", "blank", "quote"])
+    def test_a_url_with_a_path_is_kept(self, text):
+        result, redacted = enforce("tool.requested", {"text": text})
+        assert result["text"] == text and redacted == []
+
+    @pytest.mark.parametrize("text, expected", [
+        # Safe side: a port that is not numeric reads as a password.
+        ("ws://host:port/a@b", f"ws://host:{MARKER}@b"),
+        # The limits: a password that starts like a port and a path, or holds
+        # a blank, is kept, and one with an `@` before its first `/` keeps the
+        # part after that `@`.
+        ("https://bob:1234/xyz@host/", "https://bob:1234/xyz@host/"),
+        ("a://u:pa/s s@h", "a://u:pa/s s@h"),
+        ("postgres://u:P@ss/word@db", f"postgres://u:{MARKER}@ss/word@db"),
+        ("a://u:" + "c" * 256 + "/d@h", f"a://u:{MARKER}@h"),
+        ("a://u:" + "c" * 257 + "/d@h", "a://u:" + "c" * 257 + "/d@h"),
+        ("a://u:c/" + "d" * 256 + "@h", f"a://u:{MARKER}@h"),
+        ("a://u:c/" + "d" * 257 + "@h", "a://u:c/" + "d" * 257 + "@h"),
+        ("a://u:c/d@" + "e" * 256 + "@h", f"a://u:{MARKER}@h"),
+        ("a://u:c/d@" + "e" * 257 + "@h", f"a://u:{MARKER}@" + "e" * 257 + "@h"),
+    ], ids=["word-port", "port-and-path", "blank", "at-sign-first", "256-before-the-slash",
+            "257-before-the-slash", "256-after-the-slash", "257-after-the-slash",
+            "256-after-the-at-sign", "257-after-the-at-sign"])
+    def test_the_documented_edges(self, text, expected):
+        assert enforce("tool.requested", {"text": text})[0]["text"] == expected
+
+    @pytest.mark.parametrize("unit", [
+        "a://b:" + "c/" * 150 + "@",
+        "a://b:c/d@",
+        "a://b:" + "c" * 300 + "/@",
+        "a://b:/" + "c" * 300 + "@",
+        "a://b:c/" + "@" * 300 + " ",
+        "a://b:c/d@" + "e" * 300 + "@",
+        "a://b:8080/c@",
+        "a://b:c/d",
+    ], ids=["long-password", "short-passwords", "long-before-the-slash", "long-after-the-slash",
+            "at-signs", "long-after-the-at-sign", "ports", "no-at-sign-after"])
+    def test_scan_time_scales_linearly_with_input_length(self, unit):
+        # The leading `@` lets the reading run on text with no `@` after it.
+        assert_linear_time(lambda text: enforce("tool.result", {"text": text}), repeated("@ ", unit))
