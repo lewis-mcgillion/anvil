@@ -478,6 +478,35 @@ class TestResolutionWithoutAnInvocationId:
         assert "done: model.completed without a matching request" in graph.gaps
 
 
+class TestChainDepth:
+    def test_chained_runs_are_compared_in_linear_time(self) -> None:
+        import sys
+        from pathlib import Path
+
+        from anvil_server.divergence import detect
+
+        # The linear-time guard is shared with the SDK's copy of these tests.
+        sys.path.append(str(Path(__file__).resolve().parents[2] / "sdk" / "python" / "tests"))
+        from linear_time import assert_linear_time
+
+        # About 250 chained calls, then about 4,000: the call at the bottom of
+        # the larger chain is 4,000 calls deep.
+        assert_linear_time(lambda runs: detect.compare(*runs),
+                           lambda length: (chained_run(length // 250), chained_run(length // 250)))
+
+    def test_an_identity_reads_compares_and_hashes_like_its_tuple(self) -> None:
+        graph = graph_of(chained_run(3))
+        identities = [invocation.identity for invocation in graph.invocations]
+        labels = [tuple(identity) for identity in identities]
+        assert labels == [("tool:step#0",), ("tool:step#0", "tool:step#0"),
+                          ("tool:step#0", "tool:step#0", "tool:step#0")]
+        assert identities == labels
+        assert [hash(identity) for identity in identities] == [hash(label) for label in labels]
+        assert {identity: index for index, identity in enumerate(identities)}[labels[2]] == 2
+        assert sorted(reversed(identities)) == sorted(labels)
+        assert identities[2][:2] == identities[1] and identities[1] + ("x",) == labels[1] + ("x",)
+
+
 class TestScale:
     def test_two_10k_event_runs_are_compared_within_the_target(self) -> None:
         import time
