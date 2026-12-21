@@ -397,3 +397,24 @@ class TestLocalRecordings:
     def test_the_conformance_capture_state_is_reported(self, policies):
         [run] = json.loads(replay(policies, "allow", SUCCEEDED).stdout)["runs"]
         assert run["capture_state"] == json.loads(SUCCEEDED.read_text())["run"]["capture_completeness"]
+
+
+@pytest.mark.parametrize("forced, environment, expected", [
+    (True, {}, None),                      # GITHUB_ACTIONS alone: follow the stream
+    (True, {"FORCE_COLOR": "1"}, True),    # asked for by name: keep it
+    (True, {"PY_COLORS": "1"}, True),
+    (False, {}, False),                    # typer's own off switch is left alone
+    (None, {}, None),
+])
+def test_help_styling_is_forced_only_when_asked_for_by_name(monkeypatch, forced, environment, expected):
+    from typer import rich_utils
+
+    from anvil_server.cli import _plain_help_off_a_terminal
+
+    for name in ("FORCE_COLOR", "PY_COLORS"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(rich_utils, "FORCE_TERMINAL", forced)
+    _plain_help_off_a_terminal()
+    assert rich_utils.FORCE_TERMINAL is expected
