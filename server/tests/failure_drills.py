@@ -245,10 +245,11 @@ def _command() -> str:
     return shlex.join(arguments)
 
 
-# A password in URL user info (scheme://user:secret@host), and any
+# A password in URL user info (scheme://user:secret@host), which runs to the
+# last @ before the host, so p@ss is masked whole (#540), and any
 # password, secret or token given as name=value: a libpq DSN keyword, a URL
 # query parameter or an environment assignment such as PGPASSWORD=... .
-_URL_PASSWORD = re.compile(r"(://[^\s:/@]*:)[^\s@]*@")
+_URL_PASSWORD = re.compile(r"(://[^\s:/@]*:)[^\s/]*@")
 _KEYWORD_PASSWORD = re.compile(
     r"(?i)((?:^|[\s?&;'\"])[a-z_]*(?:password|passwd|pwd|secret|token)=)"
     r"('[^']*'|\"[^\"]*\"|[^\s&;'\"]*)")
