@@ -206,7 +206,9 @@ The rules run in stages:
       `{'password': "[REDACTED]"}`.
    6. Prefixed string literals (#524), described below.
    7. URL passwords read to the last `@` before the host (#540), described
-      below. This reading runs last, over the output of every other rule.
+      below. This reading runs over the output of every other rule.
+   8. URL passwords holding a `/` (#558), described below. This reading
+      runs last, over the output of reading 7.
 
 - YAML block scalars: under `password: |` (or `>`, `|-`, `>+` and other
   indicators, optionally followed by a `#` comment), every following line
@@ -286,7 +288,7 @@ The rules run in stages:
   (#540), so `postgres://admin:P@ss…!@db:5432/app` and
   `redis://:My@Secret#…@cache:6379` lose the whole password and keep the
   host. A password may hold blanks (`https://bob:correct horse …@host/`).
-  It never crosses a `/` or a line break, and one that holds a blank never
+  It never crosses a line break, and one that holds a blank never
   crosses a quote or backtick, so the end of the string a URL is written in
   ends it. What follows `host:` and reads as a port (up to 5 digits and
   then a character that is not a letter, digit or `@`) does not start a
@@ -297,6 +299,34 @@ The rules run in stages:
   within 256 characters and with no `/` or quote before it, ends the
   password instead: `postgres://app:…@db:5432 user=bob@example.com` becomes
   `postgres://app:[REDACTED]@example.com`.
+  A password may hold a `/` (#558), as base64 secrets do:
+  `postgresql+asyncpg://u:Zx9+/…==@db:5432/anvil` becomes
+  `postgresql+asyncpg://u:[REDACTED]@db:5432/anvil`. Such a password holds
+  no blank, quote, backtick or `]`, and no `@` before its first `/`. From
+  its first `@` after that `/` it runs to the last `@` before the next `/`,
+  so `postgres://u:pa/ss@db/users/@alice` keeps `db/users/@alice`. It may
+  start with one `/` (`postgres://u:/Kq2w==@db/app`), but not with two,
+  which start a URL in a query (`https://a.com?next=https://b.com/@user`),
+  and not after a drive letter in a file URL
+  (`file://C:/app/node_modules/@babel/core`). What follows `host:` and
+  reads as a port and then a path, query or fragment (1 to 5 digits and
+  then `/`, `?` or `#`), or an empty port and then a query or fragment,
+  does not start it, so `http://host:8080/users/@alice` is kept. The
+  reading starts at the first `:` after `://` with no `/`, blank or `@`
+  before it, so a URL with no such `:` is kept: an `@` in a path
+  (`https://example.com/a@b`, `https://example.com/a:b@c`) or query
+  (`http://host/x?u=a@b`) is not read as userinfo. A `:` in a query or
+  fragment that comes before any `/` does start it, so
+  `https://x.com?u=mailto:a/b@c.com` becomes
+  `https://x.com?u=mailto:[REDACTED]@c.com`. On the safe side, an empty
+  port or one that is not a number reads as a password too, and so does
+  any word between `host:` and a `/` in a URL with an `@` after it:
+  `http://host:/a@b`, `http://host:{port}/api/@me`,
+  `http://${HOST}:${PORT}/a@b`, `http://host:PORT/img/logo@2x.png`,
+  `git+ssh://host:org/repo.git@v1.0`,
+  `docker://registry:latest/image@sha256:…` and `s3://bucket:prefix/key@v2`
+  each lose the text from the `:` to the `@`. This reading runs last, over
+  the output of the reading to the last `@`, so it only replaces more text.
 
 **curl's user flag.** In a curl command, the password in `-u user:password`
 is replaced and the user kept: `curl -u admin:… https://x` becomes
@@ -456,6 +486,17 @@ and a value beyond a bound is not fully removed:
   `"db_password": |`, is not recognised, and its block is kept.
 - A URL password longer than 256 characters is kept, and so is one that
   holds a blank and starts like a port (`https://bob:123 horse…@host/`).
+  A password holding a `/` is kept when it starts like a port and a path
+  (`https://bob:1234/x…@host/`), holds a blank, quote, backtick or `]`, or
+  has more than 256 characters before its first `/` or between that `/`
+  and the next `@`, or starts with `//` (one random base64 password in
+  4096). One with more than 256 characters after that `@`, or with an
+  `@` before its first `/` (`postgres://u:P@ss/word@db`), keeps the part
+  after that `@`. So does one with an `@` and then another `/` before the
+  host (`postgres://u:ab/cd@ef/gh@db/app` keeps `ef/gh@db/app`). Read to
+  the last `@`, it could not keep the host of
+  `postgres://u:pa/ss@db/users/@alice`, and SQLAlchemy's `make_url` reads
+  the first URL's password as `ab/cd` and its host as `ef`.
 - A URL password that holds a blank and follows a credential assignment
   across a JSON-encoded line break (`PGPASSWORD=…\nDATABASE_URL=postgres://bob:correct horse@db`)
   keeps the part after the blank: the assignment's value takes in the URL's
@@ -567,7 +608,10 @@ text, with innocent names, long quoted names, contractions, escaped quotes
 and `Basic` credentials, JSON-escaped pairs, open and closed, and names
 glued to an encoded break or ANSI code, and (#540) 512 KB and 1 MB runs of
 URL passwords that are long, blank, empty, short, all `@` or start like a
-port, and of YAML headers and blocks under 40 list dashes. Stage 0 is one
+port, and of YAML headers and blocks under 40 list dashes, and (#558) 64 KB
+and 1 MB runs of URL passwords holding `/`: long, short, long on either side
+of the `/` or the `@`, all `@`, port-like, without an `@`, starting with one
+or two `/`, and after a drive letter in a file URL. Stage 0 is one
 pass over the input: it reads each run of bare characters once however many
 names start in it, consumes each nested value it finds, and finds the line
 end it needs once per line. Following the nested values through stage 1 walks
@@ -593,7 +637,9 @@ an innocent name at its value's quote, and a value holds no `\"`, so it
 reads each value at most twice and consumes one it replaces. The URL
 password read to its last `@` starts only at a scheme, reads at most 256
 characters of user and 256 of password, and resumes after each password it
-replaces.
+replaces. The URL password holding a `/` starts only at a scheme too, reads
+at most 256 characters before its `/`, 256 more to its first `@` and 256
+after it, and resumes after each password it replaces.
 
 Nesting is walked to a bounded depth. A payload too deep to inspect is
 rejected rather than stored unexamined — the policy never stores what it could
