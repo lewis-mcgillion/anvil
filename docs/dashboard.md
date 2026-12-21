@@ -34,8 +34,9 @@ The key is a password input, never a URL, cookie or browser-storage value. It is
 kept in memory only, cleared on sign out/reload, and sent as a bearer header only
 to same-origin `/v1` requests. Fetch omits cookies and rejects redirects, including
 same-origin redirects. This is an API-key session, not an OIDC implementation.
-Signing in validates access through `GET /v1/projects`; a rejected key is not
-treated as an authenticated success.
+Signing in takes the key and its project's UUID, then validates access through
+`GET /v1/projects?project_id=...`; a 401 returns to sign-in, so a rejected key is
+not treated as an authenticated success.
 
 Only returned projects are selectable. Routes are `#/`, `#/projects/{id}` and
 `#/login`; unknown routes and unavailable project IDs have explicit screens.
