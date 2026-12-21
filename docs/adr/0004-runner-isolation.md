@@ -85,10 +85,10 @@ adversarial probes in ANVIL-037 are implemented and tested.
 - Runner startup, heartbeat loss, budget exhaustion and protocol violations
   produce `infrastructure` outcomes (`error` or `timed_out`) that never
   read as passes; the candidate run is sealed with the failure evidence.
-- Cancellation (`POST /jobs/{id}:cancel` or CLI `anvil jobs cancel`) is
-  delivered to the supervisor, which terminates the runner within the
-  documented bound (target: termination within 10 seconds) and reports
-  `infrastructure: cancelled`.
+- Cancellation (`POST /v1/jobs/{id}:cancel?project_id={project_id}`; the
+  CLI has no cancel command) is delivered to the supervisor, which
+  terminates the runner within the documented bound (target: termination
+  within 10 seconds) and reports `infrastructure: cancelled`.
 - On every exit path — success, error, timeout, cancellation — the
   supervisor destroys the container, releases CPU/memory/lease accounting,
   closes the UDS, and seals whatever evidence exists. Cleanup failure is

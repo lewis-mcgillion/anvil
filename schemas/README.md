@@ -82,7 +82,9 @@ production tools.
   `ValidationError`.
 - **Server ingest** does not load these files. `server/anvil_server/events.py`
   checks the event envelope with a Pydantic model (`extra="forbid"`,
-  `schema_version` `^1$`, the event-type enum, UUIDv7 IDs).
+  `schema_version` `^1$`, the event-type enum, UUIDv7 `event_id`, `run_id`,
+  `stream_id` and `invocation_id`). It parses `parent_event_ids` as UUIDs
+  but does not check their version, although `event` requires UUIDv7.
 
 Both validators accept the seven names `event`, `run`, `stream`, `artifact`,
 `seal`, `capture-gap` and `manifest`; `defs` is reference-only. Each suite

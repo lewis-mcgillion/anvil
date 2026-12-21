@@ -131,9 +131,20 @@ The initial schema is `apiVersion: anvil.dev/v1alpha1`, `kind: RegressionSuite`.
 
 Supported assertions: exact/contains/schema/JSON-pointer output, tool called/count/arguments/order, fixture consumption, model request, execution outcome, budget, and fault application. Missing evidence is `inconclusive`, not pass. CI judge gating is optional and explicit.
 
-CLI: `anvil doctor`, `anvil capture inspect`, `anvil recording export/import`, `anvil playback`, `anvil replay`, `anvil compare`, `anvil test validate`, `anvil test run`, `anvil jobs cancel`.
+The `anvil` CLI (`server/anvil_server/cli.py`) registers these commands. None of them executes an agent or a tool; `anvil test run` asks the server to run a suite. Exit codes differ by command, and every command exits 130 when the operator interrupts it.
 
-Exit codes: 0 gates passed, 1 assertion/judge gate failed, 2 invalid input, 3 infrastructure error, 4 cancelled, 5 inconclusive. JSON, JUnit and Markdown reports include artifact references and mode/version evidence. Required CI uses recorded responses or stub providers, never flaky live models as deterministic oracles.
+| Command | Purpose | Exit codes |
+|---|---|---|
+| `anvil report` | Export a computed suite report | 0 success, 1 usage error |
+| `anvil playback projection`, `streams`, `play`, `verify` | Inspect a recording | 0 success, 1 usage error, 2 recording cannot be projected, 3 API error |
+| `anvil test run` | Run a suite on the server and gate on it | 0 passed, 1 a case failed, 2 invalid suite or input, 3 infrastructure or API error, 4 cancelled, 5 inconclusive |
+| `anvil policy replay` | Replay a proposed tool policy over recorded runs | playback codes, plus 4 the policy newly blocks a call |
+| `anvil export claude-eval` | Write a `claude plugin eval` case | 0 success, 1 usage error, 2 recording the case format cannot express |
+| `anvil corpus review`, `add`, `verify` | Review runs and keep approved ones in a corpus | playback codes, plus 4 refused |
+
+Planned and not built: `doctor`, `capture inspect`, `recording export` and `import`, `replay`, `compare`, `test validate` and `jobs cancel`. Cancel a job through the API with `POST /v1/jobs/{id}:cancel?project_id={project_id}`.
+
+JSON, JUnit and Markdown reports include artifact references and mode/version evidence. Required CI uses recorded responses or stub providers, never flaky live models as deterministic oracles.
 
 ## Security and privacy
 

@@ -206,7 +206,8 @@ Each mutating operation handles retries in one of four ways.
 
 | Operation | `Idempotency-Key` | Retry behavior |
 |---|---|---|
-| `createRun`, `registerAgentVersion`, `exportRecording`, `createComparison`, `requestDeletion` | Required | Stored response replayed; changed payload is `409`. |
+| `createRun` | Required | Returns `201` with the same `id` and `stream_id`, and the run's current state rather than the first body (a retry after sealing starts shows `capture_state: sealing`). Changed payload is `409`. A retry after the run was deleted is `409 conflict`: the key is kept, but the run is gone. |
+| `registerAgentVersion`, `exportRecording`, `createComparison`, `requestDeletion` | Required | Stored response replayed; changed payload is `409`. |
 | `createApiKey` | Required | Stored response replayed without `secret`; changed payload is `409`. |
 | `importRecording` | Optional | With a key, stored response replayed and a changed archive is `409`. Without a key, a repeat import is `409` because the run already exists. |
 | `ingestEventBatch` | Not read | Deduplicated by event identity plus content hash. |

@@ -48,3 +48,14 @@ def test_adapter_sdk_requirement_admits_repository_sdk(pyproject: Path) -> None:
             f"{pyproject.relative_to(ROOT)} requires {req}, which excludes "
             f"anvil-schema {sdk_version} from sdk/python/pyproject.toml"
         )
+
+
+def test_server_declares_the_repository_sdk() -> None:
+    """``anvil_server`` imports ``anvil_schema`` at runtime, so it is a runtime dependency (issue #543)."""
+    pyproject = ROOT / "server/pyproject.toml"
+    project = tomllib.loads(pyproject.read_text())["project"]
+    requirements = [req for req in map(Requirement, project["dependencies"])
+                    if canonicalize_name(req.name) == SDK_NAME]
+    assert requirements, "server/pyproject.toml does not declare anvil-schema in dependencies"
+    for req in requirements:
+        assert req.specifier.contains(_sdk_version(), prereleases=True), req
