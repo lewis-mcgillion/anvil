@@ -16,7 +16,7 @@ from ._spool import Spool, SpoolError
 from ._transport import (REQUEST_TIMEOUT_PER_MIB, SERVER_EVENT_OVERHEAD, CaptureError,
                          CaptureIncomplete, Transport, acknowledged, batch_path, retry_after,
                          scaled_timeout)
-from ._types import Event, Sequence, timestamp, uuid7
+from ._types import _SEQUENCES, Event, Sequence, timestamp, uuid7
 
 
 def encode(value: object) -> bytes:
@@ -175,6 +175,12 @@ def _after_fork_in_parent() -> None:
 
 
 def _after_fork_in_child() -> None:
+    # A thread can hold a sequence's lock at the fork outside any exporter
+    # lock, as the worker does in release_export. That thread does not exist
+    # here, and each update under the lock is one attribute store, so a fresh
+    # lock leaves no update half done.
+    for sequence in list(_SEQUENCES):
+        sequence._lock = threading.Lock()
     for exporter in list(_EXPORTERS):
         exporter._restart_after_fork()
 
