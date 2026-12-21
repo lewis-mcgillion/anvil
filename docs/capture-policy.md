@@ -459,7 +459,7 @@ and a value beyond a bound is not fully removed:
 - A URL password that holds a blank and follows a credential assignment
   across a JSON-encoded line break (`PGPASSWORD=…\nDATABASE_URL=postgres://bob:correct horse@db`)
   keeps the part after the blank: the assignment's value takes in the URL's
-  scheme and user first. Main kept the same text before #540.
+  scheme and user first.
 - An escaped JSON value ends at its first `\"`, so a password holding an
   escaped quote (`\"password\": \"hunter2\\\"secret\"`) keeps the part
   after it. JSON escaped twice (`\\\"password\\\": …`) is not recognised.
