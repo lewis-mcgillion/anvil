@@ -40,6 +40,7 @@ cancelled, 5 inconclusive.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import pathlib
@@ -253,6 +254,10 @@ def _fetch(url: str, token: str | None, timeout: float) -> dict[str, Any]:
         raise CliError(f"Cannot reach {url}: {error.reason}", EXIT_API)
     except TimeoutError:
         raise CliError(f"Timed out after {timeout}s contacting {url}", EXIT_API)
+    except (http.client.HTTPException, OSError) as error:
+        # urllib wraps failures while sending; a drop, reset or truncated body
+        # while reading the response arrives unwrapped.
+        raise CliError(f"Lost connection to {url}: {error}", EXIT_API)
     try:
         document = json.loads(body)
     except json.JSONDecodeError as error:
@@ -566,6 +571,10 @@ def _send(
         raise CliError(f"Cannot reach {url}: {error.reason}", EXIT_API)
     except TimeoutError:
         raise CliError(f"Timed out after {timeout}s contacting {url}", EXIT_API)
+    except (http.client.HTTPException, OSError) as error:
+        # urllib wraps failures while sending; a drop, reset or truncated body
+        # while reading the response arrives unwrapped.
+        raise CliError(f"Lost connection to {url}: {error}", EXIT_API)
 
 
 def _object(body: bytes) -> dict[str, Any]:

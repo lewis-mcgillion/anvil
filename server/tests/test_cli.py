@@ -7,8 +7,11 @@ pin the exit codes, because CI pipelines branch on them.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import pathlib
+import socket
+import threading
 
 import pytest
 
@@ -915,3 +918,66 @@ def test_streams_output_for_a_long_stream_stays_linear(capsys, tmp_path):
     code, out, _ = run(capsys, "playback", "streams", "--recording", str(path), "--transcript")
     assert code == 0
     assert out.startswith("abcdef" * 10_000)
+
+
+
+@contextlib.contextmanager
+def _serve(reply: bytes):
+    """Yield the URL of a server that reads each request, sends ``reply`` and closes."""
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def loop():
+        while True:
+            try:
+                connection, _ = listener.accept()
+            except OSError:
+                return
+            with connection:
+                connection.recv(65536)
+                connection.sendall(reply)
+
+    threading.Thread(target=loop, daemon=True).start()
+    try:
+        yield "http://127.0.0.1:%d" % listener.getsockname()[1]
+    finally:
+        listener.shutdown(socket.SHUT_RDWR)
+        listener.close()
+
+
+TRUNCATED = (
+    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+    b"Content-Length: 100\r\n\r\n{\"items\":"
+)
+SUITE = pathlib.Path(__file__).resolve().parents[2] / "fixtures" / "suites" / "baseline.yaml"
+PROJECT = "0199b167-0000-7000-8000-000000000011"
+
+
+@pytest.mark.parametrize(
+    "reply, argv",
+    [
+        pytest.param(b"", ("playback", "projection", "--project", "p", "--run", "r"), id="playback-dropped"),
+        pytest.param(TRUNCATED, ("playback", "verify", "--project", "p", "--run", "r"), id="playback-truncated"),
+        pytest.param(b"", ("test", "run", str(SUITE), "--project", PROJECT), id="test-run-dropped"),
+        pytest.param(TRUNCATED, ("test", "run", str(SUITE), "--project", PROJECT), id="test-run-truncated"),
+    ],
+)
+def test_a_lost_response_is_one_api_error_line(capsys, reply, argv):
+    with _serve(reply) as api:
+        code, _, err = run(capsys, *argv, "--api", api)
+    assert code == EXIT_API
+    assert err.splitlines()[-1].startswith("error: ")
+    assert "Traceback" not in err
+    if argv[0] == "playback":
+        assert len(err.splitlines()) == 1
+
+
+def test_a_refused_connection_still_cannot_reach(capsys):
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        port = unused.getsockname()[1]
+    code, _, err = run(
+        capsys, "playback", "projection", "--api", "http://127.0.0.1:%d" % port,
+        "--project", "p", "--run", "r",
+    )
+    assert code == EXIT_API
+    assert err.startswith("error: Cannot reach")
