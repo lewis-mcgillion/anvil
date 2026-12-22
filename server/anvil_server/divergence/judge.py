@@ -325,8 +325,9 @@ def _parse(payload: Any) -> tuple[Mapping[str, Any] | None, str]:
     if isinstance(payload, (str, bytes)):
         try:
             payload = json.loads(payload)
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             # The common refusal shape: prose where a schema was required.
+            # RecursionError: nesting deeper than the decoder can follow.
             return None, "the judge response was not valid JSON"
     if not isinstance(payload, Mapping):
         return None, "the judge response was not a JSON object"
