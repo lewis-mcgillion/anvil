@@ -44,6 +44,36 @@ def _invocations_resolved(events: list[dict]) -> bool:
     return not +pending
 
 
+_DONE = object()
+
+
+def _has_causal_cycle(by_id: dict[str, dict]) -> bool:
+    """Whether following parent links from any event returns to it.
+
+    The walk keeps its own stack rather than recursing, so a chain of parent
+    links longer than the interpreter's recursion limit is still checked.
+    """
+    visiting, visited = set(), set()
+    for root in by_id:
+        if root in visited:
+            continue
+        visiting.add(root)
+        stack = [(root, iter(by_id[root].get("parent_event_ids", [])))]
+        while stack:
+            event_id, parents = stack[-1]
+            parent = next(parents, _DONE)
+            if parent is _DONE:
+                stack.pop()
+                visiting.remove(event_id)
+                visited.add(event_id)
+            elif parent in visiting:
+                return True
+            elif parent in by_id and parent not in visited:
+                visiting.add(parent)
+                stack.append((parent, iter(by_id[parent].get("parent_event_ids", []))))
+    return False
+
+
 def seal(run_id: str, project_id: str, events: list[dict], streams: list[dict],
          gaps: list[dict], acknowledge_incomplete: bool = False,
          schema_version: str = "1") -> dict:
@@ -71,21 +101,7 @@ def seal(run_id: str, project_id: str, events: list[dict], streams: list[dict],
                 any(right != left + 1 for left, right in zip(ordered, ordered[1:]))):
             issues.append("sequence gap or duplicate")
 
-    visiting, visited = set(), set()
-
-    def visit(event_id):
-        if event_id in visiting:
-            return True
-        if event_id in visited or event_id not in by_id:
-            return False
-        visiting.add(event_id)
-        if any(visit(parent) for parent in by_id[event_id].get("parent_event_ids", [])):
-            return True
-        visiting.remove(event_id)
-        visited.add(event_id)
-        return False
-
-    if any(visit(event_id) for event_id in by_id):
+    if _has_causal_cycle(by_id):
         issues.append("causal cycle")
     if not _invocations_resolved(events):
         issues.append("unmatched or ambiguous invocation")
