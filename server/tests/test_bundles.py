@@ -1,6 +1,8 @@
 import hashlib
 import io
 import json
+import random
+import struct
 import zipfile
 from datetime import datetime, timezone
 
@@ -123,8 +125,28 @@ def deeply_nested_archive(member):
 
 @pytest.mark.parametrize("member", ["manifest.json", "recording.json"])
 def test_json_nested_too_deeply_to_parse_is_an_invalid_archive(member):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"^Invalid archive$"):
         import_bundle(deeply_nested_archive(member))
+
+
+def archive_of_exactly(size):
+    # Random artifacts do not deflate, so eight near-limit ones fill most of a
+    # bundle; the archive comment pads it to the exact size.
+    rng = random.Random(0)
+    archive = export_bundle("recording", {f"artifact-{index}": rng.randbytes(MAX_ARTIFACT - 6000)
+                                          for index in range(8)})
+    padding = size - len(archive)
+    assert archive.endswith(b"\x00\x00") and 0 <= padding <= 0xFFFF
+    return archive[:-2] + struct.pack("<H", padding) + b" " * padding
+
+
+def test_bundle_size_limit_is_inclusive():
+    archive = archive_of_exactly(MAX_BUNDLE)
+    manifest, artifacts = import_bundle(archive)
+    assert len(artifacts) == 8
+    assert manifest["recording_id"] == "recording"
+    with pytest.raises(ValueError, match=r"^Bundle too large$"):
+        import_bundle(archive + b" ")
 
 
 @pytest.mark.parametrize("invalid", [b"not a zip", b"PK\\x03\\x04"])
