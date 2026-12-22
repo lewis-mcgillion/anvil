@@ -296,3 +296,36 @@ def test_invocations_are_ordered_by_stream_then_sequence():
               _event("c", 0, "tool.completed", stream="a", invocation_id="x"),
               _event("t2", 1, "run.completed", stream="a")]
     assert _issue(events, streams) == "unmatched or ambiguous invocation"
+
+
+def _long_chain(count, close_cycle=False):
+    """One stream where each event names the next event as its parent."""
+    events = []
+    for index in range(count):
+        kind = "run.started" if index == 0 else "run.completed" if index == count - 1 else "message.created"
+        parent = 0 if index == count - 1 else index + 1
+        events.append(_event(f"e{index}", index, kind,
+                             parent_event_ids=[f"e{parent}"] if close_cycle or index < count - 1 else []))
+    return events
+
+
+def test_a_long_parent_chain_seals_complete_without_recursing():
+    manifest = seal("run", "project", _long_chain(5000), TERMINAL, [])
+    assert manifest["capture_completeness"] == "sealed_complete"
+    assert manifest["event_count"] == 5000
+
+
+def test_a_long_cycle_fails_closed_without_recursing():
+    events = _long_chain(5000, close_cycle=True)
+    with pytest.raises(IncompleteCapture, match="^causal cycle$"):
+        seal("run", "project", events, TERMINAL, [])
+    acknowledged = seal("run", "project", events, TERMINAL, [], acknowledge_incomplete=True)
+    assert acknowledged["capture_completeness"] == "sealed_incomplete"
+
+
+def test_a_three_event_cycle_across_two_streams_fails_closed():
+    streams = [{"stream_id": "main", "terminal": True}, {"stream_id": "side", "terminal": True}]
+    events = [_event("a", 0, "run.completed", parent_event_ids=["c"]),
+              _event("b", 0, stream="side", parent_event_ids=["a"]),
+              _event("c", 1, stream="side", parent_event_ids=["b"])]
+    assert _issue(events, streams) == "causal cycle"

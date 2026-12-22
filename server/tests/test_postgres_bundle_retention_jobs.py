@@ -961,3 +961,75 @@ async def test_a_recording_with_two_artifacts_downloads_and_reimports(engine):
         assert sorted((await connection.execute(text(
             "SELECT name FROM artifacts WHERE project_id = :project"),
             {"project": project_id})).scalars().all()) == ["a.txt", "b.txt"]
+
+
+async def compare_many(engine, project_id, count, recording_id, run_id):
+    """Plant `count` comparisons of `run_id` against `recording_id`."""
+    rows = [{"id": new_uuid7(), "project": project_id, "recording": recording_id,
+             "run": run_id, "job": new_uuid7()} for _ in range(count)]
+    async with project_connection(engine, project_id) as connection:
+        await connection.execute(text("""
+            INSERT INTO comparisons(id, project_id, baseline_recording_id, candidate_run_id, job_id)
+            VALUES (:id, :project, :recording, :run, :job)
+        """), rows)
+    return [str(row["id"]) for row in rows]
+
+
+@pytest.mark.asyncio
+async def test_a_recording_compared_a_thousand_times_is_deleted_and_audited(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["runs:read", "admin"])
+    _, recording_id = await sealed_recording(engine, project_id)
+    candidate, _ = await sealed_recording(engine, project_id)
+    comparisons = await compare_many(engine, project_id, 1000, recording_id, candidate)
+
+    response = await post_deletion(engine, project_id, token, "recording", recording_id)
+    assert response.status_code == 202, response.text
+    assert await work_once(engine, project_id)
+
+    job = await api(engine, token, "GET", response.json()["job_url"])
+    assert job.json()["status"] == "succeeded"
+    assert await audit_event_id(engine, project_id, token,
+                                response.json()["deletion_id"]) is not None
+    assert (await api(engine, token, "GET",
+                      f"/v1/projects/{project_id}/recordings/{recording_id}")).status_code == 404
+    rows = await delete_audits(engine, project_id)
+    assert all(len(row["root_ids"]) <= 1000 and len(row["resource_ids"]) <= 1000
+               for row in rows)
+    assert {str(recording_id), *comparisons} <= {
+        resource for row in rows for resource in row["resource_ids"]}
+
+
+@pytest.mark.asyncio
+async def test_retention_deletes_a_run_that_is_the_candidate_of_a_thousand_comparisons(engine):
+    project_id = await fresh_project(engine)
+    await set_retention(engine, project_id, 30)
+    _, baseline = await sealed_recording(engine, project_id)
+    expired, _ = await sealed_recording(engine, project_id)
+    await compare_many(engine, project_id, 1000, baseline, expired)
+    await age(engine, project_id, expired, 31)
+
+    assert await sweep_retention(engine, project_id) == 1
+    assert await work_once(engine, project_id)
+
+    job = await JobQueue(engine, timedelta(seconds=30)).get(
+        project_id, await retention_job(engine, project_id, expired))
+    assert job["status"] == "succeeded"
+    assert (await surviving(engine, project_id, expired))["runs"] == 0
+    assert any(row["reason"] == "retention" and str(expired) in row["root_ids"]
+               for row in await delete_audits(engine, project_id))
+
+
+@pytest.mark.asyncio
+async def test_a_small_deletion_writes_exactly_one_audit_row(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["admin"])
+    _, recording_id = await sealed_recording(engine, project_id)
+    candidate, _ = await sealed_recording(engine, project_id)
+    comparisons = await compare_many(engine, project_id, 3, recording_id, candidate)
+
+    await request_deletion(engine, project_id, token, "recording", recording_id)
+    assert await work_once(engine, project_id)
+
+    [evidence] = await delete_audits(engine, project_id)
+    assert set(evidence["resource_ids"]) == {str(recording_id), *comparisons}

@@ -285,6 +285,15 @@ class TestMalformedResponses:
         assert result.status == "inconclusive"
         assert "not shown" in result.reason
 
+    @pytest.mark.parametrize("encode", [False, True], ids=["text", "bytes"])
+    def test_a_response_nested_too_deeply_to_decode_is_inconclusive(self, encode) -> None:
+        payload = "[" * 100000 + "]" * 100000
+        if encode:
+            payload = payload.encode("utf-8")
+        result = J.assess(request_for(), lambda _r: payload)
+        assert result.status == "inconclusive"
+        assert result.reason == "the judge response was not valid JSON"
+
 
 class TestBrokerFailures:
     def test_a_raising_broker_is_inconclusive_and_does_not_propagate(self) -> None:
