@@ -1093,6 +1093,52 @@ async def test_a_comparison_cancelled_while_running_publishes_no_report(engine, 
     assert await list_divergences(engine, PROJECT, queued["comparison_id"]) == ([], None)
     resolved = await get_comparison(engine, PROJECT, queued["comparison_id"])
     assert (resolved["status"], resolved["deterministic"]) == ("cancelled", "inconclusive")
+    assert resolved["infrastructure"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_a_comparison_cancelled_over_http_reports_cancelled_infrastructure(engine):
+    baseline_recording = await _sealed_baseline(engine, {"sku": "ABC"})
+    candidate_run, candidate_stream = await create_run(engine, PROJECT)
+    await ingest(engine, PROJECT, candidate_run, candidate_stream,
+                 _tool_events(candidate_run, candidate_stream, arguments={"sku": "XYZ"}))
+    token = await _key(engine, ["replay:write", "runs:read", "admin"])
+    headers = {"Authorization": f"Bearer {token}"}
+    params = {"project_id": str(PROJECT)}
+    body = {"baseline_recording_id": str(baseline_recording), "candidate_run_id": str(candidate_run)}
+    app.state.engine = engine
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        created = await client.post("/v1/comparisons", params=params, json=body,
+                                    headers={**headers, "Idempotency-Key": str(new_uuid7())})
+        assert created.status_code == 202, created.text
+        cancelled = await client.post(f"/v1/jobs/{created.json()['job_id']}:cancel",
+                                      params=params, headers=headers)
+        assert cancelled.status_code == 200, cancelled.text
+        assert cancelled.json()["status"] == "cancelled"
+        comparison_id = created.headers["Location"].rsplit("/", 1)[-1]
+        summary = await client.get(f"/v1/comparisons/{comparison_id}",
+                                   params=params, headers=headers)
+    assert summary.status_code == 200, summary.text
+    resolved = summary.json()
+    assert (resolved["status"], resolved["deterministic"], resolved["infrastructure"]) == (
+        "cancelled", "inconclusive", "cancelled")
+
+
+@pytest.mark.asyncio
+async def test_a_comparison_whose_worker_crashed_reports_error_infrastructure(engine):
+    baseline_recording = await _sealed_baseline(engine, {"sku": "ABC"})
+    candidate_run, candidate_stream = await create_run(engine, PROJECT)
+    await ingest(engine, PROJECT, candidate_run, candidate_stream,
+                 _tool_events(candidate_run, candidate_stream, arguments={"sku": "XYZ"}))
+    queued = await create_comparison(engine, PROJECT,
+                                     baseline_recording_id=baseline_recording,
+                                     candidate_run_id=candidate_run)
+    queue, token = JobQueue(engine, timedelta(seconds=60)), new_uuid7()
+    assert await queue.acquire_job(PROJECT, queued["job_id"], token)
+    assert await queue.release(PROJECT, queued["job_id"], token, "worker crashed") == "failed"
+    resolved = await get_comparison(engine, PROJECT, queued["comparison_id"])
+    assert (resolved["status"], resolved["deterministic"], resolved["infrastructure"]) == (
+        "failed", "inconclusive", "error")
 
 
 async def _job_count(engine):

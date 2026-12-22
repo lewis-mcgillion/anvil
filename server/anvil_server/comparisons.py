@@ -126,9 +126,14 @@ async def get_comparison(engine: AsyncEngine, project_id: UUID, comparison_id: U
         """), {"project": project_id, "comparison": comparison_id})).mappings().first()
     if row is None:
         return None
+    # Cancellation and worker failure end the job without touching this row, so
+    # a job that did not finish outranks the stored default of ``ok``.
+    infrastructure = row["infrastructure"]
+    if infrastructure == "ok":
+        infrastructure = JOB_INFRASTRUCTURE.get(row["status"], infrastructure)
     return {"id": str(row["id"]), "status": row["status"],
             "deterministic": row["deterministic"], "judge": row["judge"],
-            "infrastructure": row["infrastructure"],
+            "infrastructure": infrastructure,
             "alignment_confidence": row["alignment_confidence"]}
 
 
