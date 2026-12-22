@@ -63,11 +63,12 @@ async def plan(connection, project_id: UUID, target_kind: str, target_id: UUID) 
         SELECT id FROM comparisons
         WHERE project_id = :project AND baseline_recording_id = ANY(:recordings)
     """), {"project": project_id, "recordings": recordings})]
+    baseline = set(comparisons)
     comparisons += [row[0] for row in await connection.execute(text("""
         SELECT id FROM comparisons
         WHERE project_id = :project AND candidate_run_id = ANY(:runs)
     """), {"project": project_id, "runs": runs})
-        if row[0] not in comparisons]
+        if row[0] not in baseline]
     exports = [row[0] for row in await connection.execute(text("""
         SELECT job_id FROM archive_exports
         WHERE project_id = :project AND recording_id = ANY(:recordings)
