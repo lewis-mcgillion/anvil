@@ -13,26 +13,12 @@ from __future__ import annotations
 from datetime import timedelta
 from uuid import UUID
 
-from sqlalchemy import bindparam, text
+from sqlalchemy import text
 
 from . import audit
 from .database import project_connection
 from .identifiers import new_uuid7
 from .jobs import JobQueue, LeaseLost, claim_success, run_with_heartbeat
-
-
-def _in(statement: str, *names: str):
-    """Bind id lists by expansion, for statements whose lists are non-empty.
-
-    A deletion routinely has an empty side -- deleting a recording deletes no
-    runs -- and neither way of passing an empty list survives the round trip:
-    an array parameter carries no element type, and an expanded empty list
-    renders as an untyped NULL that Postgres will not compare against a uuid.
-    So an empty list never reaches SQL; every caller skips the statement
-    instead, which is also the statement that could not have matched anything.
-    """
-    return text(statement).bindparams(
-        *(bindparam(name, expanding=True) for name in names))
 
 
 class DeletionError(ValueError):
@@ -71,77 +57,60 @@ async def plan(connection, project_id: UUID, target_kind: str, target_id: UUID) 
     else:
         raise DeletionError("Unsupported deletion target")
 
-    comparisons: list[UUID] = []
-    if recordings:
-        comparisons += [row[0] for row in await connection.execute(_in("""
-            SELECT id FROM comparisons
-            WHERE project_id = :project AND baseline_recording_id IN :recordings
-        """, "recordings"), {"project": project_id, "recordings": recordings})]
-    if runs:
-        comparisons += [row[0] for row in await connection.execute(_in("""
-            SELECT id FROM comparisons
-            WHERE project_id = :project AND candidate_run_id IN :runs
-        """, "runs"), {"project": project_id, "runs": runs})
-            if row[0] not in comparisons]
-    exports: list[UUID] = []
-    if recordings:
-        exports = [row[0] for row in await connection.execute(_in("""
-            SELECT job_id FROM archive_exports
-            WHERE project_id = :project AND recording_id IN :recordings
-        """, "recordings"), {"project": project_id, "recordings": recordings})]
-    size = 0
-    if runs:
-        size += int((await connection.execute(_in("""
-            SELECT coalesce(sum(octet_length(payload::text)), 0)
-            FROM events WHERE project_id = :project AND run_id IN :runs
-        """, "runs"), {"project": project_id, "runs": runs})).scalar_one() or 0)
-        size += int((await connection.execute(_in("""
-            SELECT coalesce(sum(size_bytes), 0) FROM artifacts
-            WHERE project_id = :project AND run_id IN :runs
-        """, "runs"), {"project": project_id, "runs": runs})).scalar_one() or 0)
-    if recordings:
-        size += int((await connection.execute(_in("""
-            SELECT coalesce(sum(octet_length(manifest::text)), 0)
-            FROM recordings WHERE project_id = :project AND id IN :recordings
-        """, "recordings"), {"project": project_id, "recordings": recordings})).scalar_one() or 0)
-    if exports:
-        size += int((await connection.execute(_in("""
-            SELECT coalesce(sum(octet_length(content)), 0)
-            FROM archive_exports WHERE project_id = :project AND job_id IN :exports
-        """, "exports"), {"project": project_id, "exports": exports})).scalar_one() or 0)
+    # Every id list is one array parameter, so a statement's parameter count
+    # does not grow with the graph, and an empty list matches nothing.
+    comparisons = [row[0] for row in await connection.execute(text("""
+        SELECT id FROM comparisons
+        WHERE project_id = :project AND baseline_recording_id = ANY(:recordings)
+    """), {"project": project_id, "recordings": recordings})]
+    baseline = set(comparisons)
+    comparisons += [row[0] for row in await connection.execute(text("""
+        SELECT id FROM comparisons
+        WHERE project_id = :project AND candidate_run_id = ANY(:runs)
+    """), {"project": project_id, "runs": runs})
+        if row[0] not in baseline]
+    exports = [row[0] for row in await connection.execute(text("""
+        SELECT job_id FROM archive_exports
+        WHERE project_id = :project AND recording_id = ANY(:recordings)
+    """), {"project": project_id, "recordings": recordings})]
+    size = (await connection.execute(text("""
+        SELECT (SELECT coalesce(sum(octet_length(payload::text)), 0)
+                FROM events WHERE project_id = :project AND run_id = ANY(:runs))
+             + (SELECT coalesce(sum(size_bytes), 0)
+                FROM artifacts WHERE project_id = :project AND run_id = ANY(:runs))
+             + (SELECT coalesce(sum(octet_length(manifest::text)), 0)
+                FROM recordings WHERE project_id = :project AND id = ANY(:recordings))
+             + (SELECT coalesce(sum(octet_length(content)), 0)
+                FROM archive_exports WHERE project_id = :project AND job_id = ANY(:exports))
+    """), {"project": project_id, "runs": runs, "recordings": recordings,
+           "exports": exports})).scalar_one()
     return {"runs": runs, "recordings": recordings, "comparisons": comparisons,
             "exports": exports, "suites": [], "bytes": int(size or 0)}
 
 
 async def _destroy(connection, project_id: UUID, graph: dict) -> None:
-    parameters = {"project": project_id, "runs": graph["runs"],
-                  "recordings": graph["recordings"], "comparisons": graph["comparisons"],
-                  "exports": graph["exports"], "suites": graph["suites"]}
     # Ordered from derived data back to its source: every statement removes
     # rows that the next statement's targets are referenced by.
     for statement, name in (
         ("DELETE FROM case_results WHERE project_id = :project AND suite_run_id IN"
          " (SELECT suite_runs.id FROM suite_runs JOIN suite_versions"
          " ON suite_versions.id = suite_runs.suite_version_id"
-         " WHERE suite_versions.project_id = :project AND suite_versions.suite_id IN :suites)",
+         " WHERE suite_versions.project_id = :project AND suite_versions.suite_id = ANY(:suites))",
          "suites"),
         ("DELETE FROM suite_runs WHERE project_id = :project AND suite_version_id IN"
-         " (SELECT id FROM suite_versions WHERE project_id = :project AND suite_id IN :suites)",
+         " (SELECT id FROM suite_versions WHERE project_id = :project AND suite_id = ANY(:suites))",
          "suites"),
-        ("DELETE FROM suite_versions WHERE project_id = :project AND suite_id IN :suites", "suites"),
-        ("DELETE FROM suites WHERE project_id = :project AND id IN :suites", "suites"),
-        ("DELETE FROM archive_exports WHERE project_id = :project AND job_id IN :exports", "exports"),
+        ("DELETE FROM suite_versions WHERE project_id = :project AND suite_id = ANY(:suites)", "suites"),
+        ("DELETE FROM suites WHERE project_id = :project AND id = ANY(:suites)", "suites"),
+        ("DELETE FROM archive_exports WHERE project_id = :project AND job_id = ANY(:exports)", "exports"),
         ("DELETE FROM comparison_divergences WHERE project_id = :project"
-         " AND comparison_id IN :comparisons", "comparisons"),
-        ("DELETE FROM comparisons WHERE project_id = :project AND id IN :comparisons", "comparisons"),
-        ("DELETE FROM recordings WHERE project_id = :project AND id IN :recordings", "recordings"),
-        ("DELETE FROM seal_requests WHERE project_id = :project AND run_id IN :runs", "runs"),
-        ("DELETE FROM runs WHERE project_id = :project AND id IN :runs", "runs"),
+         " AND comparison_id = ANY(:comparisons)", "comparisons"),
+        ("DELETE FROM comparisons WHERE project_id = :project AND id = ANY(:comparisons)", "comparisons"),
+        ("DELETE FROM recordings WHERE project_id = :project AND id = ANY(:recordings)", "recordings"),
+        ("DELETE FROM seal_requests WHERE project_id = :project AND run_id = ANY(:runs)", "runs"),
+        ("DELETE FROM runs WHERE project_id = :project AND id = ANY(:runs)", "runs"),
     ):
-        if not parameters[name]:
-            continue
-        await connection.execute(_in(statement, name),
-                                 {"project": project_id, name: parameters[name]})
+        await connection.execute(text(statement), {"project": project_id, name: graph[name]})
 
 
 async def run_deletion(engine, project_id: UUID, job_id: UUID, lease_token: UUID) -> bool:

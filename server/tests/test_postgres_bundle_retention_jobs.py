@@ -1033,3 +1033,33 @@ async def test_a_small_deletion_writes_exactly_one_audit_row(engine):
 
     [evidence] = await delete_audits(engine, project_id)
     assert set(evidence["resource_ids"]) == {str(recording_id), *comparisons}
+
+
+@pytest.mark.asyncio
+async def test_a_recording_compared_past_the_bind_parameter_limit_is_deleted(engine):
+    project_id = await fresh_project(engine)
+    token = await project_key(engine, project_id, ["admin"])
+    _, recording_id = await sealed_recording(engine, project_id)
+    candidate, _ = await sealed_recording(engine, project_id)
+    comparisons = [new_uuid7() for _ in range(33_000)]
+    async with project_connection(engine, project_id) as connection:
+        await connection.execute(text("""
+            INSERT INTO comparisons(id, project_id, baseline_recording_id, candidate_run_id, job_id)
+            SELECT id, :project, :recording, :run, gen_random_uuid()
+            FROM unnest(CAST(:ids AS uuid[])) AS id
+        """), {"project": project_id, "recording": recording_id, "run": candidate,
+               "ids": comparisons})
+
+    response = await post_deletion(engine, project_id, token, "recording", recording_id)
+    assert response.status_code == 202, response.text
+    assert await work_once(engine, project_id)
+
+    job = await api(engine, token, "GET", response.json()["job_url"])
+    assert job.json()["status"] == "succeeded", job.json()
+    async with project_connection(engine, project_id) as connection:
+        assert (await connection.execute(text(
+            "SELECT count(*) FROM comparisons WHERE project_id = :project"),
+            {"project": project_id})).scalar_one() == 0
+    destroyed = [resource for row in await delete_audits(engine, project_id)
+                 for resource in row["resource_ids"]]
+    assert sorted(destroyed) == sorted([str(recording_id), *map(str, comparisons)])
