@@ -26,6 +26,9 @@ import anvil_server.auth
 CANARY_FILE = os.environ.get("ANVIL_CANARY_FILE")
 
 sys.path.append(str(Path(__file__).resolve().parents[2] / "sdk" / "python" / "tests"))
+# The repository root, for tests that import the `scripts` helpers. Mutation
+# testing runs from a copy of server/, where the root is not on the path.
+sys.path.append(str(Path(__file__).resolve().parents[2]))
 
 
 def plant(value: str, kind: str = "secret") -> str:
