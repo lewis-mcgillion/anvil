@@ -105,6 +105,28 @@ def test_unrecognized_manifest_fields_are_rejected():
         import_bundle(output.getvalue())
 
 
+DEEP_JSON = b"[" * 100000 + b"]" * 100000
+
+
+def deeply_nested_archive(member):
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+        if member == "manifest.json":
+            archive.writestr("manifest.json", DEEP_JSON)
+        else:
+            archive.writestr("manifest.json", json.dumps({
+                "schema_version": "1", "recording_id": "test", "artifacts": [],
+                "recording_sha256": hashlib.sha256(DEEP_JSON).hexdigest(), "recording_size": len(DEEP_JSON)}))
+            archive.writestr("recording.json", DEEP_JSON)
+    return output.getvalue()
+
+
+@pytest.mark.parametrize("member", ["manifest.json", "recording.json"])
+def test_json_nested_too_deeply_to_parse_is_an_invalid_archive(member):
+    with pytest.raises(ValueError):
+        import_bundle(deeply_nested_archive(member))
+
+
 @pytest.mark.parametrize("invalid", [b"not a zip", b"PK\\x03\\x04"])
 def test_malformed_archive_returns_validation_error(invalid):
     with pytest.raises(ValueError):

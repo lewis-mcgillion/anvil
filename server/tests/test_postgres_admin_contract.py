@@ -20,6 +20,7 @@ from anvil_server.database import project_connection
 from anvil_server.events import Event
 from anvil_server.sealing import seal
 
+from test_bundles import deeply_nested_archive
 from test_postgres_integration import PROJECT, engine, new_uuid7  # noqa: F401
 
 ORGANIZATION = "0199b167-0000-7000-8000-000000000001"
@@ -113,6 +114,23 @@ async def test_verified_import_honors_an_optional_idempotency_key(engine):
     assert await count(engine, PROJECT, """
         SELECT count(*) FROM runs WHERE project_id = :project AND id = :run
     """, run=other_run) == 0
+
+
+@pytest.mark.asyncio
+async def test_verified_import_rejects_json_nested_too_deeply_to_parse(engine):
+    app.state.engine = engine
+    headers = await project_key(engine, PROJECT, ["replay:write"])
+    url = f"/v1/projects/{PROJECT}/imports:verified"
+    runs = "SELECT count(*) FROM runs WHERE project_id = :project"
+    before = await count(engine, PROJECT, runs)
+    async with client() as http:
+        for member in ("manifest.json", "recording.json"):
+            body = {"archive_base64": base64.b64encode(deeply_nested_archive(member)).decode()}
+            response = await http.post(url, json=body, headers=headers)
+            assert response.status_code == 400, response.text
+            assert response.headers["content-type"].startswith("application/problem+json")
+            assert response.json()["code"] == "invalid_request"
+    assert await count(engine, PROJECT, runs) == before
 
 
 @pytest.mark.asyncio
