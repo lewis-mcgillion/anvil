@@ -30,7 +30,8 @@ def import_bundle(data: bytes) -> tuple[dict, dict[str, bytes]]:
         raise ValueError("Bundle too large")
     try:
         return _read_bundle(data)
-    except (zipfile.BadZipFile, zipfile.LargeZipFile, EOFError, UnicodeDecodeError, KeyError, TypeError, OverflowError) as error:
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, EOFError, UnicodeDecodeError, KeyError, TypeError, OverflowError,
+            RecursionError) as error:
         raise ValueError("Invalid archive") from error
 
 
