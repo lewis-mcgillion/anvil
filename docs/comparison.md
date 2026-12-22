@@ -299,8 +299,11 @@ original job, and the same key with a different body is a `409`.
 | `infrastructure` | `ok`/`error`/`cancelled`/`timed_out` | whether the comparison itself ran |
 
 They are independent columns rather than one derived verdict, because a reader
-needs to know *which* layer objected. A stored comparison therefore cannot
-change its mind on re-read.
+needs to know *which* layer objected. One value is derived on read: while the
+stored `infrastructure` is `ok` and the comparison's job ended `cancelled`,
+`cancelling` or `failed`, the API reports `cancelled` or `error`. That only
+moves `ok` to a final value, so a comparison cannot change its mind back on
+re-read.
 
 The row defaults are `deterministic = 'inconclusive'` and `judge = 'not_run'`:
 an unfinished or failed comparison must never read as a pass. The job's status
