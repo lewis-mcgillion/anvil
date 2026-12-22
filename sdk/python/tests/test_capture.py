@@ -1316,3 +1316,99 @@ def test_prefixed_inline_assignments_never_reach_the_wire() -> None:
             run.message("tool", "DB_PASSWORD=hunter2 access_token=abc123def")
     wire = b"".join(call[1] for call in transport.calls)
     assert b"hunter2" not in wire and b"abc123def" not in wire
+
+
+NAMED_CREDENTIAL_ASSIGNMENTS = [
+    ("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG", "wJalrXUtnFEMI"),
+    ("secret_key=abc123def", "abc123def"),
+    ("password_hash=$2b$12$xyz", "$2b$12$xyz"),
+    ("auth=abcdef123", "abcdef123"),
+]
+
+
+def _scrub_content(content: str) -> dict:
+    return RedactionPolicy(allow=("/content",)).apply("message.created", {"role": "user", "content": content})
+
+
+@pytest.mark.parametrize(("content", "value"), NAMED_CREDENTIAL_ASSIGNMENTS)
+def test_inline_assignments_to_a_name_that_continues_past_the_credential_word_are_scrubbed(content, value) -> None:
+    result = _scrub_content(f"env {content} done")
+    assert result["content"] == "env [REDACTED] done"
+    assert result["redactions"] == ["/content"]
+
+
+def test_inline_assignments_to_credential_metadata_names_are_kept() -> None:
+    content = "token_count=123456 max_tokens=256000 password_policy=strict auth_enabled: true"
+    result = _scrub_content(content)
+    assert result["content"] == content
+    assert result["redactions"] == []
+
+
+def test_an_inline_assignment_inside_a_scrubbed_value_is_scrubbed_once() -> None:
+    assert _scrub_content("auth=x:secret_key=y tail")["content"] == "[REDACTED] tail"
+
+
+def test_an_inline_credential_name_without_a_value_is_kept() -> None:
+    content = "auth= , secret_key=abc123def;token_count=3 password_hash:"
+    assert _scrub_content(content)["content"] == "auth= , [REDACTED];token_count=3 password_hash:"
+
+
+def test_a_key_holding_a_named_credential_assignment_is_dropped() -> None:
+    state = {"auth=abcdef123": 1, "token_count=3": 2}
+    result = RedactionPolicy(allow=("/state",)).apply("state.checkpoint", {"state": state})
+    assert result["state"] == {"token_count=3": 2}
+    assert result["redactions"] == ["/state"]
+
+
+def _generated_assignments():
+    """`name=value` and `name: value` strings over a vocabulary of credential words, the
+    words the server pairs with them, glued prefixes and ordinary words, in several
+    spellings. Metadata words (`count`, `policy`, `enabled`) are left out: a name ending
+    in one is the SDK's one deliberate narrowing (`_is_credential_key`)."""
+    import random
+
+    words = [
+        "auth", "authorization", "token", "tokens", "secret", "password", "passwd", "passphrase",
+        "credential", "credentials", "cookie", "apikey", "bearer", "api", "key", "private", "session",
+        "access", "signing", "encryption", "set", "mysql", "pwd", "aws", "db", "client", "hash", "id",
+        "value", "user", "oauth", "monkey", "sort", "tokenizer", "pgpassword", "githubtoken", "x2",
+    ]
+    joins = ("_", "-", ".", "")
+    spell = (str.lower, str.upper, str.title)
+    values = ("abc123def", "wJalrXUtnFEMI/K7MDENG", "$2b$12$xyz")
+    names = {s(w) for w in words for s in spell}
+    for first in words:
+        for second in words:
+            for join in joins:
+                names.update(s(first) + join + s(second) for s in spell)
+    rng = random.Random(588)
+    for _ in range(4000):
+        join = rng.choice(joins)
+        names.add(join.join(rng.choice(spell)(rng.choice(words)) for _ in range(3)))
+    for index, name in enumerate(sorted(names)):
+        yield f"{name}{('=', ': ')[index % 2]}{values[index % 3]}"
+
+
+def test_every_inline_assignment_the_server_scrubs_the_sdk_scrubs() -> None:
+    from anvil_schema.capture_policy import _redact_values
+
+    policy = RedactionPolicy(allow=("/content",))
+    scrubbed_by_server = 0
+    missed = []
+    for content in _generated_assignments():
+        if _redact_values(content) == content:
+            continue
+        scrubbed_by_server += 1
+        if policy.apply("message.created", {"role": "user", "content": content})["content"] == content:
+            missed.append(content)
+    assert scrubbed_by_server > 10_000
+    assert missed == []
+
+
+@pytest.mark.parametrize("unit", ["a", "a=", "a: ", "auth=", "auth=x ", "secret_key_", "tokens_", "-:"])
+def test_inline_assignment_scrubbing_takes_linear_time(unit) -> None:
+    from linear_time import assert_linear_time, repeated
+
+    policy = RedactionPolicy(allow=("/content",))
+    assert_linear_time(lambda text: policy.apply("message.created", {"role": "user", "content": text}),
+                       repeated("", unit, "=abcdef"))

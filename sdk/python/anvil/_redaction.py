@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Mapping
 
-from anvil_schema.capture_policy import CREDENTIAL_SUFFIXES
+from anvil_schema.capture_policy import _ASSIGNMENT_HEAD, CREDENTIAL_SUFFIXES
 
 from ._types import EventType, JSON
 
@@ -133,6 +133,28 @@ _PATTERNS = (
     r"\bsk-[A-Za-z0-9_-]+",
 )
 _MARKER = "[REDACTED]"
+# Inline assignments to any other name the key rule calls a credential
+# (`AWS_SECRET_ACCESS_KEY=`, `password_hash:`, `auth=`), so the SDK scrubs every
+# assignment the server would, except to metadata names such as `token_count=`.
+# Names are read with the server's assignment head, and a head inside a value
+# already scrubbed is skipped, so an innocent name (`env: auth=...`)
+# never hides the credential after it. It runs after the patterns, so the
+# Bearer pattern has already taken the token from `auth: Bearer ...`.
+_ASSIGNMENT_VALUE = re.compile(r"[^\s,;]+")
+
+
+def _redact_named_assignments(text: str) -> str:
+    parts: list[str] = []
+    end = 0
+    for head in _ASSIGNMENT_HEAD.finditer(text):
+        if head.start() < end or not _is_credential_key(head["name"]):
+            continue
+        value = _ASSIGNMENT_VALUE.match(text, head.end())
+        if value is None:
+            continue
+        parts += (text[end:head.start()], _MARKER)
+        end = value.end()
+    return "".join(parts) + text[end:]
 
 
 def _pointer(value: str) -> str:
@@ -177,6 +199,7 @@ class RedactionPolicy:
                 result = value
                 for pattern in patterns:
                     result = pattern.sub(_MARKER, result)
+                result = _redact_named_assignments(result)
                 if result != value:
                     redactions.add(path)
                 return result
@@ -191,7 +214,7 @@ class RedactionPolicy:
                 for key, child in value.items():
                     if not isinstance(key, str):
                         raise ValueError("capture JSON keys must be strings")
-                    if any(p.search(key) for p in patterns):
+                    if any(p.search(key) for p in patterns) or _redact_named_assignments(key) != key:
                         redactions.add(path)
                         continue
                     child_path = f"{path}/{_pointer(key)}"

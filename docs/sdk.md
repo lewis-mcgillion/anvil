@@ -116,7 +116,9 @@ last word says it describes a credential rather than holds one (`count(s)`,
 `prompt_token_count` and `cookie_banner_shown` survive.
 Built-in patterns scrub bearer credentials, inline `name=value` and
 `name: value` assignments whose name ends in `password`, `passwd`, `secret`,
-`token` or `api_key` (`DB_PASSWORD=...`, `client_secret: ...`), and `sk-` keys. Custom regular expressions also scrub metadata,
+`token` or `api_key` (`DB_PASSWORD=...`, `client_secret: ...`) or that the key
+rule above calls a credential (`AWS_SECRET_ACCESS_KEY=...`, `password_hash: ...`,
+`auth=...`, while `token_count=...` is kept), and `sk-` keys. Custom regular expressions also scrub metadata,
 values and matching object keys. This is not a universal secret detector:
 configure domain-specific patterns before opting content in. Invalid JSON,
 nonfinite captured numbers and invalid schema shapes fail explicitly.
