@@ -1263,3 +1263,56 @@ def test_deeply_nested_acknowledgement_is_a_capture_error() -> None:
     from anvil._transport import acknowledged
     with pytest.raises(CaptureError, match="invalid event batch acknowledgement"):
         acknowledged(Response(200, {}, b"[" * 60000), 1)
+
+
+def test_keys_with_a_glued_credential_word_are_scrubbed_as_the_server_does() -> None:
+    policy = RedactionPolicy(allow=("/state",))
+    state = {"PGPASSWORD": "pg-canary-1", "MYSQL_PWD": "my-canary-2", "accesstoken": "at-canary-3", "HOME": "/home/me"}
+    result = policy.apply("state.checkpoint", {"state": state})
+    assert result["state"] == {"PGPASSWORD": "[REDACTED]", "MYSQL_PWD": "[REDACTED]",
+                               "accesstoken": "[REDACTED]", "HOME": "/home/me"}
+    assert result["redactions"] == ["/state/MYSQL_PWD", "/state/PGPASSWORD", "/state/accesstoken"]
+    assert result["replay_safe"] is False
+
+
+def test_keys_that_only_contain_a_credential_word_are_kept() -> None:
+    state = {"tokenizer": "bpe", "maxtokens": 5, "secretariat": "a", "passwordless": True, "PWD": "/tmp",
+             "pgpassword_count": 2}
+    result = RedactionPolicy(allow=("/state",)).apply("state.checkpoint", {"state": state})
+    assert result["state"] == state
+    assert result["redactions"] == []
+
+
+def test_a_glued_credential_key_never_reaches_the_wire() -> None:
+    transport = RecordingTransport()
+    with client(transport, redaction=RedactionPolicy(allow=("/state",))) as sdk:
+        with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
+            run.checkpoint({"GITHUBTOKEN": "gh-canary-4"})
+    assert b"gh-canary-4" not in b"".join(call[1] for call in transport.calls)
+
+
+@pytest.mark.parametrize("content", [
+    "DB_PASSWORD=hunter2", "access_token=abc123def", "client_secret: abc123def",
+    "export GITHUB_TOKEN=abc123def", "passwd=hunter2",
+])
+def test_inline_assignments_to_a_prefixed_credential_name_are_scrubbed(content) -> None:
+    result = RedactionPolicy(allow=("/content",)).apply("message.created", {"role": "user", "content": content})
+    assert "hunter2" not in result["content"] and "abc123def" not in result["content"]
+    assert "[REDACTED]" in result["content"]
+    assert result["redactions"] == ["/content"]
+
+
+def test_inline_assignments_to_names_that_only_contain_a_credential_word_are_kept() -> None:
+    content = "tokenizer=bpe max_tokens=256 password_policy=strict"
+    result = RedactionPolicy(allow=("/content",)).apply("message.created", {"role": "user", "content": content})
+    assert result["content"] == content
+    assert result["redactions"] == []
+
+
+def test_prefixed_inline_assignments_never_reach_the_wire() -> None:
+    transport = RecordingTransport()
+    with client(transport, redaction=RedactionPolicy(allow=("/content",))) as sdk:
+        with sdk.run("agent", run_id=uuid7(), stream_id=uuid7()) as run:
+            run.message("tool", "DB_PASSWORD=hunter2 access_token=abc123def")
+    wire = b"".join(call[1] for call in transport.calls)
+    assert b"hunter2" not in wire and b"abc123def" not in wire

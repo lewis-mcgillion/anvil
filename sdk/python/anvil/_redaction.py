@@ -7,6 +7,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Mapping
 
+from anvil_schema.capture_policy import CREDENTIAL_SUFFIXES
+
 from ._types import EventType, JSON
 
 _FIELDS = {
@@ -30,9 +32,11 @@ _SENSITIVE = {
     "state", "parameters", "detail", "label",
 }
 # A key names a credential when any of its words (or adjacent word pairs) is a
-# credential word: the same rule the server applies, so the SDK never exports a
-# value the server would have to scrub. Words split on case changes and on
-# letter/digit boundaries, so `apiKey2`, `new_password1` and `token1` count.
+# credential word, or any word ends in one of the server's CREDENTIAL_SUFFIXES
+# (`PGPASSWORD`, `accesstoken`): the same rule the server applies, so the SDK
+# never exports a value the server would have to scrub. Words split on case
+# changes and on letter/digit boundaries, so `apiKey2`, `new_password1` and
+# `token1` count.
 # Matching is word-aware rather than substring-based, so `tokenizer`,
 # `secretary` and `passwordless` are kept.
 #
@@ -77,6 +81,7 @@ _UNITS = frozenset({"s", "m", "h", "d"})
 _CREDENTIAL_PAIRS = frozenset({
     ("api", "key"), ("private", "key"), ("secret", "key"), ("session", "key"),
     ("access", "key"), ("signing", "key"), ("encryption", "key"), ("set", "cookie"),
+    ("mysql", "pwd"),
 })
 _METADATA = frozenset({
     "count", "counts", "limit", "limits", "budget", "usage", "length", "size", "total",
@@ -110,7 +115,7 @@ def _singular(words: list[str], index: int) -> str:
 def _is_credential_key(key: str) -> bool:
     words = [word.lower() for word in _WORDS.findall(_WORD_BREAK.sub(" ", key))]
     words = [_singular(words, index) for index in range(len(words))]
-    named = any(word in _CREDENTIAL_WORDS for word in words) or any(
+    named = any(word in _CREDENTIAL_WORDS or word.endswith(CREDENTIAL_SUFFIXES) for word in words) or any(
         pair in _CREDENTIAL_PAIRS for pair in zip(words, words[1:])
     )
     if not named:
@@ -121,7 +126,10 @@ def _is_credential_key(key: str) -> bool:
 
 _PATTERNS = (
     r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*",
-    r"(?i)\b(?:api[_-]?key|password|secret|token)\s*[:=]\s*[^\s,;]+",
+    # A name ending in a credential word, so `DB_PASSWORD=` and `client_secret:`
+    # count while `tokenizer=` and `max_tokens=` do not. The lookbehind starts a
+    # match only where a name starts, which keeps the scan linear.
+    r"(?i)(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]*(?:api[_-]?key|password|passwd|secret|token)\s*[:=]\s*[^\s,;]+",
     r"\bsk-[A-Za-z0-9_-]+",
 )
 _MARKER = "[REDACTED]"
