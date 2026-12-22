@@ -8,6 +8,7 @@ pin the exit codes, because CI pipelines branch on them.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import pathlib
 import socket
@@ -922,19 +923,22 @@ def test_streams_output_for_a_long_stream_stays_linear(capsys, tmp_path):
 
 
 @contextlib.contextmanager
-def _serve(reply: bytes):
-    """Yield the URL of a server that reads each request, sends ``reply`` and closes."""
+def _serve(*replies: bytes):
+    """Yield the URL of a server that reads each request, sends a reply and closes.
+
+    The nth request gets the nth reply; requests past the end get the last one.
+    """
     listener = socket.create_server(("127.0.0.1", 0))
 
     def loop():
-        while True:
+        for count in itertools.count():
             try:
                 connection, _ = listener.accept()
             except OSError:
                 return
             with connection:
                 connection.recv(65536)
-                connection.sendall(reply)
+                connection.sendall(replies[min(count, len(replies) - 1)])
 
     threading.Thread(target=loop, daemon=True).start()
     try:
@@ -948,6 +952,32 @@ TRUNCATED = (
     b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
     b"Content-Length: 100\r\n\r\n{\"items\":"
 )
+# An error status whose body is cut short, by Content-Length and by chunking.
+TRUNCATED_500 = (
+    b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n"
+    b"Content-Length: 100\r\n\r\n{\"detail\":"
+)
+TRUNCATED_400 = TRUNCATED_500.replace(b"500 Internal Server Error", b"400 Bad Request")
+TRUNCATED_503_CHUNKED = (
+    b"HTTP/1.1 503 Service Unavailable\r\nTransfer-Encoding: chunked\r\n\r\n"
+    b"5\r\nhello\r\n"
+)
+
+
+def _created(body: bytes, extra: bytes = b"") -> bytes:
+    return (
+        b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\n"
+        b"Content-Length: %d\r\n" % len(body) + extra + b"\r\n" + body
+    )
+
+
+# Suite, version and suite run are created; the first poll is then dropped.
+DROPPED_POLL = (
+    _created(b'{"id": "s1"}'),
+    _created(b'{"id": "v1"}'),
+    _created(b"{}", b"Location: /v1/projects/p/suite-runs/r1\r\n"),
+    b"",
+)
 SUITE = pathlib.Path(__file__).resolve().parents[2] / "fixtures" / "suites" / "baseline.yaml"
 PROJECT = "0199b167-0000-7000-8000-000000000011"
 
@@ -959,10 +989,24 @@ PROJECT = "0199b167-0000-7000-8000-000000000011"
         pytest.param(TRUNCATED, ("playback", "verify", "--project", "p", "--run", "r"), id="playback-truncated"),
         pytest.param(b"", ("test", "run", str(SUITE), "--project", PROJECT), id="test-run-dropped"),
         pytest.param(TRUNCATED, ("test", "run", str(SUITE), "--project", PROJECT), id="test-run-truncated"),
+        pytest.param(TRUNCATED_500, ("playback", "projection", "--project", "p", "--run", "r"),
+                     id="playback-truncated-error"),
+        pytest.param(TRUNCATED_503_CHUNKED, ("playback", "projection", "--project", "p", "--run", "r"),
+                     id="playback-truncated-chunked-error"),
+        pytest.param(TRUNCATED_500, ("test", "run", str(SUITE), "--project", PROJECT),
+                     id="test-run-truncated-error"),
+        # 400 on the first POST is the suite's fault; a cut body must not hide that it was cut.
+        pytest.param(TRUNCATED_400, ("test", "run", str(SUITE), "--project", PROJECT),
+                     id="test-run-truncated-invalid"),
+        pytest.param(TRUNCATED_503_CHUNKED, ("test", "run", str(SUITE), "--project", PROJECT),
+                     id="test-run-truncated-chunked-error"),
+        pytest.param(DROPPED_POLL, ("test", "run", str(SUITE), "--project", PROJECT,
+                                    "--poll-interval", "0.05"), id="test-run-dropped-poll"),
     ],
 )
 def test_a_lost_response_is_one_api_error_line(capsys, reply, argv):
-    with _serve(reply) as api:
+    replies = reply if isinstance(reply, tuple) else (reply,)
+    with _serve(*replies) as api:
         code, _, err = run(capsys, *argv, "--api", api)
     assert code == EXIT_API
     assert err.splitlines()[-1].startswith("error: ")
