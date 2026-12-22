@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Mapping
 
-from anvil_schema.capture_policy import CREDENTIAL_SUFFIXES
+from anvil_schema.capture_policy import _ASSIGNMENT_HEAD, CREDENTIAL_SUFFIXES, _redacted_spans
 
 from ._types import EventType, JSON
 
@@ -133,6 +133,54 @@ _PATTERNS = (
     r"\bsk-[A-Za-z0-9_-]+",
 )
 _MARKER = "[REDACTED]"
+# Inline assignments to any other name the key rule calls a credential
+# (`AWS_SECRET_ACCESS_KEY=`, `password_hash:`, `auth=`), so the SDK scrubs every
+# assignment the server would, except to metadata names such as `token_count=`.
+# Names are read with the server's assignment head, and a head inside a value
+# already read is skipped, so an innocent name (`env: auth=...`) never hides the
+# credential after it.
+_ASSIGNMENT_VALUE = re.compile(r"[^\s,;]+")
+
+
+def _named_assignment_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    end = 0
+    for head in _ASSIGNMENT_HEAD.finditer(text):
+        if head.start() < end or not _is_credential_key(head["name"]):
+            continue
+        value = _ASSIGNMENT_VALUE.match(text, head.end())
+        if value is None:
+            continue
+        spans.append((head.start(), value.end()))
+        end = value.end()
+    return spans
+
+
+def _scrub_text(text: str, patterns: tuple[re.Pattern[str], ...]) -> str:
+    """`text` with every slice a rule matches replaced by the marker.
+
+    Every rule reads `text` as it is: the built-in and custom patterns, the
+    named assignments and, once any of those matches, the server's own value
+    scrub (`_redacted_spans`). The union of their slices is replaced once, so a
+    custom pattern removes all it matches, and no rule can cut a credential's
+    name from its value (`Authorization: Basic <b64>`) and leave the server
+    unable to find it. A string no SDK rule matches is sent as it is, so
+    `token_count=123456` stays.
+    """
+    spans = [match.span() for pattern in patterns for match in pattern.finditer(text)
+             if match.end() > match.start()]
+    spans += _named_assignment_spans(text)
+    if not spans:
+        return text
+    parts: list[str] = []
+    position = 0
+    for start, end in sorted(spans + _redacted_spans(text)):
+        if start > position:
+            parts += (text[position:start], _MARKER)
+        elif not parts:
+            parts.append(_MARKER)
+        position = max(position, end)
+    return "".join(parts) + text[position:]
 
 
 def _pointer(value: str) -> str:
@@ -174,9 +222,7 @@ class RedactionPolicy:
                 redactions.add(path)
                 return _MARKER
             if isinstance(value, str):
-                result = value
-                for pattern in patterns:
-                    result = pattern.sub(_MARKER, result)
+                result = _scrub_text(value, patterns)
                 if result != value:
                     redactions.add(path)
                 return result
@@ -191,7 +237,7 @@ class RedactionPolicy:
                 for key, child in value.items():
                     if not isinstance(key, str):
                         raise ValueError("capture JSON keys must be strings")
-                    if any(p.search(key) for p in patterns):
+                    if any(p.search(key) for p in patterns) or _named_assignment_spans(key):
                         redactions.add(path)
                         continue
                     child_path = f"{path}/{_pointer(key)}"

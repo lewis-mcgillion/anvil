@@ -251,3 +251,18 @@ def test_the_transport_sends_no_other_delivery_after_a_project(delivery) -> None
     with pytest.raises(ValueError, match="only capture"):
         transport.post(f"/runs/{uuid7()}/events:batch?project_id={uuid7()}&delivery={delivery}",
                        b"{}", uuid7(), 1)
+
+
+def test_named_credential_assignments_never_reach_the_request_body(capture_server) -> None:
+    from anvil import RedactionPolicy
+    from test_capture import NAMED_CREDENTIAL_ASSIGNMENTS
+
+    endpoint, calls, _, _ = capture_server
+    with AnvilClient(endpoint, "test-capture-key", project_id=uuid7(),
+                     redaction=RedactionPolicy(allow=("/content",))) as sdk:
+        with sdk.run("agent") as run:
+            run.message("tool", " ".join(content for content, _ in NAMED_CREDENTIAL_ASSIGNMENTS))
+    bodies = json.dumps([body for _, _, body in calls])
+    assert "[REDACTED]" in bodies
+    for _, value in NAMED_CREDENTIAL_ASSIGNMENTS:
+        assert value not in bodies

@@ -1208,21 +1208,23 @@ def _map_spans(spans: list[tuple[int, int]], edits: list[_Edit]) -> list[tuple[i
 
 
 def _replace_spans(value: str, spans: list[tuple[int, int]]) -> str:
+    return _apply_edits(value, _replace_span_edits(value, spans))
+
+
+def _replace_span_edits(value: str, spans: list[tuple[int, int]]) -> list[_Edit]:
     """Replace each span with the marker, or with nothing when a marker is
     already right before or after it."""
-    parts: list[str] = []
-    position = 0
-    for start, end in spans:
-        parts.append(value[position:start])
-        if not (value.endswith(MARKER, 0, start) or value.startswith(MARKER, end)):
-            parts.append(MARKER)
-        position = end
-    parts.append(value[position:])
-    return "".join(parts)
+    return [(start, end, "" if value.endswith(MARKER, 0, start) or value.startswith(MARKER, end)
+             else MARKER) for start, end in spans]
 
 
 def _redact_doubled_quote_hidden_assignments(value: str,
                                              heads: list[int] | None = None) -> str:
+    return _apply_edits(value, _doubled_quote_hidden_assignment_edits(value, heads))
+
+
+def _doubled_quote_hidden_assignment_edits(value: str,
+                                           heads: list[int] | None = None) -> list[_Edit]:
     """`_hidden_assignment_edits` with the second stage's reading: a
     single-quoted value read with `''` as an escape (`_SINGLE_QUOTED`).
 
@@ -1239,7 +1241,7 @@ def _redact_doubled_quote_hidden_assignments(value: str,
     (`_encoded_name`), and a credential name with a quote after it, unless
     the third stage reads its value the same way (`_read_the_same_strictly`).
     """
-    parts: list[str] = []
+    edits: list[_Edit] = []
     position = search_from = written = 0
     for head in _credential_heads(value):
         if head.start() < search_from:
@@ -1261,26 +1263,26 @@ def _redact_doubled_quote_hidden_assignments(value: str,
             replacement, end = MARKER, bare_end
         else:
             continue
-        parts.append(value[position:head.end()])
-        parts.append(replacement)
+        edits.append((head.end(), end, replacement))
         written += head.end() - position + len(replacement)
         position = search_from = end
-    if not parts:
-        return value
-    parts.append(value[position:])
-    return "".join(parts)
+    return edits
 
 
-def _redact_doubled_quotes(value: str, heads: list[int] | None = None) -> str:
+def _redact_doubled_quotes(value: str, heads: list[int] | None = None,
+                           steps: list[list[_Edit]] | None = None) -> str:
     """The second stage of `_redact_values`, over the first stage's output.
 
     Both assignment readings start their value with a `'`, so text without
-    one skips them. `heads` is passed to the last scan.
+    one skips them. `heads` is passed to the last scan, and `steps` to
+    `_edited`.
     """
     if "'" in value:
-        value = _DOUBLED_QUOTE_REPR_ASSIGNMENT.sub(_redact_doubled_quote_repr_value, value)
-        value = _DOUBLED_QUOTE_ASSIGNMENT.sub(_redact_doubled_quote_value, value)
-    return _redact_doubled_quote_hidden_assignments(value, heads)
+        value = _edited(value, _sub_edits(
+            _DOUBLED_QUOTE_REPR_ASSIGNMENT, _redact_doubled_quote_repr_value, value), steps)
+        value = _edited(value, _sub_edits(
+            _DOUBLED_QUOTE_ASSIGNMENT, _redact_doubled_quote_value, value), steps)
+    return _edited(value, _doubled_quote_hidden_assignment_edits(value, heads), steps)
 
 
 # The third stage of `_redact_values` (#496). Like the second, it runs over
@@ -1425,12 +1427,16 @@ _REPR_HEAD = re.compile(rf"'(?P<name>{_NAME})'\s{{0,16}}:\s{{0,16}}(?=\")")
 
 
 def _redact_strict_repr_values(value: str) -> str:
+    return _apply_edits(value, _strict_repr_value_edits(value))
+
+
+def _strict_repr_value_edits(value: str) -> list[_Edit]:
     """The strict reading of every credential's double-quoted value in a dict
     repr (`_REPR_HEAD`), so `{'password': "abc\\"defghij"}` loses its whole
     value. Each name is tried once, and a value that is read is consumed with
     it, so the scan stays linear."""
-    parts: list[str] = []
-    position = search_from = 0
+    edits: list[_Edit] = []
+    search_from = 0
     while (head := _REPR_HEAD.search(value, search_from)) is not None:
         search_from = head.end()
         if not _is_credential_name(head["name"]):
@@ -1441,16 +1447,15 @@ def _redact_strict_repr_values(value: str) -> str:
         search_from = end
         if replacement is None:
             continue
-        parts.append(value[position:head.end()])
-        parts.append(replacement)
-        position = end
-    if not parts:
-        return value
-    parts.append(value[position:])
-    return "".join(parts)
+        edits.append((head.end(), end, replacement))
+    return edits
 
 
 def _redact_strict_quotes(value: str, starts: list[int] | None = None) -> str:
+    return _apply_edits(value, _strict_quote_edits(value, starts))
+
+
+def _strict_quote_edits(value: str, starts: list[int] | None = None) -> list[_Edit]:
     """The third stage's reading of credential values, over the second
     stage's output. `starts` are where the second stage found the names
     (`_redact_doubled_quote_hidden_assignments`); without them they are
@@ -1461,8 +1466,8 @@ def _redact_strict_quotes(value: str, starts: list[int] | None = None) -> str:
     after a name glued to an encoded break: the second stage read the bare
     value after every other credential name the same way already.
     """
-    parts: list[str] = []
-    position = search_from = 0
+    edits: list[_Edit] = []
+    search_from = 0
     for head in _strict_heads(value, starts):
         if head.start() < search_from:
             continue
@@ -1479,13 +1484,9 @@ def _redact_strict_quotes(value: str, starts: list[int] | None = None) -> str:
             replacement, end = MARKER, bare_end
         else:
             continue
-        parts.append(value[position:head.end()])
-        parts.append(replacement)
-        position = search_from = end
-    if not parts:
-        return value
-    parts.append(value[position:])
-    return "".join(parts)
+        edits.append((head.end(), end, replacement))
+        search_from = end
+    return edits
 
 
 # Every credential name (`is_credential_key`) holds one of
@@ -1628,7 +1629,7 @@ def _prefixed_literal_span(value: str, separator: int) -> tuple[int, int, bool] 
     return start, end, quoted
 
 
-def _redact_prefixed_literals(value: str) -> str:
+def _redact_prefixed_literals(value: str, steps: list[list[_Edit]] | None = None) -> str:
     """The reading of prefixed string literals (#524), for the last part of
     the third stage. A `Basic` credential after an Authorization name loses
     its base64 and keeps its scheme. Then each credential's prefixed value is
@@ -1641,10 +1642,10 @@ def _redact_prefixed_literals(value: str) -> str:
     """
     lowered = value.lower()
     if "author" in lowered and "zat" in lowered:
-        value = _PREFIXED_BASIC_AUTHORIZATION.sub(
-            lambda match: f"{match['prefix']}{MARKER}", value)
-    parts: list[str] = []
-    position = search_from = 0
+        value = _edited(value, _sub_edits(
+            _PREFIXED_BASIC_AUTHORIZATION, lambda match: f"{match['prefix']}{MARKER}", value), steps)
+    edits: list[_Edit] = []
+    search_from = 0
     for head in _PREFIXED_LITERAL.finditer(value):
         if head.start() < search_from:
             continue
@@ -1660,16 +1661,12 @@ def _redact_prefixed_literals(value: str) -> str:
         search_from = end
         if replacement is None:
             continue
-        parts.append(value[position:head.end()])
-        parts.append(replacement)
-        position = end
-    if not parts:
-        return value
-    parts.append(value[position:])
-    return "".join(parts)
+        edits.append((head.end(), end, replacement))
+    return _edited(value, edits, steps)
 
 
-def _third_stage(value: str, may_match: bool, heads: list[int] | None = None) -> str:
+def _third_stage(value: str, may_match: bool, heads: list[int] | None = None,
+                 steps: list[list[_Edit]] | None = None) -> str:
     """The third stage of `_redact_values` (#496), over the second stage's
     output: the strict reading of credential values (`_redact_strict_quotes`),
     at the names the second stage found (`heads`) when it ran, then the curl
@@ -1698,26 +1695,94 @@ def _third_stage(value: str, may_match: bool, heads: list[int] | None = None) ->
     """
     if (may_match and (heads is None or heads)
             and ("'" in value or '"' in value or "\\" in value or "\x1b" in value)):
-        value = _redact_strict_quotes(value, heads)
+        value = _edited(value, _strict_quote_edits(value, heads), steps)
     if ":" in value and _may_hold_late_curl(value):
-        value = _apply_edits(value, _late_curl_edits(value))
+        value = _edited(value, _late_curl_edits(value), steps)
     if ":" in value and _may_hold_flow_list(value):
-        value = _apply_edits(value, _flow_list_edits(value))
+        value = _edited(value, _flow_list_edits(value), steps)
     if may_match and "'" in value and '"' in value:
-        value = _redact_strict_repr_values(value)
+        value = _edited(value, _strict_repr_value_edits(value), steps)
     if (may_match and ("'" in value or '"' in value)
             and _PREFIXED_LITERAL.search(value) is not None):
-        value = _redact_prefixed_literals(value)
+        value = _redact_prefixed_literals(value, steps)
     if may_match and '\\"' in value:
-        value = _apply_edits(value, _escaped_prefixed_edits(value))
+        value = _edited(value, _escaped_prefixed_edits(value), steps)
     if "://" in value and "@" in value:
-        value = _URL_PASSWORD_TO_THE_LAST_AT.sub(lambda match: f"{match['prefix']}{MARKER}@", value)
-        value = _URL_PASSWORD_HOLDING_A_SLASH.sub(lambda match: f"{match['prefix']}{MARKER}@", value)
+        for pattern in (_URL_PASSWORD_TO_THE_LAST_AT, _URL_PASSWORD_HOLDING_A_SLASH):
+            value = _edited(value, _sub_edits(
+                pattern, lambda match: f"{match['prefix']}{MARKER}@", value), steps)
     return value
 
 
 def _redact_values(value: str) -> str:
-    """Replace every credential the policy finds in a string.
+    """Replace every credential the policy finds in a string (`_redact`)."""
+    return _redact(value, None)
+
+
+def _redacted_spans(value: str) -> list[tuple[int, int]]:
+    """The slices of `value` that `_redact_values` replaces, as (start, end)
+    pairs in order, apart and not touching. Every character outside them is
+    in its output, in order, and every one inside them was replaced. A caller
+    that replaces these slices and more of `value` keeps nothing the policy
+    removes, whatever its own rules cut."""
+    steps: list[list[_Edit]] = []
+    _redact(value, steps)
+    origins = list(range(len(value)))
+    for edits in steps:
+        moved: list[int] = []
+        position = 0
+        for start, end, replacement in edits:
+            moved += origins[position:start]
+            moved += [-1] * len(replacement)
+            position = end
+        moved += origins[position:]
+        origins = moved
+    spans: list[tuple[int, int]] = []
+    kept_to = 0
+    for origin in origins:
+        if origin > kept_to:
+            spans.append((kept_to, origin))
+        if origin >= 0:
+            kept_to = origin + 1
+    if kept_to < len(value):
+        spans.append((kept_to, len(value)))
+    return spans
+
+
+def _edited(value: str, edits: list[_Edit], steps: list[list[_Edit]] | None) -> str:
+    """`value` with `edits` applied, noted in `steps` when it is given."""
+    if steps is not None and edits:
+        steps.append([_kept_ends(value, edit) for edit in edits])
+    return _apply_edits(value, edits)
+
+
+def _kept_ends(value: str, edit: _Edit) -> _Edit:
+    """`edit` without the text its slice and its replacement begin and end
+    with (the name, separator and quotes a rule keeps), but never without
+    part of the marker: text the marker takes the place of is not kept
+    because it reads the same (`DB_PASSWORD:ACTED]` becomes
+    `DB_PASSWORD:[REDACTED]`). An edit that writes no marker is kept whole,
+    and one that writes what was there already is no edit."""
+    start, end, replacement = edit
+    text = value[start:end]
+    marker = replacement.find(MARKER)
+    if text == replacement:
+        return start, start, ""
+    if marker < 0:
+        return edit
+    prefix = 0
+    while prefix < min(marker, len(text)) and text[prefix] == replacement[prefix]:
+        prefix += 1
+    after = len(replacement) - marker - len(MARKER)
+    suffix = 0
+    while suffix < min(after, len(text) - prefix) and text[-1 - suffix] == replacement[-1 - suffix]:
+        suffix += 1
+    return start + prefix, end - suffix, replacement[prefix:len(replacement) - suffix]
+
+
+def _redact(value: str, steps: list[list[_Edit]] | None) -> str:
+    """Replace every credential the policy finds in a string. Each edit is
+    noted in `steps` when it is given (`_redacted_spans`).
 
     Stage 0 finds the quoted values nested in a credential's value in the
     input (`_nested_value_spans`) and replaces nothing. Stage 1
@@ -1764,13 +1829,13 @@ def _redact_values(value: str) -> str:
             edits = rule(value)
             if edits:
                 spans = _map_spans(spans, _narrowed(value, edits))
-                value = _apply_edits(value, edits)
+                value = _edited(value, edits, steps)
                 lowered = value.lower()
-        value = _replace_spans(value, spans)
+        value = _edited(value, _replace_span_edits(value, spans), steps)
     else:
-        for gate, text_rule in zip(_FIRST_STAGE_GATES, _FIRST_STAGE_TEXT):
+        for gate, rule, text_rule in zip(_FIRST_STAGE_GATES, _FIRST_STAGE, _FIRST_STAGE_TEXT):
             if gate(value, lowered):
-                changed = text_rule(value)
+                changed = text_rule(value) if steps is None else _edited(value, rule(value), steps)
                 if changed != value:
                     value, lowered = changed, changed.lower()
         heads = [] if may_match else None
@@ -1779,13 +1844,13 @@ def _redact_values(value: str) -> str:
         second_stage = bool(edits) or "'" in value
         if edits:
             heads = None
-            value = _apply_edits(value, edits)
+            value = _edited(value, edits, steps)
     if value != original:
         may_match = _may_hold_credential_assignment(value)
     if may_match and second_stage:
         heads = []
-        value = _redact_doubled_quotes(value, heads)
-    return _third_stage(value, may_match, heads)
+        value = _redact_doubled_quotes(value, heads, steps)
+    return _third_stage(value, may_match, heads, steps)
 
 
 def _is_credential_header(value: dict) -> bool:
