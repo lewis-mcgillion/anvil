@@ -358,7 +358,7 @@ class TestApiSource:
         def explode(*_args, **_kwargs):
             raise urllib.error.URLError("connection refused")
 
-        monkeypatch.setattr(cli.urllib.request, "urlopen", explode)
+        monkeypatch.setattr(cli, "_open", explode)
         code, _, err = run(
             capsys,
             "playback",
@@ -382,7 +382,7 @@ class TestApiSource:
                 "https://anvil.invalid", 403, "Forbidden", {}, io.BytesIO(b"denied")
             )
 
-        monkeypatch.setattr(cli.urllib.request, "urlopen", explode)
+        monkeypatch.setattr(cli, "_open", explode)
         code, _, err = run(
             capsys,
             "playback",
@@ -418,7 +418,7 @@ class TestApiSource:
             seen["auth"] = request.get_header("Authorization")
             return Response()
 
-        monkeypatch.setattr(cli.urllib.request, "urlopen", capture)
+        monkeypatch.setattr(cli, "_open", capture)
         code, _, _ = run(
             capsys,
             "playback",
@@ -457,7 +457,7 @@ class TestApiSource:
             return Response()
 
         monkeypatch.setenv("ANVIL_TOKEN", "from-env")
-        monkeypatch.setattr(cli.urllib.request, "urlopen", capture)
+        monkeypatch.setattr(cli, "_open", capture)
         code, _, _ = run(
             capsys,
             "playback",
@@ -484,7 +484,7 @@ class TestApiSource:
                 return False
 
         monkeypatch.setattr(
-            cli.urllib.request, "urlopen", lambda *a, **k: Response()
+            cli, "_open", lambda *a, **k: Response()
         )
         code, out, err = run(
             capsys,
@@ -616,7 +616,7 @@ class TestApiPagination:
             calls.append(request.full_url)
             return Response(pages[len(calls) - 1])
 
-        monkeypatch.setattr(cli.urllib.request, "urlopen", fake)
+        monkeypatch.setattr(cli, "_open", fake)
         return calls
 
     def test_every_page_is_followed(self, capsys, monkeypatch):
@@ -915,3 +915,106 @@ def test_streams_output_for_a_long_stream_stays_linear(capsys, tmp_path):
     code, out, _ = run(capsys, "playback", "streams", "--recording", str(path), "--transcript")
     assert code == 0
     assert out.startswith("abcdef" * 10_000)
+
+
+class TestRedirects:
+    """The bearer token must never reach an origin other than the --api URL."""
+
+    @pytest.fixture
+    def servers(self):
+        import http.server
+        import threading
+
+        recorded = []
+        routes = {}
+
+        class Recorder(http.server.BaseHTTPRequestHandler):
+            def handle_one(self):
+                recorded.append((self.command, self.path, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"items": [], "next_cursor": null}')
+
+            do_GET = do_POST = handle_one
+
+            def log_message(self, *_args):
+                pass
+
+        class Origin(http.server.BaseHTTPRequestHandler):
+            def handle_one(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                status, headers, body = routes[self.command](self)
+                self.send_response(status)
+                for name, value in headers:
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = handle_one
+
+            def log_message(self, *_args):
+                pass
+
+        a = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin)
+        b = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Recorder)
+        for server in (a, b):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield {
+                "a": f"http://127.0.0.1:{a.server_address[1]}",
+                "b": f"http://localhost:{b.server_address[1]}",
+                "routes": routes,
+                "recorded": recorded,
+            }
+        finally:
+            for server in (a, b):
+                server.shutdown()
+                server.server_close()
+
+    def test_a_cross_origin_redirect_on_get_is_refused(self, capsys, monkeypatch, servers):
+        servers["routes"]["GET"] = lambda h: (302, [("Location", servers["b"] + h.path)], b"")
+        monkeypatch.setenv("ANVIL_TOKEN", "anv_test")
+        code, _, err = run(
+            capsys, "playback", "verify", "--api", servers["a"], "--project", "p", "--run", "r"
+        )
+        assert [auth for *_, auth in servers["recorded"] if auth] == []
+        assert code == EXIT_API
+        assert err.startswith("error: ")
+        assert len(err.strip().splitlines()) == 1
+
+    def test_a_cross_origin_redirect_on_test_run_is_refused(self, capsys, monkeypatch, servers):
+        servers["routes"]["POST"] = lambda h: (303, [("Location", servers["b"] + "/x")], b"")
+        monkeypatch.setenv("ANVIL_TOKEN", "anv_test")
+        suite = pathlib.Path(__file__).resolve().parents[2] / "fixtures" / "suites" / "baseline.yaml"
+        code, _, err = run(
+            capsys, "test", "run", str(suite), "--api", servers["a"],
+            "--project", "0199b167-0000-7000-8000-000000000011",
+        )
+        assert [auth for *_, auth in servers["recorded"] if auth] == []
+        assert code == EXIT_API
+        assert err.startswith("error: ")
+
+    def test_a_same_origin_redirect_is_followed_with_the_token(
+        self, capsys, monkeypatch, servers
+    ):
+        seen = []
+        events = "/v1/projects/p/runs/r/events?limit=500"
+
+        def route(handler):
+            seen.append((handler.path, handler.headers.get("Authorization")))
+            if handler.path == events:
+                return 302, [("Location", "/moved" + events)], b""
+            return 200, [("Content-Type", "application/json")], b'{"items": [], "next_cursor": null}'
+
+        servers["routes"]["GET"] = route
+        monkeypatch.setenv("ANVIL_TOKEN", "anv_test")
+        code, out, _ = run(
+            capsys, "playback", "verify", "--api", servers["a"], "--project", "p", "--run", "r"
+        )
+        assert code == 0
+        assert json.loads(out)["projection_hash"] == (
+            "5bf74a27d5520ce83d4c3466c52ae01fd0b3a7e74123044f230c4b25baec7ea2"
+        )
+        assert ("/moved" + events, "Bearer anv_test") in seen
