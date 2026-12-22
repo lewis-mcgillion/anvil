@@ -1249,7 +1249,7 @@ paths:
               $ref: '#/components/schemas/DeletionRequest'
       responses:
         '202':
-          $ref: '#/components/responses/AcceptedJob'
+          $ref: '#/components/responses/AcceptedDeletion'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1666,6 +1666,19 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/JobAccepted'
+    AcceptedDeletion:
+      description: |
+        Deletion accepted as an asynchronous job. Poll `job_url` for the job,
+        or `GET /deletions/{deletion_id}` for the deletion and its audit event.
+      headers:
+        Location:
+          description: URL of the deletion job.
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/DeletionAccepted'
 
   schemas:
     Uuid:
@@ -1762,6 +1775,20 @@ components:
           description: Project-scoped URL for polling the job status.
         status:
           $ref: '#/components/schemas/JobStatus'
+    DeletionAccepted:
+      type: object
+      additionalProperties: false
+      required: [job_id, job_url, status, deletion_id]
+      properties:
+        job_id:
+          $ref: '#/components/schemas/Uuid'
+        job_url:
+          type: string
+          description: Project-scoped URL for polling the job status.
+        status:
+          $ref: '#/components/schemas/JobStatus'
+        deletion_id:
+          $ref: '#/components/schemas/Uuid'
 
     Project:
       type: object
@@ -2837,7 +2864,10 @@ components:
         status:
           $ref: '#/components/schemas/JobStatus'
         audit_event_id:
-          $ref: '#/components/schemas/Uuid'
+          allOf:
+            - $ref: '#/components/schemas/Uuid'
+          nullable: true
+          description: The deletion's audit event; null until the deletion has run.
         created_at:
           type: string
           format: date-time

@@ -48,6 +48,11 @@ Identifiers, counts and a reason. Nothing else.
   `size_bytes`, recording manifest JSON octets, and non-null archive export
   content octets. Rows without one of these byte-bearing fields contribute
   zero.
+- A row holds at most 1000 `root_ids` and 1000 `resource_ids`. A deletion
+  that destroys more than 1000 resources writes one `delete` row per 1000,
+  all in its transaction and all naming the deletion target in `root_ids`.
+  The first row carries the deletion's `bytes`, the rest carry `0`, and the
+  deletion request's `audit_event_id` points at the first.
 
 The audit trail is the record of who touched the evidence; it must not become
 a second, longer-lived copy of it. `AuditError` messages name the rule that
