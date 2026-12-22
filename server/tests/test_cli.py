@@ -948,7 +948,11 @@ def _serve(*replies: bytes):
     try:
         yield "http://127.0.0.1:%d" % listener.getsockname()[1]
     finally:
-        listener.shutdown(socket.SHUT_RDWR)
+        # Linux keeps a listener that a thread is blocked accepting on open
+        # until it is shut down; macOS and Windows refuse to shut down a
+        # socket that is not connected, and close it on close() alone.
+        with contextlib.suppress(OSError):
+            listener.shutdown(socket.SHUT_RDWR)
         listener.close()
 
 
