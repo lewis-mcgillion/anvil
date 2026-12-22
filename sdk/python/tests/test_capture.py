@@ -1412,3 +1412,81 @@ def test_inline_assignment_scrubbing_takes_linear_time(unit) -> None:
     policy = RedactionPolicy(allow=("/content",))
     assert_linear_time(lambda text: policy.apply("message.created", {"role": "user", "content": text}),
                        repeated("", unit, "=abcdef"))
+
+
+# Each value is made of secret words found nowhere else in the strings below, so a
+# secret word left in the server's output is one the server failed to scrub.
+SECRET_WORDS = ("Qx7hzW", "Kp4vnR", "Ty9mbL", "Jc2wsD", "Vb5rqN")
+PAIR_VALUES = (
+    "Qx7hzW1Kp4vnR",
+    '"Qx7hzW Kp4vnR Ty9mbL"',
+    "'Qx7hzW Kp4vnR Ty9mbL'",
+    '"Qx7hzW Kp4vnR"',
+    "Basic UXg3aHpXOkty",
+    "Basic Qx7hzWKp4vnR==",
+    "Token Qx7hzWKp4vnR",
+    "Qx7hzWKp4vnR, Ty9mbLJc2wsD",
+    '"Qx7hzW",Vb5rqN=Ty9mbLJc2wsD',
+)
+PAIR_NAMES = (
+    "Authorization", "Proxy-Authorization", "AUTHORIZATION", "auth", "password_hash", "secret_key",
+    "AWS_SECRET_ACCESS_KEY", "client_secret", "DB_PASSWORD", "access_token", "api_key", "apiKey",
+    "private_key", "Set-Cookie", "credentials", "x_auth_header", "authToken", "passphrase",
+    "token_count", "password_policy", "max_tokens", "auth_enabled", "tokenizer", "user", "env",
+)
+PAIR_PATTERNS = ((), (r"(?i)password",), (r"auth",), (r"SECRET_ACC",), (r"_",), (r"=",))
+
+
+def _pair_strings():
+    for name in PAIR_NAMES:
+        for value in PAIR_VALUES:
+            for separator in ("=", ": ", " = "):
+                for context in ("{}", "log {} end", "env: {}", "x.sk-{}"):
+                    yield context.format(f"{name}{separator}{value}")
+
+
+def _left_by_the_pair(content: str, patterns: tuple[str, ...]) -> list[str]:
+    """The secret words the server alone scrubs from `content` that survive the SDK
+    and then the server."""
+    from anvil_schema.capture_policy import _redact_values
+
+    sent = RedactionPolicy(allow=("/content",), patterns=patterns).apply(
+        "message.created", {"role": "user", "content": content})["content"]
+    alone, stored = _redact_values(content), _redact_values(sent)
+    return [word for word in SECRET_WORDS if word in content and word not in alone and word in stored]
+
+
+def test_the_server_never_stores_from_the_sdk_what_it_would_scrub_on_its_own() -> None:
+    from anvil_schema.capture_policy import _redact_values
+
+    checked = 0
+    leaks = []
+    for content in _pair_strings():
+        if _redact_values(content) == content:
+            continue
+        for patterns in PAIR_PATTERNS:
+            checked += 1
+            if left := _left_by_the_pair(content, patterns):
+                leaks.append((content, patterns, left))
+    assert checked > 9_000
+    assert leaks == []
+
+
+@pytest.mark.parametrize(("content", "patterns", "secret"), [
+    ("Authorization: Basic dXNlcjpwYXNz", (), ["dXNlcjpwYXNz"]),
+    ("Proxy-Authorization: Basic dXNlcjpwYXNz", (), ["dXNlcjpwYXNz"]),
+    ('password_hash="correct horse battery staple"', (), ["correct", "horse", "battery", "staple"]),
+    ("secret_key: 'abc def ghi'", (), ["abc", "def", "ghi"]),
+    ('client_secret="correct horse battery staple"', (), ["correct", "horse", "battery", "staple"]),
+    ("password_hash=$2b$12$xyzxyz", (r"(?i)password",), ["xyzxyz"]),
+    ("auth=abcdef123", (r"auth",), ["abcdef123"]),
+    ("x.sk-secret_key=abcdef123", (), ["abcdef123"]),
+])
+def test_the_sdk_sends_no_credential_the_server_would_scrub(content, patterns, secret) -> None:
+    from anvil_schema.capture_policy import _redact_values
+
+    assert [word for word in secret if word in _redact_values(content)] == []
+    result = RedactionPolicy(allow=("/content",), patterns=patterns).apply(
+        "message.created", {"role": "user", "content": content})
+    assert [word for word in secret if word in result["content"]] == []
+    assert result["redactions"] == ["/content"]

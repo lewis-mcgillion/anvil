@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Mapping
 
-from anvil_schema.capture_policy import _ASSIGNMENT_HEAD, CREDENTIAL_SUFFIXES
+from anvil_schema.capture_policy import _ASSIGNMENT_HEAD, CREDENTIAL_SUFFIXES, _redact_values
 
 from ._types import EventType, JSON
 
@@ -157,6 +157,27 @@ def _redact_named_assignments(text: str) -> str:
     return "".join(parts) + text[end:]
 
 
+def _scrub_text(text: str, patterns: tuple[re.Pattern[str], ...]) -> str:
+    """`text` with every pattern and named assignment replaced.
+
+    A rule here can cut a credential's name from its value (`Authorization: Basic
+    <b64>` loses `Authorization: Basic`, a quoted value loses its first word), or a
+    custom pattern can take part of the name. The server keys on that name, so it
+    would then store the value it scrubs today. A string the SDK changes therefore
+    gets the server's own value scrub first: every rule after it only replaces more
+    text, so nothing the server would scrub reaches it. A string the SDK keeps is
+    sent as it is, so `token_count=123456` stays.
+    """
+    def scrubbed(value: str) -> str:
+        for pattern in patterns:
+            value = pattern.sub(_MARKER, value)
+        return _redact_named_assignments(value)
+
+    if scrubbed(text) == text:
+        return text
+    return scrubbed(_redact_values(text))
+
+
 def _pointer(value: str) -> str:
     return value.replace("~", "~0").replace("/", "~1")
 
@@ -196,10 +217,7 @@ class RedactionPolicy:
                 redactions.add(path)
                 return _MARKER
             if isinstance(value, str):
-                result = value
-                for pattern in patterns:
-                    result = pattern.sub(_MARKER, result)
-                result = _redact_named_assignments(result)
+                result = _scrub_text(value, patterns)
                 if result != value:
                     redactions.add(path)
                 return result
