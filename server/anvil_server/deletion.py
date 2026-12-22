@@ -172,12 +172,18 @@ async def run_deletion(engine, project_id: UUID, job_id: UUID, lease_token: UUID
                 graph = await plan(connection, project_id,
                                    request["target_kind"], request["target_id"])
                 await _destroy(connection, project_id, graph)
-                audit_id = await audit.record(
+                # An audit row holds at most MAX_IDS identifiers, so a large
+                # graph is recorded across several rows. The first carries the
+                # bytes and is the one the request links to.
+                destroyed = (graph["runs"] + graph["recordings"] + graph["comparisons"]
+                             + graph["suites"])
+                audit_ids = [await audit.record(
                     connection, project_id, kind="delete", reason=request["reason"],
                     root_ids=[request["target_id"]],
-                    resource_ids=(graph["runs"] + graph["recordings"] + graph["comparisons"]
-                                  + graph["suites"]),
-                    size_bytes=graph["bytes"])
+                    resource_ids=destroyed[start:start + audit.MAX_IDS],
+                    size_bytes=graph["bytes"] if start == 0 else 0)
+                    for start in range(0, len(destroyed), audit.MAX_IDS)]
+                audit_id = audit_ids[0]
                 await connection.execute(text("""
                     UPDATE deletion_requests SET audit_event_id = :audit
                     WHERE project_id = :project AND id = :id
