@@ -7,10 +7,14 @@ pin the exit codes, because CI pipelines branch on them.
 
 from __future__ import annotations
 
+import contextlib
 import email.message
 import io
+import itertools
 import json
 import pathlib
+import socket
+import threading
 import urllib.error
 import urllib.request
 
@@ -921,6 +925,160 @@ def test_streams_output_for_a_long_stream_stays_linear(capsys, tmp_path):
     assert out.startswith("abcdef" * 10_000)
 
 
+
+def _read_request(connection) -> bytes:
+    """Read one whole request: the headers, then Content-Length bytes of body.
+
+    Closing with part of a request unread makes the kernel reset the
+    connection, and Windows then drops a reply the client has not read yet.
+    """
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = connection.recv(65536)
+        if not chunk:
+            return data
+        data += chunk
+    head, _, body = data.partition(b"\r\n\r\n")
+    length = 0
+    for line in head.split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"content-length":
+            length = int(value.strip())
+    while len(body) < length:
+        chunk = connection.recv(65536)
+        if not chunk:
+            break
+        body += chunk
+    return head + b"\r\n\r\n" + body
+
+
+def test_the_lost_response_server_reads_a_whole_post_before_replying():
+    # http.client sends a POST's headers and body separately; a server that
+    # stopped after the first recv would close with the body unread.
+    left, right = socket.socketpair()
+    with left, right:
+        body = b"x" * 70_000
+        sender = threading.Thread(target=lambda: (
+            left.sendall(b"POST /v1/x HTTP/1.1\r\nHost: h\r\nContent-Length: 70000\r\n\r\n"),
+            left.sendall(body)))
+        sender.start()
+        request = _read_request(right)
+        sender.join()
+    assert request.endswith(b"\r\n\r\n" + body)
+
+
+@contextlib.contextmanager
+def _serve(*replies: bytes):
+    """Yield the URL of a server that reads each request, sends a reply and closes.
+
+    The nth request gets the nth reply; requests past the end get the last one.
+    """
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def loop():
+        for count in itertools.count():
+            try:
+                connection, _ = listener.accept()
+            except OSError:
+                return
+            with connection:
+                _read_request(connection)
+                connection.sendall(replies[min(count, len(replies) - 1)])
+
+    threading.Thread(target=loop, daemon=True).start()
+    try:
+        yield "http://127.0.0.1:%d" % listener.getsockname()[1]
+    finally:
+        # Linux keeps a listener that a thread is blocked accepting on open
+        # until it is shut down; macOS and Windows refuse to shut down a
+        # socket that is not connected, and close it on close() alone.
+        with contextlib.suppress(OSError):
+            listener.shutdown(socket.SHUT_RDWR)
+        listener.close()
+
+
+TRUNCATED = (
+    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+    b"Content-Length: 100\r\n\r\n{\"items\":"
+)
+# An error status whose body is cut short, by Content-Length and by chunking.
+TRUNCATED_500 = (
+    b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n"
+    b"Content-Length: 100\r\n\r\n{\"detail\":"
+)
+TRUNCATED_400 = TRUNCATED_500.replace(b"500 Internal Server Error", b"400 Bad Request")
+TRUNCATED_503_CHUNKED = (
+    b"HTTP/1.1 503 Service Unavailable\r\nTransfer-Encoding: chunked\r\n\r\n"
+    b"5\r\nhello\r\n"
+)
+
+
+def _created(body: bytes, extra: bytes = b"") -> bytes:
+    return (
+        b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\n"
+        b"Content-Length: %d\r\n" % len(body) + extra + b"\r\n" + body
+    )
+
+
+# Suite, version and suite run are created; the first poll is then dropped.
+DROPPED_POLL = (
+    _created(b'{"id": "s1"}'),
+    _created(b'{"id": "v1"}'),
+    _created(b"{}", b"Location: /v1/projects/p/suite-runs/r1\r\n"),
+    b"",
+)
+SUITE = pathlib.Path(__file__).resolve().parents[2] / "fixtures" / "suites" / "baseline.yaml"
+PROJECT = "0199b167-0000-7000-8000-000000000011"
+
+
+@pytest.mark.parametrize(
+    "reply, argv",
+    [
+        pytest.param(b"", ("playback", "projection", "--project", "p", "--run", "r"), id="playback-dropped"),
+        pytest.param(TRUNCATED, ("playback", "verify", "--project", "p", "--run", "r"), id="playback-truncated"),
+        pytest.param(b"", ("test", "run", str(SUITE), "--project", PROJECT), id="test-run-dropped"),
+        pytest.param(TRUNCATED, ("test", "run", str(SUITE), "--project", PROJECT), id="test-run-truncated"),
+        pytest.param(TRUNCATED_500, ("playback", "projection", "--project", "p", "--run", "r"),
+                     id="playback-truncated-error"),
+        pytest.param(TRUNCATED_503_CHUNKED, ("playback", "projection", "--project", "p", "--run", "r"),
+                     id="playback-truncated-chunked-error"),
+        pytest.param(TRUNCATED_500, ("test", "run", str(SUITE), "--project", PROJECT),
+                     id="test-run-truncated-error"),
+        # 400 on the first POST is the suite's fault; a cut body must not hide that it was cut.
+        pytest.param(TRUNCATED_400, ("test", "run", str(SUITE), "--project", PROJECT),
+                     id="test-run-truncated-invalid"),
+        pytest.param(TRUNCATED_503_CHUNKED, ("test", "run", str(SUITE), "--project", PROJECT),
+                     id="test-run-truncated-chunked-error"),
+        pytest.param(DROPPED_POLL, ("test", "run", str(SUITE), "--project", PROJECT,
+                                    "--poll-interval", "0.05"), id="test-run-dropped-poll"),
+    ],
+)
+def test_a_lost_response_is_one_api_error_line(capsys, reply, argv):
+    replies = reply if isinstance(reply, tuple) else (reply,)
+    with _serve(*replies) as api:
+        code, _, err = run(capsys, *argv, "--api", api)
+    assert code == EXIT_API
+    assert err.splitlines()[-1].startswith("error: ")
+    assert "Traceback" not in err
+    if argv[0] == "playback":
+        assert len(err.splitlines()) == 1
+    if reply is DROPPED_POLL:
+        # The run was created and its Location followed: the poll itself was lost.
+        assert "suite-runs/r1" in err.splitlines()[-1]
+
+
+def test_a_refused_connection_still_cannot_reach(capsys):
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        port = unused.getsockname()[1]
+    code, _, err = run(
+        capsys, "playback", "projection", "--api", "http://127.0.0.1:%d" % port,
+        "--project", "p", "--run", "r",
+    )
+    assert code == EXIT_API
+    assert err.startswith("error: Cannot reach")
+
+
 class TestRedirects:
     """The bearer token must never reach an origin other than the --api URL."""
 
@@ -1371,6 +1529,23 @@ class TestCorpusArchiveSource:
         assert str(raised.value) == (
             f"Timed out after 0.2s contacting {api.url}/v1/projects/{self.PROJECT}"
             f"/recordings/{self.RECORDING}/archive"
+        )
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            pytest.param(b"", id="dropped"),
+            pytest.param(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nPK\x03\x04", id="truncated"),
+        ],
+    )
+    def test_a_lost_archive_is_an_api_error(self, reply):
+        described = json.dumps({"recording_id": self.RECORDING}).encode()
+        with _serve(_created(described), reply) as url:
+            with pytest.raises(cli.CliError) as raised:
+                self.fetch(url)
+        assert raised.value.code == EXIT_API
+        assert str(raised.value).startswith(
+            f"Lost connection to {url}/v1/projects/{self.PROJECT}/recordings/{self.RECORDING}/archive: "
         )
 
     def test_a_silent_api_times_out_on_the_run(self):

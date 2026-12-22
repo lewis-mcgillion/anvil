@@ -40,6 +40,7 @@ cancelled, 5 inconclusive.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import pathlib
@@ -261,25 +262,56 @@ def _run_id_from(document: Mapping[str, Any]) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _exchange(
+    request: urllib.request.Request, timeout: float, limit: int | None = None
+) -> tuple[int | None, Any, bytes]:
+    """Send ``request`` and read its whole reply: (error status or None, response, body).
+
+    With ``limit``, read at most that many bytes of the body.
+
+    Every way of not receiving a complete reply, including a cut-short error
+    body, becomes one API error here, so callers only interpret the reply.
+    """
+    url = request.full_url
+    try:
+        failed: int | None = None
+        try:
+            response = _open(request, timeout)
+        except urllib.error.HTTPError as error:
+            # An error status still has a body left to read.
+            response, failed = error, error.code
+        with response:
+            if limit is None:
+                return failed, response, response.read()
+            body = response.read(limit)
+            if len(body) < limit:
+                # A capped read returns a cut-short body as if it were whole;
+                # reading on raises IncompleteRead for the bytes still owed.
+                body += response.read()
+            return failed, response, body
+    except urllib.error.URLError as error:
+        raise CliError(f"Cannot reach {url}: {error.reason}", EXIT_API)
+    except TimeoutError:
+        raise CliError(f"Timed out after {timeout}s contacting {url}", EXIT_API)
+    except (http.client.HTTPException, OSError) as error:
+        # urllib wraps failures while sending; a drop, reset or truncated body
+        # while reading the response arrives unwrapped.
+        raise CliError(f"Lost connection to {url}: {error}", EXIT_API)
+
+
 def _fetch(url: str, token: str | None, timeout: float) -> dict[str, Any]:
     """GET a recording from the API. Only reads; never POSTs or schedules."""
     request = urllib.request.Request(url, method="GET")
     request.add_header("Accept", "application/json")
     if token:
         request.add_header("Authorization", f"Bearer {token}")
-    try:
-        with _open(request, timeout=timeout) as response:
-            body = response.read()
-    except urllib.error.HTTPError as error:
-        detail = error.read().decode("utf-8", "replace").strip()
+    failed, _, body = _exchange(request, timeout)
+    if failed is not None:
+        detail = body.decode("utf-8", "replace").strip()
         raise CliError(
-            f"API returned {error.code} for {url}" + (f": {detail}" if detail else ""),
+            f"API returned {failed} for {url}" + (f": {detail}" if detail else ""),
             EXIT_API,
         )
-    except urllib.error.URLError as error:
-        raise CliError(f"Cannot reach {url}: {error.reason}", EXIT_API)
-    except TimeoutError:
-        raise CliError(f"Timed out after {timeout}s contacting {url}", EXIT_API)
     try:
         document = json.loads(body)
     except json.JSONDecodeError as error:
@@ -576,23 +608,18 @@ def _send(
         request.add_header("Authorization", f"Bearer {token}")
     if key:
         request.add_header("Idempotency-Key", key)
+    failed, response, reply = _exchange(request, timeout)
+    if failed is None:
+        return response.headers, reply
     try:
-        with _open(request, timeout=timeout) as response:
-            return response.headers, response.read()
-    except urllib.error.HTTPError as error:
-        try:
-            detail = json.loads(error.read()).get("detail", "")
-        except (ValueError, AttributeError):
-            detail = ""
-        raise CliError(
-            f"API returned {error.code} for {method} {urllib.parse.urlparse(url).path}"
-            + (f": {detail}" if detail else ""),
-            EXIT_INVALID if error.code in invalid else EXIT_API,
-        )
-    except urllib.error.URLError as error:
-        raise CliError(f"Cannot reach {url}: {error.reason}", EXIT_API)
-    except TimeoutError:
-        raise CliError(f"Timed out after {timeout}s contacting {url}", EXIT_API)
+        detail = json.loads(reply).get("detail", "")
+    except (ValueError, AttributeError):
+        detail = ""
+    raise CliError(
+        f"API returned {failed} for {method} {urllib.parse.urlparse(url).path}"
+        + (f": {detail}" if detail else ""),
+        EXIT_INVALID if failed in invalid else EXIT_API,
+    )
 
 
 def _object(body: bytes) -> dict[str, Any]:
@@ -952,15 +979,9 @@ def _corpus_archive(run: str, recorder_dir: pathlib.Path | None, api: str | None
         request.add_header("Accept", "application/vnd.anvil.archive+zip")
         if token:
             request.add_header("Authorization", f"Bearer {token}")
-        try:
-            with _open(request, timeout=timeout) as response:
-                data = response.read(MAX_BUNDLE + 1)
-        except urllib.error.HTTPError as error:
-            raise CliError(f"API returned {error.code} for GET {urllib.parse.urlparse(url).path}", EXIT_API)
-        except urllib.error.URLError as error:
-            raise CliError(f"Cannot reach {url}: {error.reason}", EXIT_API)
-        except TimeoutError:
-            raise CliError(f"Timed out after {timeout}s contacting {url}", EXIT_API)
+        failed, _, data = _exchange(request, timeout, MAX_BUNDLE + 1)
+        if failed is not None:
+            raise CliError(f"API returned {failed} for GET {urllib.parse.urlparse(url).path}", EXIT_API)
         return data
     path = pathlib.Path(run)
     if not path.is_file():
