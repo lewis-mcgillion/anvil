@@ -3072,3 +3072,48 @@ class TestUserinfoPasswordHoldingASlash:
             "templated-port", "scp-style-git", "registry-tag"])
     def test_url_userinfo(self, text, expected):
         assert enforce("x", {"v": text})[0]["v"] == expected
+
+
+class TestTheSlicesTheScrubReplaces:
+    """`_redacted_spans` (#588): where in the input `_redact_values` replaced
+    text, so a caller with rules of its own can replace those slices and its
+    own in one pass."""
+
+    @pytest.mark.parametrize("text, spans", [
+        ("note: plain text", []),
+        ("password: hunter22 ok", [(10, 18)]),
+        # The quotes a rule writes around the marker were not in the input.
+        ('"password": "abc def"', [(13, 20)]),
+        ("Authorization: Basic dXNlcjpwYXNz", [(21, 33)]),
+        # `]` before the `@` reads like the end of the marker, and is still replaced.
+        ("postgres://bob:hunter2]@db", [(15, 23)]),
+        # A marker the input already holds is not replaced.
+        ("{'note': abcdefgh, password='[REDACTED]'}", []),
+        # A nested value next to a marker is removed without a marker of its own.
+        ("Authorization: \nBasic dXNlcjpwYXNzpassword=password=''", [(22, 54)]),
+    ])
+    def test_the_slices_of_a_text(self, text, spans):
+        from anvil_schema import capture_policy as policy
+        assert policy._redacted_spans(text) == spans
+
+    @pytest.mark.parametrize("case", _FROZEN, ids=[case["id"] for case in _FROZEN])
+    def test_the_text_between_the_slices_is_the_output_in_order(self, case):
+        from anvil_schema import capture_policy as policy
+        text, redacted = case["text"], case["redacted"]
+        spans = policy._redacted_spans(text)
+        assert all(start < end for start, end in spans)
+        assert all(end < start for (_, end), (start, _) in zip(spans, spans[1:]))
+        if not spans:
+            assert redacted == text
+            return
+        kept = [text[end:start] for (_, end), (start, _) in zip([(0, 0), *spans], [*spans, (len(text), 0)])]
+        assert redacted.startswith(kept[0]) and redacted.endswith(kept[-1])
+        position = 0
+        for piece in kept:
+            position = redacted.index(piece, position) + len(piece)
+
+    @pytest.mark.parametrize("unit", ["password=abcdefgh ", "Bearer abcdefghij ", "{'password': 'ab''cdefgh'}, ",
+                                      "api_key: token='abcdefgh' ", "postgres://bob:hunter2]@db "])
+    def test_the_slices_take_linear_time(self, unit):
+        from anvil_schema import capture_policy as policy
+        assert_linear_time(policy._redacted_spans, repeated("", unit))
