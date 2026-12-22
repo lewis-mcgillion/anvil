@@ -23,12 +23,12 @@ import re
 import shutil
 import subprocess
 import threading
-import time
 import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from linear_time import assert_linear_time, repeated
 
 from anvil_server import corpus
 from anvil_server.bundles import (export_bundle, import_bundle, sealed_summary,
@@ -962,46 +962,31 @@ def test_deny_glob_search_is_linear_and_small(tracemalloc_guard):
         return " ".join("/" + "/".join(rng.choice("abcdefgh") * rng.randrange(1, 6) for _ in range(400))
                         for _ in range(segments))
 
-    small, large = 100, 200
-    assert len(heavy(large)) > 300_000
     shapes = {
-        "heavy": heavy,
-        "a": lambda n: "a" * (n * 2_500),
-        "a/": lambda n: "a/" * (n * 1_250),
-        "x/..y": lambda n: "x/" * (n * 750) + "y",
-        "[a": lambda n: "[a" * (n * 1_000),
+        # A segment is about 1,600 characters.
+        "heavy": lambda length: heavy(length // 1_600),
+        "a": repeated("", "a"),
+        "a/": repeated("", "a/"),
+        "x/..y": repeated("", "x/", "y"),
+        "[a": repeated("", "[a"),
     }
     for name, make in shapes.items():
-        # Time at N and 2N: twice the input takes about twice as long when the
-        # search is linear and about four times as long when it is quadratic.
-        # Best of five runs at each size, so a busy machine cannot fake a ratio.
-        times = {}
-        for size in (small, large):
-            value = make(size)
-            runs = []
-            for _ in range(5):
-                started = time.perf_counter()
-                deny.glob_hits(value)
-                runs.append(time.perf_counter() - started)
-            times[size] = min(runs)
-        assert times[large] < 3.0 * times[small] + 1.0, (name, times)
-        value = make(small)
-        _, peak = tracemalloc_guard(lambda: deny.glob_hits(value))
+        assert_linear_time(deny.glob_hits, make)
+        value = make(256_000)
+        peak = tracemalloc_guard(lambda: deny.glob_hits(value))
         assert peak < 32 * 2**20, (name, peak)
-    assert deny.glob_hits(heavy(large) + " /srv/clients/plan.md") == ["**/clients/*.md"]
+    assert deny.glob_hits(heavy(200) + " /srv/clients/plan.md") == ["**/clients/*.md"]
 
 
 @pytest.fixture
 def tracemalloc_guard():
-    import time
     import tracemalloc
 
     def measure(function):
         tracemalloc.start()
-        started = time.monotonic()
         try:
             function()
-            return time.monotonic() - started, tracemalloc.get_traced_memory()[1]
+            return tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
     return measure

@@ -67,5 +67,18 @@ def test_quadratic_work_fails_when_a_stall_slows_the_first_runs_of_the_shorter_i
         assert_linear_time(run, repeated("", "a"))
 
 
+def test_work_that_grows_like_its_reference_passes():
+    """Building a dict of 100,000 keys costs two to three times as much per key as one of 6,400 on a
+    machine whose cache holds only the smaller (#575 review). A reference that does the same
+    work takes that growth out of the guard's ratio."""
+    work = linear_work_and_quadratic_work(0.5)
+    assert_linear_time(work, repeated("", "a"), reference=work)
+
+
+def test_quadratic_work_fails_against_a_linear_reference():
+    with pytest.raises(AssertionError, match="times the CPU time"):
+        assert_linear_time(read_to_the_end_from_each_window, repeated("", "a"), reference=read_each_window)
+
+
 def test_inputs_repeat_the_unit_to_about_the_length():
     assert repeated("<", "ab", ">")(7) == "<ababab>"
