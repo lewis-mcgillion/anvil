@@ -236,7 +236,11 @@ class _SameOriginRedirects(urllib.request.HTTPRedirectHandler):
     """Follow a redirect only to the request's own origin, so the token stays there."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if _origin(newurl) != _origin(req.full_url):
+        try:
+            same = _origin(newurl) == _origin(req.full_url)
+        except ValueError:  # a malformed port: no origin to match, so refuse it
+            same = False
+        if not same:
             fp.close()
             raise CliError(f"API redirected {req.full_url} to another origin: {newurl}", EXIT_API)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -949,7 +953,7 @@ def _corpus_archive(run: str, recorder_dir: pathlib.Path | None, api: str | None
         if token:
             request.add_header("Authorization", f"Bearer {token}")
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with _open(request, timeout=timeout) as response:
                 data = response.read(MAX_BUNDLE + 1)
         except urllib.error.HTTPError as error:
             raise CliError(f"API returned {error.code} for GET {urllib.parse.urlparse(url).path}", EXIT_API)

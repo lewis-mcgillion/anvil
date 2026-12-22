@@ -1018,3 +1018,33 @@ class TestRedirects:
             "5bf74a27d5520ce83d4c3466c52ae01fd0b3a7e74123044f230c4b25baec7ea2"
         )
         assert ("/moved" + events, "Bearer anv_test") in seen
+
+    def test_a_cross_origin_redirect_on_the_corpus_archive_is_refused(self, monkeypatch, servers):
+        run_id = "0199b167-0000-7000-8000-000000000021"
+        project = "0199b167-0000-7000-8000-000000000011"
+        recording = "0199b167-0000-7000-8000-000000000031"
+
+        def route(handler):
+            if handler.path.startswith(f"/v1/runs/{run_id}"):
+                body = json.dumps({"recording_id": recording}).encode()
+                return 200, [("Content-Type", "application/json")], body
+            return 302, [("Location", servers["b"] + "/steal")], b""
+
+        servers["routes"]["GET"] = route
+        with pytest.raises(cli.CliError) as raised:
+            cli._corpus_archive(run_id, None, servers["a"], project, "anv_test", 5)
+        assert [auth for *_, auth in servers["recorded"] if auth] == []
+        assert raised.value.code == EXIT_API
+
+    @pytest.mark.parametrize("location", ["http://127.0.0.1:99999/x", "http://h:abc/"])
+    def test_a_redirect_to_a_malformed_port_is_refused(
+        self, capsys, monkeypatch, servers, location
+    ):
+        servers["routes"]["GET"] = lambda h: (302, [("Location", location)], b"")
+        monkeypatch.setenv("ANVIL_TOKEN", "anv_test")
+        code, _, err = run(
+            capsys, "playback", "verify", "--api", servers["a"], "--project", "p", "--run", "r"
+        )
+        assert code == EXIT_API
+        assert err.startswith("error: ")
+        assert len(err.strip().splitlines()) == 1
