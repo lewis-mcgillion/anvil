@@ -118,10 +118,13 @@ Built-in patterns scrub bearer credentials, inline `name=value` and
 `name: value` assignments whose name ends in `password`, `passwd`, `secret`,
 `token` or `api_key` (`DB_PASSWORD=...`, `client_secret: ...`) or that the key
 rule above calls a credential (`AWS_SECRET_ACCESS_KEY=...`, `password_hash: ...`,
-`auth=...`, while `token_count=...` is kept), and `sk-` keys. A string these
-rules or a custom pattern change first gets the server's own value scrub, so no
-rule can cut a credential's name from its value (`Authorization: Basic ...`,
-`password_hash="a b c"`) and leave the server unable to find it. Custom regular expressions also scrub metadata,
+`auth=...`, while `token_count=...` is kept), and `sk-` keys. Every rule,
+custom patterns included, reads the string as it was captured. Once any of them
+matches, the slices the server's own value scrub would replace are added, and
+all the slices are replaced at once. So a custom pattern removes everything it
+matches, and no rule can cut a credential's name from its value
+(`Authorization: Basic ...`, `password_hash="a b c"`) and leave the server
+unable to find it. Custom regular expressions also scrub metadata,
 values and matching object keys. This is not a universal secret detector:
 configure domain-specific patterns before opting content in. Invalid JSON,
 nonfinite captured numbers and invalid schema shapes fail explicitly.

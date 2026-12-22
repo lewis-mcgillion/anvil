@@ -1490,3 +1490,49 @@ def test_the_sdk_sends_no_credential_the_server_would_scrub(content, patterns, s
         "message.created", {"role": "user", "content": content})
     assert [word for word in secret if word in result["content"]] == []
     assert result["redactions"] == ["/content"]
+
+
+@pytest.mark.parametrize(("content", "pattern", "secret"), [
+    ("Authorization: AcmeHMAC keyid=K1abc,sig=9f8e7d6c5b4a", r"AcmeHMAC keyid=\w+,sig=\w+",
+     ["K1abc", "9f8e7d6c5b4a"]),
+    ("secret_key: ACME-1111 2222 3333", r"ACME-\d{4} \d{4} \d{4}", ["1111", "2222", "3333"]),
+    ("secret_key=CUST-AAAA1111,BBBB2222", r"CUST-\w+,\w+", ["AAAA1111", "BBBB2222"]),
+    ("dsn postgres://bob:hunter2@db-payroll.internal:5432/payroll", r"postgres://[\w:@./-]+",
+     ["bob", "hunter2", "db-payroll", "5432"]),
+    ('password="pin 4321" acct 4111111111111111', r'password="[a-z0-9 ]+" acct \d{16}',
+     ["4321", "acct", "4111111111111111"]),
+])
+def test_a_custom_pattern_removes_all_it_matches_in_the_original_string(content, pattern, secret) -> None:
+    from anvil_schema.capture_policy import _redact_values
+
+    result = RedactionPolicy(allow=("/content",), patterns=(pattern,)).apply(
+        "message.created", {"role": "user", "content": content})
+    assert [word for word in secret if word in result["content"]] == []
+    assert [word for word in secret if word in _redact_values(result["content"])] == []
+    assert result["redactions"] == ["/content"]
+
+
+def test_every_custom_match_in_a_pair_string_is_removed() -> None:
+    patterns = ((r"Qx7hzW\S*(?: \S+)?",), (r"(?i)basic \S+",), (r"Kp4vnR.{0,12}",), (r"\w+[:=] ?\S+ \S+",))
+    checked = 0
+    left = []
+    for content in _pair_strings():
+        for pattern_set in patterns:
+            matched = [word for match in re.finditer(pattern_set[0], content)
+                       for word in SECRET_WORDS if word in match[0]]
+            if not matched:
+                continue
+            checked += 1
+            sent = RedactionPolicy(allow=("/content",), patterns=pattern_set).apply(
+                "message.created", {"role": "user", "content": content})["content"]
+            if kept := [word for word in matched if word in sent]:
+                left.append((content, pattern_set, kept))
+    assert checked > 5_000
+    assert left == []
+
+
+def test_a_custom_pattern_that_matches_no_text_changes_nothing() -> None:
+    result = RedactionPolicy(allow=("/content",), patterns=(r"(?:sk_live_\w+)?",)).apply(
+        "message.created", {"role": "user", "content": "plain words"})
+    assert result["content"] == "plain words"
+    assert result["redactions"] == []

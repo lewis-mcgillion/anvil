@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Mapping
 
-from anvil_schema.capture_policy import _ASSIGNMENT_HEAD, CREDENTIAL_SUFFIXES, _redact_values
+from anvil_schema.capture_policy import _ASSIGNMENT_HEAD, CREDENTIAL_SUFFIXES, _redacted_spans
 
 from ._types import EventType, JSON
 
@@ -137,14 +137,13 @@ _MARKER = "[REDACTED]"
 # (`AWS_SECRET_ACCESS_KEY=`, `password_hash:`, `auth=`), so the SDK scrubs every
 # assignment the server would, except to metadata names such as `token_count=`.
 # Names are read with the server's assignment head, and a head inside a value
-# already scrubbed is skipped, so an innocent name (`env: auth=...`)
-# never hides the credential after it. It runs after the patterns, so the
-# Bearer pattern has already taken the token from `auth: Bearer ...`.
+# already read is skipped, so an innocent name (`env: auth=...`) never hides the
+# credential after it.
 _ASSIGNMENT_VALUE = re.compile(r"[^\s,;]+")
 
 
-def _redact_named_assignments(text: str) -> str:
-    parts: list[str] = []
+def _named_assignment_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
     end = 0
     for head in _ASSIGNMENT_HEAD.finditer(text):
         if head.start() < end or not _is_credential_key(head["name"]):
@@ -152,30 +151,36 @@ def _redact_named_assignments(text: str) -> str:
         value = _ASSIGNMENT_VALUE.match(text, head.end())
         if value is None:
             continue
-        parts += (text[end:head.start()], _MARKER)
+        spans.append((head.start(), value.end()))
         end = value.end()
-    return "".join(parts) + text[end:]
+    return spans
 
 
 def _scrub_text(text: str, patterns: tuple[re.Pattern[str], ...]) -> str:
-    """`text` with every pattern and named assignment replaced.
+    """`text` with every slice a rule matches replaced by the marker.
 
-    A rule here can cut a credential's name from its value (`Authorization: Basic
-    <b64>` loses `Authorization: Basic`, a quoted value loses its first word), or a
-    custom pattern can take part of the name. The server keys on that name, so it
-    would then store the value it scrubs today. A string the SDK changes therefore
-    gets the server's own value scrub first: every rule after it only replaces more
-    text, so nothing the server would scrub reaches it. A string the SDK keeps is
-    sent as it is, so `token_count=123456` stays.
+    Every rule reads `text` as it is: the built-in and custom patterns, the
+    named assignments and, once any of those matches, the server's own value
+    scrub (`_redacted_spans`). The union of their slices is replaced once, so a
+    custom pattern removes all it matches, and no rule can cut a credential's
+    name from its value (`Authorization: Basic <b64>`) and leave the server
+    unable to find it. A string no SDK rule matches is sent as it is, so
+    `token_count=123456` stays.
     """
-    def scrubbed(value: str) -> str:
-        for pattern in patterns:
-            value = pattern.sub(_MARKER, value)
-        return _redact_named_assignments(value)
-
-    if scrubbed(text) == text:
+    spans = [match.span() for pattern in patterns for match in pattern.finditer(text)
+             if match.end() > match.start()]
+    spans += _named_assignment_spans(text)
+    if not spans:
         return text
-    return scrubbed(_redact_values(text))
+    parts: list[str] = []
+    position = 0
+    for start, end in sorted(spans + _redacted_spans(text)):
+        if start > position:
+            parts += (text[position:start], _MARKER)
+        elif not parts:
+            parts.append(_MARKER)
+        position = max(position, end)
+    return "".join(parts) + text[position:]
 
 
 def _pointer(value: str) -> str:
@@ -232,7 +237,7 @@ class RedactionPolicy:
                 for key, child in value.items():
                     if not isinstance(key, str):
                         raise ValueError("capture JSON keys must be strings")
-                    if any(p.search(key) for p in patterns) or _redact_named_assignments(key) != key:
+                    if any(p.search(key) for p in patterns) or _named_assignment_spans(key):
                         redactions.add(path)
                         continue
                     child_path = f"{path}/{_pointer(key)}"
