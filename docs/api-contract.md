@@ -228,7 +228,10 @@ batch with `409`. Batches are atomic, never partial.
 Long-running work (sealing, export, re-execution, comparison, suite
 runs, deletion) returns `202` with a job handle (`job_id`, `job_url`,
 `status`). `job_url` is `/v1/projects/{project_id}/jobs/{job_id}`; poll it
-until a terminal state (`succeeded`, `failed`, `cancelled`). Verified import
+until a terminal state (`succeeded`, `failed`, `cancelled`). A deletion's
+`202` also carries `deletion_id`, which `getDeletion` takes, and a `Location`
+header holding `job_url`. The deletion's `audit_event_id` is `null` until it
+has run. Verified import
 and the recording archive download are synchronous. They return `201` and
 `200` and create no job.
 
