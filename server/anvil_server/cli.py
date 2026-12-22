@@ -227,6 +227,33 @@ def _http_url(value: str) -> bool:
         return False
 
 
+def _origin(url: str) -> tuple[str, str, int | None]:
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    return scheme, (parts.hostname or "").lower(), parts.port or {"http": 80, "https": 443}.get(scheme)
+
+
+class _SameOriginRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to the request's own origin, so the token stays there."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            same = _origin(newurl) == _origin(req.full_url)
+        except ValueError:  # a malformed port: no origin to match, so refuse it
+            same = False
+        if not same:
+            fp.close()
+            raise CliError(f"API redirected {req.full_url} to another origin: {newurl}", EXIT_API)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SameOriginRedirects)
+
+
+def _open(request: urllib.request.Request, timeout: float) -> Any:
+    return _OPENER.open(request, timeout=timeout)
+
+
 def _run_id_from(document: Mapping[str, Any]) -> str | None:
     run = document.get("run")
     if isinstance(run, dict) and isinstance(run.get("run_id"), str):
@@ -236,9 +263,11 @@ def _run_id_from(document: Mapping[str, Any]) -> str | None:
 
 
 def _exchange(
-    request: urllib.request.Request, timeout: float
+    request: urllib.request.Request, timeout: float, limit: int | None = None
 ) -> tuple[int | None, Any, bytes]:
     """Send ``request`` and read its whole reply: (error status or None, response, body).
+
+    With ``limit``, read at most that many bytes of the body.
 
     Every way of not receiving a complete reply, including a cut-short error
     body, becomes one API error here, so callers only interpret the reply.
@@ -247,12 +276,19 @@ def _exchange(
     try:
         failed: int | None = None
         try:
-            response = urllib.request.urlopen(request, timeout=timeout)
+            response = _open(request, timeout)
         except urllib.error.HTTPError as error:
             # An error status still has a body left to read.
             response, failed = error, error.code
         with response:
-            return failed, response, response.read()
+            if limit is None:
+                return failed, response, response.read()
+            body = response.read(limit)
+            if len(body) < limit:
+                # A capped read returns a cut-short body as if it were whole;
+                # reading on raises IncompleteRead for the bytes still owed.
+                body += response.read()
+            return failed, response, body
     except urllib.error.URLError as error:
         raise CliError(f"Cannot reach {url}: {error.reason}", EXIT_API)
     except TimeoutError:
@@ -943,15 +979,9 @@ def _corpus_archive(run: str, recorder_dir: pathlib.Path | None, api: str | None
         request.add_header("Accept", "application/vnd.anvil.archive+zip")
         if token:
             request.add_header("Authorization", f"Bearer {token}")
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                data = response.read(MAX_BUNDLE + 1)
-        except urllib.error.HTTPError as error:
-            raise CliError(f"API returned {error.code} for GET {urllib.parse.urlparse(url).path}", EXIT_API)
-        except urllib.error.URLError as error:
-            raise CliError(f"Cannot reach {url}: {error.reason}", EXIT_API)
-        except TimeoutError:
-            raise CliError(f"Timed out after {timeout}s contacting {url}", EXIT_API)
+        failed, _, data = _exchange(request, timeout, MAX_BUNDLE + 1)
+        if failed is not None:
+            raise CliError(f"API returned {failed} for GET {urllib.parse.urlparse(url).path}", EXIT_API)
         return data
     path = pathlib.Path(run)
     if not path.is_file():

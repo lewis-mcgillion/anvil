@@ -5,17 +5,19 @@ recordings, aligns them and classifies every difference, so it is queued as a
 job and the result is read back separately. That shape drives three decisions
 worth stating.
 
-**The three statuses are stored as columns, not derived on read.**
+**The three statuses are separate columns, not one derived verdict.**
 ``deterministic``, ``judge`` and ``infrastructure`` describe different things
-and a consumer has to be able to see each of them. Collapsing them into one
-field, or recomputing them when the report is fetched, would mean a stored
-comparison could change its mind later.
+and a consumer has to be able to see each of them, so they are never collapsed
+into one field. The one value computed on read is an ``infrastructure`` still
+stored as ``ok`` while its job ended cancelled or failed: it reads as the
+``JOB_INFRASTRUCTURE`` value for the job's status. That only ever moves ``ok``
+to a final value, so a comparison cannot change its mind back.
 
 **A comparison that has not finished does not read as a pass.** The row is
 created with ``deterministic = 'inconclusive'``, so every state between
 "queued" and "the detector said so" is honestly inconclusive rather than
-accidentally clean. The same applies to cancellation and worker failure, which
-set ``infrastructure`` rather than inventing a deterministic verdict.
+accidentally clean. Cancellation and worker failure show in ``infrastructure``
+rather than inventing a deterministic verdict.
 
 **Findings are rows, not a blob.** They are the paginated resource, and they
 have no natural time ordering, so each one is stored with the detector's
@@ -126,9 +128,14 @@ async def get_comparison(engine: AsyncEngine, project_id: UUID, comparison_id: U
         """), {"project": project_id, "comparison": comparison_id})).mappings().first()
     if row is None:
         return None
+    # Cancellation and worker failure end the job without touching this row, so
+    # a job that did not finish outranks the stored default of ``ok``.
+    infrastructure = row["infrastructure"]
+    if infrastructure == "ok":
+        infrastructure = JOB_INFRASTRUCTURE.get(row["status"], infrastructure)
     return {"id": str(row["id"]), "status": row["status"],
             "deterministic": row["deterministic"], "judge": row["judge"],
-            "infrastructure": row["infrastructure"],
+            "infrastructure": infrastructure,
             "alignment_confidence": row["alignment_confidence"]}
 
 

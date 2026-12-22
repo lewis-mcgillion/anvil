@@ -98,7 +98,9 @@ as a usage count: it is kept when it is the first word or every word before it
 is a usage word such as `max`, `input`, `output`, `total`, `prompt`,
 `completion`, `reasoning` or `cached`, so `max_tokens`, `input_tokens` and
 `cache_read_input_tokens` are kept while `access_tokens` is scrubbed. Numbers
-before it are skipped. Three Anthropic usage keys are kept as well, each only with
+before it are skipped. A word that ends in `password`, `passwd`, `secret` or
+`token` counts as well, as do the words `mysql pwd`, so environment names such as
+`PGPASSWORD`, `MYSQL_PWD` and `GITHUBTOKEN` are scrubbed. Three Anthropic usage keys are kept as well, each only with
 exactly these words before `tokens`: `budget_tokens`, `thinking_tokens` and cache
 usage by lifetime, `ephemeral_<digits><s|m|h|d>_input_tokens`
 (`ephemeral_5m_input_tokens`, `ephemeral_1h_input_tokens`). Words after `tokens`
@@ -112,8 +114,9 @@ last word says it describes a credential rather than holds one (`count(s)`,
 `limit(s)`, `budget`, `usage`, `length`, `size`, `total`, `enabled`, `disabled`,
 `required`, `shown`, `banner`, `policy` or `type`) is also kept, so
 `prompt_token_count` and `cookie_banner_shown` survive.
-Built-in patterns scrub bearer credentials, common inline credential
-assignments and `sk-` keys. Custom regular expressions also scrub metadata,
+Built-in patterns scrub bearer credentials, inline `name=value` and
+`name: value` assignments whose name ends in `password`, `passwd`, `secret`,
+`token` or `api_key` (`DB_PASSWORD=...`, `client_secret: ...`), and `sk-` keys. Custom regular expressions also scrub metadata,
 values and matching object keys. This is not a universal secret detector:
 configure domain-specific patterns before opting content in. Invalid JSON,
 nonfinite captured numbers and invalid schema shapes fail explicitly.

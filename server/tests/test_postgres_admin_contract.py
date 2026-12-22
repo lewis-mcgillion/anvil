@@ -17,10 +17,12 @@ from anvil_server.app import app
 from anvil_server.auth import issue_key, key_hash
 from anvil_server.bundles import export_bundle
 from anvil_server.database import project_connection
+from anvil_server.deletion import process_deletion
 from anvil_server.events import Event
 from anvil_server.sealing import seal
 
-from test_postgres_integration import PROJECT, engine, new_uuid7  # noqa: F401
+from openapi_schema import published_validator
+from test_postgres_integration import PROJECT, _sealed_baseline, engine, new_uuid7  # noqa: F401
 
 ORGANIZATION = "0199b167-0000-7000-8000-000000000001"
 OTHER_PROJECT = UUID("0199b167-0000-7000-8000-000000000012")
@@ -50,6 +52,18 @@ def published_properties(name):
     schema = contract["components"]["schemas"][name]
     assert schema.get("additionalProperties") is False, name
     return set(schema["properties"])
+
+
+def accepted_schema(operation_id):
+    contract = yaml.safe_load((Path(__file__).parents[2] / "api/openapi.yaml").read_text())
+    operation = next(operation for path in contract["paths"].values()
+                     for operation in path.values() if operation.get("operationId") == operation_id)
+    name = operation["responses"]["202"]["$ref"].rsplit("/", 1)[1]
+    response = contract["components"]["responses"][name]
+    return response, response["content"]["application/json"]["schema"]["$ref"].rsplit("/", 1)[1]
+
+
+UUID7 = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 
 
 def client():
@@ -372,3 +386,42 @@ async def test_a_capture_key_cannot_be_created_with_a_reading_replaying_or_admin
             created = await create(scopes)
             assert created.status_code == 201, created.text
             assert sorted(created.json()["scopes"]) == sorted(scopes)
+
+
+@pytest.mark.asyncio
+async def test_deletion_responses_match_the_published_contract(engine):
+    app.state.engine = engine
+    recording_id = await _sealed_baseline(engine, {"sku": "ABC"})
+    async with project_connection(engine, PROJECT) as connection:
+        run_id = (await connection.execute(text("""
+            SELECT run_id FROM recordings WHERE project_id = :project AND id = :recording
+        """), {"project": PROJECT, "recording": recording_id})).scalar_one()
+    headers = {**await project_key(engine, PROJECT, ["admin"]), "Idempotency-Key": str(new_uuid7())}
+    response, schema = accepted_schema("requestDeletion")
+    assert "Location" in response["headers"]
+    url = f"/v1/projects/{PROJECT}/deletions"
+    body = {"target_kind": "run", "target_id": str(run_id)}
+    async with client() as http:
+        accepted = await http.post(url, json=body, headers=headers)
+        assert accepted.status_code == 202, accepted.text
+        assert list(published_validator(schema).iter_errors(accepted.json())) == []
+        deletion_id = accepted.json()["deletion_id"]
+        assert UUID7.match(deletion_id)
+        assert accepted.headers["Location"] == accepted.json()["job_url"]
+
+        retried = await http.post(url, json=body, headers=headers)
+        assert retried.status_code == 202, retried.text
+        assert retried.json() == accepted.json()
+        assert retried.headers["Location"] == accepted.headers["Location"]
+
+        status_url = f"/v1/projects/{PROJECT}/deletions/{deletion_id}"
+        pending = await http.get(status_url, headers=headers)
+        assert pending.status_code == 200, pending.text
+        assert pending.json()["audit_event_id"] is None
+        assert list(published_validator("Deletion").iter_errors(pending.json())) == []
+
+        assert await process_deletion(engine, PROJECT, UUID(accepted.json()["job_id"]))
+        done = await http.get(status_url, headers=headers)
+        assert done.status_code == 200, done.text
+        assert UUID7.match(done.json()["audit_event_id"])
+        assert list(published_validator("Deletion").iter_errors(done.json())) == []

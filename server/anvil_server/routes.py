@@ -1153,7 +1153,7 @@ async def request_deletion(request: Request, project_id: UUID, payload: Deletion
         if previous is not None:
             if previous["request_hash"] != digest:
                 return failure(request, 409, "conflict")
-            return previous["response"]
+            return deletion_accepted(previous["response"])
         await connection.execute(text("""
             SELECT pg_advisory_xact_lock(hashtextextended(:lock, 0))
         """), {"lock": f"deletion:{project_id}:{payload.target_kind}:{payload.target_id}"})
@@ -1212,7 +1212,12 @@ async def request_deletion(request: Request, project_id: UUID, payload: Deletion
             VALUES (:project, :key, :hash, 202, CAST(:response AS jsonb))
         """), {"project": project_id, "key": idempotency_key, "hash": digest,
                "response": json.dumps(response)})
-    return response
+    return deletion_accepted(response)
+
+
+def deletion_accepted(body: dict) -> Response:
+    return Response(content=json.dumps(body), media_type="application/json", status_code=202,
+                    headers={"Location": body["job_url"]})
 
 
 @router.get("/projects/{project_id}/deletions/{deletion_id}")

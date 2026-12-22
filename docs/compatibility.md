@@ -1142,3 +1142,14 @@ as in `proposed: rules[0].id: ...`. A duplicate key inside a policy is
 reported the same way, as in `baseline: duplicate key 'default' in a JSON
 object`. The status and `code` (`invalid_request`) are unchanged. `detail` is
 text for people, so clients must not parse it.
+
+## Deletion responses in the contract
+
+The contract now describes the deletion responses the server already sends.
+`requestDeletion` answers `202` with the new `AcceptedDeletion` response, whose
+`DeletionAccepted` body adds the `deletion_id` field to the `JobAccepted`
+fields. Clients need that id to call `getDeletion`. `Deletion.audit_event_id`
+is now `nullable: true`, because it is `null` until the deletion has run. No
+field was renamed or removed. A client generated from the older contract
+refused both bodies. The deletion `202`, including a keyed retry, now also
+carries the `Location` header that every accepted job declares.
