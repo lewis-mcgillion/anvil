@@ -926,6 +926,47 @@ def test_streams_output_for_a_long_stream_stays_linear(capsys, tmp_path):
 
 
 
+def _read_request(connection) -> bytes:
+    """Read one whole request: the headers, then Content-Length bytes of body.
+
+    Closing with part of a request unread makes the kernel reset the
+    connection, and Windows then drops a reply the client has not read yet.
+    """
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = connection.recv(65536)
+        if not chunk:
+            return data
+        data += chunk
+    head, _, body = data.partition(b"\r\n\r\n")
+    length = 0
+    for line in head.split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"content-length":
+            length = int(value.strip())
+    while len(body) < length:
+        chunk = connection.recv(65536)
+        if not chunk:
+            break
+        body += chunk
+    return head + b"\r\n\r\n" + body
+
+
+def test_the_lost_response_server_reads_a_whole_post_before_replying():
+    # http.client sends a POST's headers and body separately; a server that
+    # stopped after the first recv would close with the body unread.
+    left, right = socket.socketpair()
+    with left, right:
+        body = b"x" * 70_000
+        sender = threading.Thread(target=lambda: (
+            left.sendall(b"POST /v1/x HTTP/1.1\r\nHost: h\r\nContent-Length: 70000\r\n\r\n"),
+            left.sendall(body)))
+        sender.start()
+        request = _read_request(right)
+        sender.join()
+    assert request.endswith(b"\r\n\r\n" + body)
+
+
 @contextlib.contextmanager
 def _serve(*replies: bytes):
     """Yield the URL of a server that reads each request, sends a reply and closes.
@@ -941,7 +982,7 @@ def _serve(*replies: bytes):
             except OSError:
                 return
             with connection:
-                connection.recv(65536)
+                _read_request(connection)
                 connection.sendall(replies[min(count, len(replies) - 1)])
 
     threading.Thread(target=loop, daemon=True).start()
