@@ -17,7 +17,9 @@ from .alignment import (
     InvocationGraph,
     align,
     build_graph,
+    by_path,
     digest,
+    rebase_descendants,
 )
 from .normalization import NormalizationPolicy, escape
 
@@ -174,30 +176,6 @@ def _renames(alignment: Alignment) -> dict[tuple[str, ...], tuple[Any, Any]]:
             continue
         renames[left.identity] = (left, right)
     return renames
-
-
-def _rebase_descendants(
-    renames: Mapping[tuple[str, ...], tuple[Any, Any]],
-    baseline: InvocationGraph,
-    candidate: InvocationGraph,
-) -> tuple[dict[tuple[str, ...], tuple[Any, Any]], set[tuple[str, ...]]]:
-    by_identity = candidate.by_identity
-    paired: dict[tuple[str, ...], tuple[Any, Any]] = {}
-    consumed: set[tuple[str, ...]] = set()
-    for old_prefix, (_, new_invocation) in renames.items():
-        new_prefix = new_invocation.identity
-        for invocation in baseline.invocations:
-            identity = invocation.identity
-            if len(identity) <= len(old_prefix) or identity[: len(old_prefix)] != old_prefix:
-                continue
-            rebased_identity = new_prefix + identity[len(old_prefix):]
-            counterpart = by_identity.get(rebased_identity)
-            if counterpart is None:
-                continue
-            paired[identity] = (invocation, counterpart)
-            consumed.add(identity)
-            consumed.add(rebased_identity)
-    return paired, consumed
 
 
 def _compare_pair(
@@ -422,18 +400,18 @@ def compare_recording(
     for _, right_inv in renames.values():
         renamed_identities.add(right_inv.identity)
 
-    rebased, rebased_identities = _rebase_descendants(renames, left, right)
+    rebased, rebased_identities = rebase_descendants(renames, left, right)
     renamed_identities |= rebased_identities
 
     # Compare renamed invocations (they're different names but same slot → category finding)
-    for old_identity, (left_inv, right_inv) in sorted(renames.items()):
+    for old_identity, (left_inv, right_inv) in by_path(renames):
         _compare_pair(
             left_inv, right_inv, left_by_inv, right_by_inv,
             left.events, right.events, normalized[0], normalized[1], finding,
         )
 
     # Compare rebased descendants of renamed invocations
-    for identity, (left_inv, right_inv) in sorted(rebased.items()):
+    for identity, (left_inv, right_inv) in by_path(rebased):
         _compare_pair(
             left_inv, right_inv, left_by_inv, right_by_inv,
             left.events, right.events, normalized[0], normalized[1], finding,

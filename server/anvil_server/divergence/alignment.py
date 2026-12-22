@@ -33,6 +33,8 @@ so there is nothing to clean up and no cancellation semantics.
 
 from __future__ import annotations
 
+import threading
+import weakref
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Mapping, Reversible
@@ -43,6 +45,7 @@ from ..canonical import canonical_hash
 __all__ = [
     "ALIGNMENT_VERSION",
     "AlignmentError",
+    "CausalPath",
     "Recording",
     "Invocation",
     "InvocationGraph",
@@ -50,7 +53,10 @@ __all__ = [
     "Alignment",
     "build_graph",
     "align",
+    "by_path",
     "digest",
+    "path_order",
+    "rebase_descendants",
 ]
 
 ALIGNMENT_VERSION = "1"
@@ -79,11 +85,259 @@ class AlignmentError(ValueError):
     """Raised when two graphs cannot be aligned at all."""
 
 
+# CPython's tuple hash (xxHash-based, Objects/tupleobject.c) folds in one item
+# at a time, so a path can extend its parent's state instead of rehashing.
+_MASK = (1 << 64) - 1
+_PRIME_1 = 11400714785074694791
+_PRIME_2 = 14029467366897019727
+_PRIME_5 = 2870177450012600261
+
+
+def _fold(state: int, label: str) -> int:
+    state = (state + (hash(label) & _MASK) * _PRIME_2) & _MASK
+    state = ((state << 31) | (state >> 33)) & _MASK
+    return (state * _PRIME_1) & _MASK
+
+
+def _finish(state: int, length: int) -> int:
+    state = (state + (length ^ (_PRIME_5 ^ 3527539))) & _MASK
+    if state == _MASK:
+        return 1546275796
+    return state - (1 << 64) if state >= 1 << 63 else state
+
+
+class CausalPath:
+    """An invocation identity: the labels on its causal path, root first.
+
+    It reads, compares, orders and hashes exactly like the tuple of its labels,
+    so every report and hash built from it is unchanged. It is stored as a
+    parent pointer plus one label, and each path is interned, so extending a
+    path, hashing it and testing two paths for equality cost O(1) however deep
+    the chain is. A tuple would copy and rehash the whole path at every level.
+    The tuple of labels is built only when something reads it, such as a
+    report listing the path, and is then kept.
+    """
+
+    __slots__ = ("parent", "label", "_length", "_state", "_hash", "_labels", "__weakref__")
+
+    parent: CausalPath | None
+    label: str | None
+    _length: int
+    _state: int
+    _hash: int
+    _labels: tuple[str, ...] | None
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __iter__(self) -> Any:
+        return iter(self._tuple())
+
+    def __getitem__(self, index: Any) -> Any:
+        return self._tuple()[index]
+
+    def __add__(self, labels: Any) -> CausalPath:
+        if not isinstance(labels, (tuple, CausalPath)):
+            return NotImplemented
+        path = self
+        for label in labels:
+            path = path._child(label)
+        return path
+
+    def __hash__(self) -> int:
+        return self._hash
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, CausalPath):
+            return self is other
+        if isinstance(other, tuple):
+            return len(other) == self._length and self._tuple() == other
+        return NotImplemented
+
+    def __lt__(self, other: object) -> bool:
+        return self._order(other) < 0
+
+    def __le__(self, other: object) -> bool:
+        return self._order(other) <= 0
+
+    def __gt__(self, other: object) -> bool:
+        return self._order(other) > 0
+
+    def __ge__(self, other: object) -> bool:
+        return self._order(other) >= 0
+
+    def __repr__(self) -> str:
+        return repr(self._tuple())
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_path_of, (self._tuple(),))
+
+    def _order(self, other: object) -> int:
+        """Compare as tuples do, walking up only to the common ancestor."""
+        if not isinstance(other, CausalPath):
+            if not isinstance(other, tuple):
+                raise TypeError(f"cannot order CausalPath and {type(other).__name__}")
+            mine = self._tuple()
+            return (mine > other) - (mine < other)
+        if self is other:
+            return 0
+        left, right = self, other
+        while left._length > right._length:
+            left = left.parent
+        while right._length > left._length:
+            right = right.parent
+        if left is right:
+            return -1 if self._length < other._length else 1
+        while left.parent is not right.parent:
+            left, right = left.parent, right.parent
+        return -1 if left.label < right.label else 1
+
+    def _tuple(self) -> tuple[str, ...]:
+        """The labels as a tuple, kept once read.
+
+        Reports list a path's labels, often for a path whose parent they have
+        just listed, so it extends the nearest ancestor already read.
+        """
+        labels = self._labels
+        if labels is None:
+            suffix: list[str] = []
+            node: CausalPath = self
+            while node._labels is None:
+                suffix.append(node.label)
+                node = node.parent
+            suffix.reverse()
+            labels = self._labels = node._labels + tuple(suffix)
+        return labels
+
+    def _child(self, label: str) -> CausalPath:
+        key = (self, label)
+        with _INTERN_LOCK:
+            child = _INTERNED.get(key)
+            if child is None:
+                child = _new_path(self, label)
+                _INTERNED[key] = child
+        return child
+
+
+def _new_path(parent: CausalPath | None, label: str | None) -> CausalPath:
+    path = object.__new__(CausalPath)
+    path.parent = parent
+    path.label = label
+    path._labels = () if parent is None else None
+    if parent is None:
+        path._length, path._state = 0, _PRIME_5
+    else:
+        path._length, path._state = parent._length + 1, _fold(parent._state, label)
+    path._hash = _finish(path._state, path._length) if _FOLDS_TUPLE_HASH else hash(tuple(path))
+    return path
+
+
+def _path_of(labels: tuple[str, ...]) -> CausalPath:
+    return _ROOT + labels
+
+
+# Another interpreter may hash tuples differently. A path must hash like its
+# tuple, so there it hashes the tuple instead, which is correct but O(depth).
+_FOLDS_TUPLE_HASH = _finish(_fold(_fold(_PRIME_5, "a"), "b"), 2) == hash(("a", "b"))
+
+
+# Interning makes equal paths the same object, so equality is identity. The
+# table holds paths weakly, so it never outlives the graphs that use them.
+_INTERN_LOCK = threading.Lock()
+_INTERNED: weakref.WeakValueDictionary[tuple[CausalPath, str], CausalPath] = (
+    weakref.WeakValueDictionary()
+)
+_ROOT = _new_path(None, None)
+
+
+def _as_path(identity: CausalPath | tuple[str, ...]) -> CausalPath:
+    return identity if isinstance(identity, CausalPath) else _path_of(tuple(identity))
+
+
+def path_order(identities: Iterable[CausalPath | tuple[str, ...]]) -> dict[CausalPath, int]:
+    """Rank paths in the order their tuples sort in.
+
+    Ordering two paths that split near the root would walk both up from their
+    leaves, so sorting deep parallel branches by path is quadratic. This ranks
+    every path in one preorder walk of the paths and their ancestors instead,
+    with siblings in label order, which is tuple order: a prefix comes before
+    its extensions, and paths that split compare by the labels where they do.
+    """
+    children: defaultdict[CausalPath, list[CausalPath]] = defaultdict(list)
+    seen = {_ROOT}
+    for identity in identities:
+        node = _as_path(identity)
+        while node not in seen:
+            seen.add(node)
+            children[node.parent].append(node)
+            node = node.parent
+    rank: dict[CausalPath, int] = {}
+    stack = [_ROOT]
+    while stack:
+        node = stack.pop()
+        rank[node] = len(rank)
+        stack.extend(sorted(children.get(node, ()), key=lambda child: child.label, reverse=True))
+    return rank
+
+
+def by_path(pairs: Mapping[Any, Any]) -> list[tuple[Any, Any]]:
+    """The items of a map keyed by identity, in identity order."""
+    rank = path_order(pairs)
+    return sorted(pairs.items(), key=lambda item: rank[item[0]])
+
+
+def rebase_descendants(
+    renames: Mapping[Any, tuple[Any, Any]],
+    baseline: InvocationGraph,
+    candidate: InvocationGraph,
+) -> tuple[dict[Any, tuple[Any, Any]], set[Any]]:
+    """Pair the descendants of a renamed invocation with their counterparts.
+
+    Only exact matches are paired: the candidate must have an invocation whose
+    identity is the baseline identity with the old prefix replaced by the new
+    one. A descendant that also changed stays missing or extra, so a rename
+    cannot hide a second change underneath it.
+
+    A descendant's rebased path is its parent's rebased path plus its own
+    label, so each baseline path is rebased once, from its parent's result.
+    """
+    by_identity = candidate.by_identity
+    # Each path's rebased path, or None where no renamed call is above it.
+    rebased: dict[CausalPath, CausalPath | None] = {_ROOT: None}
+    for old, (_, new_invocation) in renames.items():
+        rebased[_as_path(old)] = _as_path(new_invocation.identity)
+    paired: dict[Any, tuple[Any, Any]] = {}
+    consumed: set[Any] = set()
+
+    for invocation in baseline.invocations:
+        identity = invocation.identity
+        if identity in renames:
+            continue
+        unresolved: list[CausalPath] = []
+        node = _as_path(identity)
+        while node not in rebased:
+            unresolved.append(node)
+            node = node.parent
+        target = rebased[node]
+        for node in reversed(unresolved):
+            target = None if target is None else target._child(node.label)
+            rebased[node] = target
+        if target is None:
+            continue
+        counterpart = by_identity.get(target)
+        if counterpart is None:
+            continue
+        paired[identity] = (invocation, counterpart)
+        consumed.add(identity)
+        consumed.add(target)
+    return paired, consumed
+
+
 @dataclass(frozen=True)
 class Invocation:
     """One invocation and the causal path that identifies it."""
 
-    identity: tuple[str, ...]
+    identity: CausalPath | tuple[str, ...]
     kind: str
     name: str | None
     ordinal: int
@@ -93,7 +347,7 @@ class Invocation:
     arguments: Any = None
     result: Any = None
     error: Any = None
-    parent: tuple[str, ...] | None = None
+    parent: CausalPath | tuple[str, ...] | None = None
     concurrent: bool = False
     """Whether this invocation's ordinal was assigned among concurrent siblings.
 
@@ -138,7 +392,7 @@ class InvocationGraph:
     logical_branches: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
-    def by_identity(self) -> dict[tuple[str, ...], Invocation]:
+    def by_identity(self) -> dict[CausalPath | tuple[str, ...], Invocation]:
         return {invocation.identity: invocation for invocation in self.invocations}
 
     def __len__(self) -> int:
@@ -155,7 +409,7 @@ class AlignedPair:
     """
 
     status: str
-    identity: tuple[str, ...]
+    identity: CausalPath | tuple[str, ...]
     baseline: Invocation | None = None
     candidate: Invocation | None = None
     reason: str | None = None
@@ -297,19 +551,19 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
 
     # Map each event to the invocation that caused it, so an invocation's
     # parent is the nearest enclosing invocation in the causal chain.
-    owner: dict[str, tuple[str, ...]] = {}
+    owner: dict[str, CausalPath] = {}
     invocations: list[Invocation] = []
     # Position of each invocation by its request event id, which is unique.
     position: dict[str, int] = {}
     by_invocation_id: dict[str, Invocation] = {}
-    pending: dict[tuple[str, ...], str] = {}
+    pending: dict[CausalPath, str] = {}
     # Pending invocations in request order, keyed by request event id.
     unresolved: dict[str, Invocation] = {}
-    counters: dict[tuple[tuple[str, ...], str, str | None], int] = defaultdict(int)
-    group_streams: dict[tuple[tuple[str, ...], str, str | None], set[str]] = defaultdict(set)
-    group_members: dict[tuple[tuple[str, ...], str, str | None], list[int]] = defaultdict(list)
-    group_identities: dict[tuple[tuple[str, ...], str, str | None], set[tuple[str, ...]]] = defaultdict(set)
-    group_concurrent: set[tuple[tuple[str, ...], str, str | None]] = set()
+    counters: dict[tuple[CausalPath, str, str | None], int] = defaultdict(int)
+    group_streams: dict[tuple[CausalPath, str, str | None], set[str]] = defaultdict(set)
+    group_members: dict[tuple[CausalPath, str, str | None], list[int]] = defaultdict(list)
+    group_identities: dict[tuple[CausalPath, str, str | None], set[CausalPath]] = defaultdict(set)
+    group_concurrent: set[tuple[CausalPath, str, str | None]] = set()
     gaps: list[str] = []
 
     for event in ordered:
@@ -319,7 +573,7 @@ def build_graph(events: Recording | Iterable[Mapping[str, Any]]) -> InvocationGr
         parents = [str(parent) for parent in event.get("parent_event_ids") or []]
 
         # The enclosing invocation is the first parent that resolves to one.
-        enclosing: tuple[str, ...] = ()
+        enclosing = _ROOT
         for parent in parents:
             if parent in owner:
                 enclosing = owner[parent]
@@ -432,7 +686,7 @@ def _resolved(invocation: Invocation, status: str, payload: Mapping[str, Any]) -
     )
 
 
-def _overlaps(identities: set[tuple[str, ...]], pending: Mapping[tuple[str, ...], str]) -> bool:
+def _overlaps(identities: set[CausalPath], pending: Mapping[CausalPath, str]) -> bool:
     """Whether any of ``identities`` is pending, probing from the smaller side."""
     smaller, larger = sorted((identities, pending.keys()), key=len)
     return any(identity in larger for identity in smaller)
@@ -442,9 +696,9 @@ def _resolve_target(
     unresolved: Reversible[Invocation],
     by_invocation_id: Mapping[str, Invocation],
     event: Mapping[str, Any],
-    enclosing: tuple[str, ...],
+    enclosing: CausalPath,
     kind: str,
-    owner: Mapping[str, tuple[str, ...]] | None = None,
+    owner: Mapping[str, CausalPath] | None = None,
 ) -> Invocation | None:
     """Find the pending invocation a resolution event closes.
 
@@ -494,10 +748,9 @@ def align(baseline: InvocationGraph, candidate: InvocationGraph) -> Alignment:
     candidate_by_identity = candidate.by_identity
 
     pairs: list[AlignedPair] = []
-    identities = sorted(
-        set(baseline_by_identity) | set(candidate_by_identity),
-        key=lambda identity: (len(identity), identity),
-    )
+    identities = set(baseline_by_identity) | set(candidate_by_identity)
+    rank = path_order(identities)
+    identities = sorted(identities, key=lambda identity: (len(identity), rank[identity]))
 
     for identity in identities:
         left = baseline_by_identity.get(identity)
